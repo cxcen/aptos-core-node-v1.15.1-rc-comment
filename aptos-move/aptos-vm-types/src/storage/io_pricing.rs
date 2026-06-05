@@ -21,6 +21,11 @@ use move_core_types::gas_algebra::{
     InternalGas, InternalGasPerArg, InternalGasPerByte, InternalGasUnit, NumArgs, NumBytes,
 };
 
+/// 旧版 storage IO 计费。
+///
+/// V1 使用本地 gas params，分别按 state slot、key bytes、value bytes 以及读取失败收费。
+/// 该版本保留历史 key/value 大小口径，用于旧 feature version 和没有 on-chain storage gas
+/// schedule 的场景。
 #[derive(Clone, Debug)]
 pub struct IoPricingV1 {
     write_data_per_op: InternalGasPerArg,
@@ -156,7 +161,9 @@ impl IoPricingV2 {
     }
 }
 
-// No storage curve. New gas parameter representation.
+/// 使用新版 gas parameter 表达式、但不再依赖 storage curve 的 IO pricing。
+///
+/// V3 保留 legacy free write bytes quota，并把读写费用表示为可延迟求值的 gas expression。
 #[derive(Debug, Clone)]
 pub struct IoPricingV3 {
     pub feature_version: u64,
@@ -197,6 +204,9 @@ impl IoPricingV3 {
     }
 }
 
+/// 当前新版 IO pricing。
+///
+/// V4 取消旧 free quota，按 state key size 与 value size 直接计写入 bytes；读取 bytes 按页向上取整。
 #[derive(Debug, Clone)]
 pub struct IoPricingV4;
 
@@ -205,8 +215,8 @@ impl IoPricingV4 {
         &self,
         loaded: NumBytes,
     ) -> impl GasExpression<VMGasParameters, Unit = InternalGasUnit> + use<> {
-        // Round up bytes to whole pages
-        // TODO(gas): make PAGE_SIZE configurable
+        // 读取 bytes 按整页向上取整。
+        // TODO(gas): 将 PAGE_SIZE 改为可配置参数。
         const PAGE_SIZE: u64 = 4096;
 
         let loaded_u64: u64 = loaded.into();
@@ -300,8 +310,11 @@ impl IoPricing {
         STORAGE_IO_PER_EVENT_BYTE_WRITE * NumBytes::new(event.size() as u64)
     }
 
-    /// If group write size is provided, then the StateKey is for a resource group and the
-    /// WriteOp does not contain the raw data, and the provided size should be used instead.
+    /// 计算单个 write op 的 storage IO gas。
+    ///
+    /// `WriteOpSize` 已经抽象了 concrete write、resource group metadata op 和 delayed field
+    /// 物化后的大小：当 `StateKey` 指向 resource group 且 `WriteOp` 本身不携带最终 raw group data 时，
+    /// 调用方必须传入预先推导出的 group write size，避免按 metadata bytes 少计。
     pub fn io_gas_per_write(
         &self,
         key: &StateKey,

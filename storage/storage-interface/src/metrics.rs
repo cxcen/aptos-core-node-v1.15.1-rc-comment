@@ -13,7 +13,7 @@ make_thread_local_histogram_vec!(
     "aptos_storage_interface_timer_seconds",
     "Various timers for performance analysis.",
     &["name"],
-    exponential_buckets(/*start=*/ 1e-6, /*factor=*/ 2.0, /*count=*/ 22).unwrap(),
+    exponential_buckets(/* 起始值= */ 1e-6, /* 倍率= */ 2.0, /* 桶数= */ 22).unwrap(),
 );
 
 make_thread_local_int_counter_vec!(

@@ -23,13 +23,15 @@ pub trait TOptQSPullParamsProvider: Send + Sync {
     fn get_params(&self) -> Option<OptQSPayloadPullParams>;
 }
 
-/// A exponential window based algorithm to decide whether to go optimistic or not, based on
-/// configurable number of past proposal statuses
+/// 基于指数窗口的 OptQS proposal backoff 算法。
 ///
-/// Initialize the window at 2.
-/// - For each proposal failure, double the window up to a MAX size
-/// - If there are no failures within the window, then propose optimistic batch
-/// - If there are no failures up to MAX proposals, reset the window to 2.
+/// 它只影响后续新 proposal 是否拉取 optimistic batch 以及排除哪些作者，
+/// 不改变已经排序 block 的执行/提交义务。
+///
+/// 初始窗口为 2：
+/// - 每次 payload unavailable 失败后，窗口翻倍直到最大值；
+/// - 窗口内没有失败时，允许提出 optimistic batch；
+/// - 连续成功达到最大窗口后，将窗口重置为 2。
 pub struct ExponentialWindowFailureTracker {
     window: usize,
     max_window: usize,
@@ -112,8 +114,8 @@ pub struct OptQSPullParamsProvider {
     minimum_batch_age_usecs: u64,
     failure_tracker: Arc<Mutex<ExponentialWindowFailureTracker>>,
     enable_opt_qs_v2_payload: bool,
-    /// Max encrypted txns per block from SecretShareConfig. None means no
-    /// decryption config exists, so encrypted batches are blocked (limit = 0).
+    /// 来自 SecretShareConfig 的每块 encrypted txn 上限。
+    /// `None` 表示没有解密配置，因此阻止 encrypted batch（上限视为 0）。
     encrypted_txn_limit: Option<u64>,
 }
 
@@ -231,7 +233,7 @@ mod tests {
         assert_eq!(tracker.window, 4);
         assert_eq!(tracker.last_consecutive_success_count, 1);
 
-        // Check that the window does not grow beyond max_window
+        // 确认窗口不会增长到超过 `max_window`。
         for _ in 0..10 {
             tracker.push(NewRoundReason::Timeout(
                 RoundTimeoutReason::PayloadUnavailable {

@@ -159,8 +159,8 @@ pub trait Bytecode {
                 vec![],
             ),
             StructFieldInformation::DeclaredVariants(variant_defs) => {
-                // For `Option`, we want to keep it backwards compatible with the old representation
-                // instead of enum representation, we convert it to a struct with `vec` field.
+                // 对 `Option` 保持旧表示的向后兼容，而不是输出 enum 表示；
+                // 因此这里转换为带 `vec` 字段的 struct。
                 let module_handle = self.module_handle_at(handle.module);
                 let mid = ModuleId {
                     address: *self.address_identifier_at(module_handle.address),

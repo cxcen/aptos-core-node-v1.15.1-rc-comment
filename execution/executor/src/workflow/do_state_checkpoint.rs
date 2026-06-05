@@ -15,6 +15,10 @@ use aptos_storage_interface::state_store::state_summary::{
 pub struct DoStateCheckpoint;
 
 impl DoStateCheckpoint {
+    /// 根据执行输出推进状态摘要，并为 checkpoint 交易生成 root hash。
+    ///
+    /// 该阶段只处理状态树边界：它读取父状态摘要、持久化状态摘要和本次执行的状态更新，
+    /// 计算新的 `StateCheckpointOutput`。ledger accumulator 仍由 `DoLedgerUpdate` 单独负责。
     pub fn run(
         execution_output: &ExecutionOutput,
         parent_state_summary: &LedgerStateSummary,
@@ -73,7 +77,8 @@ impl DoStateCheckpoint {
             Ok(known)
         } else {
             if !execution_output.is_block {
-                // We should enter this branch only in test.
+                // 非 block 输入只应在测试路径出现；生产 block 会由 VM/解析阶段明确标识
+                // checkpoint 位置，避免 chunk 重放时生成和原始执行不同的 checkpoint 序列。
                 execution_output.to_commit.ensure_at_most_one_checkpoint()?;
             }
 

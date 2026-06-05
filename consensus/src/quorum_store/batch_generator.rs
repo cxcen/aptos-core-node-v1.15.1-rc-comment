@@ -1,5 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
+//! Quorum Store 本地 batch 生成器。
+//!
+//! `BatchGenerator` 周期性从 mempool 拉取交易，按 gas bucket 和 batch kind 切分 batch，先持久化再广播。
+//! 它还维护“正在等待 proof 的交易集合”，避免同一交易在 proof 完成、提交或过期前被重复拉取。
+//! shutdown 通过 command channel 收到并 ACK；未完成 batch 的恢复边界由持久化的 `BatchId` 和 batch DB 保证。
+
 use crate::{
     monitor,
     network::{NetworkSender, QuorumStoreSender},
@@ -70,23 +76,25 @@ pub struct BatchGenerator {
     batch_expirations: TimeExpirations<(PeerId, BatchId)>,
     latest_block_timestamp: u64,
     last_end_batch_time: Instant,
-    // quorum store back pressure, get updated from proof manager
+    // Quorum Store 背压状态，由 proof manager 根据剩余交易和 proof 数量更新。
     back_pressure: BackPressure,
-    /// Monotonic counter for pull rounds, used by transaction tracing.
+    /// mempool 拉取轮次的单调计数器，用于交易链路 tracing。
     pull_round: u64,
-    /// Monotonic counter for total batches created, used by transaction tracing.
+    /// 已创建 batch 总数的单调计数器，用于交易链路 tracing。
     total_batches_created: u64,
-    /// Recent batch creation events, capped at 500 entries (~37s at 75ms/round).
-    /// Each entry = one pull round that produced batches, with gas bucket breakdown.
+    /// 最近 batch 创建记录，最多保留 500 条。
+    ///
+    /// 每条记录对应一次产生 batch 的 pull round，并包含 gas bucket 分布；按 75ms/round 粗略可覆盖约 37 秒。
     recent_batch_records:
         std::collections::VecDeque<aptos_transaction_tracing::types::BatchCreationRecord>,
-    /// Cached Arc of batch bucket boundaries for tracing records (avoids cloning per record).
+    /// tracing 记录共享的 batch bucket 边界，使用 `Arc` 避免每条记录重复克隆。
     tracing_bucket_boundaries: std::sync::Arc<Vec<u64>>,
 }
 
 impl BatchGenerator {
-    /// Categorize a transaction to determine its batch kind.
-    /// This is the central place to add new categorization logic.
+    /// 根据交易属性决定 batch kind。
+    ///
+    /// 这是新增分类规则的集中入口；当前 encrypted 交易必须进入 `Encrypted` batch，普通交易进入 `Normal`。
     fn categorize_transaction(txn: &SignedTransaction) -> BatchKind {
         if txn.is_encrypted_txn() {
             BatchKind::Encrypted
@@ -95,7 +103,10 @@ impl BatchGenerator {
         }
     }
 
-    /// Process a group of transactions with the same batch kind through the bucketing algorithm.
+    /// 对同一 batch kind 的交易执行 gas bucket 切分。
+    ///
+    /// 输入交易已按 gas 降序排列。函数会从高 gas bucket 向低 gas bucket 推进，并在 batch 数上限耗尽时停止。
+    /// 未落入非零 bucket 的剩余交易进入 zero bucket。
     fn process_transaction_group(
         &mut self,
         batches: &mut Vec<Batch<BatchInfoExt>>,
@@ -110,7 +121,7 @@ impl BatchGenerator {
                 break;
             }
 
-            // Search for key in descending gas order
+            // 交易按 gas 降序排列；这里用反向 key 找出当前 bucket 覆盖的前缀范围。
             let num_txns_in_bucket = match txns
                 .binary_search_by_key(&(u64::MAX - (*bucket_start - 1), PeerId::ZERO), |txn| {
                     (u64::MAX - txn.gas_unit_price(), txn.sender())
@@ -132,7 +143,7 @@ impl BatchGenerator {
                 batch_kind,
             );
         }
-        // Handle remaining transactions in the zero bucket
+        // 非零 bucket 处理完后，剩余交易统一放入 zero bucket。
         if !txns.is_empty() && *max_batches_remaining > 0 {
             self.push_bucket_to_batches(
                 batches,
@@ -159,7 +170,7 @@ impl BatchGenerator {
             .clean_and_get_batch_id(epoch)
             .expect("Could not read from db")
         {
-            // If the node shut down mid-batch, then this increment is needed
+            // 如果节点在创建 batch 中途关闭，DB 中可能已经保存了上次使用过的 id；启动时递增以避免 digest/id 复用。
             id.increment();
             id
         } else {
@@ -282,10 +293,10 @@ impl BatchGenerator {
             .with_label_values(&[batch_version, kind_str])
             .inc_by(txns.len() as u64);
 
-        // Always collect hashes for register_batch when tracing is enabled.
-        // register_batch is cheap (filters against traces DashMap), and ensures
-        // all traced txns get complete pipeline coverage (BlockProposed → Committed).
-        // Only the expensive QsBatchPull metadata loop is gated by should_sample_batch.
+        // tracing 开启时总是收集 hash 并注册 batch。
+        // `register_batch` 只会在 TraceStore 的 DashMap 中过滤目标交易，成本较低；这样被追踪交易可以覆盖
+        // 从 `BlockProposed` 到 `Committed` 的完整流水线。昂贵的 `QsBatchPull` metadata 循环才受
+        // `should_sample_batch()` 控制。
         let store = aptos_transaction_tracing::store::TransactionTraceStore::global();
         let txn_hashes: Option<Vec<_>> = if store.is_enabled() {
             Some(txns.iter().map(|t| t.committed_hash()).collect())
@@ -325,8 +336,10 @@ impl BatchGenerator {
         batch
     }
 
-    /// Push num_txns from txns into batches. If num_txns is larger than max size, then multiple
-    /// batches are pushed.
+    /// 从 `txns` 前缀取出 `num_txns_in_bucket` 笔交易并切成一个或多个 batch。
+    ///
+    /// 切分同时受单 batch 交易数、单 batch 字节数和剩余 batch 数限制。被放入 batch 的交易会从 `txns`
+    /// 中 drain，所有权转移到新建 batch；超大交易会被跳过以避免循环无法前进。
     fn push_bucket_to_batches(
         &mut self,
         batches: &mut Vec<Batch<BatchInfoExt>>,
@@ -369,7 +382,7 @@ impl BatchGenerator {
                 *total_batches_remaining = total_batches_remaining.saturating_sub(1);
                 txns_remaining -= num_batch_txns;
             } else {
-                // First transaction exceeds sender_max_batch_bytes - skip to avoid infinite loop
+                // 第一笔交易本身超过 `sender_max_batch_bytes`，跳过它以避免循环永远无法 drain 前缀。
                 if let Some(txn) = txns.drain(0..1).next() {
                     warn!(
                         "Skipping transaction that exceeds sender_max_batch_bytes ({} bytes): sender={}, size={}",
@@ -389,8 +402,7 @@ impl BatchGenerator {
         pulled_txns: &mut Vec<SignedTransaction>,
         expiry_time: u64,
     ) -> Vec<Batch<BatchInfoExt>> {
-        // Sort by gas, in descending order. This is a stable sort on existing mempool ordering,
-        // so will not reorder accounts or their sequence numbers as long as they have the same gas.
+        // 按 gas 降序稳定排序。相同 gas 的交易保留 mempool 原始顺序，因此不会重排同账户 sequence number。
         pulled_txns.sort_by_key(|txn| u64::MAX - txn.gas_unit_price());
 
         let reverse_buckets_excluding_zero: Vec<_> = self
@@ -405,9 +417,9 @@ impl BatchGenerator {
         let mut max_batches_remaining = self.config.sender_max_num_batches as u64;
         let mut batches = vec![];
 
-        // Only categorize and separate transactions when BatchV2 is enabled
+        // 只有启用 BatchV2 时才按 batch kind 分类；V1 路径不支持 encrypted batch。
         if self.config.enable_batch_v2_tx {
-            // Group transactions by their batch kind
+            // 按 batch kind 分组，避免 encrypted 和 normal 交易混入同一个 batch。
             let mut txns_by_kind: HashMap<BatchKind, Vec<SignedTransaction>> = HashMap::new();
 
             for txn in pulled_txns.drain(..) {
@@ -415,14 +427,13 @@ impl BatchGenerator {
                 txns_by_kind.entry(batch_kind).or_default().push(txn);
             }
 
-            // Sort each group by gas, in descending order. This is a stable sort on existing mempool ordering,
-            // so will not reorder accounts or their sequence numbers as long as they have the same gas.
+            // 每个 kind 内再次按 gas 降序稳定排序，保持相同 gas 下的 mempool 顺序。
             for txns in txns_by_kind.values_mut() {
                 txns.sort_by_key(|txn| u64::MAX - txn.gas_unit_price());
             }
 
-            // Process each batch kind group. Processing order: Normal first, then others.
-            // This ensures backwards compatibility and prioritizes regular transactions.
+            // 按固定 kind 顺序处理：先 normal，再 encrypted。
+            // 这保持与历史提案负载的兼容性，并优先让普通交易进入有限的 batch 配额。
             let batch_kind_order = [BatchKind::Normal, BatchKind::Encrypted];
 
             for &batch_kind in &batch_kind_order {
@@ -438,8 +449,7 @@ impl BatchGenerator {
                 }
             }
         } else {
-            // Legacy path: filter out encrypted transactions (only supported in BatchV2)
-            // and treat remaining transactions as Normal
+            // 兼容旧路径：BatchV1 不支持 encrypted 交易，因此先过滤 encrypted，再把剩余交易按 normal 处理。
             if pulled_txns.iter().any(|txn| txn.is_encrypted_txn()) {
                 error!(
                     "QS: Found encrypted transaction(s) in pulled_txns when BatchV2 is disabled. These will be filtered out."
@@ -509,9 +519,9 @@ impl BatchGenerator {
 
         trace!("QS: pulled_txns len: {:?}", pulled_txns.len());
 
-        // Record QsBatchPull with context for traced transactions.
-        // Two-level gating: should_sample_batch() skips ~90% of pull rounds (~5ns),
-        // then per-txn is_traced() skips non-traced txns within sampled rounds.
+        // 为被追踪交易记录 `QsBatchPull` 及上下文。
+        // 两级采样：`should_sample_batch()` 快速跳过大约 90% 的 pull round；进入采样后再按交易 hash
+        // 过滤非追踪交易，避免对每轮拉取都做重 metadata 构造。
         {
             let store = aptos_transaction_tracing::store::TransactionTraceStore::global();
             if store.should_sample_batch(self.pull_round) {
@@ -551,7 +561,7 @@ impl BatchGenerator {
 
         if pulled_txns.is_empty() {
             counters::PULLED_EMPTY_TXNS_COUNT.inc();
-            // Quorum store metrics
+            // 空拉取也计入 Quorum Store 指标，用于观察 mempool 缺货或背压导致的批次空转。
             counters::CREATED_EMPTY_BATCHES_COUNT.inc();
 
             counters::EMPTY_BATCH_CREATION_DURATION
@@ -574,9 +584,9 @@ impl BatchGenerator {
         let batches = self.bucket_into_batches(&mut pulled_txns, expiry_time);
         self.total_batches_created += batches.len() as u64;
 
-        // Always record BatchCreationRecord when tracing is enabled (cheap: ~50ns).
-        // Gas bucket info comes from the batches themselves -- O(num_batches), no per-txn iteration.
-        // This keeps wait() summary accurate even when batch sampling skips the per-txn loop.
+        // tracing 开启时总是记录 `BatchCreationRecord`，该路径只遍历 batch 本身。
+        // gas bucket 信息直接来自 batch metadata，复杂度为 O(num_batches)，不再逐交易扫描；即使 pull 采样
+        // 跳过了单交易循环，`wait()` 摘要仍能看到最近 batch 分布。
         if aptos_transaction_tracing::store::TransactionTraceStore::global().is_enabled()
             && !batches.is_empty()
         {
@@ -649,9 +659,9 @@ impl BatchGenerator {
                 _ = interval.tick() => monitor!("batch_generator_handle_tick", {
 
                     let tick_start = Instant::now();
-                    // TODO: refactor back_pressure logic into its own function
+                    // TODO: 将背压动态调整逻辑拆成独立函数，便于单测 additive/multiplicative 行为。
                     if self.back_pressure.txn_count {
-                        // multiplicative decrease, every second
+                        // 有交易数背压时按周期乘法降低拉取速率，直到配置的动态下限。
                         if back_pressure_decrease_latest.elapsed() >= back_pressure_decrease_duration {
                             back_pressure_decrease_latest = tick_start;
                             dynamic_pull_txn_per_s = std::cmp::max(
@@ -664,7 +674,7 @@ impl BatchGenerator {
                         counters::QS_BACKPRESSURE_MAKE_STRICTER_TXN_COUNT.observe(1.0);
                         counters::QS_BACKPRESSURE_DYNAMIC_MAX.observe(dynamic_pull_txn_per_s as f64);
                     } else {
-                        // additive increase, every second
+                        // 无交易数背压时按周期加法提高拉取速率，直到配置的动态上限。
                         if back_pressure_increase_latest.elapsed() >= back_pressure_increase_duration {
                             back_pressure_increase_latest = tick_start;
                             dynamic_pull_txn_per_s = std::cmp::min(
@@ -719,7 +729,7 @@ impl BatchGenerator {
                                 network_sender.broadcast_batch_msg(batches).await;
                             }
                         } else if tick_start.elapsed() > interval.period().checked_div(2).unwrap_or(Duration::ZERO) {
-                            // If the pull takes too long, it's also accounted as a non-empty pull to avoid pulling too often.
+                            // 拉取耗时过长时也按非空拉取处理，避免下一 tick 立即再次拉取并放大调度压力。
                             last_non_empty_pull = tick_start;
                             sample!(
                                 SampleRate::Duration(Duration::from_secs(1)),
@@ -738,7 +748,7 @@ impl BatchGenerator {
                                 "QS: got clean request from execution, block timestamp {}",
                                 block_timestamp
                             );
-                            // Block timestamp is updated asynchronously, so it may race when it enters state sync.
+                            // block timestamp 通过异步路径更新，进入 state sync 时可能收到旧通知；旧时间戳不能回退本地逻辑时间。
                             if self.latest_block_timestamp > block_timestamp {
                                 continue;
                             }
@@ -750,11 +760,11 @@ impl BatchGenerator {
                                 }
                             }
 
-                            // Cleans up all batches that expire in timestamp <= block_timestamp. This is
-                            // safe since clean request must occur only after execution result is certified.
+                            // 清理 `expiration <= block_timestamp` 的 in-progress batch。
+                            // 该请求只应在执行结果被认证后到达，因此释放这些交易不会让未确认 payload 重新进入拉取窗口。
                             for (author, batch_id) in self.batch_expirations.expire(block_timestamp) {
                                 if let Some(batch_in_progress) = self.batches_in_progress.get(&(author, batch_id)) {
-                                    // If there is an identical batch with higher expiry time, re-insert it.
+                                    // 相同 `(author, batch_id)` 若已被更高 expiration 覆盖，重新插入 expiration heap。
                                     if batch_in_progress.expiry_time_usecs > block_timestamp {
                                         self.batch_expirations.add_item((author, batch_id), batch_in_progress.expiry_time_usecs);
                                         continue;
@@ -777,7 +787,7 @@ impl BatchGenerator {
                                     "QS: received timeout for proof of store, batch id = {}",
                                     batch_id
                                 );
-                                // Not able to gather the proof, allow transactions to be polled again.
+                                // proof 超时未形成，释放该 batch 中交易的 in-progress 标记，允许后续重新从 mempool 拉取。
                                 self.remove_batch_in_progress(self.my_peer_id, batch_id);
                             }
                         },

@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! object 相关 native。
+//!
+//! `exists_at<T>` 通过 VM context 查询某地址下资源是否存在，并按读取到的 item/bytes
+//! 追加 gas；resolver 失败是 `VM_EXTENSION_ERROR`。派生 object address native 只做
+//! deterministic address derivation 和 session-local cache，不写 storage。
+
 use aptos_gas_schedule::gas_params::natives::aptos_framework::*;
 use aptos_native_interface::{
     safely_assert_eq, safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext,
@@ -26,35 +32,33 @@ use std::{
     collections::{HashMap, VecDeque},
 };
 
-/// Cached emitted module events.
+/// object native 的 session-local 缓存。
 #[derive(Default, Tid)]
 pub struct NativeObjectContext {
-    // TODO - if further optimizations is important, we can consider if:
-    //   - caching all (or just some derive_from) locations is useful
-    //   - if it is faster to use BTreeMap or HashMap, given the lenghts of the addresses
-    //   - if it is worth moving to native/caching other address deriving as well
+    // TODO: 若需要进一步优化，可评估：
+    //   - 是否缓存所有 derive_from 位置或只缓存部分热点；
+    //   - 基于 address 长度，BTreeMap 或 HashMap 哪个更快；
+    //   - 是否把其它 address deriving 也移到 native/cache。
     derived_from_object_addresses:
         RefCell<HashMap<(AccountAddress, AccountAddress), AccountAddress>>,
 }
 
 impl SessionListener for NativeObjectContext {
     fn start(&mut self, _session_hash: &[u8; 32], _script_hash: &[u8], _session_counter: u8) {
-        // It is safe to persist derived addresses caches because they are only saving compute,
-        // there is no behavior change even if they are cached between prologue, user session or
-        // epilogue. Hence, on new session start we do not need to reset anything.
+        // 派生地址 cache 只节省计算，不影响行为；跨 prologue/user session/epilogue 保留也安全。
     }
 
     fn finish(&mut self) {
-        // No state changes to save.
+        // 不写 storage。
     }
 
     fn abort(&mut self) {
-        // No state changes to abort.
+        // 只含计算缓存，无需 abort 回滚。
     }
 }
 
 impl NativeRuntimeRefCheckModelsCompleted for NativeObjectContext {
-    // No native functions in this context return references, so no models to add.
+    // object native 不返回引用，不需要 ref-check model。
 }
 
 /***************************************************************************************************

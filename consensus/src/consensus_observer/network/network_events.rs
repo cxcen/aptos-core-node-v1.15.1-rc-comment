@@ -24,7 +24,10 @@ use std::{
     task::{Context, Poll},
 };
 
-/// A simple wrapper for each network message
+/// 网络层收到的单条 observer 消息。
+///
+/// direct send 没有 `response_sender`，RPC 请求必须携带 `response_sender`，这样后续
+/// network handler 才能把 publisher 的 ACK 写回原始 RPC。
 pub struct NetworkMessage {
     pub peer_network_id: PeerNetworkId,
     pub protocol_id: Option<ProtocolId>,
@@ -32,15 +35,17 @@ pub struct NetworkMessage {
     pub response_sender: Option<ResponseSender>,
 }
 
-/// A stream of messages from the network. Each message also comes with
-/// a callback to send the response (if the message is an RPC request).
+/// 从所有 observer network 中合并出的消息流。
+///
+/// 每条消息都带有 network id 和 peer id；RPC 请求额外带回包通道。该层不校验消息
+/// 内容，只把 Aptos network event 统一成 observer 子系统能消费的形态。
 pub struct ConsensusObserverNetworkEvents {
     network_message_stream: BoxStream<'static, NetworkMessage>,
 }
 
 impl ConsensusObserverNetworkEvents {
     pub fn new(network_service_events: NetworkServiceEvents<ConsensusObserverMessage>) -> Self {
-        // Transform the event streams to also include the network ID
+        // 给每个网络事件补上 network id，保留来源网络边界。
         let network_events: Vec<_> = network_service_events
             .into_network_and_events()
             .into_iter()
@@ -48,7 +53,7 @@ impl ConsensusObserverNetworkEvents {
             .collect();
         let network_events = select_all(network_events).fuse();
 
-        // Transform each event to a network message
+        // 将 Aptos network event 转换成 observer 内部消息。
         let network_message_stream = network_events
             .filter_map(|(network_id, event)| {
                 future::ready(Self::event_to_request(network_id, event))
@@ -60,14 +65,14 @@ impl ConsensusObserverNetworkEvents {
         }
     }
 
-    /// Transforms each network event into a network message
+    /// 将单个 network event 转换成 observer 内部消息。
     fn event_to_request(
         network_id: NetworkId,
         network_event: Event<ConsensusObserverMessage>,
     ) -> Option<NetworkMessage> {
         match network_event {
             Event::Message(peer_id, consensus_observer_message) => {
-                // Transform the direct send event into a network message
+                // direct send 只需要来源 peer，不需要响应通道。
                 let peer_network_id = PeerNetworkId::new(network_id, peer_id);
                 let network_message = NetworkMessage {
                     peer_network_id,
@@ -78,7 +83,7 @@ impl ConsensusObserverNetworkEvents {
                 Some(network_message)
             },
             Event::RpcRequest(peer_id, consensus_observer_message, protocol_id, response_tx) => {
-                // Transform the RPC request event into a network message
+                // RPC 请求需要保留 response sender，供 publisher 返回 ACK。
                 let response_sender = ResponseSender::new(response_tx);
                 let peer_network_id = PeerNetworkId::new(network_id, peer_id);
                 let network_message = NetworkMessage {
@@ -101,7 +106,7 @@ impl Stream for ConsensusObserverNetworkEvents {
     }
 }
 
-/// A channel for fulfilling a pending consensus observer RPC request
+/// 用于完成一个待处理 consensus observer RPC 请求的回包通道。
 pub struct ResponseSender {
     response_tx: oneshot::Sender<Result<Bytes, RpcError>>,
 }
@@ -119,15 +124,15 @@ impl ResponseSender {
         }
     }
 
-    /// Send the response to the pending RPC request
+    /// 将响应序列化并发送给等待中的 RPC 请求。
     pub fn send(self, response: ConsensusObserverResponse) {
-        // Create and serialize the response message
+        // 构造并序列化 response 消息。
         let consensus_observer_message = ConsensusObserverMessage::Response(response);
         let result = bcs::to_bytes(&consensus_observer_message)
             .map(Bytes::from)
             .map_err(RpcError::BcsError);
 
-        // Send the response
+        // 通过原始 oneshot channel 回写 RPC 响应。
         let _ = self.response_tx.send(result);
     }
 }

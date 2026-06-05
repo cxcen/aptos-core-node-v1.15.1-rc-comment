@@ -24,7 +24,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns a summary label for the error
+    /// 返回用于日志和指标聚合的错误 label。
     pub fn get_label(&self) -> &'static str {
         match self {
             Self::DataIsUnavailable(_) => "data_is_unavailable",

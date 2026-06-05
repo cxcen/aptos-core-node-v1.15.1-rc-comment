@@ -16,30 +16,32 @@ use std::ops::AddAssign;
 
 pub type Groth16SimulatorBn254 = Groth16Simulator<Bn254>;
 
-/// The SNARK of [[Groth16]](https://eprint.iacr.org/2016/260.pdf), where "proving" implements the
-/// simulation algorithm instead, using the trapdoor output by the modified setup algorithm also
-/// implemented in this struct
+/// [[Groth16]](https://eprint.iacr.org/2016/260.pdf) SNARK 的模拟器。
+///
+/// 这里的 "proving" 实现的是模拟算法，而不是真实证明生成；它依赖本结构中修改版 setup
+/// 输出的 trapdoor，只能用于模拟和测试场景，不能作为生产证明器边界。
 pub struct Groth16Simulator<E: Pairing, QAP: R1CSToQAP = LibsnarkReduction> {
     _p: PhantomData<(E, QAP)>,
 }
 
-/// The simulation prover key for for the Groth16 zkSNARK, used only for simulating proofs with the
-/// secret trapdoor information
+/// Groth16 zkSNARK 的模拟 prover key。
+///
+/// 该结构携带秘密 trapdoor 信息，仅用于模拟 proof；生产路径不得依赖或泄露这些字段。
 #[derive(Clone, Debug, PartialEq, CanonicalSerialize, CanonicalDeserialize)]
 pub struct Trapdoor<E: Pairing> {
-    /// Vector of elements from the verifying key
+    /// 来自 verifying key 的元素向量。
     pub gamma_abc_g1: Vec<E::G1Affine>,
-    /// Trapdoor alpha
+    /// Trapdoor alpha。
     pub alpha: E::ScalarField,
-    /// Trapdoor beta
+    /// Trapdoor beta。
     pub beta: E::ScalarField,
-    /// Trapdoor delta
+    /// Trapdoor delta。
     pub delta: E::ScalarField,
-    /// Trapdoor gamma
+    /// Trapdoor gamma。
     pub gamma: E::ScalarField,
-    /// Generator for G1
+    /// G1 生成元。
     pub g1: E::G1Affine,
-    /// Generator for G2
+    /// G2 生成元。
     pub g2: E::G2Affine,
 }
 
@@ -117,9 +119,10 @@ impl<E: Pairing, QAP: R1CSToQAP> Groth16Simulator<E, QAP> {
         Ok((pk, vk))
     }
 
-    /// Create a Groth16 proof that is zero-knowledge using the provided
-    /// R1CS-to-QAP reduction.
-    /// This method samples randomness for zero knowledges via `rng`.
+    /// 使用给定的 R1CS-to-QAP reduction 创建具有 zero-knowledge 形式的 Groth16 proof。
+    ///
+    /// 本方法通过 `rng` 采样 zero-knowledge 随机性，但 proof 仍由 trapdoor 模拟生成，
+    /// 只适合模拟路径。
     pub fn create_random_proof_with_trapdoor(
         public_inputs: &[E::ScalarField],
         pk: &Trapdoor<E>,
@@ -148,7 +151,7 @@ where {
         Ok(res)
     }
 
-    /// Creates proof using the trapdoor
+    /// 使用 trapdoor 创建模拟 proof。
     pub fn create_proof_with_trapdoor(
         pk: &Trapdoor<E>,
         a: E::ScalarField,
@@ -192,9 +195,9 @@ mod tests {
     use ark_ff::{MontBackend, PrimeField};
     use ark_groth16::prepare_verifying_key;
     use rand::SeedableRng;
-    /// Generates and verifies a simulated proof using a hardcoded simulation prover and verifier key
-    /// pair and a hardcoded public input. These values were generated with the Keyless circuit at commit
-    /// `b715e935effe282bb998bb06c826b33d290d94ed` of `aptos-core`
+    /// 使用硬编码的 simulation prover/verifier key 对和硬编码 public input 生成并验证模拟
+    /// proof。这些值由 `aptos-core` 在 commit
+    /// `b715e935effe282bb998bb06c826b33d290d94ed` 的 Keyless circuit 生成，仅覆盖模拟路径。
     fn test_prove_and_verify(n_iters: usize, seed: u64) {
         let public_input_values: [u64; 4] = [
             3195712670376992034,

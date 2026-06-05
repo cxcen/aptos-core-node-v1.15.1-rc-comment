@@ -1,9 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// modified from https://rust-unofficial.github.io/too-many-lists/fourth-final.html (MIT License)
+// 基于 https://rust-unofficial.github.io/too-many-lists/fourth-final.html 修改（MIT License）。
+//
+// 这是给 pipeline 内部使用的 Rc<RefCell<_>> 双向链表。`Link` 是共享 cursor，不拥有元素；
+// 元素所有权留在 node.elem 中，`take_elem`/pop 后 elem 变为 None，调用方不能再通过旧 link 读取元素。
 
-// maybe later we can move this to /common
+// 后续可以考虑移动到 /common。
 use aptos_infallible::{Mutex, MutexGuard};
 use std::{
     cell::{Ref, RefCell, RefMut},
@@ -18,6 +21,7 @@ pub struct List<T> {
 pub type Link<T> = Option<Rc<RefCell<Node<T>>>>;
 
 pub struct Node<T> {
+    /// Option 允许先从已链接节点取走元素，再由外层逻辑决定何时 unlink/drop 节点。
     pub elem: Option<T>,
     pub next: Link<T>,
     pub prev: Link<T>,
@@ -89,6 +93,7 @@ impl<T> List<T> {
 
     pub fn pop_back(&mut self) -> Option<T> {
         self.tail.take().map(|old_tail| {
+            // unlink tail 后，old_tail 必须没有其它 Rc 引用，`try_unwrap` 才能拿回元素所有权。
             match (*old_tail).borrow_mut().prev.take() {
                 Some(new_tail) => {
                     (*new_tail).borrow_mut().next.take();
@@ -109,6 +114,7 @@ impl<T> List<T> {
 
     pub fn pop_front(&mut self) -> Option<T> {
         self.head.take().map(|old_head| {
+            // unlink head 时同时清理新 head.prev，避免形成 Rc 环导致 Drop 无法释放整条链。
             match (*old_head).borrow_mut().next.take() {
                 Some(new_head) => {
                     (*new_head).borrow_mut().prev.take();
@@ -158,6 +164,7 @@ impl<T> List<T> {
 
 impl<T> Drop for List<T> {
     fn drop(&mut self) {
+        // 逐个 pop_front 断开 prev/next，避免 Rc 环在 List drop 后泄漏。
         while self.pop_front().is_some() {}
     }
 }
@@ -178,25 +185,26 @@ impl<T> DoubleEndedIterator for IntoIter<T> {
     }
 }
 
-// utils - assuming link is not None
+// 工具函数假设 link 非空，并且 node.elem 尚未被 take。旧 link 在 reset/unlink/drop 后不能继续使用。
 
 pub fn get_next<T>(link: &Link<T>) -> Link<T> {
     (**link.as_ref().unwrap()).borrow().next()
 }
 
-// TODO: maybe we need to make the following to macros to better enforce isolation
-// e.g. (**link.as_ref().unwrap()).borrow().elem()
+// TODO: 可以考虑把下面的访问封装成宏，从而更强地约束隔离访问。
+// 例如：(**link.as_ref().unwrap()).borrow().elem()
 
 pub fn get_elem<T>(link: &Link<T>) -> Ref<T> {
     Ref::map((**link.as_ref().unwrap()).borrow(), |borrow| borrow.elem())
 }
 
 pub fn take_elem<T>(link: &Link<T>) -> T {
+    // 只取走元素，不改变 next/prev 链接；外层必须随后维护 linked/unlinked 状态。
     let mut node = (**link.as_ref().unwrap()).borrow_mut();
     node.elem.take().unwrap()
 }
 
-// same for this function
+// 该函数也遵循同样的 link/elem 前置条件。
 pub fn get_elem_mut<T>(link: &Link<T>) -> RefMut<T> {
     RefMut::map((**link.as_ref().unwrap()).borrow_mut(), |borrow_mut| {
         borrow_mut.elem_mut()

@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Chunky DKG transcript、session 和密钥材料类型。
+//!
+//! Chunky DKG 使用 dealer epoch 的 validator 集合产生面向 target validator set
+//! 的 transcript，并派生下一阶段使用的加密密钥。`DigestKey` 只应存在于参与解密
+//! 的 validator；fullnode 可持有 public parameters 以验证和同步状态，但不应持有
+//! 解密私有材料。
+
 use crate::{
     aggregate_signature::AggregateSignature,
     chain_id::ChainId,
@@ -54,13 +61,13 @@ pub type ChunkyEncryptPubKey = EncryptPubKey<Pairing>;
 pub type ChunkyDecryptPrivKey = DecryptPrivKey<Pairing>;
 pub type ChunkyDKGPublicParameters = PublicParameters<Pairing>;
 pub type ChunkyInputSecret = InputSecret<Fr>;
-/// Shared test DigestKey for encryption key derivation (unit tests only).
+/// 用于加密密钥派生的共享测试 `DigestKey`，仅限单元测试。
 pub static TEST_DIGEST_KEY: Lazy<Arc<DigestKey>> = Lazy::new(|| {
     use ark_std::rand::SeedableRng;
     let mut rng = ark_std::rand::rngs::StdRng::seed_from_u64(100u64);
     Arc::new(DigestKey::new(&mut rng, 32, 200).expect("DigestKey creation should not fail"))
 });
-/// Shared test PublicParameters for chunky DKG (unit tests only).
+/// Chunky DKG 的共享测试 `PublicParameters`，仅限单元测试。
 pub static TEST_PUBLIC_PARAMETERS: Lazy<Arc<ChunkyDKGPublicParameters>> = Lazy::new(|| {
     let mut rng = StdRng::seed_from_u64(200u64);
     Arc::new(PublicParameters::new_for_testing(
@@ -72,24 +79,25 @@ pub static TEST_PUBLIC_PARAMETERS: Lazy<Arc<ChunkyDKGPublicParameters>> = Lazy::
     ))
 });
 
-/// Path to the BCS-serialized PublicParameters blob file.
+/// BCS 序列化 `PublicParameters` blob 文件路径。
 static PUBLIC_PARAMETERS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-/// Deferred PublicParameters source — no expensive work at init time.
+/// 延迟解析的 `PublicParameters` 来源，初始化阶段不做昂贵工作。
 #[derive(Debug)]
 enum PublicParametersOverride {
-    /// Resolve to TEST_PUBLIC_PARAMETERS on first access (deferred).
+    /// 首次访问时解析为 `TEST_PUBLIC_PARAMETERS`。
     TestFallback,
-    /// An explicit Arc (e.g. set directly in tests).
+    /// 显式传入的 `Arc`，例如测试中直接设置。
     Explicit(Arc<ChunkyDKGPublicParameters>),
 }
 
-/// Deferred PublicParameters override (for test chains).
+/// 延迟生效的 `PublicParameters` override，供测试链使用。
 static PUBLIC_PARAMETERS_OVERRIDE: OnceLock<PublicParametersOverride> = OnceLock::new();
 
-/// Production PublicParameters: checks override first, then reads from file path.
-/// Returns `None` if neither was configured or if reading/deserializing fails.
-/// TEST_PUBLIC_PARAMETERS is only evaluated here (on first access), not at boot.
+/// 生产 `PublicParameters` 入口。
+///
+/// 先检查 override，再从文件路径读取。若未配置、读取失败或反序列化失败则返回
+/// `None`。`TEST_PUBLIC_PARAMETERS` 只会在首次访问这里时求值，不在启动时求值。
 pub static PUBLIC_PARAMETERS: Lazy<Option<Arc<ChunkyDKGPublicParameters>>> = Lazy::new(|| {
     match PUBLIC_PARAMETERS_OVERRIDE.get() {
         Some(PublicParametersOverride::TestFallback) => {
@@ -134,35 +142,36 @@ pub static PUBLIC_PARAMETERS: Lazy<Option<Arc<ChunkyDKGPublicParameters>>> = Laz
     Some(Arc::new(pp))
 });
 
-/// Store the path to the PublicParameters blob file. No I/O is performed.
+/// 记录 `PublicParameters` blob 文件路径，不执行 I/O。
 pub fn set_public_parameters_path(path: PathBuf) {
     PUBLIC_PARAMETERS_PATH
         .set(path)
         .expect("PublicParameters path already set");
 }
 
-/// Directly set the PublicParameters.
+/// 直接设置 `PublicParameters`。
 pub fn set_public_parameters(pp: Arc<ChunkyDKGPublicParameters>) {
     PUBLIC_PARAMETERS_OVERRIDE
         .set(PublicParametersOverride::Explicit(pp))
         .expect("PublicParameters already set");
 }
 
-/// Result of early PublicParameters initialization (metadata only, no file read).
+/// `PublicParameters` 早期初始化结果，只检查元数据，不读取文件内容。
 #[derive(Debug)]
 pub enum PublicParametersSource {
-    /// A blob file exists and will be lazily read on first access.
+    /// blob 文件存在，将在首次访问时延迟读取。
     WillLoadFromFile { file_size: u64 },
-    /// Will fall back to the built-in test parameters on first access.
+    /// 首次访问时回退到内置测试参数。
     TestKeyFallback,
-    /// No PublicParameters available (no path configured, not a test chain).
+    /// 没有可用 `PublicParameters`，例如未配置路径且不是测试链。
     NotAvailable,
 }
 
-/// Initialize the PublicParameters source. No expensive work is performed;
-/// TEST_PUBLIC_PARAMETERS construction is deferred to first access.
-/// Unlike DigestKey, PublicParameters are needed by all nodes (including fullnodes)
-/// to construct ChunkyDKGSession during state sync.
+/// 初始化 `PublicParameters` 来源。
+///
+/// 这里只做轻量元数据检查；`TEST_PUBLIC_PARAMETERS` 构造延迟到首次访问。不同于
+/// `DigestKey`，`PublicParameters` 在 state sync 构造 `ChunkyDKGSession` 时
+/// 对 validator 和 fullnode 都有用。
 pub fn initialize_public_parameters(chain_id: ChainId) -> PublicParametersSource {
     if let Some(path) = PUBLIC_PARAMETERS_PATH.get() {
         match std::fs::metadata(path) {
@@ -179,24 +188,25 @@ pub fn initialize_public_parameters(chain_id: ChainId) -> PublicParametersSource
     }
 }
 
-/// Path to the BCS-serialized DigestKey blob file.
+/// BCS 序列化 `DigestKey` blob 文件路径。
 static DIGEST_KEY_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-/// Deferred DigestKey source — no expensive work at init time.
+/// 延迟解析的 `DigestKey` 来源，初始化阶段不做昂贵工作。
 #[derive(Debug)]
 enum DigestKeyOverride {
-    /// Resolve to TEST_DIGEST_KEY on first access (deferred).
+    /// 首次访问时解析为 `TEST_DIGEST_KEY`。
     TestFallback,
-    /// An explicit Arc (e.g. set directly in tests).
+    /// 显式传入的 `Arc`，例如测试中直接设置。
     Explicit(Arc<DigestKey>),
 }
 
-/// Deferred DigestKey override (for test chains).
+/// 延迟生效的 `DigestKey` override，供测试链使用。
 static DIGEST_KEY_OVERRIDE: OnceLock<DigestKeyOverride> = OnceLock::new();
 
-/// Production DigestKey: checks override first, then reads from file path.
-/// Returns `None` if neither was configured or if reading/deserializing fails.
-/// TEST_DIGEST_KEY is only evaluated here (on first access), not at boot.
+/// 生产 `DigestKey` 入口。
+///
+/// 先检查 override，再从文件路径读取。若未配置、读取失败或反序列化失败则返回
+/// `None`。测试 key 只在首次访问时求值，且不应在非 validator 节点上作为解密材料使用。
 pub static DIGEST_KEY: Lazy<Option<Arc<DigestKey>>> = Lazy::new(|| {
     match DIGEST_KEY_OVERRIDE.get() {
         Some(DigestKeyOverride::TestFallback) => {
@@ -225,35 +235,35 @@ pub static DIGEST_KEY: Lazy<Option<Arc<DigestKey>>> = Lazy::new(|| {
     Some(Arc::new(key))
 });
 
-/// Store the path to the DigestKey blob file. No I/O is performed.
+/// 记录 `DigestKey` blob 文件路径，不执行 I/O。
 pub fn set_digest_key_path(path: PathBuf) {
     DIGEST_KEY_PATH
         .set(path)
         .expect("DigestKey path already set");
 }
 
-/// Directly set the DigestKey.
+/// 直接设置 `DigestKey`。
 pub fn set_digest_key(key: Arc<DigestKey>) {
     DIGEST_KEY_OVERRIDE
         .set(DigestKeyOverride::Explicit(key))
         .expect("DigestKey already set");
 }
 
-/// Result of early DigestKey initialization (metadata only, no file read).
+/// `DigestKey` 早期初始化结果，只检查元数据，不读取文件内容。
 #[derive(Debug)]
 pub enum DigestKeySource {
-    /// A blob file exists and will be lazily read on first access.
+    /// blob 文件存在，将在首次访问时延迟读取。
     WillLoadFromFile { file_size: u64 },
-    /// Fell back to the built-in test key.
+    /// 回退到内置测试 key。
     TestKeyFallback,
-    /// No DigestKey is available (no path configured, not a test chain).
+    /// 没有可用 `DigestKey`，例如未配置路径且不是测试链。
     NotAvailable,
 }
 
-/// Initialize the DigestKey source. Checks metadata only (no file read).
-/// On test chains without an explicit path, sets the test key override
-/// for validator nodes only. Non-validator nodes (fullnodes) should not
-/// have a digest key since they don't participate in decryption.
+/// 初始化 `DigestKey` 来源。
+///
+/// 这里只做元数据检查，不读取文件。测试链若未显式配置路径，仅 validator 节点会设置
+/// 测试 key override；非 validator 节点（fullnode）不参与解密，不应持有 digest key。
 pub fn initialize_digest_key(chain_id: ChainId, is_validator: bool) -> DigestKeySource {
     if let Some(path) = DIGEST_KEY_PATH.get() {
         match std::fs::metadata(path) {
@@ -270,10 +280,9 @@ pub fn initialize_digest_key(chain_id: ChainId, is_validator: bool) -> DigestKey
     }
 }
 
-/// An aggregated transcript with the set of dealers who contributed to it.
+/// 聚合后的 subtranscript 及其 dealer 集合。
 ///
-/// Dealers are represented as a `BitVec` bitmask over validator indices,
-/// which inherently prevents duplicates and ensures canonical ordering.
+/// dealer 使用 validator index 上的 `BitVec` bitmask 表示，可天然去重并保证规范顺序。
 #[derive(Clone, Debug, Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 pub struct AggregatedSubtranscript {
     pub dealer_epoch: u64,
@@ -282,7 +291,7 @@ pub struct AggregatedSubtranscript {
 }
 
 impl AggregatedSubtranscript {
-    /// Derive the encryption key bytes from this transcript using the given tau_g2.
+    /// 使用给定 `tau_g2` 从 transcript 派生加密密钥字节。
     pub fn derive_encryption_key_bytes(&self, tau_g2: G2Affine) -> Result<Vec<u8>> {
         let mpk_g2 = self.subtranscript.get_dealt_public_key().as_g2();
         let encryption_key = EncryptionKey::new(mpk_g2, tau_g2);
@@ -291,8 +300,9 @@ impl AggregatedSubtranscript {
     }
 }
 
-/// Chunky DKG transcript and its metadata.
-/// Similar to DKGTranscript but for Chunky DKG with ChunkyTranscript.
+/// Chunky DKG transcript 及其 metadata。
+///
+/// 与 `DKGTranscript` 类似，但 transcript 字节编码的是 Chunky DKG transcript。
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChunkyDKGTranscript {
     pub metadata: DKGTranscriptMetadata,
@@ -337,7 +347,10 @@ pub struct ChunkyDKGSession {
 }
 
 impl ChunkyDKGSession {
-    /// Create a new DKG session from on-chain session metadata.
+    /// 基于链上 session metadata 创建 Chunky DKG session。
+    ///
+    /// 阈值来自链上 Chunky DKG 配置，并按 target validator set 的 voting power
+    /// 取整成加权配置；`dealer_epoch` 仍来自 session metadata。
     pub fn new(dkg_session_metadata: &ChunkyDKGSessionMetadata) -> Arc<ChunkyDKGSession> {
         let onchain_config = dkg_session_metadata
             .into_on_chain_chunky_dkg_config()
@@ -374,7 +387,7 @@ impl ChunkyDKGSession {
             )
         });
 
-        // Create WeightedConfigArkworks<Fr> from the computed weights
+        // 根据计算出的权重构造 WeightedConfigArkworks<Fr>。
         let threshold_config = ChunkyDKGThresholdConfig::new(
             profile.reconstruct_threshold_in_weights as usize,
             profile
@@ -399,7 +412,10 @@ impl ChunkyDKGSession {
     }
 }
 
-/// Reflection of `0x1::chunky_dkg::DKGSessionMetadata` in rust.
+/// `0x1::chunky_dkg::DKGSessionMetadata` 的 Rust 映射。
+///
+/// `dealer_validator_set` 表示出 transcript 的 validator 集合，`target_validator_set`
+/// 表示接收下一 epoch 密钥材料的 validator 集合。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChunkyDKGSessionMetadata {
     pub dealer_epoch: u64,
@@ -430,7 +446,7 @@ impl ChunkyDKGSessionMetadata {
     }
 }
 
-/// Reflection of `0x1::chunky_dkg::ChunkyDKGStartEvent` in rust for Chunky DKG.
+/// Chunky DKG 的 `0x1::chunky_dkg::ChunkyDKGStartEvent` Rust 映射。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChunkyDKGStartEvent {
     pub session_metadata: ChunkyDKGSessionMetadata,
@@ -445,7 +461,9 @@ impl MoveStructType for ChunkyDKGStartEvent {
 pub static CHUNKY_DKG_START_EVENT_MOVE_TYPE_TAG: Lazy<TypeTag> =
     Lazy::new(|| TypeTag::Struct(Box::new(ChunkyDKGStartEvent::struct_tag())));
 
-/// A validated aggregated transcript with metadata, similar to DKGTranscript but for Chunky DKG.
+/// 已验证的聚合 Chunky subtranscript 及其 metadata。
+///
+/// `signature` 应由当前 verifier 验证，以确认 transcript 聚合结果获得足够投票权。
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CertifiedAggregatedChunkySubtranscript {
     pub metadata: DKGTranscriptMetadata,
@@ -463,7 +481,7 @@ impl std::fmt::Debug for CertifiedAggregatedChunkySubtranscript {
     }
 }
 
-/// Output of Chunky DKG: the certified transcript + derived encryption key.
+/// Chunky DKG 输出：认证 transcript 与派生出的加密密钥。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CertifiedChunkyDKGOutput {
     pub certified_transcript: CertifiedAggregatedChunkySubtranscript,
@@ -471,7 +489,7 @@ pub struct CertifiedChunkyDKGOutput {
     pub encryption_key: Vec<u8>,
 }
 
-/// Reflection of Move type `0x1::chunky_dkg::ChunkyDKGSessionState`.
+/// Move 类型 `0x1::chunky_dkg::ChunkyDKGSessionState` 的 Rust 映射。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChunkyDKGSessionState {
     pub metadata: ChunkyDKGSessionMetadata,
@@ -485,7 +503,10 @@ impl ChunkyDKGSessionState {
     }
 }
 
-/// Reflection of Move type `0x1::chunky_dkg::ChunkyDKGState`.
+/// Move 类型 `0x1::chunky_dkg::ChunkyDKGState` 的 Rust 映射。
+///
+/// `last_completed` 只对 `target_epoch() == epoch` 的查询有效，调用方不能把旧 epoch
+/// 的 transcript 当作当前 epoch 密钥材料使用。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ChunkyDKGState {
     pub last_completed: Option<ChunkyDKGSessionState>,

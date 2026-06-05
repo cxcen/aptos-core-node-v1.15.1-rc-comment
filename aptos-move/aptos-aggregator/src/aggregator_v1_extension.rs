@@ -1,6 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Aggregator V1 的交易内扩展状态。
+//!
+//! V1 aggregator 的真实值存在 table item 里；native 执行 `add`/`sub` 时通常只记录
+//! 正负 delta 和 `DeltaHistory`，直到 Move 代码显式读取或执行器把交易输出最终化时
+//! 才从 resolver 读取 storage 基值并物化。overflow/underflow 会映射成 Move VM abort
+//! sub-status（`EADD_OVERFLOW`/`ESUB_UNDERFLOW`）；找不到 storage 值或历史不变量破坏
+//! 则是 VM extension error / invariant violation，不能当作用户级 abort。
+
 use crate::{
     bounded_math::{BoundedMath, SignedU128},
     delta_math::DeltaHistory,
@@ -16,10 +24,10 @@ use move_binary_format::errors::{PartialVMError, PartialVMResult};
 use move_core_types::vm_status::StatusCode;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// When `Addition` operation overflows the `limit`.
+/// `Addition` 超过 aggregator `limit` 时返回给 Move 的 abort code。
 pub(crate) const EADD_OVERFLOW: u64 = 0x02_0001;
 
-/// When `Subtraction` operation goes below zero.
+/// `Subtraction` 低于 0 时返回给 Move 的 abort code。
 pub(crate) const ESUB_UNDERFLOW: u64 = 0x02_0002;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
@@ -40,38 +48,36 @@ impl AggregatorID {
     }
 }
 
-/// Describes the state of each aggregator instance.
+/// 交易内每个 aggregator 实例的状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggregatorState {
-    // If aggregator stores a known value.
+    // 已物化出确定值，后续读写不再依赖 storage 基值。
     Data,
-    // If aggregator stores a non-negative delta.
+    // 只记录相对 storage 基值的非负 delta。
     PositiveDelta,
-    // If aggregator stores a negative delta.
+    // 只记录相对 storage 基值的负 delta。
     NegativeDelta,
 }
 
-/// Internal aggregator data structure.
+/// 单个 V1 aggregator 在当前交易内的内部表示。
 #[derive(Debug)]
 pub struct Aggregator {
-    // Describes a value of an aggregator.
+    // `state == Data` 时是确定值；delta 状态时是 delta 的绝对值。
     value: u128,
-    // Describes a state of an aggregator.
+    // 标记 `value` 应按确定值、正 delta 还是负 delta 解释。
     state: AggregatorState,
-    // Describes an upper bound of an aggregator. If `value` exceeds it, the
-    // aggregator overflows.
-    // TODO: Currently this is a single u128 value since we use 0 as a trivial
-    // lower bound. If we want to support custom lower bounds, or have more
-    // complex postconditions, we should factor this out in its own struct.
+    // aggregator 的上界；应用到基值后超过它时必须产生 overflow abort。
+    // TODO: 当前下界固定为 0，所以只需要一个 `u128` 上界。若以后支持自定义下界
+    // 或更复杂的后置条件，应抽出独立结构表达。
     max_value: u128,
-    // Describes values seen by this aggregator. Note that if aggregator knows
-    // its value, then storing history doesn't make sense.
+    // delta 状态下记录执行期见过的成功/失败边界；已知确定值时不需要历史。
     history: Option<DeltaHistory>,
 }
 
 impl Aggregator {
-    /// Records observed delta in history. Should be called after an operation
-    /// to record its side-effects.
+    /// 在一次 `add`/`sub` 成功后记录当前累计 delta。
+    /// 历史用于最终化时验证换成真实 storage 基值后，所有 try_add/try_sub 的
+    /// 成功/失败结果仍和推测执行一致。
     fn record(&mut self) {
         if let Some(history) = self.history.as_mut() {
             match self.state {
@@ -88,20 +94,19 @@ impl Aggregator {
         }
     }
 
-    /// Validates if aggregator's history is correct when applied to
-    /// the `base_value`. For example, if history observed a delta of
-    /// +100, and the aggregator max_value is 150, then the base value of
-    /// 60 will not pass validation (60 + 100 > 150), but the base value
-    /// of 30 will (30 + 100 < 150).
+    /// 用 storage 中读取到的 `base_value` 校验历史边界。
+    ///
+    /// 例如历史曾成功达到 `+100` 且 `max_value == 150`，则基值 60 会变成
+    /// `60 + 100 > 150` 并触发 overflow abort，而基值 30 可以通过。这里返回的
+    /// `ABORTED` 是 Move VM abort；其它推测错误会继续作为 VM extension 层错误传播。
     fn validate_history(&self, base_value: u128) -> PartialVMResult<()> {
         let history = self
             .history
             .as_ref()
             .expect("History should be set for validation");
 
-        // To validate the history of an aggregator, we want to ensure
-        // that there was no violation of postcondition (i.e. overflows or
-        // underflows). We can do it by emulating addition and subtraction.
+        // 通过重放历史边界来确认后置条件没有变化：曾成功的加减仍必须成功，
+        // 曾失败的 overflow/underflow 仍必须失败。
 
         if let Err(e) = history.validate_against_base_value(base_value, self.max_value) {
             match e {
@@ -124,30 +129,29 @@ impl Aggregator {
         Ok(())
     }
 
-    /// Implements logic for adding to an aggregator.
+    /// 执行 V1 aggregator 加法。
+    ///
+    /// native 已经从 Move 栈按逆序弹出参数并扣 gas；这里只处理数值和历史。
+    /// 若确定值或 delta 越界，调用者会收到 `EADD_OVERFLOW` 对应的 VM abort。
     pub fn add(&mut self, value: u128) -> PartialVMResult<()> {
         let math = BoundedMath::new(self.max_value);
         match self.state {
             AggregatorState::Data => {
-                // If aggregator knows the value, add directly and keep the state.
+                // 已知确定值时直接加，不需要记录 delta history。
                 self.value = math
                     .unsigned_add(self.value, value)
                     .map_err(addition_v1_error)?;
                 return Ok(());
             },
             AggregatorState::PositiveDelta => {
-                // If positive delta, add directly but also record the state.
+                // 正 delta 上继续加，成功后要记录执行期达到的新边界。
                 self.value = math
                     .unsigned_add(self.value, value)
                     .map_err(addition_v1_error)?;
             },
             AggregatorState::NegativeDelta => {
-                // Negative delta is a special case, since the state might
-                // change depending on how big the `value` is. Suppose
-                // aggregator has -X and want to do +Y. Then, there are two
-                // cases:
-                //     1. X <= Y: then the result is +(Y-X)
-                //     2. X  > Y: then the result is -(X-Y)
+                // 负 delta 加正数可能跨过 0：若当前是 -X、输入 +Y，
+                // X <= Y 时转成 +(Y-X)，否则仍是 -(X-Y)。
                 if self.value <= value {
                     self.value = expect_ok(math.unsigned_subtract(value, self.value))?;
                     self.state = AggregatorState::PositiveDelta;
@@ -157,39 +161,35 @@ impl Aggregator {
             },
         }
 
-        // Record side-effects of addition in history.
+        // 记录本次加法对累计 delta 历史的影响。
         self.record();
         Ok(())
     }
 
-    /// Implements logic for subtracting from an aggregator.
+    /// 执行 V1 aggregator 减法。
+    ///
+    /// 这里保持下界 0 和上界 `max_value` 的语义。低于 0 会映射为
+    /// `ESUB_UNDERFLOW` VM abort；内部状态组合不可能发生时才是 invariant violation。
     pub fn sub(&mut self, value: u128) -> PartialVMResult<()> {
         let math = BoundedMath::new(self.max_value);
         match self.state {
             AggregatorState::Data => {
-                // Aggregator knows the value, therefore we can subtract
-                // checking we don't drop below zero. We do not need to
-                // record the history.
+                // 已知确定值时直接减并检查不低于 0；确定值状态不需要历史。
                 self.value = math
                     .unsigned_subtract(self.value, value)
                     .map_err(subtraction_v1_error)?;
                 return Ok(());
             },
             AggregatorState::PositiveDelta => {
-                // Positive delta is a special case because the state can
-                // change depending on how big the `value` is. Suppose
-                // aggregator has +X and want to do -Y. Then, there are two
-                // cases:
-                //     1. X >= Y: then the result is +(X-Y)
-                //     2. X  < Y: then the result is -(Y-X)
+                // 正 delta 减数可能跨过 0：若当前是 +X、输入 -Y，
+                // X >= Y 时仍为 +(X-Y)，否则转成 -(Y-X)。
                 if self.value >= value {
                     self.value = math
                         .unsigned_subtract(self.value, value)
                         .map_err(subtraction_v1_error)?;
                 } else {
-                    // Check that we can subtract in general: we don't want to
-                    // allow -10000 when max_value is 10.
-                    // TODO: maybe `subtraction` should also know about the max_value?
+                    // 先检查负 delta 的绝对值不超过上界，避免 max_value=10 时记录 -10000。
+                    // TODO: 可评估是否让 `subtraction` 也直接理解 `max_value`。
                     math.unsigned_subtract(self.max_value, value)
                         .map_err(subtraction_v1_error)?;
 
@@ -200,38 +200,36 @@ impl Aggregator {
                 }
             },
             AggregatorState::NegativeDelta => {
-                // Since we operate on unsigned integers, we have to add
-                // when subtracting from negative delta. Note that if max_value
-                // is some X, then we cannot subtract more than X, and so
-                // we should return an error there.
+                // 负 delta 再减数等价于增加绝对值；若超过 `max_value`，返回 underflow。
                 self.value = math
                     .unsigned_add(self.value, value)
                     .map_err(subtraction_v1_error)?;
             },
         }
 
-        // Record side-effects of addition in history.
+        // 记录本次减法对累计 delta 历史的影响。
         self.record();
         Ok(())
     }
 
-    /// Implements logic for reading the value of an aggregator. As a
-    /// result, the aggregator knows it value (i.e. its state changes to
-    /// `Data`).
+    /// 读取并物化 aggregator 当前值。
+    ///
+    /// 读取会把 delta 状态转成 `Data`：先通过 resolver 读取 storage 基值，再用
+    /// `DeltaHistory` 校验推测路径，最后应用正/负 delta。storage 缺失是 VM
+    /// extension error；历史校验失败可能转成 Move abort；已验证后仍失败则说明
+    /// 内部不变量损坏。
     pub fn read_and_materialize(
         &mut self,
         resolver: &dyn AggregatorV1Resolver,
         id: &AggregatorID,
     ) -> PartialVMResult<u128> {
-        // If aggregator has already been read, return immediately.
+        // 已经物化过则直接返回，避免重复读取 storage。
         if self.state == AggregatorState::Data {
             return Ok(self.value);
         }
 
-        // Otherwise, we have a delta and have to go to storage and apply it.
-        // In theory, any delta will be applied to existing value. However,
-        // something may go wrong, so we guard by throwing an error in
-        // extension.
+        // delta 状态必须读取 storage 基值再应用；若读取不到，说明推测执行路径
+        // 和状态视图不一致，用 VM_EXTENSION_ERROR 中止本次执行。
         let value_from_storage = resolver
             .get_aggregator_v1_value(&id.0)
             .map_err(|e| {
@@ -244,7 +242,7 @@ impl Aggregator {
                 ))
             })?;
 
-        // Validate history and apply the delta.
+        // 先校验历史，再应用 delta；校验通过后这里的加减不应再失败。
         self.validate_history(value_from_storage)?;
         let math = BoundedMath::new(self.max_value);
         match self.state {
@@ -263,38 +261,37 @@ impl Aggregator {
             },
         }
 
-        // Change the state and return the new value. Also, make
-        // sure history is no longer tracked.
+        // 物化后切换到确定值状态，并丢弃 delta history。
         self.state = AggregatorState::Data;
         self.history = None;
         Ok(self.value)
     }
 
-    /// Unpacks aggregator into its fields.
+    /// 拆出内部字段，供交易输出构造和测试检查使用。
     pub fn into(self) -> (u128, AggregatorState, u128, Option<DeltaHistory>) {
         (self.value, self.state, self.max_value, self.history)
     }
 }
 
-/// Stores all information about aggregators (how many have been created or
-/// removed), what are their states, etc. per single transaction).
+/// 单笔交易内所有 V1 aggregator 的扩展状态。
+///
+/// 这里区分本交易新建、销毁和已访问的 aggregator。执行器最终化时会根据这些集合
+/// 生成对应的 write op 或删除操作；在此之前 VM native 不直接提交 storage。
 #[derive(Default)]
 pub struct AggregatorData {
-    // All aggregators that were created in the current transaction, stored as ids.
-    // Used to filter out aggregators that were created and destroyed in the
-    // within a single transaction.
+    // 当前交易新建的 aggregator id；若同一交易内又销毁，可据此消除无效输出。
     new_aggregators: BTreeSet<AggregatorID>,
-    // All aggregators that were destroyed in the current transaction, stored as ids.
+    // 当前交易销毁的旧 aggregator id。
     destroyed_aggregators: BTreeSet<AggregatorID>,
-    // All aggregator instances that exist in the current transaction.
+    // 当前交易访问过或新建的 aggregator 实例。
     aggregators: BTreeMap<AggregatorID, Aggregator>,
 }
 
 impl AggregatorData {
-    /// Returns a mutable reference to an aggregator with `id` and a `max_value`.
-    /// If transaction that is currently executing did not initialize it, a new aggregator instance is created.
-    /// Note: when we say "aggregator instance" here we refer to Rust struct and
-    /// not to the Move aggregator.
+    /// 返回指定 `id` 和 `max_value` 的交易内 aggregator。
+    ///
+    /// 若当前交易尚未初始化该 Rust 扩展对象，会创建一个 `PositiveDelta(+0)`，
+    /// 表示后续操作先以 delta 形式累积；这里的“实例”指 Rust 结构，不是 Move 资源本身。
     pub fn get_aggregator(
         &mut self,
         id: AggregatorID,
@@ -309,14 +306,14 @@ impl AggregatorData {
         Ok(aggregator)
     }
 
-    /// Returns the number of aggregators that are used in the current transaction.
+    /// 返回当前交易触达的 aggregator 数量，供 gas/限制逻辑读取。
     pub fn num_aggregators(&self) -> u128 {
         self.aggregators.len() as u128
     }
 
-    /// Creates and a new Aggregator with a given `id` and a `max_value`. The value
-    /// of a new aggregator is always known, therefore it is created in a data
-    /// state, with a zero-initialized value.
+    /// 在当前交易内创建新的 aggregator。
+    ///
+    /// 新建值从 0 开始且确定存在，因此直接进入 `Data` 状态，不需要 resolver 基值。
     pub fn create_new_aggregator(&mut self, id: AggregatorID, max_value: u128) {
         let aggregator = Aggregator {
             value: 0,
@@ -328,23 +325,23 @@ impl AggregatorData {
         self.new_aggregators.insert(id);
     }
 
-    /// If aggregator has been used in this transaction, it is removed. Otherwise,
-    /// it is marked for deletion.
+    /// 删除当前交易中的 aggregator。
+    ///
+    /// 若同一交易内新建又删除，不生成 storage 副作用；否则记录为最终输出中的删除。
     pub fn remove_aggregator(&mut self, id: AggregatorID) {
-        // Aggregator no longer in use during this transaction: remove it.
+        // 从交易内访问表移除，后续不再使用该扩展对象。
         self.aggregators.remove(&id);
 
         if self.new_aggregators.contains(&id) {
-            // Aggregator has been created in the same transaction. Therefore, no
-            // side-effects.
+            // 本交易内新建又销毁，最终 change set 中不需要写入或删除。
             self.new_aggregators.remove(&id);
         } else {
-            // Otherwise, aggregator has been created somewhere else.
+            // 旧 aggregator 被删除，最终输出阶段需要生成删除。
             self.destroyed_aggregators.insert(id);
         }
     }
 
-    /// Unpacks aggregator data.
+    /// 拆出交易内 aggregator 状态，交给 VM 输出构造阶段。
     pub fn into(
         self,
     ) -> (
@@ -368,15 +365,19 @@ pub(crate) fn subtraction_v1_error<T>(_err: T) -> PartialVMError {
     abort_error("underflow", ESUB_UNDERFLOW)
 }
 
-/// Error for delta application. Can be used by delta partial functions
-/// to return descriptive error messages and an appropriate error code.
+/// 构造 Move 级 VM abort。
+///
+/// V1 加减法的 overflow/underflow 属于 Move native 的用户可见 abort，需要携带
+/// sub-status；这和 `VM_EXTENSION_ERROR` 或 `code_invariant_error` 的内部错误不同。
 fn abort_error(message: impl ToString, code: u64) -> PartialVMError {
     PartialVMError::new(StatusCode::ABORTED)
         .with_message(message.to_string())
         .with_sub_status(code)
 }
 
-/// Returns partial VM error on extension failure.
+/// 构造 VM 扩展错误。
+///
+/// 这类错误表示 resolver/storage/扩展状态不满足 native 执行前提，不是 Move abort code。
 pub fn extension_error(message: impl ToString) -> PartialVMError {
     PartialVMError::new(StatusCode::VM_EXTENSION_ERROR).with_message(message.to_string())
 }

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Names of modules, functions, and types used by Aptos System.
+//! Aptos System 使用的模块、函数和类型名称。
 
 use aptos_types::account_config;
 use move_core_types::{ident_str, identifier::IdentStr, language_storage::ModuleId};
@@ -26,8 +26,8 @@ pub const CREATE_ACCOUNT_IF_DOES_NOT_EXIST: &IdentStr =
 
 pub const AUTHENTICATE: &IdentStr = ident_str!("authenticate");
 
-// Data to resolve basic account and transaction flow functions and structs
-/// The ModuleId for the aptos block module
+// 基础账户与交易流程中需要解析的函数和结构体名称。
+/// aptos block 模块的 `ModuleId`。
 pub static BLOCK_MODULE: Lazy<ModuleId> = Lazy::new(|| {
     ModuleId::new(
         account_config::CORE_CODE_ADDRESS,

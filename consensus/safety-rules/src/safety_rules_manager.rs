@@ -76,7 +76,9 @@ pub fn storage(config: &SafetyRulesConfig) -> PersistentSafetyStorage {
             )
         };
 
-        // Ensuring all the overriding consensus keys are in the storage.
+        // 确保配置里的覆写 consensus key 都写入同一份存储。
+        // initialize 时会按 ValidatorSet 中的 public key 反查私钥；这些覆写 key 允许节点在密钥轮换
+        // 或测试配置中找到非默认的 consensus 私钥。
         let timer = Instant::now();
         for blob in config
             .initial_safety_rules_config
@@ -103,9 +105,13 @@ pub fn storage(config: &SafetyRulesConfig) -> PersistentSafetyStorage {
 }
 
 enum SafetyRulesWrapper {
+    // Local 直接共享 SafetyRules 实例，适合与 consensus 同进程的信任边界。
     Local(Arc<RwLock<SafetyRules>>),
+    // Process 只保存远端地址，通过网络向独立进程中的 SafetyRules 发请求。
     Process(ProcessService),
+    // Serializer 用内存序列化层模拟请求/响应边界，不提供进程或线程隔离。
     Serializer(Arc<RwLock<SerializerService>>),
+    // Thread 在同进程独立线程中跑远程服务，用网络接口测试 client/server 通信路径。
     Thread(ThreadService),
 }
 
@@ -129,6 +135,7 @@ impl SafetyRulesManager {
     }
 
     pub fn new_local(storage: PersistentSafetyStorage) -> Self {
+        // local 模式假定 consensus 已做过签名和结构校验，因此 SafetyRules 可跳过重复验签。
         let safety_rules = SafetyRules::new(storage, true);
         Self {
             internal_safety_rules: SafetyRulesWrapper::Local(Arc::new(RwLock::new(safety_rules))),
@@ -143,6 +150,7 @@ impl SafetyRulesManager {
     }
 
     pub fn new_serializer(storage: PersistentSafetyStorage) -> Self {
+        // serializer 模式仍走 SafetyRules 内部验签，用于覆盖序列化边界但不启动网络服务。
         let safety_rules = SafetyRules::new(storage, false);
         let serializer_service = SerializerService::new(safety_rules);
         Self {
@@ -160,6 +168,7 @@ impl SafetyRulesManager {
     }
 
     pub fn client(&self) -> Box<dyn TSafetyRules + Send + Sync> {
+        // 调用方统一拿到 TSafetyRules；具体是本地、序列化、线程还是进程隔离由配置决定。
         match &self.internal_safety_rules {
             SafetyRulesWrapper::Local(safety_rules) => {
                 Box::new(LocalClient::new(safety_rules.clone()))

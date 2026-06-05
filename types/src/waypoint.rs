@@ -18,24 +18,27 @@ use std::{
     str::FromStr,
 };
 
-// The delimiter between the version and the hash.
+// waypoint 字符串中 version 与 hash 之间的分隔符。
 const WAYPOINT_DELIMITER: char = ':';
 
-/// Waypoint keeps information about the LedgerInfo on a given version, which provides an
-/// off-chain mechanism to verify the sync process right after the restart.
-/// At high level, a trusted waypoint verifies the LedgerInfo for a certain epoch change.
-/// For more information, please refer to the Waypoints documentation.
+/// 指向某个版本 `LedgerInfo` 的离线信任锚。
+///
+/// 节点重启或首次同步时，调用方可以用预先信任的 `Waypoint` 验证对应版本的 `LedgerInfo`，
+/// 从而把信任根连接到后续 epoch change 证明。`Waypoint` 只承诺 `LedgerInfo` 中稳定且各参与方
+/// 应一致的字段，不包含签名集合等共识内部差异字段。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct Waypoint {
-    /// The version of the reconfiguration transaction that is being approved by this waypoint.
+    /// 此 waypoint 认可的 `LedgerInfo` 版本，通常是 reconfiguration 交易版本。
     version: Version,
-    /// The hash of the chosen fields of LedgerInfo.
+    /// 从 `LedgerInfo` 选定字段计算出的哈希值。
     value: HashValue,
 }
 
 impl Waypoint {
-    /// Generate a new waypoint given any LedgerInfo.
+    /// 从任意 `LedgerInfo` 生成 waypoint。
+    ///
+    /// 调用方负责决定该 `LedgerInfo` 是否应该成为信任锚；本函数只执行字段选择和哈希计算。
     pub fn new_any(ledger_info: &LedgerInfo) -> Self {
         let converter = Ledger2WaypointConverter::new(ledger_info);
         Self {
@@ -44,21 +47,25 @@ impl Waypoint {
         }
     }
 
-    /// Generates a new waypoint given the epoch change LedgerInfo.
+    /// 从 epoch change 的 `LedgerInfo` 生成 waypoint。
     pub fn new_epoch_boundary(ledger_info: &LedgerInfo) -> Result<Self> {
         ensure!(ledger_info.ends_epoch(), "No validator set");
         Ok(Self::new_any(ledger_info))
     }
 
+    /// 返回 waypoint 绑定的账本版本。
     pub fn version(&self) -> Version {
         self.version
     }
 
+    /// 返回 waypoint 绑定的哈希值。
     pub fn value(&self) -> HashValue {
         self.value
     }
 
-    /// Errors in case the given ledger info does not match the waypoint.
+    /// 验证给定 `LedgerInfo` 是否与该 waypoint 完全匹配。
+    ///
+    /// 该校验只比较版本和选定字段哈希；它不验证 validator 签名，也不替代 epoch change 证明。
     pub fn verify(&self, ledger_info: &LedgerInfo) -> Result<()> {
         ensure!(
             ledger_info.version() == self.version(),
@@ -123,9 +130,10 @@ impl FromStr for Waypoint {
     }
 }
 
-/// Keeps the fields of LedgerInfo that are hashed for generating a waypoint.
-/// Note that not all the fields of LedgerInfo are included: some consensus-related fields
-/// might not be the same for all the participants.
+/// 保存生成 waypoint 时从 `LedgerInfo` 中选取并参与哈希的字段。
+///
+/// 并非所有 `LedgerInfo` 字段都会进入 waypoint 哈希：部分共识相关字段在不同参与方之间可能
+/// 不完全相同，因此不能作为离线信任锚的一部分。
 #[derive(Deserialize, Serialize, CryptoHasher, BCSCryptoHash)]
 struct Ledger2WaypointConverter {
     epoch: u64,
@@ -156,9 +164,7 @@ impl<'de> Deserialize<'de> for Waypoint {
             let s = <String>::deserialize(deserializer)?;
             Waypoint::from_str(&s).map_err(D::Error::custom)
         } else {
-            // In order to preserve the Serde data model and help analysis tools,
-            // make sure to wrap our value in a container with the same name
-            // as the original type.
+            // 为保持 Serde 数据模型并辅助格式分析工具，反序列化时仍使用同名容器包装实际值。
             #[derive(::serde::Deserialize)]
             #[serde(rename = "Waypoint")]
             struct Value(Version, HashValue);
@@ -180,7 +186,7 @@ impl Serialize for Waypoint {
         if serializer.is_human_readable() {
             self.to_string().serialize(serializer)
         } else {
-            // See comment in deserialize.
+            // 与反序列化保持一致：使用同名容器维持外部数据模型。
             serializer.serialize_newtype_struct("Waypoint", &(self.version, self.value))
         }
     }

@@ -12,7 +12,7 @@ pub struct CommitDecision {
     ledger_info: LedgerInfoWithSignatures,
 }
 
-// this is required by structured log
+// 结构化日志依赖 `Debug` 输出与 `Display` 保持一致。
 impl Debug for CommitDecision {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "{}", self)
@@ -26,7 +26,7 @@ impl Display for CommitDecision {
 }
 
 impl CommitDecision {
-    /// Generates a new CommitDecision
+    /// 创建新的提交决策，携带已聚合签名的 `LedgerInfo`。
     pub fn new(ledger_info: LedgerInfoWithSignatures) -> Self {
         Self { ledger_info }
     }
@@ -39,20 +39,19 @@ impl CommitDecision {
         self.ledger_info.ledger_info().epoch()
     }
 
-    /// Return the LedgerInfo associated with this commit proposal
+    /// 返回提交决策关联的 `LedgerInfoWithSignatures`。
     pub fn ledger_info(&self) -> &LedgerInfoWithSignatures {
         &self.ledger_info
     }
 
-    /// Verifies that the signatures carried in the message forms a valid quorum,
-    /// and then verifies the signature.
+    /// 校验消息携带的签名集合是否形成有效 quorum。
+    /// `commit_info` 必须包含执行结果，ordered-only 证明不能作为提交决策。
     pub fn verify(&self, validator: &ValidatorVerifier) -> anyhow::Result<()> {
         ensure!(
             !self.ledger_info.commit_info().is_ordered_only(),
             "Unexpected ordered only commit info"
         );
-        // We do not need to check the author because as long as the signature tree
-        // is valid, the message should be valid.
+        // 聚合签名树有效即可证明 quorum 同意该 LedgerInfo，不需要额外检查单一作者。
         self.ledger_info
             .verify_signatures(validator)
             .context("Failed to verify Commit Decision")

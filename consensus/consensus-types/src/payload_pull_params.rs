@@ -11,9 +11,8 @@ use std::{
     time::Duration,
 };
 
-/// Per-block transaction count limits, keyed by BatchKind.
-/// Batches whose kind is absent from the map have no additional limit
-/// beyond the global max_txns.
+/// 单个区块内按 `BatchKind` 区分的交易数量限制。
+/// 不在 map 中的 batch 类型只受全局 `max_txns` 约束，没有额外 per-kind 限制。
 #[derive(Clone, Debug, Default)]
 pub struct PerBatchKindTxnLimits {
     limits: HashMap<BatchKind, u64>,
@@ -32,8 +31,7 @@ impl PerBatchKindTxnLimits {
         self.limits.is_empty()
     }
 
-    /// Returns a new `PerBatchKindTxnLimits` with each limit reduced by the
-    /// corresponding count already consumed.
+    /// 返回扣除已消耗数量后的剩余 per-kind 限制。
     pub fn remaining(&self, consumed: &HashMap<BatchKind, u64>) -> Self {
         let limits = self
             .limits

@@ -1,15 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! The PeerManager module is responsible for establishing connections between Peers and for
-//! opening/receiving new substreams on those connections.
-//!
-//! ## Implementation
-//!
-//! The PeerManager is implemented as a number of actors:
-//!  * A main event loop actor which is responsible for handling requests and sending
-//!  notification about new/lost Peers to the rest of the network stack.
-//!  * An actor responsible for dialing and listening for new connections.
+//! PeerManager 是网络栈的连接所有权中心。transport task 负责监听/拨号并上报
+//! `TransportNotification`，主循环维护 peer 到 sender 的映射、连接元数据、rate limiter 和
+//! 发给应用层的连接通知。
+//! `PeerManagerRequestSender` 可以被应用 clone，但 clone 只共享请求队列入口，不延长某条
+//! 套接字的生命周期；真正的连接存活由 Peer task 和 sender map 决定。shutdown 时请求队列、
+//! transport 任务和 per-peer writer 依次结束，drop 边界通过 channel 关闭向调用方显式暴露。
+
 use crate::{
     constants,
     counters::{self},
@@ -66,22 +64,25 @@ use aptos_types::account_address::AccountAddress;
 pub use senders::*;
 pub use types::*;
 
-/// Responsible for handling and maintaining connections to other Peers
+/// 负责处理并维护与其他 peers 的连接。
+///
+/// PeerManager 拥有 active peer map 和 per-peer request sender；TransportHandler 只负责
+/// 产生连接事件，单个 Peer actor 负责该连接上的读写循环。
 pub struct PeerManager<TTransport, TSocket>
 where
     TTransport: Transport,
     TSocket: AsyncRead + AsyncWrite,
 {
     network_context: NetworkContext,
-    /// A handle to a tokio executor.
+    /// tokio executor 句柄，用于启动 transport、peer 和连接关闭任务。
     executor: Handle,
-    /// A handle to a time service for easily mocking time-related operations.
+    /// 时间服务句柄，便于测试中 mock 超时和计时。
     time_service: TimeService,
-    /// Address to listen on for incoming connections.
+    /// 用于监听入站连接的地址。
     listen_addr: NetworkAddress,
-    /// Connection Listener, listening on `listen_addr`
+    /// 监听 `listen_addr` 的 connection listener。
     transport_handler: Option<TransportHandler<TTransport, TSocket>>,
-    /// Map from PeerId to corresponding Peer object.
+    /// PeerId 到对应连接 metadata 和 Peer request sender 的映射。
     active_peers: HashMap<
         PeerId,
         (
@@ -89,43 +90,41 @@ where
             aptos_channel::Sender<ProtocolId, PeerRequest>,
         ),
     >,
-    /// Shared metadata storage about trusted peers and metadata
+    /// 可信 peers 和连接 metadata 的共享存储。
     peers_and_metadata: Arc<PeersAndMetadata>,
-    /// Channel to receive requests from other actors.
+    /// 接收其他 actor 发来的 outbound request。
     requests_rx: aptos_channel::Receiver<(PeerId, ProtocolId), PeerManagerRequest>,
-    /// Upstream handlers for RPC and DirectSend protocols. The handlers are promised fair delivery
-    /// of messages across (PeerId, ProtocolId).
+    /// RPC 和 DirectSend 协议的上游 handler；按 `(PeerId, ProtocolId)` 公平投递。
     upstream_handlers:
         Arc<HashMap<ProtocolId, aptos_channel::Sender<(PeerId, ProtocolId), ReceivedMessage>>>,
-    /// Channels to send NewPeer/LostPeer notifications to.
+    /// 用于广播 NewPeer/LostPeer 通知的 handlers。
     connection_event_handlers: Vec<conn_notifs_channel::Sender>,
-    /// Channel used to send Dial requests to the ConnectionHandler actor
+    /// 发往 ConnectionHandler actor 的 Dial 请求通道。
     transport_reqs_tx: aptos_channels::Sender<TransportRequest>,
-    /// Sender for connection events.
+    /// 连接事件发送端。
     transport_notifs_tx: aptos_channels::Sender<TransportNotification<TSocket>>,
-    /// Receiver for connection requests.
+    /// 连接请求接收端。
     connection_reqs_rx: aptos_channel::Receiver<PeerId, ConnectionRequest>,
-    /// Receiver for connection events.
+    /// 连接事件接收端。
     transport_notifs_rx: aptos_channels::Receiver<TransportNotification<TSocket>>,
-    /// A map of outstanding disconnect requests.
+    /// 尚未完成的 disconnect 请求，按 connection id 等待 transport 断连通知。
     outstanding_disconnect_requests:
         HashMap<ConnectionId, oneshot::Sender<Result<(), PeerManagerError>>>,
-    /// Pin the transport type corresponding to this PeerManager instance
+    /// 固定该 PeerManager 实例对应的 transport 类型。
     phantom_transport: PhantomData<TTransport>,
-    /// Size of channels between different actors.
+    /// actor 间通道大小。
     channel_size: usize,
-    /// Max network frame size
+    /// 最大网络 frame size。
     max_frame_size: usize,
-    /// Max network message size
+    /// 最大网络 message size。
     max_message_size: usize,
-    /// Inbound connection limit separate of outbound connections
+    /// 入站连接数量限制，独立于 outbound connections。
     inbound_connection_limit: usize,
-    /// Access control policy for peer connections
+    /// peer 连接访问控制策略。
     access_control_policy: Option<Arc<AccessControlPolicy>>,
-    /// Priority inbound peers that can bypass inbound connection
-    /// limits (by evicting lower-priority connections).
+    /// 可通过驱逐低优先级连接绕过入站连接限制的优先 peers。
     priority_inbound_peers: Vec<PeerId>,
-    /// Rate limiting configuration for inbound network traffic per peer
+    /// 每个 peer 入站网络流量的 rate limiting 配置。
     inbound_rate_limit_config: Option<RateLimitConfig>,
 }
 
@@ -134,7 +133,7 @@ where
     TTransport: Transport<Output = Connection<TSocket>> + Send + 'static,
     TSocket: TransportTSocket,
 {
-    /// Construct a new PeerManager actor
+    /// 构造新的 PeerManager actor。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         executor: Handle,
@@ -164,8 +163,7 @@ where
         );
         let (transport_reqs_tx, transport_reqs_rx) =
             aptos_channels::new(channel_size, &counters::PENDING_PEER_MANAGER_DIAL_REQUESTS);
-        //TODO now that you can only listen on a socket inside of a tokio runtime we'll need to
-        // rethink how we init the PeerManager so we don't have to do this funny thing.
+        // TODO: 现在 socket 只能在 tokio runtime 内监听，这里需要继续整理 runtime 边界。
         let transport_notifs_tx_clone = transport_notifs_tx.clone();
         let _guard = executor.enter();
         let (transport_handler, listen_addr) = TransportHandler::new(
@@ -219,7 +217,7 @@ where
     }
 
     fn sample_connected_peers(&self) {
-        // Sample final state at most once a minute, ensuring consistent ordering
+        // 每分钟最多采样一次最终状态，并保持 peers 排序稳定，降低日志噪声。
         sample!(SampleRate::Duration(Duration::from_secs(60)), {
             let peers: Vec<_> = self
                 .active_peers
@@ -240,18 +238,19 @@ where
         });
     }
 
-    /// Get the [`NetworkAddress`] we're listening for incoming connections on
+    /// 返回当前监听入站连接的 `NetworkAddress`。
     pub fn listen_addr(&self) -> &NetworkAddress {
         &self.listen_addr
     }
 
-    /// Checks if a peer connection should be allowed based on the access control policy.
-    /// Returns successfully if the peer is allowed, otherwise returns an error with the reason.
+    /// 根据 allow/block list 判断 peer 连接是否允许。
+    ///
+    /// 允许时返回 Ok；拒绝时返回可写入日志的原因字符串。
     fn check_peer_access_lists(&self, peer_id: &PeerId) -> Result<(), String> {
-        // Check if the peer is allowed based on the access control policy
+        // 根据访问控制策略检查 peer 是否允许连接。
         if let Some(access_control_policy) = &self.access_control_policy {
             if !access_control_policy.is_peer_allowed(peer_id) {
-                // Determine the error based on the policy type
+                // 根据策略类型构造不同错误说明。
                 let error = match access_control_policy.as_ref() {
                     AccessControlPolicy::AllowList(_) => {
                         format!(
@@ -266,20 +265,20 @@ where
                 return Err(error);
             }
         }
-
-        // Otherwise, allow all peers by default
+        // 默认允许所有 peers。
         Ok(())
     }
 
-    /// Checks if a peer is in the priority inbound peers set
+    /// 判断 peer 是否在 priority inbound peer 集合中。
     fn is_priority_inbound_peer(&self, peer_id: &PeerId) -> bool {
         self.priority_inbound_peers.contains(peer_id)
     }
 
-    /// Attempts to find a peer that can be evicted to make room for a priority peer.
-    /// Returns the peer ID of the peer to evict, or none (if no suitable candidate exists).
+    /// 尝试寻找可驱逐 peer，为 priority peer 腾出入站连接名额。
+    ///
+    /// 返回可驱逐 peer id；如果没有合适候选则返回 None。
     fn try_evict_peer_for_priority(&self) -> Option<PeerId> {
-        // Find evictable peers (i.e., inbound connection, unknown role, non-priority)
+        // 可驱逐候选必须是 inbound、unknown role 且非 priority peer。
         let evictable_peers: Vec<PeerId> = self
             .active_peers
             .iter()
@@ -290,43 +289,38 @@ where
             })
             .map(|(peer_id, _)| *peer_id)
             .collect();
-
-        // Randomly select one of the candidates
+        // 从候选中随机选一个，避免总是驱逐同一 peer。
         evictable_peers.choose(&mut OsRng).copied()
     }
 
-    /// Internal method to disconnect a peer by ID. This is the unified
-    /// disconnect implementation used by both explicit disconnect requests
-    /// and internal priority eviction logic.
+    /// 按 peer id 执行断连的内部统一实现。
+    ///
+    /// 显式 disconnect 请求和 priority eviction 都复用该路径；`resp_tx` 存在时会在收到
+    /// transport 断连通知后回复调用方。
     fn disconnect_peer_internal(
         &mut self,
         peer_id: PeerId,
         disconnect_reason: DisconnectReason,
         resp_tx: Option<oneshot::Sender<Result<(), PeerManagerError>>>,
     ) {
-        // Update the connection disconnect metrics
+        // 更新 connection disconnect 指标。
         counters::update_network_connection_operation_metrics(
             &self.network_context,
             counters::DISCONNECT_LABEL.into(),
             disconnect_reason.get_label(),
         );
-
-        // Send a close connection request to the peer, and drop the send
-        // end of the peer request channel.
+        // 向 peer 发送关闭信号并 drop peer request sender。
         if let Some((conn_metadata, sender)) = self.active_peers.remove(&peer_id) {
             let connection_id = conn_metadata.connection_id;
             self.remove_peer_from_metadata(conn_metadata.remote_peer_id, connection_id);
-
-            // This triggers a disconnect
+            // drop sender 会触发对应 Peer actor 的 disconnect 流程。
             drop(sender);
-
-            // Add to outstanding disconnect requests if response tracking is needed
+            // 如果调用方需要等待结果，则记录 outstanding disconnect request。
             if let Some(resp_tx) = resp_tx {
                 self.outstanding_disconnect_requests
                     .insert(connection_id, resp_tx);
             }
-
-            // Update metrics
+            // 更新连接数指标。
             self.update_connected_peers_metrics();
         } else {
             info!(
@@ -335,8 +329,7 @@ where
                 self.network_context,
                 peer_id.short_str(),
             );
-
-            // Send error response if tracking is enabled
+            // 如果调用方等待结果，立即返回 NotConnected。
             if let Some(resp_tx) = resp_tx {
                 if let Err(err) = resp_tx.send(Err(PeerManagerError::NotConnected(peer_id))) {
                     info!(
@@ -352,9 +345,9 @@ where
         }
     }
 
-    /// Disconnects a peer by ID for priority eviction
+    /// 为 priority eviction 按 peer id 断开连接。
     fn disconnect_peer_for_priority_connection(&mut self, peer_id: PeerId) {
-        // Use the internal disconnect method (but don't await any response)
+        // 内部驱逐不需要等待断连响应。
         self.disconnect_peer_internal(peer_id, DisconnectReason::RequestedByPeerManager, None);
 
         info!(
@@ -362,14 +355,13 @@ where
             peer_id = peer_id,
             "Disconnected peer for priority eviction"
         );
-
-        // Update priority eviction metrics
+        // 更新 priority eviction 指标。
         counters::update_priority_peer_evictions(&self.network_context);
     }
 
-    /// Start listening on the set address and return a future which runs PeerManager
+    /// 启动监听并运行 PeerManager 主循环。
     pub async fn start(mut self) {
-        // Start listening for connections.
+        // 启动入站连接监听。
         info!(
             NetworkSchema::new(&self.network_context),
             "Start listening for incoming connections on {}", self.listen_addr
@@ -387,6 +379,8 @@ where
                     self.handle_outbound_request(request).await;
                 }
                 complete => {
+                    // 所有输入 stream 都结束时 PeerManager 才退出；正常节点生命周期中通常由 runtime
+                    // shutdown 或 sender 全部 drop 触发。
                     break;
                 }
             }
@@ -412,8 +406,9 @@ where
                 self.handle_new_connection_event(conn);
             },
             TransportNotification::Disconnected(lost_conn_metadata, reason) => {
-                // See: https://github.com/aptos-labs/aptos-core/issues/3128#issuecomment-605351504 for
-                // detailed reasoning on `Disconnected` events should be handled correctly.
+                // 保留历史排查背景：
+                // https://github.com/aptos-labs/aptos-core/issues/3128#issuecomment-605351504 讨论了
+                // 断连日志采样和可观测性。这里先记录断连，再按 connection id 清理 active map。
                 info!(
                     NetworkSchema::new(&self.network_context)
                         .connection_metadata_with_address(&lost_conn_metadata),
@@ -424,24 +419,21 @@ where
                     reason
                 );
                 let peer_id = lost_conn_metadata.remote_peer_id;
-                // If the active connection with the peer is lost, remove it from `active_peers`.
                 if let Entry::Occupied(entry) = self.active_peers.entry(peer_id) {
                     let (conn_metadata, _) = entry.get();
                     let connection_id = conn_metadata.connection_id;
                     if connection_id == lost_conn_metadata.connection_id {
-                        // We lost an active connection.
                         entry.remove();
                         self.remove_peer_from_metadata(peer_id, connection_id);
                     }
                 }
                 self.update_connected_peers_metrics();
-
-                // If the connection was explicitly closed by an upstream client, send an ACK.
                 if let Some(oneshot_tx) = self
                     .outstanding_disconnect_requests
                     .remove(&lost_conn_metadata.connection_id)
                 {
-                    // The client explicitly closed the connection and it should be notified.
+                    // 主动断连请求在这里完成 handover。若请求方已超时或 drop，send 失败只记录日志；
+                    // 连接和 metadata 清理已经在上面完成。
                     if let Err(send_err) = oneshot_tx.send(Ok(())) {
                         info!(
                             NetworkSchema::new(&self.network_context),
@@ -453,9 +445,7 @@ where
                         );
                     }
                 }
-
-                // Notify upstream if there's still no active connection. This might be redundant,
-                // but does not affect correctness.
+                // 如果该 peer 已无任何 active connection，则通知上游；该通知可能冗余，但不影响正确性。
                 if !self.active_peers.contains_key(&peer_id) {
                     let notif = ConnectionNotification::LostPeer(
                         lost_conn_metadata,
@@ -467,9 +457,9 @@ where
         }
     }
 
-    /// Handles a new connection event
+    /// 处理新连接事件。
     fn handle_new_connection_event(&mut self, conn: Connection<TSocket>) {
-        // Get the trusted peers
+        // 获取 trusted peers，用于入站连接限制和 peer role 判断。
         let trusted_peers = match self
             .peers_and_metadata
             .get_trusted_peers(&self.network_context.network_id())
@@ -486,8 +476,7 @@ where
                 return;
             },
         };
-
-        // Check the allow/block lists
+        // 检查 allow/block list。
         if let Err(error) = self.check_peer_access_lists(&conn.metadata.remote_peer_id) {
             warn!(
                 NetworkSchema::new(&self.network_context)
@@ -498,14 +487,9 @@ where
             self.disconnect(conn);
             return;
         }
-
-        // Verify that we have not reached the max connection limit for unknown inbound peers
         if conn.metadata.origin == ConnectionOrigin::Inbound {
-            // Everything below here is meant for unknown peers only. The role comes from
-            // the Noise handshake and if it's not `Unknown` then it is trusted.
             if conn.metadata.role == PeerRole::Unknown {
-                // TODO: Keep track of somewhere else to not take this hit in case of DDoS
-                // Count unknown inbound connections
+                // TODO: 将该状态维护在更便宜的位置，避免 DDoS 场景下反复付出查找成本。
                 let unknown_inbound_conns = self
                     .active_peers
                     .iter()
@@ -516,18 +500,16 @@ where
                                 .is_none_or(|peer| peer.role == PeerRole::Unknown)
                     })
                     .count();
-
-                // Reject excessive inbound connections made by unknown peers
-                // We control outbound connections with Connectivity manager before we even send them
-                // and we must allow connections that already exist to pass through tie breaking.
+                // 只拒绝过量的 unknown inbound connections。outbound connections 已由
+                // ConnectivityManager 控制；已有连接还需要经过 simultaneous dial tie-breaking。
                 if !self
                     .active_peers
                     .contains_key(&conn.metadata.remote_peer_id)
                     && unknown_inbound_conns + 1 > self.inbound_connection_limit
                 {
-                    // Check if incoming peer is a priority peer
+                    // priority peer 可以尝试驱逐非 priority unknown peer。
                     if self.is_priority_inbound_peer(&conn.metadata.remote_peer_id) {
-                        // Try to evict a non-priority unknown peer
+                        // 尝试驱逐一个非 priority unknown peer。
                         if let Some(peer_id_to_evict) = self.try_evict_peer_for_priority() {
                             info!(
                                 NetworkSchema::new(&self.network_context)
@@ -537,11 +519,10 @@ where
                                 peer_id_to_evict.short_str(),
                                 conn.metadata.remote_peer_id.short_str(),
                             );
-
-                            // Disconnect the peer
+                            // 执行驱逐断连。
                             self.disconnect_peer_for_priority_connection(peer_id_to_evict);
                         } else {
-                            // All slots taken by other priority peers
+                            // 所有槽位都被其他 priority peers 占用，不能再接纳。
                             warn!(
                                 NetworkSchema::new(&self.network_context)
                                     .connection_metadata_with_address(&conn.metadata),
@@ -558,7 +539,7 @@ where
                             return;
                         }
                     } else {
-                        // Non-priority peer (reject the connection)
+                        // 非 priority peer 超过入站限制时直接拒绝。
                         info!(
                             NetworkSchema::new(&self.network_context)
                                 .connection_metadata_with_address(&conn.metadata),
@@ -574,8 +555,7 @@ where
                 }
             }
         }
-
-        // Add the new peer and update the metric counters
+        // 接纳新 peer 并更新连接指标。
         info!(
             NetworkSchema::new(&self.network_context)
                 .connection_metadata_with_address(&conn.metadata),
@@ -616,7 +596,7 @@ where
         self.sample_connected_peers();
         match request {
             ConnectionRequest::DialPeer(requested_peer_id, addr, response_tx) => {
-                // Only dial peers which we aren't already connected with
+                // 只拨打当前尚未连接的 peer。
                 if let Some((curr_connection, _)) = self.active_peers.get(&requested_peer_id) {
                     let error = PeerManagerError::AlreadyConnected(curr_connection.addr.clone());
                     debug!(
@@ -639,14 +619,13 @@ where
                         );
                     }
                 } else {
-                    // Update the connection dial metrics
+                    // 更新 connection dial 指标。
                     counters::update_network_connection_operation_metrics(
                         &self.network_context,
                         counters::DIAL_LABEL.into(),
                         counters::DIAL_PEER_LABEL.into(),
                     );
-
-                    // Send a transport request to dial the peer
+                    // 向 transport actor 发送拨号请求。
                     let request = TransportRequest::DialPeer(requested_peer_id, addr, response_tx);
                     self.transport_reqs_tx.send(request).await.unwrap();
                 };
@@ -657,7 +636,7 @@ where
         }
     }
 
-    /// Sends an outbound request for `RPC` or `DirectSend` to the peer
+    /// 向 peer 发送 outbound RPC 或 DirectSend request。
     async fn handle_outbound_request(&mut self, request: PeerManagerRequest) {
         trace!(
             NetworkSchema::new(&self.network_context),
@@ -705,13 +684,12 @@ where
         self.executor.spawn(transport_handler.listen());
     }
 
-    /// In the event two peers simultaneously dial each other we need to be able to do
-    /// tie-breaking to determine which connection to keep and which to drop in a deterministic
-    /// way. One simple way is to compare our local PeerId with that of the remote's PeerId and
-    /// keep the connection where the peer with the greater PeerId is the dialer.
+    /// 同时拨号时的确定性 tie-breaking。
     ///
-    /// Returns `true` if the existing connection should be dropped and `false` if the new
-    /// connection should be dropped.
+    /// 如果两个 peers 同时互拨，需要决定保留哪条连接、丢弃哪条连接。这里通过比较本地
+    /// `PeerId` 和远端 `PeerId`，并让较大 `PeerId` 作为 dialer 的连接胜出来保持确定性。
+    ///
+    /// 返回 true 表示应丢弃已有连接；返回 false 表示应丢弃新连接。
     fn simultaneous_dial_tie_breaking(
         own_peer_id: PeerId,
         remote_peer_id: PeerId,
@@ -719,10 +697,9 @@ where
         new_origin: ConnectionOrigin,
     ) -> bool {
         match (existing_origin, new_origin) {
-            // If the remote dials while an existing connection is open, the older connection is
-            // dropped.
+            // 远端再次拨入时，保留新连接并丢弃旧连接。
             (ConnectionOrigin::Inbound, ConnectionOrigin::Inbound) => true,
-            // We should never dial the same peer twice, but if we do drop the old connection
+            // 正常情况下不会重复主动拨打同一 peer；若发生则丢弃旧连接。
             (ConnectionOrigin::Outbound, ConnectionOrigin::Outbound) => true,
             (ConnectionOrigin::Inbound, ConnectionOrigin::Outbound) => remote_peer_id < own_peer_id,
             (ConnectionOrigin::Outbound, ConnectionOrigin::Inbound) => own_peer_id < remote_peer_id,
@@ -732,8 +709,7 @@ where
     fn disconnect(&mut self, connection: Connection<TSocket>) {
         let network_context = self.network_context;
         let time_service = self.time_service.clone();
-
-        // Close connection, and drop it
+        // 关闭并丢弃 connection；失败只影响清理日志，不重新插入 active map。
         let drop_fut = async move {
             let mut connection = connection;
             let peer_id = connection.metadata.remote_peer_id;
@@ -758,8 +734,7 @@ where
     fn add_peer(&mut self, connection: Connection<TSocket>) -> Result<(), Error> {
         let conn_meta = connection.metadata.clone();
         let peer_id = conn_meta.remote_peer_id;
-
-        // Make a disconnect if you've connected to yourself
+        // 自拨号应在 Noise/transport 层已被拒绝；如果仍到达这里，立即断开。
         if self.network_context.peer_id() == peer_id {
             debug_assert!(false, "Self dials shouldn't happen");
             warn!(
@@ -772,8 +747,7 @@ where
         }
 
         let mut send_new_peer_notification = true;
-
-        // Check for and handle simultaneous dialing
+        // 检查并处理 simultaneous dialing。
         if let Entry::Occupied(active_entry) = self.active_peers.entry(peer_id) {
             let (curr_conn_metadata, _) = active_entry.get();
             if Self::simultaneous_dial_tie_breaking(
@@ -783,7 +757,8 @@ where
                 conn_meta.origin,
             ) {
                 let (_, peer_handle) = active_entry.remove();
-                // Drop the existing connection and replace it with the new connection
+                // 丢弃旧 sender 会关闭旧 Peer 的请求队列，旧 Peer 在主循环中观察到 None 后走
+                // shutdown；新的连接随后接管 active map。
                 drop(peer_handle);
                 info!(
                     NetworkSchema::new(&self.network_context).remote_peer(&peer_id),
@@ -799,20 +774,19 @@ where
                     self.network_context,
                     peer_id.short_str()
                 );
-                // Drop the new connection and keep the one already stored in active_peers
                 self.disconnect(connection);
                 return Ok(());
             }
         }
 
-        // TODO: Add label for peer.
+        // TODO: 指标中补充远端 peer 标签，方便定位单 peer 断连原因。
+        // PeerManager 到单个 Peer 的请求队列使用 FIFO，保留同一连接上的 RPC/DirectSend 顺序。
+        // 队列关闭是连接关闭信号，Peer 会在读取到 None 后自行通知断连。
         let (peer_reqs_tx, peer_reqs_rx) = aptos_channel::new(
             QueueStyle::FIFO,
             self.channel_size,
             Some(&counters::PENDING_NETWORK_REQUESTS),
         );
-
-        // Create a per-peer inbound rate limiter (if configured)
         let inbound_rate_limiter = self.inbound_rate_limit_config.as_ref().and_then(|config| {
             InboundMessageRateLimiter::new(
                 config.inbound_messages_per_second,
@@ -820,8 +794,7 @@ where
                 self.time_service.clone(),
             )
         });
-
-        // Initialize a new Peer actor for this connection.
+        // 为该连接初始化新的 Peer actor。
         let peer = Peer::new(
             self.network_context,
             self.executor.clone(),
@@ -838,15 +811,13 @@ where
             inbound_rate_limiter,
         );
         self.executor.spawn(peer.start());
-
-        // Save connection metadata to peers_and_metadata and active_peers.
-        // We insert into peers_and_metadata first (requires a clone), then
-        // move conn_meta into active_peers to avoid an extra clone.
+        // 保存连接 metadata 到 peers_and_metadata 和 active_peers。
+        // 先插入 peers_and_metadata 需要 clone，随后把 conn_meta move 进 active_peers，避免额外克隆。
         self.peers_and_metadata.insert_connection_metadata(
             PeerNetworkId::new(self.network_context.network_id(), peer_id),
             conn_meta.clone(),
         )?;
-        // Send NewPeer notification to connection event handlers before consuming conn_meta.
+        // 在消费 conn_meta 前先发送 NewPeer 通知。
         if send_new_peer_notification {
             let notif = ConnectionNotification::NewPeer(
                 conn_meta.clone(),
@@ -859,7 +830,7 @@ where
         Ok(())
     }
 
-    /// Sends a `ConnectionNotification` to all event handlers, warns on failures
+    /// 向所有 connection event handlers 发送 `ConnectionNotification`，失败时记录 warn。
     fn send_conn_notification(&mut self, peer_id: PeerId, notification: ConnectionNotification) {
         for handler in self.connection_event_handlers.iter_mut() {
             if let Err(e) = handler.push(peer_id, notification.clone()) {

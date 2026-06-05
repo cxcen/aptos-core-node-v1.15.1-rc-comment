@@ -23,6 +23,13 @@ use std::collections::VecDeque;
 /***************************************************************************************************
  * native fun print
  *
+ *   debug::native_print 只在 testing feature 打开时实际输出；关闭时保持链上可重放，
+ *   不读取参数也不产生 stdout 副作用。本 native 不显式扣 gas。
+ *
+ *   参数弹栈：Move 侧传入一个 String 结构体值，testing 模式下从 VecDeque 尾部弹出，
+ *   再取其第 0 个字段的 bytes 按 UTF-8 打印。结构不符合预期属于 VM invariant
+ *   violation，而不是 Move abort。
+ *
  **************************************************************************************************/
 #[inline]
 fn native_print(
@@ -50,6 +57,9 @@ fn native_print(
 
 /***************************************************************************************************
  * native fun print_stack_trace
+ *
+ *   返回当前 VM stack trace 的 Move String。只有 testing feature 打开时才向 context
+ *   请求堆栈内容；否则返回空字符串。本 native 不显式扣 gas，也没有 Move abort 分支。
  *
  **************************************************************************************************/
 #[inline]
@@ -82,6 +92,8 @@ fn native_old_debug_print(
     let should_print = cfg!(feature = "testing");
 
     if should_print {
+        // 旧 framework 入口保留 &T 参数形态：testing 模式下从尾部弹出引用并 read_ref。
+        // 引用读取失败表示 VM 内部不变量被破坏；格式化失败也按 string_utils 的规则返回。
         let x = safely_pop_arg!(args, Reference);
         let val = x.read_ref().map_err(SafeNativeError::InvariantViolation)?;
 
@@ -105,6 +117,7 @@ fn native_old_print_stacktrace(
     let should_print = cfg!(feature = "testing");
 
     if should_print {
+        // 旧入口直接打印 stack trace 到 stdout；没有返回 Move String。
         let mut s = String::new();
         context.print_stack_trace(&mut s)?;
         println!("{}", s);
@@ -121,7 +134,7 @@ pub fn make_all(
     let natives = [
         ("native_print", native_print as RawSafeNative),
         ("native_stack_trace", native_stack_trace),
-        // For re-playability on-chain we still implement the old versions of these functions
+        // 为保持链上可重放和旧 framework 兼容性，仍注册这些旧版 debug natives。
         ("print", native_old_debug_print),
         ("print_stack_trace", native_old_print_stacktrace),
     ];

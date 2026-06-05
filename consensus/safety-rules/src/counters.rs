@@ -9,12 +9,18 @@ use aptos_metrics_core::{
 };
 use once_cell::sync::Lazy;
 
+/// 当前 SafetyRules 所处的 epoch。
 pub const EPOCH: &str = "epoch";
+/// 已签 vote/timeout 的最高投票 round，用于监控 round 单调推进。
 pub const LAST_VOTED_ROUND: &str = "last_voted_round";
+/// 已签 timeout 的最高 round，用于监控 2-chain order vote 的安全边界。
 pub const HIGHEST_TIMEOUT_ROUND: &str = "highest_timeout_round";
+/// 当前 preferred round，用于监控 preferred block 规则是否推进。
 pub const PREFERRED_ROUND: &str = "preferred_round";
+/// 当前 waypoint 的版本号，用于观察 epoch change proof 推进情况。
 pub const WAYPOINT_VERSION: &str = "waypoint_version";
 
+/// SafetyRules 内部与外部调用延迟。
 pub static LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_safety_rules_latency",
@@ -24,6 +30,7 @@ pub static LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
+/// SafetyRules 请求结果计数，按方法和结果分类。
 static QUERY_COUNTER: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_safety_rules_queries",
@@ -33,6 +40,7 @@ static QUERY_COUNTER: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
+/// SafetyRules 持久化安全状态的最新观测值。
 static STATE_GAUGE: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "aptos_safety_rules_state",

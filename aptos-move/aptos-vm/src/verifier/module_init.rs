@@ -57,11 +57,10 @@ pub(crate) fn legacy_verify_module_init_function(module: &CompiledModule) -> Par
     Ok(())
 }
 
-/// Used for verifying an init_module function for module publishing. Used for 1.31 release and
-/// above. The checks include:
-///   1. Private visibility.
-///   2. No return types, single signer (reference) input.
-///   3. No type arguments.
+/// 校验模块发布中的 `init_module` 函数。
+///
+/// 1.31 release 及之后使用该规则：函数必须是 private、无返回值、只有一个 signer 或
+/// signer 引用参数，并且没有类型参数。该 verifier 只决定模块发布是否可继续，不执行初始化。
 pub(crate) fn verify_init_module_function(function: &Function) -> Result<(), VMStatus> {
     let err = |msg| Err(VMStatus::error(StatusCode::INVALID_INIT_MODULE, Some(msg)));
 

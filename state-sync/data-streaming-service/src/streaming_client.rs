@@ -20,39 +20,35 @@ use std::{
 
 pub type Epoch = u64;
 
-/// The streaming client used by state sync to fetch data from the Aptos network
-/// to synchronize local state.
+/// state sync 用于从 Aptos 网络拉取同步数据的 streaming client 接口。
 ///
-/// Notes:
-/// 1. The streaming service streams data sequentially, so clients (e.g.,
-/// state sync) can process data notifications in the order they're received.
-/// For example, if we're streaming transactions with proofs, state sync can
-/// assume the transactions are returned in monotonically increasing versions.
-/// 2. If a stream completes (possibly prematurely), an end of stream
-/// notification will be sent to the listener. Once a stream has completed, it
-/// is the responsibility of the client to terminate the stream using this API.
+/// 语义约束：
+///
+/// 1. streaming service 按顺序发送 data notifications。客户端可以按接收顺序处理，例如交易流中的
+///    transaction versions 单调递增。
+/// 2. stream 完成或提前结束时，listener 会收到 `EndOfStream`。收到后客户端必须调用本接口终止
+///    stream，并可携带对最后一个 notification 的反馈。
 #[async_trait]
 pub trait DataStreamingClient {
-    /// Fetches the state values at the specified version. If `start_index`
-    /// is specified, the state values will be fetched starting at the
-    /// `start_index` (inclusive). Otherwise, the start index will 0.
-    /// The specified version must be an epoch ending version, otherwise an
-    /// error will be returned. State proofs are at the same version.
+    /// 获取指定版本的所有 state values。
+    ///
+    /// 如果提供 `start_index`，从该索引开始拉取；否则从 0 开始。指定版本必须是 epoch ending version，
+    /// state proofs 也基于同一版本。
     async fn get_all_state_values(
         &self,
         version: Version,
         start_index: Option<u64>,
     ) -> Result<DataStreamListener, Error>;
 
-    /// Fetches all epoch ending ledger infos starting at `start_epoch`
-    /// (inclusive) and ending at the last known epoch advertised in the network.
+    /// 获取从 `start_epoch` 开始到网络当前广告最高 epoch 的所有 epoch ending ledger infos。
     async fn get_all_epoch_ending_ledger_infos(
         &self,
         start_epoch: Epoch,
     ) -> Result<DataStreamListener, Error>;
 
-    /// Fetches all transaction outputs with proofs from `start_version` to
-    /// `end_version` (inclusive) at the specified `proof_version`.
+    /// 获取 `[start_version, end_version]` 内所有 transaction outputs 及证明。
+    ///
+    /// proof 相对于指定 `proof_version` 验证。
     async fn get_all_transaction_outputs(
         &self,
         start_version: Version,
@@ -60,9 +56,9 @@ pub trait DataStreamingClient {
         proof_version: Version,
     ) -> Result<DataStreamListener, Error>;
 
-    /// Fetches all transactions with proofs from `start_version` to
-    /// `end_version` (inclusive) at the specified `proof_version`. If
-    /// `include_events` is true, events are also included in the proofs.
+    /// 获取 `[start_version, end_version]` 内所有 transactions 及证明。
+    ///
+    /// proof 相对于 `proof_version`；`include_events` 为 true 时事件也包含在 proof 中。
     async fn get_all_transactions(
         &self,
         start_version: Version,
@@ -71,10 +67,9 @@ pub trait DataStreamingClient {
         include_events: bool,
     ) -> Result<DataStreamListener, Error>;
 
-    /// Fetches all transactions or outputs with proofs from `start_version` to
-    /// `end_version` (inclusive) at the specified `proof_version`. If
-    /// `include_events` is true, events are also included in the proofs for
-    /// transaction notifications.
+    /// 获取 `[start_version, end_version]` 内所有 transactions 或 outputs 及证明。
+    ///
+    /// server 可返回交易或 output 表示；若返回交易且 `include_events` 为 true，事件会包含在 proof 中。
     async fn get_all_transactions_or_outputs(
         &self,
         start_version: Version,
@@ -83,16 +78,14 @@ pub trait DataStreamingClient {
         include_events: bool,
     ) -> Result<DataStreamListener, Error>;
 
-    /// Continuously streams transaction outputs with proofs as the blockchain
-    /// grows. The stream starts at `known_version + 1` (inclusive) and
-    /// `known_epoch`, where the `known_epoch` is expected to be the epoch
-    /// that contains `known_version + 1`, i.e., any epoch change at
-    /// `known_version` must be noted by the client.
-    /// Transaction output proof versions are tied to ledger infos within the
-    /// same epoch, otherwise epoch ending ledger infos will signify epoch changes.
+    /// 随链增长连续 stream transaction outputs 及证明。
     ///
-    /// Note: if a `target` is provided, the stream will terminate once it reaches
-    /// the target. Otherwise, it will continue indefinitely.
+    /// stream 从 `known_version + 1` 开始，`known_epoch` 必须是包含该版本的 epoch。若
+    /// `known_version` 本身发生 epoch change，客户端必须已经将该边界反映到 `known_epoch`。
+    /// 同一 epoch 内 output proof version 绑定到 ledger info；跨 epoch 由 epoch ending ledger info
+    /// 表示边界。
+    ///
+    /// 如果提供 `target`，stream 到达目标后结束；否则持续运行。
     async fn continuously_stream_transaction_outputs(
         &self,
         known_version: u64,
@@ -100,18 +93,12 @@ pub trait DataStreamingClient {
         target: Option<LedgerInfoWithSignatures>,
     ) -> Result<DataStreamListener, Error>;
 
-    /// Continuously streams transactions with proofs as the blockchain
-    /// grows. The stream starts at `known_version + 1` (inclusive) and
-    /// `known_epoch`, where the `known_epoch` is expected to be the epoch
-    /// that contains `known_version + 1`, i.e., any epoch change at
-    /// `known_version` must be noted by the client.
-    /// Transaction proof versions are tied to ledger infos within the
-    /// same epoch, otherwise epoch ending ledger infos will signify epoch changes.
+    /// 随链增长连续 stream transactions 及证明。
     ///
-    /// If `include_events` is true, events are also included in the proofs.
+    /// stream 从 `known_version + 1` 和 `known_epoch` 开始，epoch 边界语义与 output stream 相同。
+    /// `include_events` 为 true 时事件随 proof 返回。
     ///
-    /// Note: if a `target` is provided, the stream will terminate once it reaches
-    /// the target. Otherwise, it will continue indefinitely.
+    /// 如果提供 `target`，stream 到达目标后结束；否则持续运行。
     async fn continuously_stream_transactions(
         &self,
         start_version: Version,
@@ -120,19 +107,12 @@ pub trait DataStreamingClient {
         target: Option<LedgerInfoWithSignatures>,
     ) -> Result<DataStreamListener, Error>;
 
-    /// Continuously streams transactions or outputs with proofs as the blockchain
-    /// grows. The stream starts at `known_version + 1` (inclusive) and
-    /// `known_epoch`, where the `known_epoch` is expected to be the epoch
-    /// that contains `known_version + 1`, i.e., any epoch change at
-    /// `known_version` must be noted by the client.
-    /// Transaction or output proof versions are tied to ledger infos within the
-    /// same epoch, otherwise epoch ending ledger infos will signify epoch changes.
+    /// 随链增长连续 stream transactions 或 outputs 及证明。
     ///
-    /// If `include_events` is true, events are also included in the proofs when
-    /// receiving transaction notifications.
+    /// stream 起点和 epoch 边界语义与其它连续 stream 相同。server 可按可用性返回交易或 output；
+    /// 若返回交易且 `include_events` 为 true，事件会包含在 proof 中。
     ///
-    /// Note: if a `target` is provided, the stream will terminate once it reaches
-    /// the target. Otherwise, it will continue indefinitely.
+    /// 如果提供 `target`，stream 到达目标后结束；否则持续运行。
     async fn continuously_stream_transactions_or_outputs(
         &self,
         start_version: Version,
@@ -141,16 +121,10 @@ pub trait DataStreamingClient {
         target: Option<LedgerInfoWithSignatures>,
     ) -> Result<DataStreamListener, Error>;
 
-    /// Terminates the stream with the given stream id and (optionally) provides
-    /// feedback about the notification and the termination reason.
+    /// 终止指定 stream，并可携带 notification 反馈。
     ///
-    /// Note:
-    /// 1. This is required because: (i) clients must terminate completed
-    /// streams (e.g., after receiving an end of stream notification); and (ii)
-    /// data payloads may be invalid, e.g., due to malformed data returned by a
-    /// misbehaving peer. This notifies the streaming service to terminate the
-    /// stream and take any action based on the provided feedback.
-    /// 2. Clients that wish to continue fetching data need to open a new stream.
+    /// 客户端必须显式终止已完成 stream。若 payload 验证失败，也应通过 feedback 告知 streaming service，
+    /// 由其终止 stream 并把错误反馈到 data client/peer scoring。需要继续拉取数据时必须新建 stream。
     async fn terminate_stream_with_feedback(
         &self,
         data_stream_id: DataStreamId,
@@ -158,16 +132,16 @@ pub trait DataStreamingClient {
     ) -> Result<(), Error>;
 }
 
-/// Messages used by the data streaming client for communication with the
-/// streaming service. The streaming service will respond to the client request
-/// through the given `response_sender`.
+/// data streaming client 与 streaming service 之间的请求消息。
+///
+/// streaming service 处理 `stream_request` 后，通过 `response_sender` 返回 stream listener 或错误。
 #[derive(Debug)]
 pub struct StreamRequestMessage {
     pub stream_request: StreamRequest,
     pub response_sender: oneshot::Sender<Result<DataStreamListener, Error>>,
 }
 
-/// The data streaming request from the client.
+/// 客户端提交给 streaming service 的 stream 请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StreamRequest {
     GetAllEpochEndingLedgerInfos(GetAllEpochEndingLedgerInfosRequest),
@@ -182,7 +156,7 @@ pub enum StreamRequest {
 }
 
 impl StreamRequest {
-    /// Returns a summary label for the stream request
+    /// 返回 stream request 的日志和指标 label。
     pub fn get_label(&self) -> &'static str {
         match self {
             Self::GetAllEpochEndingLedgerInfos(_) => "get_all_epoch_ending_ledger_infos",
@@ -202,20 +176,20 @@ impl StreamRequest {
     }
 }
 
-/// A client request for fetching all available epoch ending ledger infos.
+/// 获取所有可用 epoch ending ledger infos 的客户端请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GetAllEpochEndingLedgerInfosRequest {
     pub start_epoch: Epoch,
 }
 
-/// A client request for fetching all states at a specified version.
+/// 获取指定版本所有 states 的客户端请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GetAllStatesRequest {
     pub version: Version,
     pub start_index: u64,
 }
 
-/// A client request for fetching all transactions with proofs.
+/// 获取所有指定区间 transactions 及证明的客户端请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GetAllTransactionsRequest {
     pub start_version: Version,
@@ -224,7 +198,7 @@ pub struct GetAllTransactionsRequest {
     pub include_events: bool,
 }
 
-/// A client request for fetching all transaction outputs with proofs.
+/// 获取所有指定区间 transaction outputs 及证明的客户端请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GetAllTransactionOutputsRequest {
     pub start_version: Version,
@@ -232,7 +206,7 @@ pub struct GetAllTransactionOutputsRequest {
     pub proof_version: Version,
 }
 
-/// A client request for fetching all transactions or outputs with proofs.
+/// 获取所有指定区间 transactions 或 outputs 及证明的客户端请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GetAllTransactionsOrOutputsRequest {
     pub start_version: Version,
@@ -241,7 +215,7 @@ pub struct GetAllTransactionsOrOutputsRequest {
     pub include_events: bool,
 }
 
-/// A client request for continuously streaming transactions with proofs
+/// 连续 stream transactions 及证明的客户端请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContinuouslyStreamTransactionsRequest {
     pub known_version: Version,
@@ -250,7 +224,7 @@ pub struct ContinuouslyStreamTransactionsRequest {
     pub target: Option<LedgerInfoWithSignatures>,
 }
 
-/// A client request for continuously streaming transaction outputs with proofs
+/// 连续 stream transaction outputs 及证明的客户端请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContinuouslyStreamTransactionOutputsRequest {
     pub known_version: Version,
@@ -258,7 +232,7 @@ pub struct ContinuouslyStreamTransactionOutputsRequest {
     pub target: Option<LedgerInfoWithSignatures>,
 }
 
-/// A client request for continuously streaming transactions or outputs with proofs
+/// 连续 stream transactions 或 outputs 及证明的客户端请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContinuouslyStreamTransactionsOrOutputsRequest {
     pub known_version: Version,
@@ -267,14 +241,14 @@ pub struct ContinuouslyStreamTransactionsOrOutputsRequest {
     pub target: Option<LedgerInfoWithSignatures>,
 }
 
-/// A client request for terminating a stream and providing payload feedback.
+/// 终止 stream 并提供 payload 反馈的客户端请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminateStreamRequest {
     pub data_stream_id: DataStreamId,
     pub notification_and_feedback: Option<NotificationAndFeedback>,
 }
 
-/// The feedback for a given notification.
+/// 针对某个 notification 的客户端反馈。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NotificationFeedback {
     EmptyPayloadData,
@@ -285,7 +259,7 @@ pub enum NotificationFeedback {
 }
 
 impl NotificationFeedback {
-    /// Returns a summary label for the notification feedback
+    /// 返回 notification feedback 的日志和指标 label。
     pub fn get_label(&self) -> &'static str {
         match self {
             Self::EmptyPayloadData => "empty_payload_data",
@@ -297,7 +271,7 @@ impl NotificationFeedback {
     }
 }
 
-/// The streaming service client that talks to the streaming service.
+/// 与 streaming service 通信的客户端句柄。
 #[derive(Clone)]
 pub struct StreamingServiceClient {
     request_sender: mpsc::UnboundedSender<StreamRequestMessage>,
@@ -466,14 +440,15 @@ impl DataStreamingClient for StreamingServiceClient {
             data_stream_id,
             notification_and_feedback,
         });
-        // We can ignore the receiver as no data will be sent.
+        // 终止请求不会返回 data stream listener，因此可以忽略 receiver。
         let _receiver = self.send_stream_request(client_request).await?;
         Ok(())
     }
 }
 
-/// The component that enables listening to requests from streaming service
-/// clients (e.g., state sync).
+/// 接收 streaming service client 请求的 listener。
+///
+/// 它实现 `Stream`，由 streaming service 主循环 poll；底层 channel 关闭时 stream 终止。
 #[derive(Debug)]
 pub struct StreamingServiceListener {
     request_receiver: mpsc::UnboundedReceiver<StreamRequestMessage>,
@@ -499,8 +474,7 @@ impl FusedStream for StreamingServiceListener {
     }
 }
 
-/// A simple container that allows clients to specify feedback
-/// for a notification they received.
+/// 客户端对已收到 notification 给出的反馈。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NotificationAndFeedback {
     pub notification_id: NotificationId,
@@ -519,8 +493,9 @@ impl NotificationAndFeedback {
     }
 }
 
-/// This method returns a (StreamingServiceClient, StreamingServiceListener) pair that can be used
-/// to allow clients to make requests to the streaming service.
+/// 创建一对 `StreamingServiceClient` 和 `StreamingServiceListener`。
+///
+/// client 端发送 stream 请求，listener 端由 streaming service 轮询并返回响应。
 pub fn new_streaming_service_client_listener_pair(
 ) -> (StreamingServiceClient, StreamingServiceListener) {
     let (request_sender, request_listener) = mpsc::unbounded();

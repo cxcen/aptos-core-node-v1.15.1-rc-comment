@@ -6,12 +6,18 @@ use move_binary_format::errors::PartialVMResult;
 use move_core_types::{account_address::AccountAddress, identifier::IdentStr};
 use move_vm_runtime::ModuleStorage;
 
-/// Represents module storage used by the Aptos blockchain.
+/// Aptos 链上执行使用的 module storage trait。
+///
+/// 该 trait 扩展 Move VM 的 `ModuleStorage`，额外暴露 module state value metadata。metadata
+/// 用于 storage fee/deposit 和 module write set 转换；真正的 module bytes 读取、验证和缓存仍由
+/// Move VM loader 的 `ModuleStorage` 负责。
 pub trait AptosModuleStorage: ModuleStorage {
-    /// Returns the state value metadata associated with this module. The error is returned if
-    /// there is a storage error. If the module does not exist, [None] is returned.
+    /// 返回 module 对应的 state value metadata。
     ///
-    /// Note: this API is not metered!
+    /// storage 读取错误会返回 error；module 不存在时返回 `None`。
+    ///
+    /// 注意：该 API 不计量。调用方必须只在 module 已通过 loader/module storage 路径读取并计量后使用，
+    /// 通常用于 output pricing 阶段补充 metadata。
     fn unmetered_get_module_state_value_metadata(
         &self,
         address: &AccountAddress,

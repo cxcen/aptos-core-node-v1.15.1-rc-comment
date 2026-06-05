@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! block executor 分片执行的公共类型。
+//!
+//! 这些结构只描述交易在 shard/round 中的相对位置和跨 shard 依赖，不负责执行或
+//! 验证交易签名。依赖边必须反映真实 storage conflict，否则并行执行调度可能在
+//! 读写冲突上产生错误的先后关系。
+
 use crate::transaction::{
     analyzed_transaction::{AnalyzedTransaction, StorageLocation},
     signature_verified_transaction::SignatureVerifiedTransaction,
@@ -49,8 +55,9 @@ impl ShardedTxnIndex {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-/// Denotes a set of cross shard edges, which contains the set (required or dependent) transaction
-/// indices and the relevant storage locations that are conflicting.
+/// 跨 shard 边集合。
+///
+/// 每条边记录 required/dependent 交易索引，以及触发冲突的 storage location。
 pub struct CrossShardEdges {
     pub edges: HashMap<ShardedTxnIndex, Vec<StorageLocation>>,
 }
@@ -128,14 +135,14 @@ impl IntoIterator for CrossShardEdges {
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
-/// Represents the dependencies of a transaction on other transactions across shards. Two types
-/// of dependencies are supported:
-/// 1. `required_edges`: The transaction depends on the execution of the transactions in the set. In this
-/// case, the transaction can only be executed after the transactions in the set have been executed.
-/// 2. `dependent_edges`: The transactions in the set depend on the execution of the transaction. In this
-/// case, the transactions in the set can only be executed after the transaction has been executed.
-/// Dependent edge is a reverse of required edge, for example if txn 20 in shard 2 requires txn 10 in shard 1,
-/// then txn 10 in shard 1 will have a dependent edge to txn 20 in shard 2.
+/// 某个交易与其他 shard 上交易的依赖关系。
+///
+/// 支持两类边：
+/// 1. `required_edges`：当前交易依赖集合中的交易，必须等这些交易执行后才能执行；
+/// 2. `dependent_edges`：集合中的交易依赖当前交易，必须等当前交易执行后才能执行。
+///
+/// dependent edge 是 required edge 的反向表示。例如 shard 2 的 txn 20 依赖
+/// shard 1 的 txn 10，则 txn 10 会有一条指向 txn 20 的 dependent edge。
 pub struct CrossShardDependencies {
     pub required_edges: CrossShardEdges,
     pub dependent_edges: CrossShardEdges,
@@ -197,13 +204,12 @@ impl CrossShardDependencies {
     }
 }
 
-/// A contiguous chunk of transactions (along with their dependencies) in a block.
+/// block 中一段连续交易及其依赖。
 ///
-/// Each `SubBlock` represents a sequential section of transactions within a block.
-/// The sub block includes the index of the first transaction relative to the block and a vector
-/// of `TransactionWithDependencies` representing the transactions included in the chunk.
+/// 每个 `SubBlock` 表示 block 内的一段顺序交易。它记录该段首个交易在 block 中的
+/// 相对索引，以及该段包含的带依赖交易列表。
 ///
-/// Illustration:
+/// 示意：
 /// ```plaintext
 ///  Block (Split into 3 transactions chunks):
 ///  +----------------+------------------+------------------+
@@ -447,9 +453,8 @@ impl ExecutableBlock {
                 assert!(txns.len() == auxiliary_info.len());
             },
             ExecutableTransactions::Sharded(_) => {
-                // Not supporting auxiliary info here because the sharded executor is only for
-                // benchmark purpose right now.
-                // TODO: Revisit when we need it.
+                // 这里暂不支持 auxiliary info，因为 sharded executor 目前只用于 benchmark。
+                // TODO: 需要该能力时重新评估。
                 assert!(auxiliary_info.is_empty());
             },
         }

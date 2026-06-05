@@ -15,16 +15,19 @@ use aptos_logger::{debug, warn};
 use aptos_types::ledger_info::LedgerInfoWithSignatures;
 use std::{collections::BTreeMap, sync::Arc};
 
-/// A simple struct to store ordered blocks
+/// observer 缓存的 ordered blocks。
+///
+/// 这里保存已经通过 ordered proof 校验、且 payload 条件满足后可转发给执行 pipeline
+/// 的 block。store 只维护缓存和 commit 清理，不重新判断投票安全。
 pub struct OrderedBlockStore {
-    // The configuration of the consensus observer
+    // observer 配置，用于限制缓存大小。
     consensus_observer_config: ConsensusObserverConfig,
 
-    // The highest committed block (epoch and round)
+    // observer 已知最高 committed block 的 epoch 和 round。
     highest_committed_epoch_round: Option<(u64, Round)>,
 
-    // Ordered blocks. The key is the epoch and round of the last block in the
-    // ordered block. Each entry contains the block and the commit decision (if any).
+    // ordered blocks。key 是 ordered block 中最后一个 block 的 epoch/round。
+    // value 保存 observed block 以及可选 commit decision。
     ordered_blocks: BTreeMap<(u64, Round), (ObservedOrderedBlock, Option<CommitDecision>)>,
 }
 
@@ -37,24 +40,24 @@ impl OrderedBlockStore {
         }
     }
 
-    /// Clears all ordered blocks
+    /// 清空所有 ordered blocks。
     pub fn clear_all_ordered_blocks(&mut self) {
         self.ordered_blocks.clear();
     }
 
-    /// Returns a copy of the ordered blocks
+    /// 返回 ordered blocks 的快照副本。
     pub fn get_all_ordered_blocks(
         &self,
     ) -> BTreeMap<(u64, Round), (ObservedOrderedBlock, Option<CommitDecision>)> {
         self.ordered_blocks.clone()
     }
 
-    /// Returns the highest committed epoch and round (if any)
+    /// 返回最高 committed epoch/round。
     pub fn get_highest_committed_epoch_round(&self) -> Option<(u64, Round)> {
         self.highest_committed_epoch_round
     }
 
-    /// Returns the last ordered block (if any)
+    /// 返回最后一个 ordered block。
     pub fn get_last_ordered_block(&self) -> Option<Arc<PipelinedBlock>> {
         self.ordered_blocks
             .last_key_value()
@@ -63,18 +66,19 @@ impl OrderedBlockStore {
             })
     }
 
-    /// Returns the ordered block for the given epoch and round (if any)
+    /// 返回指定 epoch/round 的 ordered block。
     pub fn get_ordered_block(&self, epoch: u64, round: Round) -> Option<OrderedBlock> {
         self.ordered_blocks
             .get(&(epoch, round))
             .map(|(observed_ordered_block, _)| observed_ordered_block.ordered_block().clone())
     }
 
-    /// Inserts the given ordered block into the ordered blocks. This function
-    /// assumes the block has already been checked to extend the current ordered
-    /// blocks, and that the ordered proof has been verified.
+    /// 将 ordered block 插入缓存。
+    ///
+    /// 调用方必须已经确认该 block 延伸当前 ordered 链，且 ordered proof 已通过验签。
+    /// 本函数只做容量保护和插入。
     pub fn insert_ordered_block(&mut self, observed_ordered_block: ObservedOrderedBlock) {
-        // Verify that the number of ordered blocks doesn't exceed the maximum
+        // ordered 缓存达到上限时丢弃新 block，避免未提交数据无限增长。
         let max_num_ordered_blocks = self.consensus_observer_config.max_num_pending_blocks as usize;
         if self.ordered_blocks.len() >= max_num_ordered_blocks {
             warn!(
@@ -84,10 +88,10 @@ impl OrderedBlockStore {
                     observed_ordered_block.ordered_block().proof_block_info()
                 ))
             );
-            return; // Drop the block if we've exceeded the maximum
+            return; // 超出上限时丢弃该 block。
         }
 
-        // Otherwise, we can add the block to the ordered blocks
+        // 容量允许时加入 ordered block 缓存。
         debug!(
             LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                 "Adding ordered block to the ordered blocks: {:?}",
@@ -95,41 +99,42 @@ impl OrderedBlockStore {
             ))
         );
 
-        // Get the epoch and round of the last ordered block
+        // 使用最后一个 block 的 epoch/round 作为缓存 key。
         let last_block = observed_ordered_block.ordered_block().last_block();
         let last_block_epoch = last_block.epoch();
         let last_block_round = last_block.round();
 
-        // Insert the ordered block
+        // 插入 ordered block，commit decision 初始为空。
         self.ordered_blocks.insert(
             (last_block_epoch, last_block_round),
             (observed_ordered_block, None),
         );
     }
 
-    /// Removes the ordered blocks for the given commit ledger info. This will
-    /// remove all blocks up to (and including) the epoch and round of the commit.
+    /// 根据 commit ledger info 移除已提交 ordered blocks。
+    ///
+    /// commit epoch/round 及以前的 blocks 都会被清掉，只保留更高 round 的缓存。
     pub fn remove_blocks_for_commit(&mut self, commit_ledger_info: &LedgerInfoWithSignatures) {
-        // Determine the epoch and round to split off
+        // split_off 使用 commit round + 1，以移除 commit round 本身。
         let split_off_epoch = commit_ledger_info.ledger_info().epoch();
         let split_off_round = commit_ledger_info.commit_info().round().saturating_add(1);
 
-        // Remove the blocks from the ordered blocks
+        // 保留 split key 之后的 ordered blocks。
         self.ordered_blocks = self
             .ordered_blocks
             .split_off(&(split_off_epoch, split_off_round));
 
-        // Update the highest committed epoch and round
+        // 更新最高 committed epoch/round。
         self.update_highest_committed_epoch_round(commit_ledger_info);
     }
 
-    /// Updates the commit decision of the ordered block (if found)
+    /// 更新对应 ordered block 的 commit decision。
     pub fn update_commit_decision(&mut self, commit_decision: &CommitDecision) {
-        // Get the epoch and round of the commit decision
+        // commit decision 的 epoch/round 对应 ordered block key。
         let commit_decision_epoch = commit_decision.epoch();
         let commit_decision_round = commit_decision.round();
 
-        // Update the commit decision for the ordered blocks
+        // 如果 ordered block 仍在缓存中，则记录 commit decision。
         if let Some((_, existing_commit_decision)) = self
             .ordered_blocks
             .get_mut(&(commit_decision_epoch, commit_decision_round))
@@ -137,21 +142,21 @@ impl OrderedBlockStore {
             *existing_commit_decision = Some(commit_decision.clone());
         }
 
-        // Update the highest committed epoch and round
+        // 更新最高 committed epoch/round。
         self.update_highest_committed_epoch_round(commit_decision.commit_proof());
     }
 
-    /// Updates the highest committed epoch and round based on the commit ledger info
+    /// 根据 commit ledger info 推进最高 committed epoch/round。
     fn update_highest_committed_epoch_round(
         &mut self,
         commit_ledger_info: &LedgerInfoWithSignatures,
     ) {
-        // Get the epoch and round of the commit ledger info
+        // 取出 commit ledger info 的 epoch/round。
         let commit_epoch = commit_ledger_info.ledger_info().epoch();
         let commit_round = commit_ledger_info.commit_info().round();
         let commit_epoch_round = (commit_epoch, commit_round);
 
-        // Update the highest committed epoch and round (if appropriate)
+        // 只允许最高 committed 点单调前进。
         match self.highest_committed_epoch_round {
             Some(highest_committed_epoch_round) => {
                 if commit_epoch_round > highest_committed_epoch_round {
@@ -164,9 +169,9 @@ impl OrderedBlockStore {
         }
     }
 
-    /// Updates the metrics for the ordered blocks
+    /// 更新 ordered block store 指标。
     pub fn update_ordered_blocks_metrics(&self) {
-        // Update the number of ordered block entries
+        // 更新 ordered block 条目数。
         let num_entries = self.ordered_blocks.len() as u64;
         metrics::set_gauge_with_label(
             &metrics::OBSERVER_NUM_PROCESSED_BLOCKS,
@@ -174,7 +179,7 @@ impl OrderedBlockStore {
             num_entries,
         );
 
-        // Update the total number of ordered blocks
+        // 更新缓存中实际 block 总数。
         let num_ordered_blocks = self
             .ordered_blocks
             .values()
@@ -188,7 +193,7 @@ impl OrderedBlockStore {
             num_ordered_blocks,
         );
 
-        // Update the highest round for the ordered blocks
+        // 更新缓存中的最高 ordered round。
         let highest_ordered_round = self
             .ordered_blocks
             .last_key_value()
@@ -202,7 +207,7 @@ impl OrderedBlockStore {
             highest_ordered_round,
         );
 
-        // Update the highest round for the committed blocks
+        // 更新最高 committed round。
         let highest_committed_round = self
             .highest_committed_epoch_round
             .map(|(_, round)| round)

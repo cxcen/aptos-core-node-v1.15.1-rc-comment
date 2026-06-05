@@ -1,30 +1,36 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Block executor 的本地配置与链上配置。
+//!
+//! `BlockExecutorLocalConfig` 只允许影响调度、缓存和失败处理策略；
+//! `BlockExecutorConfigFromOnchain` 来自链上执行配置，必须在所有 validator 上一致，
+//! 因为 block gas limit、输出大小限制和 burn price 会影响执行结果。
+
 use crate::on_chain_config::BlockGasLimitType;
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_GAS_PRICE_TO_BURN: u64 = 90;
 
-/// Local, per-node configurations for module cache. While caches can be persisted across multiple
-/// block executions, these configurations allow to specify cache sizes, etc.
+/// 每个节点本地的 module cache 配置。
+///
+/// cache 可跨多个 block execution 复用，但这些参数只影响性能和内存占用，
+/// 不能改变模块解析、验证或执行语义。
 #[derive(Clone, Debug)]
 pub struct BlockExecutorModuleCacheLocalConfig {
-    /// If true, when global caches are empty, Aptos framework is prefetched into module cache.
+    /// 为 true 时，global cache 为空会预取 Aptos framework 到 module cache。
     pub prefetch_framework_code: bool,
-    /// The maximum size of module cache (the sum of serialized sizes of all cached modules in
-    /// bytes).
+    /// module cache 最大大小，按所有缓存模块序列化大小求和，单位字节。
     pub max_module_cache_size_in_bytes: usize,
-    /// The maximum size (in terms of entries) of struct name re-indexing map stored in the runtime
-    /// environment.
+    /// runtime environment 中 struct name re-indexing map 的最大 entry 数。
     pub max_struct_name_index_map_num_entries: usize,
-    /// The maximum number of types to intern.
+    /// 可 intern 的 type 最大数量。
     pub max_interned_tys: usize,
-    /// The maximum number of type vectors to intern.
+    /// 可 intern 的 type vector 最大数量。
     pub max_interned_ty_vecs: usize,
-    /// The maximum number of layout entries.
+    /// layout cache 最大 entry 数。
     pub max_layout_cache_size: usize,
-    /// The maximum number of module IDs to intern.
+    /// 可 intern 的 module ID 最大数量。
     pub max_interned_module_ids: usize,
 }
 
@@ -32,43 +38,40 @@ impl Default for BlockExecutorModuleCacheLocalConfig {
     fn default() -> Self {
         Self {
             prefetch_framework_code: true,
-            // Use 1Gb for now, should be large enough to cache all mainnet modules (at the time
-            // of writing this comment, 13.11.24).
+            // 暂用 1GB；按 2024-11-13 的主网规模，应足够缓存全部 mainnet 模块。
             max_module_cache_size_in_bytes: 1024 * 1024 * 1024,
             max_struct_name_index_map_num_entries: 1_000_000,
-            // Each entry is 4 + 2 * 8 = 20 bytes. This allows ~200 Mb of distinct types.
+            // 每个 entry 约 4 + 2 * 8 = 20 字节，可容纳约 200MB distinct types。
             max_interned_tys: 10 * 1024 * 1024,
-            // Use slightly less for vectors of types.
+            // type vector 使用稍小的上限。
             max_interned_ty_vecs: 4 * 1024 * 1024,
-            // Maximum number of cached layouts.
+            // cached layout 最大数量。
             max_layout_cache_size: 4_000_000,
-            // Maximum number of module IDs to intern.
+            // interned module ID 最大数量。
             max_interned_module_ids: 100_000,
         }
     }
 }
 
-/// Local, per-node configuration.
+/// 每个节点本地的 block executor 配置。
 #[derive(Clone, Debug)]
 pub struct BlockExecutorLocalConfig {
-    // If enabled, uses BlockSTMv2 algorithm / scheduler for parallel execution.
+    // 启用后使用 BlockSTMv2 算法/调度器进行并行执行。
     pub blockstm_v2: bool,
     pub concurrency_level: usize,
-    // If specified, parallel execution fallbacks to sequential, if issue occurs.
-    // Otherwise, if there is an error in either of the execution, we will panic.
+    // 指定后并行执行出问题会回退到顺序执行；否则任一路径出错都会 panic。
     pub allow_fallback: bool,
-    // If true, we will discard the failed blocks and continue with the next block.
-    // (allow_fallback needs to be set)
+    // 为 true 时丢弃失败 block 并继续下一个 block；要求 allow_fallback 已设置。
     pub discard_failed_blocks: bool,
     pub module_cache_config: BlockExecutorModuleCacheLocalConfig,
     pub enable_pre_write: bool,
 }
 
 impl BlockExecutorLocalConfig {
-    /// Returns a new config with specified concurrency level and:
-    ///   - Allowed fallback to sequential execution from parallel.
-    ///   - Not allowed discards of failed blocks.
-    ///   - Default module cache configs.
+    /// 按给定并发度创建本地配置：
+    /// - 允许并行执行失败时回退到顺序执行；
+    /// - 不允许丢弃失败 block；
+    /// - 使用默认 module cache 配置。
     pub fn default_with_concurrency_level(concurrency_level: usize) -> Self {
         Self {
             blockstm_v2: false,
@@ -81,8 +84,10 @@ impl BlockExecutorLocalConfig {
     }
 }
 
-/// Configuration from on-chain configuration, that is
-/// required to be the same across all nodes.
+/// 来自链上配置、要求所有节点一致的 block executor 参数。
+///
+/// 这些字段可改变 block gas limit、近似输出大小或 fee burn 结果，因此属于共识
+/// 输入。测试 override 只能在明确的测试路径使用。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BlockExecutorConfigFromOnchain {
     pub block_gas_limit_type: BlockGasLimitType,
@@ -127,7 +132,7 @@ impl BlockExecutorConfigFromOnchain {
     pub const fn on_but_large_for_test() -> Self {
         Self {
             block_gas_limit_type:
-                // present, so code is exercised, but large to not limit blocks
+                // 开关保持存在以覆盖代码路径，但数值足够大，不实际限制测试 block。
                 BlockGasLimitType::ComplexLimitV1 {
                     effective_block_gas_limit: 1_000_000_000,
                     execution_gas_effective_multiplier: 1,
@@ -167,13 +172,12 @@ impl BlockExecutorConfigFromOnchain {
     }
 }
 
-/// Configuration for the BlockExecutor.
+/// BlockExecutor 的完整配置。
 #[derive(Clone, Debug)]
 pub struct BlockExecutorConfig {
-    /// Local, per-node configuration.
+    /// 每个节点本地配置。
     pub local: BlockExecutorLocalConfig,
-    /// Configuration from on-chain configuration, that is
-    /// required to be the same across all nodes.
+    /// 来自链上、所有节点必须一致的配置。
     pub onchain: BlockExecutorConfigFromOnchain,
 }
 

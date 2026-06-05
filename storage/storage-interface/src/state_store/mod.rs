@@ -18,37 +18,45 @@ use aptos_types::{
 };
 use std::collections::HashMap;
 
+// state store 的内存更新结构。
+//
+// 这里的类型描述 hot state 在执行批次内的插入和逐出，不直接写 DB。AptosDB writer
+// 在 pre-commit/commit 阶段把这些更新与 ledger/state store 版本一起落盘；pruner
+// 依赖 `superseded_version` 找到被覆盖的旧 hot DB 行，因此同一 key 在批次内多次
+// insert/evict 时必须保留最早被覆盖的持久化版本。
+
 #[derive(Clone, Debug)]
 pub struct HotInsertionOp {
     pub state_key: StateKey,
     pub value: HotStateValue,
-    /// `Some(version)` for occupied entries and `None` for vacant.
+    /// occupied 条目的写入版本；vacant 条目没有值版本。
     pub value_version: Option<Version>,
-    /// The `hot_since_version` of the DB entry being superseded.
-    /// `None` means this is a first write (creation or promotion).
+    /// 被本次写入覆盖的 DB 条目的 `hot_since_version`。
+    /// `None` 表示首次写入 hot DB，例如创建或第一次从 cold 晋升。
     pub superseded_version: Option<Version>,
 }
 
 #[derive(Clone, Debug)]
 pub struct HotEvictionOp {
     pub eviction_version: Version,
-    /// The `hot_since_version` of the DB entry being superseded. `None` if the key was never
-    /// persisted to hot DB (e.g. promoted and evicted in the same batch, unlikely though).
+    /// 被逐出的 DB 条目的 `hot_since_version`。如果 key 从未持久化到 hot DB，则为 `None`，
+    /// 例如同一批次内刚晋升又被逐出。
     pub superseded_version: Option<Version>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct HotStateShardUpdates {
     pub insertions: HashMap<HashValue, HotInsertionOp>,
-    // TODO(HotState): per-block eviction tracking will be needed for cold-write elimination.
+    // TODO(HotState): 如果要消除 cold write，需要按 block 记录 eviction。
     pub evictions: HashMap<HashValue, HotEvictionOp>,
 }
 
 impl HotStateShardUpdates {
-    /// Inserts `op` at `key_hash`, preserving the original DB-level `superseded_version`
-    /// across insert/evict/reinsert chains: if an earlier eviction or insertion for this
-    /// key already exists, its `superseded_version` is inherited so the pruner still
-    /// targets the original DB entry.
+    /// 在 `key_hash` 上记录插入，并跨 insert/evict/reinsert 链保留最初的
+    /// `superseded_version`。
+    ///
+    /// 如果同一 key 已经出现过插入或逐出，本次操作继承旧的 `superseded_version`，
+    /// 确保 pruner 清理的是原始 DB 行，而不是批次中间态。
     pub(crate) fn insert(&mut self, key_hash: HashValue, mut op: HotInsertionOp) {
         if let Some(evicted) = self.evictions.remove(&key_hash) {
             op.superseded_version = evicted.superseded_version;
@@ -58,10 +66,10 @@ impl HotStateShardUpdates {
         self.insertions.insert(key_hash, op);
     }
 
-    /// Records an eviction at `key_hash`. If an earlier insertion for this key exists,
-    /// it is removed and its `superseded_version` is carried onto `evict`. Returns an error
-    /// if the key was already evicted — the caller is expected to never evict the same key
-    /// twice within one `HotStateShardUpdates`.
+    /// 在 `key_hash` 上记录逐出。
+    ///
+    /// 如果同一 key 先前有插入，则删除插入并把它的 `superseded_version` 转移到逐出操作。
+    /// 同一个 `HotStateShardUpdates` 内重复逐出表示调用方 LRU 边界有误，因此返回错误。
     pub(crate) fn evict(&mut self, key_hash: HashValue, mut evict: HotEvictionOp) -> Result<()> {
         if self.evictions.contains_key(&key_hash) {
             bail!("Key {key_hash} cannot be evicted twice.");
@@ -73,15 +81,17 @@ impl HotStateShardUpdates {
         Ok(())
     }
 
-    /// Merges `other` into `self` as the logically later batch. On key collisions, the
-    /// earlier `superseded_version` wins so the pruner still targets the original DB row.
+    /// 把逻辑上更晚的 `other` 合并进当前更新集。
+    ///
+    /// key 冲突时保留更早的 `superseded_version`，因为 pruner 需要根据它删除最初被
+    /// 本轮内存链条覆盖的 hot DB 行。
     pub fn merge(&mut self, other: HotStateShardUpdates) {
         for (key_hash, op) in other.insertions {
             self.insert(key_hash, op);
         }
         for (key_hash, mut evict) in other.evictions {
-            // Like `self.evict`, but tolerate an existing eviction — re-evicting across
-            // batches is legitimate (key was re-hotted between them).
+            // 语义类似 `self.evict`，但允许已有 eviction；跨批次重复逐出是合法的，
+            // 因为 key 可能在两个批次之间重新变 hot。
             if let Some(existing) = self.evictions.remove(&key_hash) {
                 evict.superseded_version = existing.superseded_version;
             } else if let Some(prev) = self.insertions.remove(&key_hash) {
@@ -92,7 +102,7 @@ impl HotStateShardUpdates {
     }
 }
 
-/// Creates an empty `[HotStateShardUpdates; NUM_STATE_SHARDS]`.
+/// 创建空的 `[HotStateShardUpdates; NUM_STATE_SHARDS]`。
 pub fn empty_hot_state_updates() -> [HotStateShardUpdates; NUM_STATE_SHARDS] {
     std::array::from_fn(|_| HotStateShardUpdates::default())
 }
@@ -152,8 +162,7 @@ mod tests {
         updates.insert(hash(1), insertion(Some(5), Some(10)));
         updates.insert(hash(1), insertion(Some(999), Some(20)));
         let op = updates.insertions.get(&hash(1)).unwrap();
-        // Superseded carries over from the first insertion; value is taken from the
-        // latest insertion.
+        // `superseded_version` 沿用第一次插入的版本；值采用最后一次插入的版本。
         assert_eq!(op.superseded_version, Some(5));
         assert_eq!(op.value_version, Some(20));
     }
@@ -199,13 +208,13 @@ mod tests {
 
     #[test]
     fn merge_preserves_earliest_superseded_across_double_evict() {
-        // `self` already evicted k with the original DB entry at version 5.
+        // `self` 已经逐出了 k，并记录原始 DB 条目版本 5。
         let mut pending = HotStateShardUpdates::default();
         pending.evict(hash(1), eviction(100, Some(5))).unwrap();
 
-        // `other` re-hot's k via an insert (with a bogus superseded, since LRU didn't
-        // know about the DB entry) and evicts it again at the next checkpoint. Within
-        // one `HotStateShardUpdates`, insert+evict collapses to just an eviction.
+        // `other` 通过一次插入让 k 重新变 hot（这里的 superseded 是无效值，因为 LRU 不知道
+        // 原 DB 条目），并在下一个 checkpoint 再次逐出。同一个 `HotStateShardUpdates`
+        // 内 insert+evict 会折叠成一次 eviction。
         let mut chunk = HotStateShardUpdates::default();
         chunk.insert(hash(1), insertion(None, Some(150)));
         chunk.evict(hash(1), eviction(200, Some(999))).unwrap();
@@ -213,9 +222,8 @@ mod tests {
 
         pending.merge(chunk);
 
-        // A single eviction survives at the later `eviction_version`, but the
-        // original DB-level `superseded_version` (Some(5)) is preserved so the pruner
-        // still targets the right entry.
+        // 最终只保留较晚 `eviction_version` 的 eviction，但原始 DB 级
+        // `superseded_version` 仍保持 Some(5)，让 pruner 能清理正确条目。
         assert!(pending.insertions.is_empty());
         let ev = pending.evictions.get(&hash(1)).unwrap();
         assert_eq!(ev.eviction_version, 200);

@@ -42,15 +42,28 @@ use std::{
 
 pub const LEDGER_PRUNER_NAME: &str = "ledger_pruner";
 
-/// Responsible for pruning everything except for the state tree.
+/// ledger 数据裁剪器，负责状态树之外的所有账本子表。
+///
+/// `LedgerPruner` 由 `LedgerPrunerManager` 创建并交给 `PrunerWorker` 后台驱动。它先裁剪
+/// `LedgerMetadataPruner`，再并行裁剪交易、事件、写集、交易信息和辅助数据等子 pruner；只有
+/// 所有子 pruner 在同一 `[progress, target)` 范围成功后，才推进内存 progress 和指标。
 pub(crate) struct LedgerPruner {
-    /// Keeps track of the target version that the pruner needs to achieve.
+    /// pruner 需要追到的目标版本。
+    ///
+    /// worker 线程和提交线程都会访问该原子值；当前实现使用 `SeqCst`，让目标推进、progress 观察
+    /// 和测试等待形成单一全局顺序，避免调试时出现目标已写入但 worker 观测顺序不清晰的问题。
     target_version: AtomicVersion,
 
+    /// 已完成裁剪的版本边界。
+    ///
+    /// 该值与持久化 metadata progress 保持同步；`SeqCst` 用于让 manager、worker 和测试轮询以
+    /// 同一顺序观察 progress，不承载 RocksDB 写入可见性的内存同步。
     progress: AtomicVersion,
 
+    /// ledger metadata 子 pruner，负责记录全局 ledger pruner progress。
     ledger_metadata_pruner: Box<LedgerMetadataPruner>,
 
+    /// 其他 ledger 子表 pruner；每一轮裁剪会在后台线程池中并行执行。
     sub_pruners: Vec<Box<dyn DBSubPruner + Send + Sync>>,
 }
 

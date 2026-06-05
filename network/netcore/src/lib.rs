@@ -1,11 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Core types and traits for building Peer to Peer networks.
+//! 构建 Peer to Peer 网络所需的核心类型与 trait。
 //!
-//! The `netcore` crate contains all of the core functionality needed to build a Peer to Peer
-//! network from building `Transport`s and `StreamMultiplexer`s to negotiating protocols on a
-//! socket.
+//! `netcore` crate 提供底层连接抽象：从创建 `Transport`、组合连接升级步骤，
+//! 到在 socket 上协商协议。上层网络框架会在这些原语之上叠加 Noise、
+//! handshake、PeerManager 和应用协议通道。
 
 pub mod framing;
 pub mod transport;

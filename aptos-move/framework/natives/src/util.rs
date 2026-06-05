@@ -15,16 +15,21 @@ use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
 // !!!! NOTE !!!!
-// This file is intended for natives from the util module in the framework.
-// DO NOT PUT HELPER FUNCTIONS HERE!
+// 本文件只放 framework 中 util 模块暴露的 natives。
+// 不要把通用 helper function 放到这里。
 
-/// Abort code when from_bytes fails (0x01 == INVALID_ARGUMENT)
+/// from_bytes 失败时使用的 abort code（0x01 == INVALID_ARGUMENT）。
 const EFROM_BYTES: u64 = 0x01_0001;
 
 /***************************************************************************************************
  * native fun from_bytes
  *
- *   gas cost: base_cost + unit_cost * bytes_len
+ *   将传入 bytes 按 ty_args[0] 的 MoveTypeLayout 反序列化为 Move value。
+ *
+ *   参数弹栈：从尾部弹出一个 vector<u8>。获取布局失败按 VM 错误传播；bytes 与布局不匹配
+ *   或反序列化失败时返回 Move abort EFROM_BYTES。
+ *
+ *   gas 计费：base_cost + unit_cost * bytes_len。当前实现先取 layout，再按 bytes 长度扣费。
  *
  **************************************************************************************************/
 fn native_from_bytes(
@@ -35,7 +40,7 @@ fn native_from_bytes(
     debug_assert_eq!(ty_args.len(), 1);
     debug_assert_eq!(args.len(), 1);
 
-    // TODO(Gas): charge for getting the layout
+    // TODO(Gas): 为获取 layout 的工作量扣费。
     let layout = context.type_to_type_layout(&ty_args[0])?;
 
     let bytes = safely_pop_arg!(args, Vec<u8>);

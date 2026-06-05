@@ -5,38 +5,35 @@ use crate::move_utils::move_event_v2::MoveEventV2Type;
 use move_core_types::{ident_str, identifier::IdentStr, move_resource::MoveStructType};
 use serde::{Deserialize, Serialize};
 
-/// Breakdown of fee charge and refund for a transaction.
-/// The structure is:
+/// 交易手续费扣费和退款的分解信息。
+/// 结构如下：
 ///
-/// - Net charge or refund (not in the statement)
-///    - total charge: total_charge_gas_units, matches `gas_used` in the on-chain `TransactionInfo`.
-///      This is the sum of the sub-items below. Notice that there's potential precision loss when
-///      the conversion between internal and external gas units and between native token and gas
-///      units, so it's possible that the numbers don't add up exactly. -- This number is the final
-///      charge, while the break down is merely informational.
-///        - gas charge for execution (CPU time): `execution_gas_units`
-///        - gas charge for IO (storage random access): `io_gas_units`
-///        - storage fee charge (storage space): `storage_fee_octas`, to be included in
-///          `total_charge_gas_unit`, this number is converted to gas units according to the user
-///          specified `gas_unit_price` on the transaction.
-///    - storage deletion refund: `storage_fee_refund_octas`, this is not included in `gas_used` or
-///      `total_charge_gas_units`, the net charge / refund is calculated by
-///      `total_charge_gas_units` * `gas_unit_price` - `storage_fee_refund_octas`.
+/// - 净扣费或退款（不直接存于该 statement 中）
+///    - 总扣费：`total_charge_gas_units`，与链上 `TransactionInfo` 的 `gas_used` 一致。
+///      它是下面各子项之和。内部/外部 gas units 之间、原生代币/gas units 之间转换时可能有精度损失，
+///      因此这些数字不一定能严格相加。该字段是最终扣费，分项只用于信息展示。
+///        - 执行（CPU 时间）的 gas 扣费：`execution_gas_units`
+///        - IO（存储随机访问）的 gas 扣费：`io_gas_units`
+///        - 存储空间扣费：`storage_fee_octas`，会计入 `total_charge_gas_unit`，并按用户在交易中
+///          指定的 `gas_unit_price` 转换为 gas units。
+///    - 存储删除退款：`storage_fee_refund_octas`，不计入 `gas_used` 或
+///      `total_charge_gas_units`；净扣费/退款按
+///      `total_charge_gas_units` * `gas_unit_price` - `storage_fee_refund_octas` 计算。
 ///
-/// This is meant to emitted as a module event.
+/// 该结构会作为 module event 发出。
 ///
-/// (keep this doc in sync with the `struct FeeStatement` in Move.)
+/// （保持该文档与 Move 中的 `struct FeeStatement` 同步。）
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FeeStatement {
-    /// Total gas charge.
+    /// 总 gas 扣费。
     total_charge_gas_units: u64,
-    /// Execution gas charge.
+    /// 执行 gas 扣费。
     execution_gas_units: u64,
-    /// IO gas charge.
+    /// IO gas 扣费。
     io_gas_units: u64,
-    /// Storage fee charge.
+    /// 存储费用扣费。
     storage_fee_octas: u64,
-    /// Storage fee refund.
+    /// 存储费用退款。
     storage_fee_refund_octas: u64,
 }
 

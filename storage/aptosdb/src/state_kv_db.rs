@@ -61,6 +61,10 @@ fn metadata_db_name(is_hot: bool) -> &'static str {
     }
 }
 
+/// state KV 的分片物理存储。
+///
+/// 每个 state key 按 hash 前缀落到固定 shard；metadata DB 存放 commit/pruner/restore 进度。
+/// shard 数据和 metadata 不能原子跨 DB 写入，因此启动恢复必须依据 progress 截断可能的部分写入。
 pub struct StateKvDb {
     state_kv_metadata_db: Arc<DB>,
     state_kv_db_shards: [Arc<DB>; NUM_STATE_SHARDS],
@@ -176,6 +180,8 @@ impl StateKvDb {
             && !delete_on_restart
             && let Some(overall_kv_commit_progress) = get_state_kv_commit_progress(&state_kv_db)?
         {
+            // shard 写入可能早于 metadata progress 或在 progress 之后部分失败。打开 DB 时以整体
+            // StateKvCommitProgress 为准，把各 shard 中更晚版本的数据和 stale index 截掉。
             truncate_state_kv_db_shards(&state_kv_db, overall_kv_commit_progress)?;
         }
 
@@ -197,6 +203,8 @@ impl StateKvDb {
         {
             let _timer = OTHER_TIMERS_SECONDS
                 .timer_with(&[&format!("{}__state_kv_db__commit_shards", self.db_tag())]);
+            // 每个 shard 独立写入并记录自己的 shard progress；整体 progress 会在所有 shard 写完
+            // 之后更新。重启时若看到 shard progress 超前，会按整体 progress 截断。
             THREAD_MANAGER.get_io_pool().scope(|s| {
                 let mut batches = sharded_state_kv_batches.into_iter();
                 for shard_id in 0..NUM_STATE_SHARDS {
@@ -204,7 +212,7 @@ impl StateKvDb {
                         .next()
                         .expect("Not sufficient number of sharded state kv batches");
                     s.spawn(move |_| {
-                        // TODO(grao): Consider propagating the error instead of panic, if necessary.
+                        // TODO(grao): 必要时把 shard 写入错误向上传播，替代当前 panic 恢复策略。
                         self.commit_single_shard(version, shard_id, state_kv_batch)
                             .unwrap_or_else(|err| {
                                 panic!("Failed to commit shard {shard_id}: {err}.")
@@ -216,6 +224,8 @@ impl StateKvDb {
         if let Some(batch) = state_kv_metadata_batch {
             let _timer = OTHER_TIMERS_SECONDS
                 .timer_with(&[&format!("{}__state_kv_db__commit_metadata", self.db_tag())]);
+            // 额外 metadata（例如 restore progress 或 usage）必须在整体 commit progress 之前写入，
+            // 否则重启后会把该版本视为完整但缺少对应元数据。
             self.state_kv_metadata_db.write_schemas(batch)?;
         }
 
@@ -241,7 +251,7 @@ impl StateKvDb {
         cp_root_path: impl AsRef<Path>,
         is_hot: bool,
     ) -> Result<()> {
-        // TODO(grao): Support path override here.
+        // TODO(grao): 支持 checkpoint 路径覆盖，而不是直接从 root path 推导。
         let state_kv_db = Self::open_sharded(
             &StorageDirPaths::from_path(db_root_path),
             RocksdbConfig::default(),
@@ -300,6 +310,8 @@ impl StateKvDb {
         shard_id: usize,
         mut batch: impl WriteBatch,
     ) -> Result<()> {
+        // shard progress 与本 shard 的数据同批写入，表示该 shard 至少完整覆盖到 `version`。
+        // 整体 progress 仍由 metadata DB 统一推进，不能只看某个 shard progress 判断可读上界。
         batch.put::<DbMetadataSchema>(
             &DbMetadataKey::StateKvShardCommitProgress(shard_id),
             &DbMetadataValue::Version(version),
@@ -386,7 +398,7 @@ impl StateKvDb {
     ) -> Result<Option<(Version, StateValue)>> {
         let mut read_opts = ReadOptions::default();
 
-        // We want `None` if the state_key changes in iteration.
+        // 设置 prefix 约束后，迭代越过当前 `state_key` 时会返回 `None`，不会误读相邻 key。
         read_opts.set_prefix_same_as_start(true);
         let mut iter = self
             .db_shard(state_key.get_shard_id())
@@ -398,9 +410,9 @@ impl StateKvDb {
             .and_then(|((_, version), value_opt)| value_opt.map(|value| (version, value))))
     }
 
-    /// Returns the latest hot state entry for the given key hash at or before
-    /// the given version. Outer `None` means no entry found; inner `None` means
-    /// the key was evicted at that version.
+    /// 返回给定 key hash 在指定版本及其之前的最新 hot state entry。
+    ///
+    /// 外层 `None` 表示没有任何 entry；内层 `None` 表示该 key 在该版本被驱逐。
     pub(crate) fn get_hot_state_entry_by_version(
         &self,
         key_hash: HashValue,
@@ -419,13 +431,12 @@ impl StateKvDb {
             .map(|((_, version), entry_opt)| (version, entry_opt)))
     }
 
-    /// Loads hot state KV entries from the DB as of `snapshot_version`.
+    /// 从 DB 加载 `snapshot_version` 时刻的 hot state KV。
     ///
-    /// For each unique key hash, picks the most recent entry with
-    /// `hot_since_version <= snapshot_version`. Entries newer than the snapshot version (written
-    /// between the snapshot and the committed version) are skipped — they will be replayed during
-    /// initialisation. Evicted entries are excluded. The returned shards have correctly assembled
-    /// LRU doubly-linked list pointers, ordered by `(hot_since_version, key_hash)`.
+    /// 对每个 key hash 选择 `hot_since_version <= snapshot_version` 的最新 entry。晚于 snapshot
+    /// 的 entry 属于 snapshot 到 committed version 之间的增量，启动 replay 会重新应用；被驱逐的
+    /// entry 不会进入返回结果。返回的每个 shard 已按 `(hot_since_version, key_hash)` 重建 LRU
+    /// 双向链表指针。
     pub(crate) fn load_hot_state_kvs(
         &self,
         snapshot_version: Version,
@@ -467,12 +478,11 @@ impl StateKvDb {
         Ok(loaded)
     }
 
-    // TODO(HotState): The current implementation does a full scan per shard. This can be
-    // further sped up (e.g. parallel within-shard scan, prefix-seek per key group, or maintaining
-    // a separate index), but is left for later since correctness matters more at this stage.
-    /// Scans a single shard DB and returns the most recent hot entry per key_hash as of
-    /// `snapshot_version`. Entries newer than the snapshot are skipped. Evicted keys are excluded.
-    /// The returned entries have uninitialized LRU pointers.
+    // TODO(HotState): 当前实现对每个 shard 做全量扫描。后续可通过 shard 内并行扫描、按 key group
+    // prefix seek 或维护独立索引加速；现阶段优先保证恢复正确性。
+    /// 扫描单个 shard，返回 `snapshot_version` 时每个 key hash 的最新 hot entry。
+    ///
+    /// 晚于 snapshot 的 entry 会跳过，被驱逐 key 会排除；返回 entry 的 LRU 指针尚未初始化。
     fn scan_shard_entries(
         &self,
         shard_id: usize,
@@ -490,7 +500,7 @@ impl StateKvDb {
         for item in iter {
             let ((key_hash, hot_since_version), entry_opt) = item?;
 
-            // New key group?
+            // 进入新的 key hash 分组。
             if current_key_hash != Some(key_hash) {
                 current_key_hash = Some(key_hash);
                 found_for_current = false;
@@ -500,16 +510,16 @@ impl StateKvDb {
                 continue;
             }
 
-            // Skip entries newer than the snapshot version — they will be replayed.
+            // 晚于 snapshot 的 entry 会在 replay 中重新应用，这里跳过。
             if hot_since_version > snapshot_version {
                 continue;
             }
 
-            // This is the most recent entry for this key_hash at the snapshot version.
+            // 这是该 key hash 在 snapshot 边界内的最新 entry。
             found_for_current = true;
 
             let kind = match entry_opt {
-                None => continue, // Evicted — not hot.
+                None => continue, // 已驱逐，不属于 hot state。
                 Some(HotStateEntry::Occupied {
                     value,
                     value_version,
@@ -531,21 +541,20 @@ impl StateKvDb {
         Ok(entries)
     }
 
-    /// Sorts entries by `(hot_since_version, key_hash)` ascending, assembles the LRU
-    /// doubly-linked list, and builds the `DashMap`. Validates the chain before returning.
+    /// 按 `(hot_since_version, key_hash)` 升序重建 LRU 双向链表并构造 `DashMap`。
     ///
-    /// That tuple is the canonical LRU order for hot state — runtime insertions into
-    /// `HotStateLRU` must follow it, so the chain rebuilt here must match as well.
+    /// 该 tuple 是 hot state 的规范 LRU 顺序；运行时插入 `HotStateLRU` 也必须遵守它，因此恢复时
+    /// 重建出的链表需要与运行时顺序一致，并在返回前做双向指针校验。
     fn assemble_lru_chain(
         mut entries: Vec<(HashValue, Version, StateSlotKind)>,
     ) -> LoadedHotStateShard {
-        // Index 0 = oldest (LRU tail), last = newest (MRU head).
+        // index 0 是最旧的 LRU tail，最后一个元素是最新的 MRU head。
         entries.sort_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
 
         let num_items = entries.len();
         let map = DashMap::with_capacity(num_items);
 
-        // Collect key_hashes for neighbor lookups before consuming entries.
+        // 消费 entries 前先收集 key hash，便于设置相邻指针。
         let key_hashes: Vec<_> = entries.iter().map(|(kh, _, _)| *kh).collect();
 
         let mut total_value_bytes = 0;
@@ -577,24 +586,23 @@ impl StateKvDb {
     }
 }
 
-/// Per-shard data recovered from the hot state KV DB.
+/// 从 hot state KV DB 恢复出的单 shard 数据。
 #[derive(Debug)]
 pub(crate) struct LoadedHotStateShard {
-    /// All hot entries keyed by state key hash.
+    /// 以 state key hash 为 key 的所有 hot entry。
     pub map: DashMap<HashValue, StateSlot>,
-    /// The newest (MRU) entry's key hash. `None` if the shard is empty.
+    /// 最新 MRU entry 的 key hash；空 shard 为 `None`。
     pub head: Option<HashValue>,
-    /// The oldest (LRU) entry's key hash. `None` if the shard is empty.
+    /// 最旧 LRU entry 的 key hash；空 shard 为 `None`。
     pub tail: Option<HashValue>,
-    /// Total number of items in this shard.
+    /// 该 shard 中的 item 总数。
     pub num_items: usize,
-    /// Sum of `StateSlot::size()` across all entries in this shard.
+    /// 该 shard 内所有 entry 的 `StateSlot::size()` 总和。
     pub total_value_bytes: usize,
 }
 
 impl LoadedHotStateShard {
-    /// Validates the LRU doubly-linked list by traversing in both directions and
-    /// checking bidirectional pointer consistency.
+    /// 双向遍历 LRU 链表，校验前后指针一致性。
     pub fn validate_lru_chain(&self) {
         if self.num_items == 0 {
             assert!(self.head.is_none(), "empty shard must have head=None");
@@ -607,7 +615,7 @@ impl LoadedHotStateShard {
         assert!(self.tail.is_some(), "non-empty shard must have tail");
         assert_eq!(self.map.len(), self.num_items, "map.len() != num_items");
 
-        // Traverse head → tail (following `next` pointers), verifying prev backlinks.
+        // 从 head 到 tail 沿 `next` 指针遍历，并校验 `prev` 回链。
         let mut count = 0;
         let mut prev_key: Option<HashValue> = None;
         let mut current = self.head;
@@ -632,7 +640,7 @@ impl LoadedHotStateShard {
             self.num_items,
         );
 
-        // Traverse tail → head (following `prev` pointers), verifying next backlinks.
+        // 从 tail 到 head 沿 `prev` 指针遍历，并校验 `next` 回链。
         count = 0;
         let mut next_key: Option<HashValue> = None;
         current = self.tail;

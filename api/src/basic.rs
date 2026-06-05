@@ -26,17 +26,20 @@ use std::{
 
 const OPEN_API_HTML: &str = include_str!("../doc/spec.html");
 
-// Generate error and response types
+// 生成健康检查专用的成功/错误响应类型，状态码集合会反映到 OpenAPI spec。
 generate_success_response!(HealthCheckResponse, (200, Ok));
 generate_error_response!(HealthCheckError, (503, ServiceUnavailable), (500, Internal));
 pub type HealthCheckResult<T> = poem::Result<HealthCheckResponse<T>, HealthCheckError>;
 
-/// Basic API does healthchecking and shows the OpenAPI spec
+/// 基础 API，负责暴露 OpenAPI 页面、节点信息和轻量健康检查。
+///
+/// 这些接口只读取本节点当前可见的 ledger info 与本地配置，不参与交易提交或
+/// 共识流程；健康检查成功只说明 REST 服务能读到足够新的本地 ledger 信息。
 pub struct BasicApi {
     pub context: Arc<Context>,
 }
 
-/// Representation of a successful healthcheck
+/// 健康检查成功时返回的简单 JSON/BCS 载荷。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize, Object)]
 pub struct HealthCheckSuccess {
     message: String,
@@ -52,10 +55,10 @@ impl HealthCheckSuccess {
 
 #[OpenApi]
 impl BasicApi {
-    /// Show OpenAPI explorer
+    /// 展示 OpenAPI explorer。
     ///
-    /// Provides a UI that you can use to explore the API. You can also
-    /// retrieve the API directly at `/spec.yaml` and `/spec.json`.
+    /// 这是浏览器调试入口；机器可读 spec 仍可直接通过 `/spec.yaml` 和
+    /// `/spec.json` 获取。
     #[oai(
         path = "/spec",
         method = "get",
@@ -66,7 +69,7 @@ impl BasicApi {
         Html(OPEN_API_HTML.to_string())
     }
 
-    /// Show some basic info of the node.
+    /// 展示节点本地配置和身份相关的基础信息。
     #[oai(
         path = "/info",
         method = "get",
@@ -76,7 +79,7 @@ impl BasicApi {
     async fn info(&self) -> Json<HashMap<String, serde_json::Value>> {
         let mut info = HashMap::new();
 
-        // Insert chain ID and node type
+        // 写入链 ID 和节点类型，用于客户端判断请求目标是否是预期网络。
         info.insert(
             "chain_id".to_string(),
             serde_json::to_value(format!("{:?}", self.context.chain_id())).unwrap(),
@@ -87,7 +90,7 @@ impl BasicApi {
             serde_json::to_value(node_type).unwrap(),
         );
 
-        // Insert state sync configuration information
+        // 写入 state sync 配置，帮助区分启动同步和持续同步模式。
         info.insert(
             "bootstrapping_mode".to_string(),
             serde_json::to_value(
@@ -111,7 +114,7 @@ impl BasicApi {
             .unwrap(),
         );
 
-        // Insert storage configuration information
+        // 写入 storage/indexer 相关配置，只反映本节点本地设置。
         info.insert(
             "new_storage_format".to_string(),
             serde_json::to_value(
@@ -128,7 +131,7 @@ impl BasicApi {
             serde_json::to_value(&self.context.node_config.indexer_db_config).unwrap(),
         );
 
-        // Insert node identity information
+        // 写入网络身份信息；这些字段来自配置，不代表当前 peer 连接状态。
         if let Some(validator_network) = &self.context.node_config.validator_network {
             info.insert(
                 "validator_network_peer_id".to_string(),
@@ -145,13 +148,11 @@ impl BasicApi {
         Json(info)
     }
 
-    /// Check basic node health
+    /// 检查基础节点健康状态。
     ///
-    /// By default this endpoint just checks that it can get the latest ledger
-    /// info and then returns 200.
+    /// 默认只验证本节点可以读取最新 ledger info，然后返回 200。
     ///
-    /// If the duration_secs param is provided, this endpoint will return a
-    /// 200 if the following condition is true:
+    /// 如果提供 `duration_secs`，只有满足下面条件才返回 200：
     ///
     /// `server_latest_ledger_info_timestamp >= server_current_time_timestamp - duration_secs`
     #[oai(
@@ -163,15 +164,15 @@ impl BasicApi {
     async fn healthy(
         &self,
         accept_type: AcceptType,
-        /// Threshold in seconds that the server can be behind to be considered healthy
+        /// 节点允许落后当前时间的秒数阈值。
         ///
-        /// If not provided, the healthcheck will always succeed
+        /// 未提供时，只要能读取 ledger info 就认为健康。
         duration_secs: Query<Option<u32>>,
     ) -> HealthCheckResult<HealthCheckSuccess> {
         let context = self.context.clone();
         let ledger_info = api_spawn_blocking(move || context.get_latest_ledger_info()).await?;
 
-        // If we have a duration, check that it's close to the current time, otherwise it's ok
+        // 如果调用方给了阈值，就把 ledger timestamp 与本机时间比较；否则只做可读性检查。
         if let Some(max_skew) = duration_secs.0 {
             let ledger_timestamp = Duration::from_micros(ledger_info.timestamp());
             let skew_threshold = SystemTime::now()

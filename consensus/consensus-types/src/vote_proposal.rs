@@ -11,19 +11,19 @@ use aptos_types::{
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
-/// This structure contains all the information needed by safety rules to
-/// evaluate a proposal / block for correctness / safety and to produce a Vote.
+/// SafetyRules 评估 proposal/block 并生成 `Vote` 所需的输入。
+/// 它把待投票区块、父执行状态的可验证扩展证明和可选 next epoch state 放在一起；
+/// decoupled execution 路径可使用占位执行状态，仅表达排序投票。
 #[derive(Clone, Debug, CryptoHasher, Deserialize, BCSCryptoHash, Serialize)]
 pub struct VoteProposal {
-    /// Contains the data necessary to construct the parent's execution output state
-    /// and the childs in a verifiable way
+    /// 用于从父区块执行输出可验证地扩展到子区块执行输出的 accumulator proof。
     accumulator_extension_proof: AccumulatorExtensionProof<TransactionAccumulatorHasher>,
-    /// The block / proposal to evaluate
+    /// 待安全规则评估的区块/proposal。
     #[serde(bound(deserialize = "Block: Deserialize<'de>"))]
     block: Block,
-    /// An optional field containing the next epoch info.
+    /// 可选的 next epoch 信息；只有 reconfiguration 提交边界才会携带。
     next_epoch_state: Option<EpochState>,
-    /// Represents whether the executed state id is dummy or not.
+    /// 标记是否使用 decoupled execution 的占位 executed state id/version。
     decoupled_execution: bool,
 }
 
@@ -56,7 +56,7 @@ impl VoteProposal {
         self.next_epoch_state.as_ref()
     }
 
-    /// This function returns the vote data with a dummy executed_state_id and version
+    /// 返回带占位 `executed_state_id` 和 version 的排序投票数据。
     fn vote_data_ordering_only(&self) -> VoteData {
         VoteData::new(
             self.block().gen_block_info(
@@ -68,8 +68,8 @@ impl VoteProposal {
         )
     }
 
-    /// This function returns the vote data with a extension proof.
-    /// Attention: this function itself does not verify the proof.
+    /// 根据已验证的 accumulator extension proof 生成携带真实执行状态的投票数据。
+    /// 注意：该函数本身不验证 proof，调用方必须先完成验证。
     fn vote_data_with_extension_proof(
         &self,
         new_tree: &InMemoryTransactionAccumulator,
@@ -84,7 +84,7 @@ impl VoteProposal {
         )
     }
 
-    /// Generate vote data depends on the config.
+    /// 根据配置生成投票数据：decoupled execution 使用排序占位，否则验证执行扩展证明。
     pub fn gen_vote_data(&self) -> anyhow::Result<VoteData> {
         if self.decoupled_execution {
             Ok(self.vote_data_ordering_only())

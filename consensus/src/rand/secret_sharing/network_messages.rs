@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! secret sharing 子协议网络消息。
+//!
+//! `RequestShare` 只校验 epoch；`Share` 还必须通过 `SecretShareVerifier` 绑定 sender/author，
+//! 并执行结构校验或完整密码学校验。
+
 use crate::{
     network::TConsensusMsg,
     network_interface::ConsensusMsg,

@@ -43,16 +43,17 @@ pub mod block_test_utils;
 pub mod block_test;
 
 #[derive(Serialize, Clone, PartialEq, Eq)]
-/// Block has the core data of a consensus block that should be persistent when necessary.
-/// Each block must know the id of its parent and keep the QuorumCertificate to that parent.
+/// `Block` 保存共识区块在网络、BlockStore 和恢复路径中需要持久化的核心数据。
+/// 每个非 genesis 区块都显式记录父区块 id，并携带指向父区块的 `QuorumCert`；
+/// 该 QC 证明父区块已被排序，但不等价于当前区块的提交证明。
 pub struct Block {
-    /// This block's id as a hash value, it is generated at call time
+    /// 当前区块的哈希 id；从 `BlockData` 计算得出，反序列化后会重新校验。
     #[serde(skip)]
     id: HashValue,
-    /// The container for the actual block
+    /// 区块主体，包含 epoch、round、payload、父 QC 和区块类型。
     block_data: BlockData,
-    /// Signature that the hash of this block has been authored by the owner of the private key,
-    /// this is only set within Proposal blocks
+    /// 提案者对 `BlockData` 的签名；只有普通 Proposal/ProposalExt 需要，
+    /// NIL、genesis 和 optimistic proposal 不在这里携带提案者签名。
     signature: Option<bls12381::Signature>,
 }
 
@@ -94,7 +95,7 @@ impl Block {
         self.id
     }
 
-    // Is this block a parent of the parameter block?
+    // 判断当前区块是否为参数区块的直接父区块。
     #[cfg(test)]
     pub fn is_parent_of(&self, block: &Self) -> bool {
         block.parent_id() == self.id
@@ -121,7 +122,7 @@ impl Block {
         }
     }
 
-    /// Returns the number of proofs, the number of txns in the proofs, and the bytes of txns in the proofs
+    /// 返回可用性证明数量，以及这些证明覆盖的交易数量和交易字节数。
     pub fn proof_stats(&self) -> (usize, usize, usize) {
         match self.block_data.payload() {
             None => (0, 0, 0),
@@ -144,7 +145,7 @@ impl Block {
         }
     }
 
-    /// Returns the number of inline batches, the number of txns in the inline batches, and the bytes of txns in the inline batches
+    /// 返回内联 batch 数量，以及内联 batch 中的交易数量和交易字节数。
     pub fn inline_batch_stats(&self) -> (usize, usize, usize) {
         match self.block_data.payload() {
             None => (0, 0, 0),
@@ -167,7 +168,7 @@ impl Block {
         }
     }
 
-    /// Returns the number of opt batches, the number of txns in the opt batches, and the bytes of txns in the opt batches
+    /// 返回 optimistic batch 数量，以及这些 batch 中的交易数量和交易字节数。
     pub fn opt_batch_stats(&self) -> (usize, usize, usize) {
         match self.block_data.payload() {
             None => (0, 0, 0),
@@ -244,8 +245,8 @@ impl Block {
         Self::make_genesis_block_from_ledger_info(&LedgerInfo::mock_genesis(None))
     }
 
-    /// Construct new genesis block for next epoch deterministically from the end-epoch LedgerInfo
-    /// We carry over most fields except round and block id
+    /// 从上一 epoch 的结束 `LedgerInfo` 确定性构造下一 epoch 的 genesis 区块。
+    /// 除 round 和 block id 外，大部分账本状态会作为新 epoch 的根状态继承。
     pub fn make_genesis_block_from_ledger_info(ledger_info: &LedgerInfo) -> Self {
         let block_data = BlockData::new_genesis_from_ledger_info(ledger_info);
         Block {
@@ -256,7 +257,7 @@ impl Block {
     }
 
     #[cfg(any(test, feature = "fuzzing"))]
-    // This method should only used by tests and fuzzers to produce arbitrary Block types.
+    // 仅供测试和 fuzzing 构造任意 `Block`，生产路径不得绕过正常签名和哈希生成。
     pub fn new_for_testing(
         id: HashValue,
         block_data: BlockData,
@@ -269,8 +270,8 @@ impl Block {
         }
     }
 
-    /// The NIL blocks are special: they're not carrying any real payload and are generated
-    /// independently by different validators just to fill in the round with some QC.
+    /// NIL 区块不携带真实 payload，也没有提案者签名。
+    /// 不同验证者可在 timeout 后独立生成它，用于让某个 round 仍能被 QC 覆盖。
     pub fn new_nil(
         round: Round,
         quorum_cert: QuorumCert,
@@ -392,8 +393,8 @@ impl Block {
         self.block_data.validator_txns()
     }
 
-    /// Verifies that the proposal and the QC are correctly signed.
-    /// If this is the genesis block, we skip these checks.
+    /// 校验提案签名以及父 QC/祖父 QC 的聚合签名。
+    /// Genesis 不接受来自网络的外部区块，因此这里直接拒绝；NIL 只校验 QC。
     pub fn validate_signature(&self, validator: &ValidatorVerifier) -> anyhow::Result<()> {
         match self.block_data.block_type() {
             BlockType::Genesis => bail!("We should not accept genesis from others"),
@@ -423,7 +424,7 @@ impl Block {
                 res2
             },
             BlockType::OptimisticProposal(p) => {
-                // Note: Optimistic proposal is not signed by proposer unlike normal proposal
+                // Optimistic proposal 不像普通 proposal 那样由提案者签名。
                 let (res1, res2) = rayon::join(
                     || p.grandparent_qc().verify(validator),
                     || self.quorum_cert().verify(validator),
@@ -435,8 +436,8 @@ impl Block {
         }
     }
 
-    /// Makes sure that the proposal makes sense, independently of the current state.
-    /// If this is the genesis block, we skip these checks.
+    /// 在不依赖本地 BlockStore 状态的前提下检查区块格式和协议不变量。
+    /// 这里验证 round、epoch、payload epoch、时间戳和 reconfiguration 后缀等静态条件。
     #[allow(unexpected_cfgs)]
     pub fn verify_well_formed(&self) -> anyhow::Result<()> {
         ensure!(
@@ -464,12 +465,10 @@ impl Block {
         }
 
         if let Some(failed_authors) = self.block_data().failed_authors() {
-            // when validating for being well formed,
-            // allow for missing failed authors,
-            // for whatever reason (from different max configuration, etc),
-            // but don't allow anything that shouldn't be there.
+            // 格式校验阶段允许 `failed_authors` 少报，例如不同配置导致的最大长度差异；
+            // 但不能包含超出父子 round 区间的条目。
             //
-            // we validate the full correctness of this field in round_manager.process_proposal()
+            // 该字段的完整正确性会在 `round_manager.process_proposal()` 中结合本地状态校验。
             let succ_round = self
                 .round()
                 .checked_add(u64::from(self.is_nil_block()))
@@ -506,7 +505,7 @@ impl Block {
 
             let current_ts = duration_since_epoch();
 
-            // we can say that too far is 5 minutes in the future
+            // 当前实现把“过远的未来时间戳”定义为超过本地时钟 5 分钟。
             const TIMEBOUND: u64 = 300_000_000;
             ensure!(
                 self.timestamp_usecs() <= (current_ts.as_micros() as u64).saturating_add(TIMEBOUND),
@@ -540,8 +539,8 @@ impl Block {
             .collect()
     }
 
-    /// Returns the voters, as BitVec, of the parent block for a normal proposal or
-    /// the grandparent block for an optimistic proposal.
+    /// 返回上一排序证明中的投票者 bitvec。
+    /// 普通 proposal 使用父区块 QC，optimistic proposal 使用祖父区块 QC。
     fn previous_bitvec(&self) -> BitVec {
         match self.block_data.block_type() {
             BlockType::DAGBlock { parents_bitvec, .. } => parents_bitvec.clone(),
@@ -559,7 +558,7 @@ impl Block {
             self.round(),
             self.author().unwrap_or(AccountAddress::ZERO),
             self.previous_bitvec().into(),
-            // For nil block, we use 0x0 which is convention for nil address in move.
+            // NIL 区块没有真实作者，Move 侧约定用 0x0 表示 nil address。
             self.block_data()
                 .failed_authors()
                 .map_or(vec![], |failed_authors| {
@@ -580,7 +579,7 @@ impl Block {
             self.round(),
             self.author().unwrap_or(AccountAddress::ZERO),
             self.previous_bitvec().into(),
-            // For nil block, we use 0x0 which is convention for nil address in move.
+            // NIL 区块没有真实作者，Move 侧约定用 0x0 表示 nil address。
             self.block_data()
                 .failed_authors()
                 .map_or(vec![], |failed_authors| {
@@ -603,7 +602,7 @@ impl Block {
             self.round(),
             self.author().unwrap_or(AccountAddress::ZERO),
             self.previous_bitvec().into(),
-            // For nil block, we use 0x0 which is convention for nil address in move.
+            // NIL 区块没有真实作者，Move 侧约定用 0x0 表示 nil address。
             self.block_data()
                 .failed_authors()
                 .map_or(vec![], |failed_authors| {

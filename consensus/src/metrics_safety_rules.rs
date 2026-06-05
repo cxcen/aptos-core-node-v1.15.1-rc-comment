@@ -23,7 +23,7 @@ use aptos_types::{
 };
 use std::sync::Arc;
 
-/// Wrap safety rules with counters.
+/// 带指标统计的 safety rules 包装层。
 pub struct MetricsSafetyRules {
     inner: Box<dyn TSafetyRules + Send + Sync>,
     storage: Arc<dyn PersistentLivenessStorage>,
@@ -50,8 +50,8 @@ impl MetricsSafetyRules {
                         e
                     ))
                 })?;
-            // We keep initializing safety rules as long as the waypoint continues to increase.
-            // This is due to limits in the number of epoch change proofs that storage can provide.
+            // 只要 waypoint 继续增长，就持续初始化 safety rules。
+            // 这是因为 storage 能提供的 epoch change proofs 数量有限。
             match self.initialize(&proofs) {
                 Err(Error::WaypointOutOfDate(
                     prev_version,
@@ -180,13 +180,13 @@ mod tests {
     use claims::{assert_matches, assert_ok};
 
     pub struct MockSafetyRules {
-        // number of initialize() calls
+        // `initialize()` 调用次数。
         init_calls: i32,
 
-        // max initialize() calls to complete perform_initialize()
+        // 完成 `perform_initialize()` 所需的最大 `initialize()` 调用次数。
         max_init_calls: i32,
 
-        // last initialize() returns Ok() or any error != WaypointOutOfDate
+        // 最近一次 `initialize()` 返回 Ok，或返回非 WaypointOutOfDate 错误。
         last_init_result: Result<(), Error>,
     }
 

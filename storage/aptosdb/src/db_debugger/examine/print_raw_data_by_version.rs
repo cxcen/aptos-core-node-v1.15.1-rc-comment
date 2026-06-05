@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 打印指定 version 的 ledger 原始记录。
+//!
+//! 该命令以只读方式打开本地 DB，逐列输出 transaction、write set、events、transaction info
+//! 和 accumulator root，供人工排查某个 version 的落盘状态；它不重放交易，也不校验远端信任链。
+
 use crate::AptosDB;
 use aptos_config::config::{HotStateConfig, RocksdbConfigs, StorageDirPaths};
 use aptos_storage_interface::Result;

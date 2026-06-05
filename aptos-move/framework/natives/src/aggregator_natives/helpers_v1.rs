@@ -1,26 +1,29 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Aggregator V1 Move struct 解包辅助函数。
+//!
+//! 这些 helper 只读取/解包 VM `Value` 和 `StructRef`，把 Move 结构字段转换成
+//! `AggregatorID`、`TableHandle` 和 limit。字段顺序必须和 Move 侧 `AggregatorFactory`
+//! / `Aggregator` 定义保持一致；字段缺失是 VM extension error，不是用户级 abort。
+
 use aptos_aggregator::aggregator_v1_extension::{extension_error, AggregatorID};
 use aptos_types::{account_address::AccountAddress, state_store::table::TableHandle};
 use move_binary_format::errors::PartialVMResult;
 use move_vm_types::values::{Reference, Struct, StructRef, Value};
 
-/// The index of the `phantom_table` field in the `AggregatorFactory` Move
-/// struct.
+/// `AggregatorFactory` Move struct 中 `phantom_table` 字段下标。
 const PHANTOM_TABLE_FIELD_INDEX: usize = 0;
 
-/// The index of the `handle` field in the `Table` Move struct.
+/// `Table` Move struct 中 `handle` 字段下标。
 const TABLE_HANDLE_FIELD_INDEX: usize = 0;
 
-/// Indices of `handle`, `key` and `limit` fields in the `Aggregator` Move
-/// struct.
+/// `Aggregator` Move struct 中 `handle`、`key` 和 `limit` 字段下标。
 const HANDLE_FIELD_INDEX: usize = 0;
 const KEY_FIELD_INDEX: usize = 1;
 const LIMIT_FIELD_INDEX: usize = 2;
 
-/// Given a reference to `AggregatorFactory` Move struct, returns the value of
-/// `handle` field (from underlying `Table` struct).
+/// 从 `AggregatorFactory` 引用中读取底层 `Table.handle`。
 pub(crate) fn get_handle(aggregator_table: &StructRef) -> PartialVMResult<TableHandle> {
     Ok(TableHandle(
         aggregator_table
@@ -33,13 +36,13 @@ pub(crate) fn get_handle(aggregator_table: &StructRef) -> PartialVMResult<TableH
     ))
 }
 
-/// Given a reference to `Aggregator` Move struct returns a field value at `index`.
+/// 从 `Aggregator` 引用中读取指定字段值。
 pub(crate) fn get_struct_field(value: &StructRef, index: usize) -> PartialVMResult<Value> {
     let field_ref = value.borrow_field(index)?.value_as::<Reference>()?;
     field_ref.read_ref()
 }
 
-/// Returns ID and a limit of aggregator based on a reference to `Aggregator` Move struct.
+/// 从 `Aggregator` 引用中构造 V1 `AggregatorID` 并读取 limit。
 pub(crate) fn aggregator_info(aggregator: &StructRef) -> PartialVMResult<(AggregatorID, u128)> {
     let handle = get_struct_field(aggregator, HANDLE_FIELD_INDEX)?.value_as::<AccountAddress>()?;
     let key = get_struct_field(aggregator, KEY_FIELD_INDEX)?.value_as::<AccountAddress>()?;
@@ -47,7 +50,7 @@ pub(crate) fn aggregator_info(aggregator: &StructRef) -> PartialVMResult<(Aggreg
     Ok((AggregatorID::new(TableHandle(handle), key), limit))
 }
 
-/// Given an `Aggregator` Move struct, unpacks it into fields: (`handle`, `key`, `limit`).
+/// 解包被 move 进 native 的 `Aggregator` 值，返回 `(handle, key, limit)`。
 pub(crate) fn unpack_aggregator_struct(
     aggregator_struct: Struct,
 ) -> PartialVMResult<(TableHandle, AccountAddress, u128)> {

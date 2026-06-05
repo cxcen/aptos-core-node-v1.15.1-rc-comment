@@ -1,8 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Mempool is used to track transactions which have been submitted but not yet
-//! agreed upon.
+//! core mempool 跟踪已提交到本节点、但尚未被 consensus 确认并写入 storage 的交易。
+//!
+//! 本模块封装 `TransactionStore` 的主要业务入口：插入交易、按共识/Quorum Store 拉取
+//! batch、处理 commit/reject、按 TTL 清理以及读取 shared mempool timeline。所有方法
+//! 预期由外层 `Arc<Mutex<CoreMempool>>` 串行调用，因此内部索引不再单独加锁。
 use crate::{
     core_mempool::{
         index::TxnPointer,
@@ -33,13 +36,13 @@ use std::{
 };
 
 pub struct Mempool {
-    // Stores the metadata of all transactions in mempool (of all states).
+    // 保存 mempool 中所有状态的交易及其索引。该字段只能在外层 mempool 锁保护下修改。
     pub(crate) transactions: TransactionStore,
 
     pub system_transaction_timeout: Duration,
 
-    // Timestamp of the most recently committed block we've observed, used to
-    // compute the `commit_accepted_prev_block` latency for the next commit.
+    // 最近一次观察到的 committed block 时间戳，用于下一次 commit 通知计算
+    // `commit_accepted_prev_block` 延迟。该值只随 state sync commit 通知单调推进。
     prev_commit_block_timestamp: Option<Duration>,
 }
 
@@ -67,7 +70,10 @@ impl Mempool {
         }
     }
 
-    /// This function will be called once the transaction has been stored.
+    /// 在交易已经写入 storage 后，从 mempool 中删除对应交易并推进账户 ready 状态。
+    ///
+    /// 对 sequence number 交易，提交某个序列号会使同账户后续连续交易可能从 parking lot
+    /// 晋升到 ready 队列；对 nonce 交易，只删除精确匹配的交易。
     pub(crate) fn commit_transaction(
         &mut self,
         sender: &AccountAddress,
@@ -143,7 +149,8 @@ impl Mempool {
     ) {
         if *reason == DiscardedVMStatus::SEQUENCE_NUMBER_TOO_NEW {
             self.log_reject_transaction(sender, replay_protector, counters::COMMIT_IGNORED_LABEL);
-            // Do not remove the transaction from mempool
+            // `SEQUENCE_NUMBER_TOO_NEW` 表示执行时账户序列号仍未到达该交易，不应从
+            // mempool 删除；它未来可能在前序交易提交后变为可执行。
             return;
         }
 
@@ -334,21 +341,24 @@ impl Mempool {
         self.transactions.get_by_hash(hash)
     }
 
-    /// Used to add a transaction to the Mempool.
-    /// Performs basic validation: checks account's sequence number.
+    /// 将交易加入 mempool，并执行核心池层面的基础校验。
+    ///
+    /// VM 校验和过滤已在 shared mempool task 中完成；这里重点检查账户序列号、过期时间、
+    /// 容量、重复提交和索引更新。成功插入后交易可能进入 ready 队列，也可能因为序列号
+    /// 缺口进入 parking lot。返回状态只表示是否进入本地 mempool，不代表会被共识采纳。
     pub(crate) fn add_txn(
         &mut self,
         txn: SignedTransaction,
         ranking_score: u64,
-        // For orderless transactions, the sender's account_sequence_number is not fetched. account_sequence_number is None
-        // For sequence number transactions, the sender's account_sequence_number is fetched. account_sequence_number is Some(u64)
+        // orderless 交易不读取账户 sequence number，因此这里为 `None`；sequence number
+        // 交易必须传入链上账户当前序列号。
         account_sequence_number: Option<u64>,
         timeline_state: TimelineState,
         client_submitted: bool,
-        // The time at which the transaction was inserted into the mempool of the
-        // downstream node (sender of the mempool transaction) in millis since epoch
+        // 远端发送方把交易放入其 mempool 的 ready 时间，单位为 Unix epoch 毫秒；本节点
+        // 用它计算广播传播延迟，不参与排序正确性。
         ready_time_at_sender: Option<u64>,
-        // The prority of this node for the peer that sent the transaction
+        // 发送方视角下本节点的广播优先级，仅用于指标和传播调度分析。
         priority: Option<BroadcastPeerPriority>,
     ) -> MempoolStatus {
         trace!(
@@ -358,7 +368,7 @@ impl Mempool {
         );
 
         if let ReplayProtector::SequenceNumber(txn_seq_num) = txn.replay_protector() {
-            // don't accept old transactions (e.g. seq is less than account's current seq_number)
+            // 不接收已经低于链上账户 sequence number 的旧交易，否则会占用容量且永远无法执行。
             match &account_sequence_number {
                 Some(account_sequence_number) => {
                     if txn_seq_num < *account_sequence_number {
@@ -438,8 +448,11 @@ impl Mempool {
         status
     }
 
-    /// Txn was already chosen, either in a local or remote previous pull (so now in consensus) or
-    /// in the current pull.
+    /// 判断同账户前序交易是否已经被本次或之前的共识拉取选择。
+    ///
+    /// `inserted` 记录本次 batch 已选交易；`exclude_transactions` 记录共识/Quorum Store
+    /// 已拉走但尚未提交的交易。只要前序交易在任一集合中，当前 sequence number 交易就
+    /// 可以跟随进入同一 batch，保持账户内执行顺序。
     fn txn_was_chosen(
         account_address: AccountAddress,
         sequence_number: u64,
@@ -453,7 +466,8 @@ impl Mempool {
             return true;
         }
 
-        // TODO: Make sure this range search works as expected
+        // TODO：确认该 range 查询在 `TransactionSummary` 排序变化时仍能精确覆盖同一
+        // `(account, sequence_number)` 的所有 hash 变体。
         let min_inclusive = TxnPointer::new(
             account_address,
             ReplayProtector::SequenceNumber(sequence_number),
@@ -471,13 +485,13 @@ impl Mempool {
             .is_some()
     }
 
-    /// Fetches next block of transactions for consensus.
-    /// `return_non_full` - if false, only return transactions when max_txns or max_bytes is reached
-    ///                     Should always be true for Quorum Store.
-    /// `include_gas_upgraded` - Return transactions that had gas upgraded, even if they are in
-    ///                          exclude_transactions. Should only be true for Quorum Store.
-    /// `exclude_transactions` - transactions that were sent to Consensus but were not committed yet
-    ///  mempool should filter out such transactions.
+    /// 为 consensus 或 Quorum Store 拉取下一批候选交易。
+    ///
+    /// `exclude_transactions` 是已经被共识侧拉走但尚未提交的交易集合，mempool 必须过滤它
+    /// 以避免同一交易在多个未提交分支中重复出现。`return_non_full` 为 `false` 时，只有
+    /// 达到交易数或字节上限才返回 batch；Quorum Store 通常应传 `true`，允许及时形成
+    /// 可用性 batch。函数会维护账户 sequence 依赖：高 gas 的后序交易可被暂存到
+    /// `skipped`，等前序交易已在本次或历史拉取中出现后再加入结果。
     #[allow(clippy::explicit_counter_loop)]
     pub(crate) fn get_batch(
         &self,
@@ -493,21 +507,18 @@ impl Mempool {
         let gas_end_time = start_time.elapsed();
 
         let mut result = vec![];
-        // Helper DS. Helps to mitigate scenarios where account submits several transactions
-        // with increasing gas price (e.g. user submits transactions with sequence number 1, 2
-        // and gas_price 1, 10 respectively)
-        // Later txn has higher gas price and will be observed first in priority index iterator,
-        // but can't be executed before first txn. Once observed, such txn will be saved in
-        // `skipped` DS and rechecked once it's ancestor becomes available
+        // `skipped` 用来处理同一账户后序交易 gas 更高的场景。priority index 可能先看到
+        // sequence 2、后看到 sequence 1；后序交易不能越过前序执行，因此先暂存，当前序
+        // 祖先被选入后再连续补回。
         let mut skipped = HashSet::new();
         let mut total_bytes = 0;
         let mut txn_walked = 0usize;
-        // iterate over the queue of transactions based on gas price
+        // 按 gas/ranking 顺序遍历 ready 队列，同时用账户序列规则修正最终 batch 顺序。
         'main: for txn in self.transactions.iter_queue() {
             txn_walked += 1;
             let txn_ptr = TxnPointer::from(txn);
 
-            // TODO: removed gas upgraded logic. double check if it's needed
+            // TODO：此前移除了 gas upgraded 特例，需要确认 Quorum Store 是否仍需要该行为。
             if exclude_transactions.contains_key(&txn_ptr) {
                 continue;
             }
@@ -523,16 +534,15 @@ impl Mempool {
                         );
                     let account_sequence_number =
                         self.transactions.get_account_sequence_number(&txn.address);
-                    // include transaction if it's "next" for given account or
-                    // we've already sent its ancestor to Consensus.
+                    // 交易是账户下一个可执行序列号，或其前序已经被本次/历史拉取选中时，
+                    // 才能进入 batch。
                     if txn_in_sequence || account_sequence_number == Some(&txn_seq) {
                         inserted.insert((txn.address, txn_replay_protector));
                         result.push((txn.address, txn_replay_protector));
                         if (result.len() as u64) == max_txns {
                             break;
                         }
-                        // check if we can now include some transactions
-                        // that were skipped before for given account
+                        // 前序交易加入后，尝试连续释放之前因缺前序而跳过的同账户交易。
                         let (skipped_txn_sender, mut skipped_txn_seq_num) =
                             (txn.address, txn_seq + 1);
                         while skipped.remove(&(skipped_txn_sender, skipped_txn_seq_num)) {
@@ -601,9 +611,9 @@ impl Mempool {
                 LogSchema::new(LogEntry::GetBlock),
                 seen_consensus = exclude_size,
                 walked = txn_walked,
-                // before size and non full check
+                // 字节上限和 non-full 策略应用前的候选数量。
                 result_size = result_size,
-                // before non full check
+                // non-full 策略应用前的累计字节数。
                 byte_size = total_bytes,
                 block_size = block.len(),
                 return_non_full = return_non_full,
@@ -617,9 +627,9 @@ impl Mempool {
                     LogSchema::new(LogEntry::GetBlock),
                     seen_consensus = exclude_size,
                     walked = txn_walked,
-                    // before size and non full check
+                    // 字节上限和 non-full 策略应用前的候选数量。
                     result_size = result_size,
-                    // before non full check
+                    // non-full 策略应用前的累计字节数。
                     byte_size = total_bytes,
                     block_size = block.len(),
                     return_non_full = return_non_full,
@@ -641,21 +651,28 @@ impl Mempool {
         block
     }
 
-    /// Periodic core mempool garbage collection.
-    /// Removes all expired transactions and clears expired entries in metrics
-    /// cache and sequence number cache.
+    /// 按 system TTL 执行 core mempool 周期性 GC。
+    ///
+    /// system TTL 是节点本地保护机制，即使 consensus 没有提交新区块，也会清理长期滞留
+    /// 的交易和相关指标/序列号缓存。
     pub(crate) fn gc(&mut self) {
         let now = aptos_infallible::duration_since_epoch();
         self.transactions.gc_by_system_ttl(now);
     }
 
-    /// Garbage collection based on client-specified expiration time.
+    /// 按客户端指定的交易过期时间执行 GC。
+    ///
+    /// 该路径通常由 commit 或 Quorum Store 拉取前触发，使用区块时间或当前系统时间作为
+    /// 过期边界。
     pub(crate) fn gc_by_expiration_time(&mut self, block_time: Duration) {
         self.transactions.gc_by_expiration_time(block_time);
     }
 
-    /// Returns block of transactions and new last_timeline_id. For each transaction, the output includes
-    /// the transaction ready time in millis since epoch
+    /// 从 shared mempool timeline 读取广播 batch，并返回新的 last timeline id。
+    ///
+    /// 每笔交易会携带本节点进入 ready 状态的 Unix epoch 毫秒时间戳，远端可用它估算
+    /// 传播延迟。读取只观察 timeline，不删除交易；真正推进 peer 视角的位置由网络层在
+    /// 广播发送成功后更新。
     pub(crate) fn read_timeline(
         &self,
         sender_bucket: MempoolSenderBucket,
@@ -673,8 +690,10 @@ impl Mempool {
         )
     }
 
-    /// Read transactions from timeline from `start_id` (exclusive) to `end_id` (inclusive),
-    /// along with their ready times in millis since poch
+    /// 按指定 timeline 区间重读交易及其 ready 时间。
+    ///
+    /// 该函数用于重发 expired/retry broadcast。区间端点来自先前的 `MempoolMessageId`，
+    /// 因而只返回仍存在于本地 mempool 的交易；已经提交或 GC 的交易会被自然过滤掉。
     pub(crate) fn timeline_range(
         &self,
         sender_bucket: MempoolSenderBucket,

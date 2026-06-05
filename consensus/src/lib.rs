@@ -3,10 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-//! Consensus for the Aptos Core blockchain
+//! Aptos Core 区块链的 consensus 实现。
 //!
-//! The consensus protocol implemented is AptosBFT (based on
-//! [DiemBFT](https://developers.diem.com/papers/diem-consensus-state-machine-replication-in-the-diem-blockchain/2021-08-17.pdf)).
+//! 当前实现的共识协议是 AptosBFT，基于
+//! [DiemBFT](https://developers.diem.com/papers/diem-consensus-state-machine-replication-in-the-diem-blockchain/2021-08-17.pdf)。
 
 #![cfg_attr(feature = "fuzzing", allow(dead_code))]
 #![recursion_limit = "512"]
@@ -49,11 +49,11 @@ pub mod util;
 
 mod block_preparer;
 pub mod consensus_observer;
-/// AptosBFT implementation
+/// AptosBFT 实现。
 pub mod consensus_provider;
-/// Required by the telemetry service
+/// telemetry service 需要访问的指标模块。
 pub mod counters;
-/// AptosNet interface.
+/// AptosNet 网络接口。
 pub mod network_interface;
 mod payload_manager;
 mod transaction_deduper;
@@ -64,7 +64,7 @@ mod txn_hash_and_authenticator_deduper;
 
 use aptos_metrics_core::IntGauge;
 pub use consensusdb::create_checkpoint;
-/// Required by the smoke tests
+/// smoke test 需要访问的 DB 名称。
 pub use consensusdb::CONSENSUS_DB_NAME;
 pub use quorum_store::quorum_store_db::QUORUM_STORE_DB_NAME;
 #[cfg(feature = "fuzzing")]
@@ -87,9 +87,9 @@ impl Drop for IntGaugeGuard {
     }
 }
 
-/// Helper function to record metrics for external calls.
-/// Include call counts, time, and whether it's inside or not (1 or 0).
-/// It assumes a OpMetrics defined as OP_COUNTERS in crate::counters;
+/// 记录外部调用指标的辅助宏。
+///
+/// 记录调用次数、耗时以及调用是否仍在运行；依赖 `crate::counters` 中的 `OP_COUNTERS`。
 #[macro_export]
 macro_rules! monitor {
     ($name:literal, $fn:expr) => {{

@@ -23,10 +23,10 @@ pub fn get_state_value<S: StateView, T: DeserializeOwned>(
     value.transpose().map_err(anyhow::Error::msg).unwrap()
 }
 
-/// This class ensures that deltas can use all 128 bits without having to let go of the sign bit for
-/// cases where the delta is negative. That is, we don't have to use conversions to i128.
-/// However, it does not handle overflow and underflow. That is, it will indicate to the caller of
-/// the faulty logic with their usage of deltas.
+/// 表示带符号含义的 u128 delta。
+///
+/// 该类型让正负 delta 都能使用完整 128 位数值，而不需要转换成 i128 并损失符号位。
+/// 它不隐藏上溢或下溢；若调用方组合 delta 的逻辑有误，会在普通 u128 运算处暴露出来。
 #[derive(Clone, Copy)]
 struct DeltaU128 {
     delta: u128,
@@ -70,7 +70,7 @@ impl ops::Add for DeltaU128 {
     type Output = Self;
 
     fn add(self, rhs: Self) -> Self::Output {
-        // the deltas are both positive or both negative, we add the deltas and keep the sign
+        // 两个 delta 同号时相加，并保留相同符号。
         if self.is_positive == rhs.is_positive {
             return Self {
                 delta: self.delta + rhs.delta,
@@ -78,8 +78,7 @@ impl ops::Add for DeltaU128 {
             };
         }
 
-        // the deltas are of opposite signs, we subtract the smaller from the larger and keep the
-        // sign of the larger
+        // 两个 delta 异号时用较大绝对值减去较小绝对值，并保留较大绝对值一侧的符号。
         let (pos, neg) = if self.is_positive {
             (self.delta, rhs.delta)
         } else {
@@ -105,19 +104,19 @@ fn test_delta_u128() {
     assert!(DeltaU128::default().is_positive);
 
     {
-        // get positive delta
+        // 获取正 delta。
         let delta_pos = DeltaU128::get_delta(100, 50);
         assert_eq!(delta_pos.delta, 50);
         assert!(delta_pos.is_positive);
 
-        // get negative delta
+        // 获取负 delta。
         let delta_neg = DeltaU128::get_delta(50, 100);
         assert_eq!(delta_neg.delta, 50);
         assert!(!delta_neg.is_positive);
     }
 
     {
-        // test add_delta
+        // 测试 `add_delta`。
         let delta1 = DeltaU128 {
             delta: 100,
             is_positive: true,
@@ -132,7 +131,7 @@ fn test_delta_u128() {
     }
 
     {
-        // test all cases for ops::Add
+        // 覆盖 `ops::Add` 的主要符号组合。
         let delta1 = DeltaU128 {
             delta: 100,
             is_positive: true,
@@ -145,7 +144,7 @@ fn test_delta_u128() {
             delta: 100,
             is_positive: true,
         };
-        // checks for [pos > neg]; [pos, pos]
+        // 覆盖 [pos > neg] 和 [pos, pos]。
         let mut delta_sum = delta1 + delta2 + delta3;
         assert_eq!(delta_sum.delta, 150);
         assert!(delta_sum.is_positive);
@@ -158,7 +157,7 @@ fn test_delta_u128() {
             delta: 200,
             is_positive: false,
         };
-        // checks for [neg > pos]; [neg, neg]
+        // 覆盖 [neg > pos] 和 [neg, neg]。
         delta_sum = delta_sum + delta4 + delta5;
         assert_eq!(delta_sum.delta, 550);
         assert!(!delta_sum.is_positive);
@@ -174,20 +173,17 @@ pub fn aggregate_and_update_total_supply<S: StateView>(
     let num_shards = sharded_output.len();
     let num_rounds = sharded_output[0].len();
 
-    // The first element is 0, which is the delta for shard 0 in round 0. +1 element will contain
-    // the delta for the global shard
+    // 第一个元素为 0，表示 shard 0 / round 0 的初始 delta；额外 +1 元素保存 global shard 的 delta。
     let mut aggr_total_supply_delta = vec![DeltaU128::default(); num_shards * num_rounds + 1];
 
-    // No need to parallelize this as the runtime is O(num_shards * num_rounds)
-    // TODO: Get this from the individual shards while getting 'sharded_output'
+    // 该循环复杂度为 O(num_shards * num_rounds)，无需并行。
+    // TODO：获取 `sharded_output` 时直接从各 shard 带回该信息。
     let mut aggr_ts_idx = 1;
     for round in 0..num_rounds {
         sharded_output.iter().for_each(|shard_output| {
             let mut curr_delta = DeltaU128::default();
-            // Though we expect all the txn_outputs to have total_supply, there can be
-            // exceptions like 'block meta' (first txn in the block) and 'chkpt info' (last txn
-            // in the block) which may not have total supply. Hence we iterate till we find the
-            // last txn with total supply.
+            // 通常每个 txn output 都有 total_supply，但 block meta（区块第一笔）和 chkpt info
+            //（区块最后一笔）可能没有。因此从后向前查找最后一个带 total_supply 的输出。
             for txn in shard_output[round].iter().rev() {
                 if let Some(last_txn_total_supply) = txn.write_set().get_total_supply() {
                     curr_delta =
@@ -201,19 +197,17 @@ pub fn aggregate_and_update_total_supply<S: StateView>(
         });
     }
 
-    // The txn_outputs contain 'txn_total_supply' with
-    // 'CrossShardStateViewAggrOverride::total_supply_aggr_base_val' as the base value.
-    // The actual 'total_supply_base_val' is in the state_view.
-    // The 'delta' for the shard/round is in aggr_total_supply_delta[round * num_shards + shard_id + 1]
-    // For every txn_output, we have to compute
-    //      txn_total_supply = txn_total_supply - CrossShardStateViewAggrOverride::total_supply_aggr_base_val + total_supply_base_val + delta
-    // While 'txn_total_supply' is u128, the intermediate computation can be negative. So we use
-    // DeltaU128 to handle any intermediate underflow of u128.
+    // txn_outputs 中的 `txn_total_supply` 以 `TOTAL_SUPPLY_AGGR_BASE_VAL` 为基准值。
+    // 真实 `total_supply_base_val` 来自 state_view；对应 shard/round 的 delta 位于
+    // `aggr_total_supply_delta[round * num_shards + shard_id + 1]`。
+    // 每个 txn_output 需要计算：
+    // txn_total_supply = txn_total_supply - TOTAL_SUPPLY_AGGR_BASE_VAL + total_supply_base_val + delta。
+    // 虽然 `txn_total_supply` 是 u128，中间值可能为负，因此使用 `DeltaU128` 避免中间下溢。
     let total_supply_base_val: u128 = get_state_value(&TOTAL_SUPPLY_STATE_KEY, state_view).unwrap();
     let base_val_delta = DeltaU128::get_delta(total_supply_base_val, TOTAL_SUPPLY_AGGR_BASE_VAL);
 
     let aggr_total_supply_delta_ref = &aggr_total_supply_delta;
-    // Runtime is O(num_txns), hence parallelized at the shard level and at the txns level.
+    // 该阶段复杂度为 O(num_txns)，因此同时按 shard 和交易输出并行。
     executor_thread_pool.scope(|_| {
         sharded_output
             .par_iter_mut()

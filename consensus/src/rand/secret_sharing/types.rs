@@ -1,6 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! secret sharing 网络请求类型。
+//!
+//! 请求只携带目标 `SecretShareMetadata`；响应方必须只在本地已有匹配 self share 时返回 share。
+
 use aptos_types::secret_sharing::SecretShareMetadata;
 use serde::{Deserialize, Serialize};
 

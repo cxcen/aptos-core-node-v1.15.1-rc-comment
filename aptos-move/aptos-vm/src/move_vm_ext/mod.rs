@@ -1,8 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! MoveVM and Session wrapped, to make sure Aptos natives and extensions are always installed and
-//! taken care of after session finish.
+//! Aptos 对 `MoveVM` 和 session 的封装层。
+//!
+//! 该层统一安装 Aptos native 与 native extension，并在 session finish 时把 Move VM 的临时输出
+//! 转成 `VMChangeSet`。它只产出执行结果和写集表达，不直接提交到存储；提交顺序和持久化由
+//! block executor / storage pipeline 负责。
 mod resolver;
 pub mod session;
 mod vm;

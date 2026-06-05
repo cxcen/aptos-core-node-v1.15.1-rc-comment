@@ -21,7 +21,7 @@ impl BlockStage {
     pub const NETWORK_RECEIVED: &'static str = "network_received";
     pub const NETWORK_RECEIVED_OPT_PROPOSAL: &'static str = "network_received_opt_proposal";
     pub const OC_ADDED: &'static str = "ordered_cert_created";
-    // Optimistic Proposal
+    // Optimistic Proposal 路径的阶段标签；字符串值用于指标维度，不要改名。
     pub const OPT_PROPOSED: &'static str = "opt_proposed";
     pub const ORDERED: &'static str = "ordered";
     pub const ORDERED_OPT_BLOCK: &'static str = "ordered_opt_block";
@@ -38,7 +38,7 @@ impl BlockStage {
     pub const ROUND_MANAGER_RECEIVED: &'static str = "round_manager_received";
     pub const ROUND_MANAGER_RECEIVED_OPT_PROPOSAL: &'static str =
         "round_manager_received_opt_proposal";
-    // Secret sharing stages
+    // Secret sharing 阶段标签；仅描述观测点，不参与协议状态迁移。
     pub const SECRET_SHARING_ADD_DECISION: &'static str = "ss_add_decision";
     pub const SECRET_SHARING_ADD_ENOUGH_SHARE: &'static str = "ss_add_enough_share";
     pub const SECRET_SHARING_ENTER: &'static str = "ss_enter";
@@ -50,7 +50,7 @@ impl BlockStage {
     pub const VOTED_OPT_BLOCK: &'static str = "voted_opt_block";
 }
 
-/// Record the time during each stage of a block.
+/// 记录区块从给定时间戳进入某个阶段后的耗时。
 pub fn observe_block(timestamp: u64, stage: &'static str) {
     if let Some(t) = duration_since_epoch().checked_sub(Duration::from_micros(timestamp)) {
         counters::BLOCK_TRACING

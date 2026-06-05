@@ -18,7 +18,11 @@ use aptos_vm_environment::prod_configs::{
     set_async_runtime_checks, set_layout_caches, set_paranoid_type_checks,
 };
 
-/// Error message to display when non-production features are enabled
+/// 非生产 feature 被链接进 `aptos-node` 时展示的错误说明。
+///
+/// 这段文本属于启动前置条件失败的诊断信息，而不是可恢复运行时错误。调用方会在
+/// 打开数据库和启动网络前使用它中止进程，避免带测试 native 或其他非生产 VM 行为
+/// 参与交易执行。
 pub const ERROR_MSG_BAD_FEATURE_FLAGS: &str = r#"
 aptos-node was compiled with feature flags that shouldn't be enabled.
 
@@ -30,7 +34,12 @@ To resolve this issue, try the following methods:
 - Check if a disallowed feature flag is enabled by a dependency in the build tree
 "#;
 
-/// Initializes a global rayon thread pool iff `create_global_rayon_pool` is true
+/// 按配置初始化进程级 rayon 全局线程池。
+///
+/// rayon 的全局线程池只能成功初始化一次，因此这里必须在节点启动早期调用，并由
+/// `create_global_rayon_pool` 控制是否实际创建。创建后线程池会被执行器、VM native
+/// 或其他 CPU 密集路径共享；本函数不返回 handle，也不提供关闭路径，生命周期等同于
+/// 当前进程。
 pub fn create_global_rayon_pool(create_global_rayon_pool: bool) {
     if create_global_rayon_pool {
         rayon::ThreadPoolBuilder::new()
@@ -40,7 +49,11 @@ pub fn create_global_rayon_pool(create_global_rayon_pool: bool) {
     }
 }
 
-/// Fetches the chain ID from on-chain resources
+/// 从最新状态 checkpoint 读取链上 `ChainIdResource`。
+///
+/// 这里依赖存储层已经完成 genesis 或快照恢复，且最新 state view 可读。缺失 chain id
+/// 表示数据库不满足节点启动不变量，因此函数选择保留 panic 语义，而不是把节点带入
+/// 身份和网络配置不明确的状态。
 pub fn fetch_chain_id(db: &DbReaderWriter) -> anyhow::Result<ChainId> {
     let db_state_view = db
         .reader
@@ -51,7 +64,12 @@ pub fn fetch_chain_id(db: &DbReaderWriter) -> anyhow::Result<ChainId> {
         .chain_id())
 }
 
-/// Sets the Aptos VM configuration based on the node configurations
+/// 根据 `NodeConfig` 写入 Aptos VM 的进程级执行配置。
+///
+/// 这些 setter 多数通过 VM 内部的一次性全局状态生效，必须在执行器开始处理区块或
+/// 状态同步 chunk 前完成。这里设置的并发度、native rayon 池、Block-STM 版本、预写
+/// 开关和 proof 读取线程会影响后续所有 VM 实例；调用方不能期望在运行中按请求动态
+/// 改写这些值。
 pub fn set_aptos_vm_configurations(node_config: &NodeConfig) {
     set_layout_caches(node_config.execution.layout_caches_enabled);
     set_paranoid_type_checks(node_config.execution.paranoid_type_verification);
@@ -94,7 +112,9 @@ pub fn ensure_max_open_files_limit(required: u64, assert_success: bool) {
         return;
     }
 
-    // Only works on Unix environments
+    // `RLIMIT_NOFILE` 是 Unix 平台能力；非 Unix 构建走上方空实现。
+    // 这个检查在网络、存储和 API 服务启动前执行，目的是尽早发现文件句柄上限不足，
+    // 避免节点运行一段时间后才在连接或 RocksDB 文件打开路径上失败。
     #[cfg(unix)]
     {
         if !rlimit::Resource::NOFILE.is_supported() {
@@ -127,7 +147,8 @@ pub fn ensure_max_open_files_limit(required: u64, assert_success: bool) {
                 required = required,
                 "System RLIMIT_NOFILE hard limit too small."
             );
-            // Not panicking right away -- user can be root
+            // 先尝试抬高 hard limit：root 或具备能力的进程可能可以突破当前硬上限。
+            // 只有真正设置失败时才根据 `assert_success` 决定 panic 或仅记录错误。
             hard = required;
         }
 

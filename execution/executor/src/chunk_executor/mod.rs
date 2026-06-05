@@ -3,6 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+//! state sync chunk executor。
+//!
+//! 本模块服务于状态同步和交易重放路径，把远端提供的交易或交易输出接入本地执行/验证流程。
+//! 与共识 block executor 不同，chunk executor 按版本连续推进，并通过 `ChunkCommitQueue`
+//! 管理“已执行但未计算 ledger”“已计算 ledger 但未提交”的中间状态。
+//!
+//! 恢复边界：
+//! - `has_pending_pre_commit` 表示数据库中可能存在未最终确认的预提交数据。
+//! - 如果该标志为真时后续操作出错，节点必须 panic/restart，由启动恢复逻辑截断或对齐到确认
+//!   边界，不能继续执行新 chunk。
+//! - `reset()` 只能以存储状态重建内存队列，不会修复已经失败的预提交。
+
 use crate::{
     logging::{LogEntry, LogSchema},
     metrics::{APPLY_CHUNK, CHUNK_OTHER_TIMERS, COMMIT_CHUNK, CONCURRENCY_GAUGE, EXECUTE_CHUNK},
@@ -67,7 +79,9 @@ pub mod chunk_result_verifier;
 pub mod transaction_chunk;
 
 pub struct ChunkExecutor<V> {
+    /// 底层数据库句柄；执行阶段读取状态，提交阶段写入交易和 ledger 信息。
     db: DbReaderWriter,
+    /// 惰性初始化的内部状态。`finish()` 会置空它以释放 commit queue 和状态缓存。
     inner: RwLock<Option<ChunkExecutorInner<V>>>,
 }
 
@@ -93,6 +107,9 @@ impl<V: VMBlockExecutor> ChunkExecutor<V> {
         let locked = self.inner.read();
         let inner = locked.as_ref().expect("not reset");
 
+        // `Acquire` 与 `commit_chunk()` 成功后的 `Release` store 配对。若观察到 true，说明
+        // 当前进程启动时或先前路径中存在“synced version 落后于 pre-committed version”的窗口；
+        // 一旦后续操作失败，不能继续推进新 chunk，只能通过 panic/restart 让恢复逻辑处理。
         let has_pending_pre_commit = inner.has_pending_pre_commit.load(Ordering::Acquire);
         f(inner).map_err(|error| {
             if has_pending_pre_commit {
@@ -122,8 +139,8 @@ impl<V: VMBlockExecutor> ChunkExecutorTrait for ChunkExecutor<V> {
 
         self.maybe_initialize()?;
 
-        // Verify input data.
-        // In consensus-only mode, txn_list_with_proof is fake.
+        // 先校验输入交易与目标 ledger info 的证明。`consensus-only-perf-test` 模式中的交易证明
+        // 是性能测试占位数据，不能按真实 state sync 证明解释。
         if !cfg!(feature = "consensus-only-perf-test") {
             txn_list_with_proof.verify(
                 verified_target_li.ledger_info(),
@@ -132,7 +149,7 @@ impl<V: VMBlockExecutor> ChunkExecutorTrait for ChunkExecutor<V> {
         }
 
         let (txn_list_with_proof, persisted_aux_info) = txn_list_with_proof.into_parts();
-        // Compose enqueue_chunk parameters.
+        // 拆出 `TransactionListWithProof`，组装共享 enqueue 路径需要的连续版本 chunk。
         let TransactionListWithProof {
             transactions,
             events: _,
@@ -151,7 +168,7 @@ impl<V: VMBlockExecutor> ChunkExecutorTrait for ChunkExecutor<V> {
             epoch_change_li: epoch_change_li.cloned(),
         });
 
-        // Call the shared implementation.
+        // 进入共享实现后只生成待 ledger update 的中间结果，不会立即提交数据库。
         self.with_inner(|inner| inner.enqueue_chunk(chunk, chunk_verifier, "execute"))
     }
 
@@ -164,7 +181,7 @@ impl<V: VMBlockExecutor> ChunkExecutorTrait for ChunkExecutor<V> {
         let _guard = CONCURRENCY_GAUGE.concurrency_with(&["chunk", "enqueue_by_outputs"]);
         let _timer = APPLY_CHUNK.start_timer();
 
-        // Verify input data.
+        // 直接应用输出前仍然必须校验证明，确保下载的输出与目标 ledger info 匹配。
         THREAD_MANAGER.get_exe_cpu_pool().install(|| {
             let _timer = CHUNK_OTHER_TIMERS.timer_with(&["apply_chunk__verify"]);
             txn_output_list_with_proof.verify(
@@ -175,7 +192,7 @@ impl<V: VMBlockExecutor> ChunkExecutorTrait for ChunkExecutor<V> {
 
         let (txn_output_list_with_proof, persisted_aux_info) =
             txn_output_list_with_proof.into_parts();
-        // Compose enqueue_chunk parameters.
+        // 拆出交易与输出，组装直接应用模式的 chunk。输出本身已经由远端执行产生，本地不再运行 VM。
         let TransactionOutputListWithProof {
             transactions_and_outputs,
             first_transaction_output_version: v,
@@ -195,7 +212,7 @@ impl<V: VMBlockExecutor> ChunkExecutorTrait for ChunkExecutor<V> {
             epoch_change_li: epoch_change_li.cloned(),
         });
 
-        // Call the shared implementation.
+        // 进入共享实现后只生成待 ledger update 的中间结果，不会立即提交数据库。
         self.with_inner(|inner| inner.enqueue_chunk(chunk, chunk_verifier, "apply"))
     }
 
@@ -226,8 +243,15 @@ impl<V: VMBlockExecutor> ChunkExecutorTrait for ChunkExecutor<V> {
 }
 
 struct ChunkExecutorInner<V> {
+    /// 数据库读写句柄。
     db: DbReaderWriter,
+    /// 版本连续的待提交队列，由外层方法逐阶段推进。
     commit_queue: Mutex<ChunkCommitQueue>,
+    /// 标记数据库是否存在尚未最终确认的预提交 ledger。
+    ///
+    /// 初始化时通过比较 synced version 与 pre-committed version 得出。`commit_chunk()` 成功后用
+    /// `Release` 写 false；后续入口用 `Acquire` 读取，确保观察到清除标志的线程也能看到提交前
+    /// 对队列/数据库边界的更新。该原子不提供互斥，队列本身仍由 `commit_queue` 锁保护。
     has_pending_pre_commit: AtomicBool,
     _phantom: PhantomData<V>,
 }
@@ -270,14 +294,15 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
         let num_txns = output.num_transactions_to_commit();
         if chunk.ledger_info_opt.is_some() || num_txns != 0 {
             let _timer = CHUNK_OTHER_TIMERS.timer_with(&["commit_chunk_impl__save_txns"]);
-            // TODO(aldenhu): remove since there's no practical strategy to recover from this error.
+            // TODO：这里注入的是预提交/保存交易失败。当前没有可靠的局部恢复策略；真实错误会
+            // 通过 `with_inner` 在存在 pending pre-commit 时触发 panic，交给重启恢复。
             fail_point!("executor::commit_chunk", |_| {
                 Err(anyhow::anyhow!("Injected error in commit_chunk"))
             });
             self.db.writer.save_transactions(
                 output.as_chunk_to_commit(),
                 chunk.ledger_info_opt.as_ref(),
-                false, // sync_commit
+                false, // `sync_commit` 为 false，状态同步批量提交不在这里强制同步刷盘。
             )?;
         }
 
@@ -291,7 +316,7 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
         self.commit_queue.lock().is_empty()
     }
 
-    // ************************* Chunk Executor Implementation *************************
+    // ************************* Chunk executor 共享实现 *************************
     fn enqueue_chunk<Chunk: TransactionChunk + Sync>(
         &self,
         chunk: Chunk,
@@ -314,7 +339,8 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
         let execution_output = chunk.into_output::<V>(&parent_state, state_view)?;
         let output = PartialStateComputeResult::new(execution_output);
 
-        // Enqueue for next stage.
+        // 当前阶段只把执行输出放入 ledger update 队列。状态 checkpoint 和 transaction
+        // accumulator 会在 `update_ledger()` 中按队列顺序计算，保证版本连续。
         self.commit_queue
             .lock()
             .enqueue_for_ledger_update(ChunkToUpdateLedger {
@@ -394,6 +420,8 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
     fn commit_chunk(&self) -> Result<ChunkCommitNotification> {
         let _timer = COMMIT_CHUNK.start_timer();
         let executed_chunk = self.commit_chunk_impl()?;
+        // `Release` 发布“预提交窗口已经被本次成功 commit 消除”的事实。后续 `with_inner`
+        // 的 `Acquire` 读取到 false 后，可以继续把错误按普通 Result 返回，而不需要 panic。
         self.has_pending_pre_commit.store(false, Ordering::Release);
 
         let commit_notification = {
@@ -458,7 +486,8 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
         let chunk_begin = self.commit_queue.lock().expecting_version();
         let chunk_end = chunk_begin + num_txns as Version; // right-exclusive
 
-        // Find epoch boundaries.
+        // 先根据事件切出 epoch 边界。重放不能跨 epoch 合并执行，因为 reconfiguration 会改变
+        // VM 配置、validator set 和后续交易的链上环境。
         let mut epochs = Vec::new();
         let mut epoch_begin = chunk_begin; // epoch begin version
         for (version, events) in multizip((chunk_begin..chunk_end, event_vecs.iter())) {
@@ -473,7 +502,7 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
         }
 
         let mut chunks_enqueued = 0;
-        // Replay epoch by epoch.
+        // 逐个 epoch 重放；每个子区间内部再根据已知坏版本拆成直接应用或执行校验。
         for (begin, end) in epochs {
             chunks_enqueued += self.remove_and_replay_epoch(
                 &mut transactions,
@@ -512,9 +541,11 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
         Ok(output.expect_last_version())
     }
 
-    /// Remove `end_version - begin_version` transactions from the mutable input arguments and replay.
-    /// The input range indicated by `[begin_version, end_version]` is guaranteed not to cross epoch boundaries.
-    /// Notice there can be known broken versions inside the range.
+    /// 从可变输入向量前端移除 `[begin_version, end_version)` 范围内的交易并重放。
+    ///
+    /// 调用方保证该范围不跨 epoch，因此本函数可以使用同一套 VM/on-chain config 处理该段交易。
+    /// 范围内部仍可能包含已知坏版本，这些版本会被拆出来直接应用历史输出，避免重新执行时再次
+    /// 触发已知不一致。
     fn remove_and_replay_epoch(
         &self,
         transactions: &mut Vec<Transaction>,
@@ -526,7 +557,8 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
         end_version: Version,
         verify_execution_mode: &VerifyExecutionMode,
     ) -> Result<usize> {
-        // we try to apply the txns in sub-batches split by known txns to skip and the end of the batch
+        // 按“已知需要跳过的版本”和 batch 末尾切子批次。可执行子批次会先尝试 VM 校验；坏版本
+        // 子批次直接应用历史输出，维持与原始 ledger 一致。
         let txns_to_skip = verify_execution_mode.txns_to_skip();
         let mut batch_ends = txns_to_skip
             .range(begin_version..end_version)
@@ -538,7 +570,8 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
         let mut batch_end = *batch_ends.next().unwrap();
         while batch_begin < end_version {
             if batch_begin == batch_end {
-                // batch_end is a known broken version that won't pass execution verification
+                // `batch_end` 是已知无法通过执行校验的版本，只能应用历史输出，不能再把它交给 VM
+                // 重新解释。
                 self.remove_and_apply(
                     transactions,
                     persisted_aux_info,
@@ -558,7 +591,8 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
                 continue;
             }
 
-            // Try to run the transactions with the VM
+            // 先尝试用 VM 重新执行并校验输出；lazy quit 模式下遇到不匹配会返回下一版本，使调用方
+            // 能把已验证前缀入队后继续扫描后续范围。
             let next_begin = if verify_execution_mode.should_verify() {
                 self.verify_execution(
                     transactions,
@@ -600,7 +634,7 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
         end_version: Version,
         verify_execution_mode: &VerifyExecutionMode,
     ) -> Result<Version> {
-        // Execute transactions.
+        // 使用当前 commit queue 的最新状态重新执行该版本区间。
         let parent_state = self.commit_queue.lock().latest_state().clone();
         let state_view = self.state_view(parent_state.latest())?;
         let txns = transactions
@@ -615,7 +649,8 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
             .take((end_version - begin_version) as usize)
             .map(|persisted_aux_info| AuxiliaryInfo::new(*persisted_aux_info, None))
             .collect::<Vec<_>>();
-        // State sync executor shouldn't have block gas limit.
+        // state sync 重放不应受 block gas limit 影响；历史交易已经被链上提交，这里只校验输出
+        // 与 ledger 中记录的 `TransactionInfo` 是否一致。
         let execution_output = DoGetExecutionOutput::by_transaction_execution::<V>(
             &V::new(),
             txns.into(),
@@ -625,7 +660,8 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
             BlockExecutorConfigFromOnchain::new_no_block_limit(),
             TransactionSliceMetadata::chunk(begin_version, end_version),
         )?;
-        // not `zip_eq`, deliberately
+        // 这里刻意不使用 `zip_eq`：如果执行输出长度因错误提前结束，校验循环只比较可获得前缀，
+        // 并由后续返回版本控制 lazy quit 或错误传播。
         for (version, txn_out, txn_info, write_set, events) in multizip((
             begin_version..end_version,
             &execution_output.to_commit.transaction_outputs,
@@ -651,8 +687,10 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
         Ok(end_version)
     }
 
-    /// Consume `end_version - begin_version` txns from the mutable input arguments
-    /// It's guaranteed that there's no known broken versions or epoch endings in the range.
+    /// 从输入向量前端消费 `[begin_version, end_version)`，并用历史输出直接构造 chunk。
+    ///
+    /// 调用方保证该范围不包含需要特殊处理的坏版本或 epoch 结束点。该函数会转移被 drain 出来
+    /// 的交易、辅助信息、写集和事件所有权，原输入向量只保留尚未处理的后缀。
     fn remove_and_apply(
         &self,
         transactions: &mut Vec<Transaction>,
@@ -681,7 +719,7 @@ impl<V: VMBlockExecutor> ChunkExecutorInner<V> {
                     events,
                     txn_info.gas_used(),
                     TransactionStatus::Keep(txn_info.status().clone()),
-                    TransactionAuxiliaryData::default(), // No auxiliary data if transaction is not executed through VM
+                    TransactionAuxiliaryData::default(), // 未通过 VM 执行时没有新的辅助数据。
                 ),
             )
         })

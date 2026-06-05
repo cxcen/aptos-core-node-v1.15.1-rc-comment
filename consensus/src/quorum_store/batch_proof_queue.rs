@@ -25,22 +25,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// QueueItem represents an item in the ProofBatchQueue.
-/// It stores the transaction summaries and proof associated with the
-/// batch.
+/// `ProofBatchQueue` 中按 batch key 汇总的队列项。
+///
+/// 同一个 batch 的 txn summary 和 ProofOfStore 可能以不同顺序到达：summary 说明本地知道
+/// batch 内交易的去重边界，ProofOfStore 只证明该 batch 已被足够多 validator 签收、可被取回。
+/// ProofOfStore 本身不表示这些交易已经执行或提交。
 struct QueueItem {
-    /// The info of the Batch this item stores
+    /// 该 item 保存的 batch 信息。
     info: BatchInfoExt,
-    /// Contains the summary of transactions in the batch.
-    /// It is optional as the summary can be updated after the proof.
+    /// batch 内 transaction summary。
+    /// summary 可能在 proof 之后更新，因此这里是可选值。
     txn_summaries: Option<Vec<TxnSummaryWithExpiration>>,
 
-    /// Contains the proof associated with the batch.
-    /// It is optional as the proof can be updated after the summary.
+    /// 该 batch 关联的 proof。
+    /// proof 可能在 summary 之后更新，因此这里是可选值。
     proof: Option<ProofOfStore<BatchInfoExt>>,
-    /// The time when the proof is inserted into this item.
+    /// proof 插入该 item 的时间。
     proof_insertion_time: Option<Instant>,
-    /// The time when the batch (txn summaries) is first inserted into this item.
+    /// batch（txn summaries）首次插入该 item 的时间。
     batch_insertion_time: Option<Instant>,
 }
 
@@ -60,8 +62,11 @@ impl QueueItem {
     }
 }
 
-/// Accumulates state across the 3 sequential pulls (proofs, opt-batches, inline-batches)
-/// to avoid redundant work.
+/// 在三类顺序拉取（proofs、opt-batches、inline-batches）之间累积状态，避免重复工作。
+///
+/// 一次 payload request 会按 proofs、opt-batches、inline-batches 顺序尝试拉取；session
+/// 记录已经选中的 batch/txn summary，确保后续类别不会重复计入同一批交易。这个边界只属于当前
+/// request，不会把未被采用的非满 payload 结果污染到下一轮。
 pub(crate) struct PullSession<'a> {
     pub(crate) excluded_batch_keys: HashSet<BatchKey>,
     pub(crate) filtered_txns: HashSet<&'a TxnSummaryWithExpiration>,
@@ -92,7 +97,7 @@ impl<'a> PullSession<'a> {
         }
     }
 
-    /// Add pulled batches to the session so subsequent pulls exclude them.
+    /// 把已拉取 batches 加入 session，使后续拉取排除它们。
     fn add_pulled_batches(
         &mut self,
         pulled: &[BatchInfoExt],
@@ -110,7 +115,7 @@ impl<'a> PullSession<'a> {
         }
     }
 
-    /// Add pulled proofs to the session so subsequent pulls exclude them.
+    /// 把已拉取 proofs 加入 session，使后续拉取排除它们。
     fn add_pulled_proofs(
         &mut self,
         pulled: &[ProofOfStore<BatchInfoExt>],
@@ -161,16 +166,16 @@ fn observe_pulled_txns_per_kind<'a, T: TBatchInfo + 'a>(
 
 pub struct BatchProofQueue {
     my_peer_id: PeerId,
-    // Queue per peer for batches WITH proofs
+    // 每个 author 一条已带 ProofOfStore 的候选队列；可用于 proposal，但仍只代表可用性。
     author_to_proof_batches: HashMap<PeerId, BTreeMap<BatchSortKey, BatchInfoExt>>,
-    // Queue per peer for batches WITHOUT proofs
+    // 每个 author 一条仅有 summary、尚无 ProofOfStore 的候选队列；只能作为 opt/inline batch 边界。
     author_to_non_proof_batches: HashMap<PeerId, BTreeMap<BatchSortKey, BatchInfoExt>>,
-    // Map of Batch key to QueueItem containing Batch data and proofs
+    // batch key 到 `QueueItem` 的主索引；两个 author map 只保存排序入口，最终状态以这里为准。
     items: HashMap<BatchKey, QueueItem>,
-    // Number of unexpired and uncommitted proofs in which the txn_summary = (sender, replay protector, hash, expiration)
-    // has been included. We only count those batches that are in both author maps and items along with proofs.
+    // 未过期、未提交且有 ProofOfStore 的 batch 中，每个 txn summary 出现的次数。
+    // 只统计同时存在于 author map 和 items 且已经有 proof 的 batch；用于 payload request 去重。
     txn_summary_num_occurrences: HashMap<TxnSummaryWithExpiration, u64>,
-    // Expiration index
+    // 按 expiration 清理的辅助索引；commit 后的占位项也依赖过期时间最终移除。
     expirations: TimeExpirations<BatchSortKey>,
     batch_store: Arc<BatchStore>,
 
@@ -182,7 +187,7 @@ pub struct BatchProofQueue {
 
     batch_expiry_gap_when_init_usecs: u64,
 
-    // Incremental counters (Phase 1: Optimization 3)
+    // 增量计数器，避免每次 remaining stats 都遍历全队列。
     num_batches_without_proof_count: u64,
     num_proofs_without_summary_count: u64,
     num_proofs_with_summary_count: u64,
@@ -261,7 +266,7 @@ impl BatchProofQueue {
         self.txn_summary_num_occurrences.len() as u64 + self.remaining_proof_txns_without_summary
     }
 
-    /// Create a new PullSession for the given excluded batches.
+    /// 为给定 excluded batches 创建新的 PullSession。
     pub(crate) fn create_pull_session(
         &self,
         excluded_batches: &HashSet<BatchInfoExt>,
@@ -269,7 +274,10 @@ impl BatchProofQueue {
         PullSession::new(excluded_batches, &self.items)
     }
 
-    /// Add the ProofOfStore to proof queue.
+    /// 把 ProofOfStore 加入 proof queue。
+    ///
+    /// ProofOfStore 进入队列后只说明对应 batch 的数据可从 quorum 中恢复；执行与提交仍由后续
+    /// proposal、execution pipeline 和 commit proof 决定。
     pub(crate) fn insert_proof(&mut self, proof: ProofOfStore<BatchInfoExt>) {
         if proof.expiration() <= self.latest_block_timestamp {
             counters::inc_rejected_pos_count(counters::POS_EXPIRED_LABEL);
@@ -293,13 +301,13 @@ impl BatchProofQueue {
 
         let batch_sort_key = BatchSortKey::from_info(proof.info());
 
-        // Move from non_proof to proof map if it existed there, otherwise insert into proof map
+        // 如果 summary 先到达，则从 non-proof map 移到 proof map；否则直接插入 proof map。
         let prev_in_non_proof = self
             .author_to_non_proof_batches
             .get_mut(&author)
             .and_then(|q| q.remove(&batch_sort_key));
         if let Some(ref _prev) = prev_in_non_proof {
-            // Clean up empty maps
+            // 清理空 map。
             if self
                 .author_to_non_proof_batches
                 .get(&author)
@@ -311,7 +319,7 @@ impl BatchProofQueue {
         let proof_batches_for_author = self.author_to_proof_batches.entry(author).or_default();
         proof_batches_for_author.insert(batch_sort_key.clone(), proof.info().clone());
 
-        // Check if a batch with a higher batch Id (reverse sorted) exists
+        // 检查是否存在 batch id 更高的 batch；排序是反向的。
         if let Some((prev_batch_key, _)) = proof_batches_for_author
             .range((Bound::Unbounded, Bound::Excluded(batch_sort_key.clone())))
             .next_back()
@@ -325,15 +333,13 @@ impl BatchProofQueue {
 
         self.expirations.add_item(batch_sort_key, expiration);
 
-        // Determine if existing item had txn_summaries for counter updates
+        // 确认已有 item 是否带 txn_summaries，以便更新 counter。
         let had_summaries = self
             .items
             .get(&batch_key)
             .is_some_and(|item| item.txn_summaries.is_some());
 
-        // If we are here, then proof is added for the first time. Otherwise, we will
-        // return early. We only count when proof is added for the first time and txn
-        // summary exists.
+        // 到这里说明 proof 第一次加入。只有 proof 和 summary 都存在时才把 txn summary 计入去重表。
         if let Some(txn_summaries) = self
             .items
             .get(&batch_key)
@@ -351,7 +357,7 @@ impl BatchProofQueue {
         match self.items.entry(batch_key) {
             Entry::Occupied(mut entry) => {
                 let item = entry.get_mut();
-                // Record proof delay relative to batch insertion (metric 4)
+                // 记录 proof 相对 batch 插入的延迟。
                 if item.txn_summaries.is_some() {
                     if let Some(batch_time) = item.batch_insertion_time {
                         counters::PROOF_DELAY_AFTER_BATCH
@@ -383,13 +389,13 @@ impl BatchProofQueue {
         }
         self.inc_remaining_proofs(&author, num_txns);
 
-        // Update incremental counters
+        // 更新增量 counter。
         if had_summaries {
-            // Was a batch without proof, now has proof with summary
+            // 原本是没有 proof 的 batch，现在已有 proof 和 summary。
             self.num_batches_without_proof_count -= 1;
             self.num_proofs_with_summary_count += 1;
         } else {
-            // New item with proof but no summary
+            // 新 item 只有 proof，没有 summary。
             self.num_proofs_without_summary_count += 1;
             self.remaining_proof_txns_without_summary += num_txns;
         }
@@ -410,8 +416,7 @@ impl BatchProofQueue {
             let batch_sort_key = BatchSortKey::from_info(&batch_info);
             let batch_key = BatchKey::from_info(&batch_info);
 
-            // If the batch is either committed or the txn summary already exists, skip
-            // inserting this batch.
+            // batch 已提交或 summary 已存在时跳过；重复 summary 不能再次影响 payload 去重计数。
             if self
                 .items
                 .get(&batch_key)
@@ -420,20 +425,20 @@ impl BatchProofQueue {
                 continue;
             }
 
-            // Determine if existing item already has a proof
+            // 判断已有 item 是否已经有 proof。
             let has_proof = self
                 .items
                 .get(&batch_key)
                 .is_some_and(|item| item.proof.is_some());
 
             if has_proof {
-                // Already in proof map, just update the entry there
+                // 已在 proof map 中，只更新对应 entry。
                 self.author_to_proof_batches
                     .entry(batch_info.author())
                     .or_default()
                     .insert(batch_sort_key.clone(), batch_info.clone());
             } else {
-                // No proof yet, goes in non-proof map
+                // 尚无 proof，放入 non-proof map。
                 self.author_to_non_proof_batches
                     .entry(batch_info.author())
                     .or_default()
@@ -442,8 +447,7 @@ impl BatchProofQueue {
             self.expirations
                 .add_item(batch_sort_key, batch_info.expiration());
 
-            // We only count txn summaries first time it is added to the queue
-            // and only if the proof already exists.
+            // txn summaries 首次加入队列且 proof 已存在时才计数。
             if has_proof {
                 for txn_summary in &txn_summaries {
                     *self
@@ -473,14 +477,14 @@ impl BatchProofQueue {
                 },
             }
 
-            // Update incremental counters
+            // 更新增量 counter。
             if has_proof {
                 // Had proof without summary, now has both
                 self.num_proofs_without_summary_count -= 1;
                 self.num_proofs_with_summary_count += 1;
                 self.remaining_proof_txns_without_summary -= num_txns;
             } else {
-                // New batch without proof
+                // 新 batch 尚无 proof。
                 self.num_batches_without_proof_count += 1;
             }
         }
@@ -492,8 +496,8 @@ impl BatchProofQueue {
         counters::PROOF_QUEUE_ADD_BATCH_SUMMARIES_DURATION.observe_duration(start.elapsed());
     }
 
-    // If the validator receives the batch from batch coordinator, but doesn't receive the corresponding
-    // proof before the batch expires, the batch summary will be garbage collected.
+    // 如果 validator 通过 batch coordinator 收到了 batch summary，但在过期前没有收到对应 proof，
+    // 该 summary 不再能为 proposal 提供可用性保证，需要从 non-proof 队列回收。
     fn gc_expired_batch_summaries_without_proofs(&mut self) {
         let timestamp = aptos_infallible::duration_since_epoch().as_micros() as u64;
         self.items.retain(|_, item| {
@@ -533,13 +537,9 @@ impl BatchProofQueue {
         counters::NUM_TXNS_IN_PROOF_QUEUE_AFTER_PULL.observe(num_txns_remaining_after_pull as f64);
     }
 
-    // gets excluded and iterates over the vector returning non excluded or expired entries.
-    // return the vector of pulled PoS, and the size of the remaining PoS
-    // The flag in the second return argument is true iff the entire proof queue is fully utilized
-    // when pulling the proofs. If any proof from proof queue cannot be included due to size limits,
-    // this flag is set false.
-    // Returns the proofs, the number of unique transactions in the proofs, and a flag indicating
-    // whether the proof queue is fully utilized.
+    // 拉取 ProofOfStore payload。这里返回的是 batch 可用性证明，不等价于执行结果或提交证明。
+    // `!is_full` 表示 proof queue 没有被请求边界完全吃满；如果任一 proof 因大小限制不能纳入，
+    // 调用方会看到该标志为 false，并可继续尝试 opt/inline batch。
     pub(crate) fn pull_proofs<'a>(
         &'a self,
         session: &mut PullSession<'a>,
@@ -599,11 +599,11 @@ impl BatchProofQueue {
 
             counters::PROOF_SIZE_WHEN_PULL.observe(proof_of_stores.len() as f64);
             observe_pulled_txns_per_kind("proof", proof_of_stores.iter().map(|proof| proof.info()));
-            // Number of proofs remaining in proof queue after the pull
+            // 拉取后 proof queue 中剩余的 proof 数量。
             self.log_remaining_data_after_pull(&proof_of_stores);
         }
 
-        // Add pulled proofs to the session
+        // 把已拉取 proofs 加入 session。
         session.add_pulled_proofs(&proof_of_stores, &self.items);
         session.cur_txns_per_kind = cur_txns_per_kind.clone();
 
@@ -633,6 +633,7 @@ impl BatchProofQueue {
         u64,
         HashMap<BatchKind, u64>,
     ) {
+        // opt-batch 只返回 batch metadata；实际交易由执行端按 digest 另行取回。
         let (result, pulled_txns, unique_txns, is_full, cur_txns_per_kind) = self
             .pull_batches_internal(
                 session,
@@ -657,9 +658,9 @@ impl BatchProofQueue {
             observe_pulled_txns_per_kind("optbatch", result.iter());
         }
 
-        // Add pulled batches to session
+        // 把已拉取 batches 加入 session。
         session.add_pulled_batches(&result, &self.items);
-        // Merge per-kind counts into session
+        // 把每种 batch kind 的计数合并到 session。
         for (kind, count) in &cur_txns_per_kind {
             *session.cur_txns_per_kind.entry(*kind).or_insert(0) += count;
         }
@@ -717,6 +718,7 @@ impl BatchProofQueue {
         PayloadTxnsSize,
         u64,
     ) {
+        // inline-batch 要求本地 batch_store 中仍有 payload；找不到时不能把空交易伪装进 proposal。
         let (batches, pulled_txns, unique_txns, is_full, _cur_txns_per_kind) = self
             .pull_batches_internal(
                 session,
@@ -780,15 +782,14 @@ impl BatchProofQueue {
         let mut excluded_txns = 0;
         let mut full = false;
         let mut cur_txns_per_kind: HashMap<BatchKind, u64> = HashMap::new();
-        // Defer session mutation: collect pending txns locally so that if the pull
-        // is discarded (return_non_full == false && !full), we don't pollute the
-        // session's filtered_txns for subsequent pulls.
+        // 延迟修改 session：先在本地收集 pending txns。若本次拉取被丢弃
+        //（return_non_full == false && !full），不会污染后续拉取使用的 session.filtered_txns。
         let mut pending_filtered_txns: HashSet<&TxnSummaryWithExpiration> = HashSet::new();
 
         let max_batch_creation_ts_usecs = min_batch_age_usecs
             .map(|min_age| aptos_infallible::duration_since_epoch().as_micros() as u64 - min_age);
 
-        // Select the appropriate author map based on proof status
+        // 根据请求类别选择 proof/non-proof 索引；二者共享 items 主表。
         let author_map = if batches_without_proofs {
             &self.author_to_non_proof_batches
         } else {
@@ -824,7 +825,7 @@ impl BatchProofQueue {
             iters.push(batch_iter);
         }
 
-        // Single shuffle then round-robin
+        // 先整体 shuffle，再 round-robin。
         iters.shuffle(&mut thread_rng());
         let mut idx = 0;
         while !iters.is_empty() && !full {
@@ -836,19 +837,19 @@ impl BatchProofQueue {
                     {
                         excluded_txns += batch.num_txns();
                     } else {
-                        // Check per-kind txn limit
+                        // 检查每种 batch kind 的 txn 上限。
                         if let Some(kind) = batch.batch_kind() {
                             if let Some(max) = per_kind_txn_limits.get(&kind) {
                                 let cur = cur_txns_per_kind.get(&kind).copied().unwrap_or(0);
                                 if cur + batch.num_txns() > max {
-                                    // Skip this batch — would exceed per-kind limit.
+                                    // 跳过该 batch，否则会超过 per-kind limit。
                                     idx = (idx + 1) % iters.len();
                                     continue;
                                 }
                             }
                         }
 
-                        // Calculate unique txns (Optimization 5: single pass)
+                        // 单次遍历计算 unique txns。
                         let new_unique =
                             item.txn_summaries
                                 .as_ref()
@@ -868,17 +869,17 @@ impl BatchProofQueue {
                         if cur_all_txns + batch.size() > max_txns
                             || unique_txns > max_txns_after_filtering
                         {
-                            // Exceeded the limit for requested bytes or number of transactions.
+                            // 超过请求字节数或 transaction 数量限制。
                             full = true;
                             continue;
                         }
                         cur_all_txns += batch.size();
-                        // Update per-kind counter
+                        // 更新 per-kind counter。
                         if let Some(kind) = batch.batch_kind() {
                             *cur_txns_per_kind.entry(kind).or_insert(0) += batch.num_txns();
                         }
 
-                        // Accept — bulk insert summaries into pending set (deferred)
+                        // 接受该 batch 后先写入 pending 集合；只有 pull 结果最终被采用才合并到 session。
                         cur_unique_txns += new_unique;
                         if let Some(ref summaries) = item.txn_summaries {
                             pending_filtered_txns.extend(summaries.iter());
@@ -905,7 +906,7 @@ impl BatchProofQueue {
             }
         }
         debug!(
-            // before non full check
+            // non-full 检查前的调试上下文。
             block_total_txns = cur_all_txns,
             block_unique_txns = cur_unique_txns,
             max_txns = max_txns,
@@ -922,13 +923,13 @@ impl BatchProofQueue {
         counters::EXCLUDED_TXNS_WHEN_PULL.observe(excluded_txns as f64);
 
         if full || return_non_full {
-            // Commit pending filtered txns into session only when the pull is accepted
+            // 只有本次 pull 被接受时，才把 pending filtered txns 合并进 session。
             session.filtered_txns.extend(pending_filtered_txns);
 
-            // Stable sort, so the order of proofs within an author will not change.
+            // 稳定排序，保证同一 author 内 proof 相对顺序不变。
             result.sort_by_key(|item| Reverse(item.info.gas_bucket_start()));
 
-            // Record per-author pull metrics
+            // 记录每个 author 的 pull 指标。
             let now_usecs = aptos_infallible::duration_since_epoch().as_micros() as u64;
             for item in &result {
                 let author_str = item.info.author().short_str();
@@ -973,7 +974,7 @@ impl BatchProofQueue {
     }
 
     pub(crate) fn handle_updated_block_timestamp(&mut self, block_timestamp: u64) {
-        // tolerate asynchronous notification
+        // block timestamp 通知可能异步乱序到达；旧时间戳不能让过期索引倒退。
         if self.latest_block_timestamp > block_timestamp {
             return;
         }
@@ -988,7 +989,7 @@ impl BatchProofQueue {
         let expired = self.expirations.expire(block_timestamp);
         let mut num_expired_but_not_committed = 0;
         for key in &expired {
-            // Try to remove from proof batches first, then non-proof batches
+            // 同一个 key 可能处在 proof 或 non-proof map；过期时两边都尝试清理。
             let batch = self
                 .author_to_proof_batches
                 .get_mut(&key.author())
@@ -999,10 +1000,10 @@ impl BatchProofQueue {
                         .and_then(|q| q.remove(key))
                 });
 
-            // ALWAYS clean up items — critical for committed batches
+            // 始终清理 items。已提交 batch 会先被 `mark_committed` 清空内容，仍依赖这里按 expiration 移除占位。
             if let Some(item) = self.items.remove(&key.batch_key) {
                 if item.proof.is_some() {
-                    // not committed proof that is expired
+                    // 尚未提交但已经过期的 proof。
                     num_expired_but_not_committed += 1;
                     if let Some(ref batch_info) = batch {
                         counters::GAP_BETWEEN_BATCH_EXPIRATION_AND_CURRENT_TIME_WHEN_COMMIT
@@ -1027,7 +1028,7 @@ impl BatchProofQueue {
                         .with_label_values(&["expired_proof"])
                         .inc();
 
-                    // Update incremental counters
+                    // 更新增量 counter。
                     if item.txn_summaries.is_some() {
                         self.num_proofs_with_summary_count -= 1;
                     } else {
@@ -1037,13 +1038,13 @@ impl BatchProofQueue {
                             .map_or(item.info.num_txns(), |b| b.num_txns());
                     }
                 } else if !item.is_committed() {
-                    // Non-proof, non-committed item expiring
+                    // 没有 proof 且未提交的 item 正在过期。
                     self.num_batches_without_proof_count -= 1;
                 }
-                // committed items: no counter update needed (already decremented on commit)
+                // 已提交 item 无需更新 counter，commit 时已经扣减。
             }
 
-            // Clean up empty author queues from both maps
+            // 清理两个 map 中的空 author queue。
             if self
                 .author_to_proof_batches
                 .get(&key.author())
@@ -1063,14 +1064,12 @@ impl BatchProofQueue {
         counters::NUM_PROOFS_EXPIRED_WHEN_COMMIT.inc_by(num_expired_but_not_committed);
     }
 
-    // Number of unexpired and uncommitted proofs in the pipeline without txn summaries in
-    // batch_summaries
+    // pipeline 中未过期、未提交且没有 txn summaries 的 proof 数量。
     fn num_proofs_without_batch_summary(&self) -> u64 {
         self.num_proofs_without_summary_count
     }
 
-    // Number of unexpired and uncommitted proofs in the pipeline with txn summaries in
-    // batch_summaries
+    // pipeline 中未过期、未提交且已有 txn summaries 的 proof 数量。
     fn num_proofs_with_batch_summary(&self) -> u64 {
         self.num_proofs_with_summary_count
     }
@@ -1086,7 +1085,7 @@ impl BatchProofQueue {
         counters::NUM_UNIQUE_TOTAL_TXNS_LEFT_ON_UPDATE
             .observe(remaining_txns_without_duplicates as f64);
 
-        // Number of txns with more than one batches
+        // 出现在多个 batch 中的 txns 数量。
         sample!(
             SampleRate::Duration(Duration::from_secs(3)),
             counters::TXNS_WITH_DUPLICATE_BATCHES.observe(
@@ -1097,11 +1096,11 @@ impl BatchProofQueue {
             );
         );
 
-        // Number of txns in unexpired and uncommitted proofs with summaries in batch_summaries
+        // 未过期、未提交且有 summaries 的 proofs 中 txn 数量。
         counters::TXNS_IN_PROOFS_WITH_SUMMARIES
             .observe(self.txn_summary_num_occurrences.len() as f64);
 
-        // Number of txns in unexpired and uncommitted proofs without summaries in batch_summaries
+        // 未过期、未提交且没有 summaries 的 proofs 中 txn 数量。
         counters::TXNS_IN_PROOFS_WITHOUT_SUMMARIES.observe(
             remaining_txns_without_duplicates
                 .saturating_sub(self.txn_summary_num_occurrences.len() as u64) as f64,
@@ -1115,13 +1114,14 @@ impl BatchProofQueue {
         (remaining_txns_without_duplicates, self.remaining_proofs)
     }
 
-    // Mark in the hashmap committed PoS, but keep them until they expire
+    // 标记已提交 batch：从可拉取统计中扣除 proof/summary，但保留空占位直到 expiration。
+    // 这样后续重复 proof 或 summary 不会在同一过期窗口内重新进入 proposal 候选集。
     pub(crate) fn mark_committed(&mut self, batches: Vec<BatchInfoExt>) {
         let start = Instant::now();
         for batch in batches.into_iter() {
             let batch_key = BatchKey::from_info(&batch);
 
-            // Extract state from immutable borrow first
+            // 先从不可变借用中提取状态，避免后续可变借用冲突。
             let item_state = self.items.get(&batch_key).map(|item| {
                 let had_proof = item.proof.is_some();
                 let had_summaries = item.txn_summaries.is_some();
@@ -1178,11 +1178,11 @@ impl BatchProofQueue {
                             .with_label_values(&["committed_batch_without_proof"])
                             .inc();
                     }
-                    // The item is just marked committed for now.
-                    // When the batch is expired, then it will be removed from items.
+                    // 当前只把 item 标记为已提交。
+                    // batch 过期后才会从 items 中移除。
                     item.mark_committed();
 
-                    // Remove from whichever author map it's in (committed items no longer in author maps)
+                    // 从对应 author map 中移除；已提交 item 不再保留在 author map 中。
                     let batch_sort_key = BatchSortKey::from_info(&batch);
                     if let Some(q) = self.author_to_proof_batches.get_mut(&batch.author()) {
                         q.remove(&batch_sort_key);
@@ -1197,7 +1197,7 @@ impl BatchProofQueue {
                         }
                     }
 
-                    // Update incremental counters
+                    // 更新增量 counter。
                     if !is_already_committed {
                         if had_proof && had_summaries {
                             self.num_proofs_with_summary_count -= 1;
@@ -1213,8 +1213,8 @@ impl BatchProofQueue {
                     let batch_sort_key = BatchSortKey::from_info(&batch);
                     self.expirations
                         .add_item(batch_sort_key, batch.expiration());
-                    // Committed items that we haven't seen before: just track in items + expirations
-                    // No author map insertion needed — committed items don't participate in pulls
+                    // 尚未见过的已提交 item：只跟踪在 items 和 expirations 中。
+                    // 无需插入 author map，因为已提交 item 不参与 pull。
                     self.items.insert(batch_key, QueueItem {
                         info: batch,
                         txn_summaries: None,

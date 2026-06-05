@@ -19,11 +19,13 @@ use std::{collections::HashMap, hash::Hash, str::FromStr, sync::Arc};
 #[cfg(test)]
 mod restore_test;
 
-/// Key-Value batch that will be written into db atomically with other batches.
+/// 与其他 batch 原子写入 DB 的 Key-Value 批次。
 pub type StateValueBatch<K, V> = HashMap<(K, Version), V>;
 
 pub trait StateValueWriter<K, V>: Send + Sync {
-    /// Writes a kv batch into storage.
+    /// 把一个 state KV 批次写入存储，并同时记录恢复进度。
+    ///
+    /// `progress` 必须在同一个写批次中推进，恢复中断后才能从最后一个已持久化 key hash 之后继续。
     fn write_kv_batch(
         &self,
         version: Version,
@@ -31,19 +33,24 @@ pub trait StateValueWriter<K, V>: Send + Sync {
         progress: StateSnapshotProgress,
     ) -> Result<()>;
 
+    /// 标记指定 snapshot version 的 KV 恢复完成，并写入最终 usage。
+    ///
+    /// finish 只能在所有 chunk 都成功写入后调用；它不会重新验证 JMT proof，只消费已持久化的
+    /// `StateSnapshotProgress`。
     fn kv_finish(&self, version: Version, usage: StateStorageUsage) -> Result<()>;
 
+    /// 读取指定 snapshot version 的 KV 恢复进度，用于 crash/reboot 后续传。
     fn get_progress(&self, version: Version) -> Result<Option<StateSnapshotProgress>>;
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum StateSnapshotRestoreMode {
-    /// Restore both KV and Tree by default
+    /// 默认同时恢复 state KV 和 JMT。
     #[default]
     Default,
-    /// Only restore the state KV
+    /// 只恢复 state KV；用于把值层补齐到指定版本。
     KvOnly,
-    /// Only restore the state tree
+    /// 只恢复 state tree；用于重建 JMT/root hash。
     TreeOnly,
 }
 
@@ -60,6 +67,10 @@ impl FromStr for StateSnapshotRestoreMode {
     }
 }
 
+/// state KV 层的 snapshot 恢复状态。
+///
+/// 进度以 key hash 单调推进；每个 chunk 的 KV 数据、usage 和进度必须同批落盘，才能在重启后
+/// 从最后完成的 key 之后继续。
 struct StateValueRestore<K, V> {
     version: Version,
     db: Arc<dyn StateValueWriter<K, V>>,
@@ -71,10 +82,10 @@ impl<K: Key + CryptoHash + Eq + Hash, V: Value> StateValueRestore<K, V> {
     }
 
     pub fn add_chunk(&mut self, mut chunk: Vec<(K, V)>) -> Result<()> {
-        // load progress
+        // 读取已持久化进度，用于恢复中断后的去重。
         let progress_opt = self.db.get_progress(self.version)?;
 
-        // skip overlaps
+        // 跳过不大于上次进度的 key。snapshot chunk 按 key hash 有序，进度 hash 之前的数据已经写入。
         if let Some(progress) = progress_opt {
             let idx = chunk
                 .iter()
@@ -83,22 +94,22 @@ impl<K: Key + CryptoHash + Eq + Hash, V: Value> StateValueRestore<K, V> {
             chunk = chunk.split_off(idx);
         }
 
-        // quit if all skipped
+        // 整个 chunk 都已覆盖时直接返回，保持恢复操作幂等。
         if chunk.is_empty() {
             return Ok(());
         }
 
-        // save
+        // 累加 usage 并准备写入。本进度与 KV 数据同批写入，避免 crash 后 usage 超前或落后。
         let mut usage = progress_opt.map_or(StateStorageUsage::zero(), |p| p.usage);
         let (last_key, _last_value) = chunk.last().unwrap();
         let last_key_hash = CryptoHash::hash(last_key);
 
-        // In case of TreeOnly Restore, we only restore the usage of KV without actually writing KV into DB
+        // TreeOnly 恢复时仍需要计算 KV usage；最终 metadata 依赖该 usage 与 JMT leaf count 一致。
         for (k, v) in chunk.iter() {
             usage.add_item(k.key_size() + v.value_size());
         }
 
-        // prepare the sharded kv batch
+        // 准备按 `(key, version)` 编码的 KV 批次，具体分片由 writer 实现处理。
         let kv_batch: StateValueBatch<K, Option<V>> = chunk
             .into_iter()
             .map(|(k, v)| ((k, self.version), Some(v)))
@@ -127,9 +138,17 @@ impl<K: Key + CryptoHash + Eq + Hash, V: Value> StateValueRestore<K, V> {
     }
 }
 
+/// 同时协调 JMT 与 state KV 的 snapshot receiver。
+///
+/// 两个 `Mutex<Option<_>>` 不是为了允许并发写入，而是为了满足 trait 对 `&mut self` / `self`
+/// 的不同入口：`finish()` 会 `take()` 掉内部状态，保证 receiver 只能完成一次；后续误用会通过
+/// `unwrap()` 暴露调用方协议错误。
 pub struct StateSnapshotRestore<K, V> {
+    /// JMT 恢复器，负责 proof 验证、node batch 写入和 root hash 校验。
     tree_restore: Arc<Mutex<Option<JellyfishMerkleRestore<K>>>>,
+    /// state KV 恢复器，负责值层写入、usage 累加和续传进度。
     kv_restore: Arc<Mutex<Option<StateValueRestore<K, V>>>>,
+    /// 控制本 receiver 是否同时恢复 KV 与 JMT，或只恢复其中一侧。
     restore_mode: StateSnapshotRestoreMode,
 }
 
@@ -195,6 +214,8 @@ impl<K: Key + CryptoHash + Hash + Eq, V: Value> StateSnapshotRestore<K, V> {
             (hash_opt, None) => hash_opt,
             (Some(hash1), Some(hash2)) => Some(std::cmp::min(hash1, hash2)),
         };
+        // 同时恢复 KV 与 JMT 时，从两边较小进度继续，保证较落后一侧能补齐；较领先一侧会对
+        // 已处理 chunk 做幂等跳过。
         Ok(hash_opt)
     }
 
@@ -225,11 +246,10 @@ impl<K: Key + CryptoHash + Hash + Eq, V: Value> StateSnapshotReceiver<K, V>
                     .add_chunk_impl(chunk.iter().map(|(k, v)| (k, v.hash())).collect(), proof)?;
             },
             StateSnapshotRestoreMode::Default => {
-                // Sequence: verify proof -> write state_kv_db -> write state_merkle_db.
-                // This keeps state_kv_db at or ahead of state_merkle_db on disk at every
-                // crash point. Were merkle ever ahead, the resume path (which feeds chunks
-                // from min(kv_progress, tree_progress)) would land bytes in (kv_progress,
-                // tree_progress] that the tree side skips and therefore does not re-verify.
+                // 顺序必须是：验证 proof -> 写 state_kv_db -> 写 state_merkle_db。
+                // 这样任意 crash 点上磁盘里的 state_kv_db 都不落后于 state_merkle_db。若 merkle
+                // 进度超前，恢复路径会从 `min(kv_progress, tree_progress)` 继续投喂 chunk，
+                // `(kv_progress, tree_progress]` 这段数据会被 tree 侧跳过，从而失去重新验证 proof 的机会。
                 {
                     let _timer = OTHER_TIMERS_SECONDS.timer_with(&["jmt_verify_chunk"]);
                     self.tree_restore
@@ -259,7 +279,7 @@ impl<K: Key + CryptoHash + Hash + Eq, V: Value> StateSnapshotReceiver<K, V>
                 self.tree_restore.lock().take().unwrap().finish_impl()?
             },
             StateSnapshotRestoreMode::Default => {
-                // for tree only mode, we also need to write the usage to DB
+                // Default 模式下先完成 KV usage/进度，再完成 JMT；最终 metadata 要同时反映值层和树层。
                 self.kv_restore.lock().take().unwrap().finish()?;
                 self.tree_restore.lock().take().unwrap().finish_impl()?
             },

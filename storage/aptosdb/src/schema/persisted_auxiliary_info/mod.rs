@@ -1,16 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for PersistedAuxiliaryInfo structure.
+//! 本模块定义 `PersistedAuxiliaryInfo` 的物理存储 schema。
 //!
-//! Serialized PersistedAuxiliaryInfo bytes keyed by transaction version.
+//! key 是交易版本，value 是持久化辅助信息的 BCS 字节。
 //! ```text
 //! |<--key-->|<------------value------------->|
 //! | version | persisted_auxiliary_info bytes |
 //! ```
 //!
-//! `Version` is serialized in big endian so that records in RocksDB will be in order of it's
-//! numeric value.
+//! `Version` 使用 big-endian 编码，保证与交易主表按版本扫描的顺序一致。
 
 use crate::schema::{ensure_slice_len_eq, PERSISTED_AUXILIARY_INFO_CF_NAME};
 use anyhow::Result;

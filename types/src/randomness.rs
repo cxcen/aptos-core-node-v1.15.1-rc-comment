@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 共识随机数输出和密钥份额类型。
+//!
+//! 随机数必须绑定 `(epoch, round)`，否则同一证明或分享可能被跨 round 重放。
+//! `FullRandMetadata` 中的 `block_id`/`timestamp` 只用于上下文，不进入签名
+//! metadata；签名和验证路径应以 `RandMetadata` 为准。
+
 use crate::{block_info::Round, on_chain_config::OnChainConfig};
 use aptos_crypto::HashValue;
 use aptos_crypto_derive::SilentDebug;
@@ -20,16 +26,20 @@ pub type Delta = <WVUF as WeightedVUF>::Delta;
 pub type Evaluation = <WVUF as WeightedVUF>::Evaluation;
 pub type Proof = <WVUF as WeightedVUF>::Proof;
 
+/// 随机数签名/证明使用的最小 metadata。
 #[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RandMetadata {
     pub epoch: u64,
     pub round: Round,
 }
 
+/// 随机数生成时携带的完整上下文。
+///
+/// `block_id` 和 `timestamp` 不参与签名，仅帮助调用方把随机数与 block 上下文关联。
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, Hash)]
 pub struct FullRandMetadata {
     pub metadata: RandMetadata,
-    // not used for signing
+    // 不参与签名。
     pub block_id: HashValue,
     pub timestamp: u64,
 }
@@ -52,6 +62,7 @@ impl FullRandMetadata {
     }
 }
 
+/// 已生成的随机数及其 `(epoch, round)` metadata。
 #[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
 pub struct Randomness {
     metadata: RandMetadata,
@@ -88,6 +99,9 @@ impl Randomness {
     }
 }
 
+/// 写入链上的每 block 随机数资源表示。
+///
+/// `seed = None` 表示该 block 没有可用随机数；调用方必须同时检查 epoch/round。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PerBlockRandomness {
     pub epoch: u64,
@@ -100,16 +114,19 @@ impl OnChainConfig for PerBlockRandomness {
     const TYPE_IDENTIFIER: &'static str = "PerBlockRandomness";
 }
 
+/// 当前 validator 持有的随机数生成密钥材料。
+///
+/// `ask`/`apk` 来自上一 epoch DKG transcript；`certified_apks` 在新 epoch 中由
+/// validator 认证，用于验证随机数 share；`pk_shares` 同样来自上一 epoch transcript。
 #[derive(Clone, SilentDebug)]
 pub struct RandKeys {
-    // augmented secret / public key share of this validator, obtained from the DKG transcript of last epoch
+    // 本 validator 的 augmented secret/public key share，来自上一 epoch 的 DKG transcript。
     pub ask: ASK,
     pub apk: APK,
-    // certified augmented public key share of all validators,
-    // obtained from all validators in the new epoch,
-    // which necessary for verifying randomness shares
+    // 全部 validator 的 certified augmented public key share，来自新 epoch 的 validator，
+    // 用于验证 randomness share。
     pub certified_apks: Vec<OnceCell<APK>>,
-    // public key share of all validators, obtained from the DKG transcript of last epoch
+    // 全部 validator 的 public key share，来自上一 epoch 的 DKG transcript。
     pub pk_shares: Vec<PKShare>,
 }
 

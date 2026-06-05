@@ -1,7 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides common utilities for the DB pruner.
+//! 数据库 pruner 的公共工具。
+//!
+//! 这些 helper 只读取或初始化裁剪进度，不负责实际删除。调用方是 ledger、state kv 和 state
+//! merkle 的 manager/pruner；它们依赖这里把旧数据库缺失 progress metadata 的情况统一映射为
+//! 可恢复的起点，避免后台 worker 因历史版本格式差异无法启动。
 
 use crate::{
     ledger_db::LedgerDb,

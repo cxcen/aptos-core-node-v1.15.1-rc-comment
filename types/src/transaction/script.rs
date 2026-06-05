@@ -13,8 +13,10 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// How to call a particular Move script (aka. an "ABI"). This is a clone of
-/// move_core_types::abi::ScriptABI but with a tweak on EntryFunction -> EntryFunction
+/// 调用特定 Move 脚本或入口函数所需的 ABI 描述。
+///
+/// 这是 `move_core_types::abi::ScriptABI` 的克隆版本，但把入口函数 ABI 显式建模为
+/// `EntryFunction` 分支，便于交易载荷侧区分脚本和入口函数调用。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub enum EntryABI {
     TransactionScript(TransactionScriptABI),
@@ -59,7 +61,7 @@ impl EntryABI {
     }
 }
 
-/// Call a Move script.
+/// 调用 Move 脚本的交易载荷。
 #[derive(Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Script {
     #[serde(with = "serde_bytes")]
@@ -104,7 +106,9 @@ impl fmt::Debug for Script {
     }
 }
 
-/// Call a Move entry function.
+/// 调用 Move 入口函数的交易载荷。
+///
+/// `args` 已经是每个参数的 BCS 字节；该结构不重新验证参数是否匹配 Move 函数签名。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EntryFunction {
     module: ModuleId,

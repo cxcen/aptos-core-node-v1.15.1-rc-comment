@@ -1,6 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! rand DB 的 SchemaDB 编码定义。
+//!
+//! key/value 均使用 BCS 编码；schema 名和 column family 名是持久化布局的一部分，不能随注释工作修改。
+
 use crate::rand::rand_gen::types::{AugData, AugDataId, CertifiedAugData, TAugmentedData};
 use aptos_schemadb::{
     define_schema,

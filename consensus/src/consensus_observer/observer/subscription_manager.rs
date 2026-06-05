@@ -30,29 +30,32 @@ use std::{collections::HashMap, sync::Arc};
 use strum::IntoEnumIterator;
 use tokio::task::JoinHandle;
 
-/// The manager for consensus observer subscriptions
+/// consensus observer 订阅管理器。
+///
+/// 它维护 active subscriptions，定期检查健康状态，终止不健康订阅并异步创建新的
+/// 订阅。只有来自 active subscription 的 direct send 才会被 observer 接受。
 pub struct SubscriptionManager {
-    // The currently active set of consensus observer subscriptions
+    // 当前 active observer subscriptions。
     active_observer_subscriptions:
         Arc<Mutex<HashMap<PeerNetworkId, ConsensusObserverSubscription>>>,
 
-    // The active subscription creation task (if one is currently running)
+    // 当前正在运行的订阅创建任务。
     active_subscription_creation_task: Arc<Mutex<Option<JoinHandle<()>>>>,
 
-    // The consensus observer client to send network messages
+    // 用于发送订阅/取消订阅 RPC 的 observer client。
     consensus_observer_client:
         Arc<ConsensusObserverClient<NetworkClient<ConsensusObserverMessage>>>,
 
-    // The consensus observer configuration
+    // observer 配置。
     consensus_observer_config: ConsensusObserverConfig,
 
-    // The consensus publisher
+    // 本节点 publisher 句柄，用于避免订阅已经订阅本节点的 peer。
     consensus_publisher: Option<Arc<ConsensusPublisher>>,
 
-    // A handle to storage (used to read the latest state and check progress)
+    // storage 读句柄，用于订阅同步进度检查。
     db_reader: Arc<dyn DbReader>,
 
-    // The time service (used to check progress)
+    // 时间服务，用于订阅超时和进度检查。
     time_service: TimeService,
 }
 
@@ -77,19 +80,18 @@ impl SubscriptionManager {
         }
     }
 
-    /// Checks if the subscription to the given peer is still healthy.
-    /// If not, an error explaining why it is unhealthy is returned.
+    /// 检查指定 peer 的 active subscription 是否健康。
     fn check_subscription_health(
         &mut self,
         connected_peers_and_metadata: &HashMap<PeerNetworkId, PeerMetadata>,
         peer_network_id: PeerNetworkId,
         skip_peer_optimality_check: bool,
     ) -> Result<(), Error> {
-        // Get the active subscription for the peer
+        // 获取该 peer 的 active subscription。
         let mut active_observer_subscriptions = self.active_observer_subscriptions.lock();
         let active_subscription = active_observer_subscriptions.get_mut(&peer_network_id);
 
-        // Check the health of the subscription
+        // 执行订阅健康检查。
         match active_subscription {
             Some(active_subscription) => active_subscription.check_subscription_health(
                 connected_peers_and_metadata,
@@ -102,34 +104,35 @@ impl SubscriptionManager {
         }
     }
 
-    /// Checks the health of the active subscriptions. If any subscription is
-    /// unhealthy, it will be terminated and new subscriptions will be created.
-    /// This returns an error iff all subscriptions were unhealthy and terminated.
+    /// 检查全部 active subscriptions，并按需终止与补建。
+    ///
+    /// 如果所有订阅都被终止，返回错误让 observer 主循环感知订阅集重置，必要时触发
+    /// fallback 或等待重建。
     pub async fn check_and_manage_subscriptions(&mut self) -> Result<(), Error> {
-        // Get the subscription and connected peers
+        // 获取当前订阅集合和已连接 peers。
         let initial_subscription_peers = self.get_active_subscription_peers();
         let connected_peers_and_metadata = self.get_connected_peers_and_metadata();
 
-        // Terminate any unhealthy subscriptions
+        // 终止不健康订阅。
         let terminated_subscriptions =
             self.terminate_unhealthy_subscriptions(&connected_peers_and_metadata);
 
-        // Check if all subscriptions were terminated
+        // 判断本轮是否终止了所有订阅。
         let num_terminated_subscriptions = terminated_subscriptions.len();
         let all_subscriptions_terminated = num_terminated_subscriptions > 0
             && num_terminated_subscriptions == initial_subscription_peers.len();
 
-        // Calculate the number of new subscriptions to create
+        // 计算需要补建的订阅数量。
         let remaining_subscription_peers = self.get_active_subscription_peers();
         let max_concurrent_subscriptions =
             self.consensus_observer_config.max_concurrent_subscriptions as usize;
         let num_subscriptions_to_create =
             max_concurrent_subscriptions.saturating_sub(remaining_subscription_peers.len());
 
-        // Update the total subscription metrics
+        // 更新当前 active subscription 指标。
         update_total_subscription_metrics(&remaining_subscription_peers);
 
-        // Spawn a task to create the new subscriptions (asynchronously)
+        // 异步创建新订阅，避免阻塞 observer 主循环。
         self.spawn_subscription_creation_task(
             num_subscriptions_to_create,
             remaining_subscription_peers,
@@ -138,7 +141,7 @@ impl SubscriptionManager {
         )
         .await;
 
-        // Return an error if all subscriptions were terminated
+        // 所有订阅都被终止时返回错误。
         if all_subscriptions_terminated {
             Err(Error::SubscriptionsReset(format!(
                 "All {:?} subscriptions were unhealthy and terminated!",
@@ -149,20 +152,19 @@ impl SubscriptionManager {
         }
     }
 
-    /// Returns the currently active subscription peers
+    /// 返回当前 active subscription peers。
     fn get_active_subscription_peers(&self) -> Vec<PeerNetworkId> {
         let active_observer_subscriptions = self.active_observer_subscriptions.lock();
         active_observer_subscriptions.keys().cloned().collect()
     }
 
-    /// Gets the connected peers and metadata. If an error
-    /// occurred, it is logged and an empty map is returned.
+    /// 获取已连接 peers 和 metadata；失败时记录日志并返回空 map。
     fn get_connected_peers_and_metadata(&self) -> HashMap<PeerNetworkId, PeerMetadata> {
         self.consensus_observer_client
             .get_peers_and_metadata()
             .get_connected_peers_and_metadata()
             .unwrap_or_else(|error| {
-                // Log the error
+                // 记录 metadata 获取失败。
                 warn!(
                     LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                         "Failed to get connected peers and metadata! Error: {:?}",
@@ -170,13 +172,12 @@ impl SubscriptionManager {
                     ))
                 );
 
-                // Return an empty map
+                // 返回空 map，使后续健康检查自然终止不可确认的订阅。
                 HashMap::new()
             })
     }
 
-    /// Spawns a new subscription creation task to create
-    /// the specified number of new subscriptions.
+    /// 启动异步任务创建指定数量的新订阅。
     async fn spawn_subscription_creation_task(
         &mut self,
         num_subscriptions_to_create: usize,
@@ -184,19 +185,19 @@ impl SubscriptionManager {
         terminated_subscriptions: Vec<(PeerNetworkId, Error)>,
         connected_peers_and_metadata: HashMap<PeerNetworkId, PeerMetadata>,
     ) {
-        // If there are no new subscriptions to create, return early
+        // 没有缺口时无需创建订阅。
         if num_subscriptions_to_create == 0 {
             return;
         }
 
-        // If there is an active subscription creation task, return early
+        // 已有创建任务运行时避免并发创建。
         if let Some(subscription_creation_task) = &*self.active_subscription_creation_task.lock() {
             if !subscription_creation_task.is_finished() {
-                return; // The task is still running
+                return; // 订阅创建任务仍在运行。
             }
         }
 
-        // Clone the shared state for the task
+        // 克隆任务需要的共享状态。
         let active_observer_subscriptions = self.active_observer_subscriptions.clone();
         let consensus_observer_config = self.consensus_observer_config;
         let consensus_observer_client = self.consensus_observer_client.clone();
@@ -204,15 +205,15 @@ impl SubscriptionManager {
         let db_reader = self.db_reader.clone();
         let time_service = self.time_service.clone();
 
-        // Spawn a new subscription creation task
+        // 启动新的订阅创建任务。
         let subscription_creation_task = tokio::spawn(async move {
-            // Identify the terminated subscription peers
+            // 提取本轮已终止的 peers，避免马上重试同一批不健康 peer。
             let terminated_subscription_peers = terminated_subscriptions
                 .iter()
                 .map(|(peer, _)| *peer)
                 .collect();
 
-            // Create the new subscriptions
+            // 创建新订阅。
             let new_subscriptions = subscription_utils::create_new_subscriptions(
                 consensus_observer_config,
                 consensus_observer_client,
@@ -226,20 +227,20 @@ impl SubscriptionManager {
             )
             .await;
 
-            // Identify the new subscription peers
+            // 记录成功创建的订阅 peers。
             let new_subscription_peers = new_subscriptions
                 .iter()
                 .map(|subscription| subscription.get_peer_network_id())
                 .collect::<Vec<_>>();
 
-            // Add the new subscriptions to the list of active subscriptions
+            // 将新订阅加入 active subscription map。
             for subscription in new_subscriptions {
                 active_observer_subscriptions
                     .lock()
                     .insert(subscription.get_peer_network_id(), subscription);
             }
 
-            // Log a warning if we failed to create as many subscriptions as requested
+            // 未能创建足够订阅时记录告警。
             let num_subscriptions_created = new_subscription_peers.len();
             if num_subscriptions_created < num_subscriptions_to_create {
                 warn!(
@@ -252,40 +253,39 @@ impl SubscriptionManager {
                 );
             }
 
-            // Update the subscription change metrics
+            // 更新订阅创建/终止指标。
             update_subscription_change_metrics(new_subscription_peers, terminated_subscriptions);
         });
 
-        // Update the active subscription creation task
+        // 保存 active subscription creation task handle。
         *self.active_subscription_creation_task.lock() = Some(subscription_creation_task);
     }
 
-    /// Terminates all active subscriptions
+    /// 终止所有 active subscriptions。
     pub fn terminate_all_subscriptions(&mut self) {
         for peer_network_id in self.get_active_subscription_peers() {
             self.unsubscribe_from_peer(peer_network_id);
         }
     }
 
-    /// Terminates any unhealthy subscriptions and returns the list of terminated subscriptions
+    /// 终止不健康订阅，并返回被终止的 peer 与原因。
     fn terminate_unhealthy_subscriptions(
         &mut self,
         connected_peers_and_metadata: &HashMap<PeerNetworkId, PeerMetadata>,
     ) -> Vec<(PeerNetworkId, Error)> {
-        // Go through all active subscriptions and terminate any unhealthy ones
+        // 遍历 active subscriptions，终止不健康项。
         let mut terminated_subscriptions = vec![];
         for subscription_peer in self.get_active_subscription_peers() {
-            // To avoid terminating too many subscriptions at once, we should skip
-            // the peer optimality check if we've already terminated a subscription.
+            // 一轮中已经终止过订阅后，跳过后续 peer 最优性检查，降低批量 churn。
             let skip_peer_optimality_check = !terminated_subscriptions.is_empty();
 
-            // Check the health of the subscription and terminate it if needed
+            // 检查订阅健康状态，不健康时终止。
             if let Err(error) = self.check_subscription_health(
                 connected_peers_and_metadata,
                 subscription_peer,
                 skip_peer_optimality_check,
             ) {
-                // Log the subscription termination error
+                // 记录订阅终止原因。
                 warn!(
                     LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                         "Terminating subscription to peer: {:?}! Termination reason: {:?}",
@@ -293,10 +293,10 @@ impl SubscriptionManager {
                     ))
                 );
 
-                // Unsubscribe from the peer and remove the subscription
+                // 向 peer 发送 unsubscribe 并从 active map 移除。
                 self.unsubscribe_from_peer(subscription_peer);
 
-                // Add the peer to the list of terminated subscriptions
+                // 记录本轮终止的订阅。
                 terminated_subscriptions.push((subscription_peer, error));
             }
         }
@@ -304,19 +304,18 @@ impl SubscriptionManager {
         terminated_subscriptions
     }
 
-    /// Unsubscribes from the given peer by sending an unsubscribe request
+    /// 向指定 peer 发送 unsubscribe，并从 active subscriptions 移除。
     fn unsubscribe_from_peer(&mut self, peer_network_id: PeerNetworkId) {
-        // Remove the peer from the active subscriptions
+        // 先从 active subscriptions 移除，阻止后续消息继续被接受。
         self.active_observer_subscriptions
             .lock()
             .remove(&peer_network_id);
 
-        // Send an unsubscribe request to the peer and process the response.
-        // Note: we execute this asynchronously, as we don't need to wait for the response.
+        // 异步发送 unsubscribe；observer 不需要等待 ACK 才继续主循环。
         let consensus_observer_client = self.consensus_observer_client.clone();
         let consensus_observer_config = self.consensus_observer_config;
         tokio::spawn(async move {
-            // Send the unsubscribe request to the peer
+            // 发送 unsubscribe RPC。
             let unsubscribe_request = ConsensusObserverRequest::Unsubscribe;
             let response = consensus_observer_client
                 .send_rpc_request_to_peer(
@@ -326,7 +325,7 @@ impl SubscriptionManager {
                 )
                 .await;
 
-            // Process the response
+            // 处理 unsubscribe 响应。
             match response {
                 Ok(ConsensusObserverResponse::UnsubscribeAck) => {
                     info!(
@@ -337,7 +336,7 @@ impl SubscriptionManager {
                     );
                 },
                 Ok(response) => {
-                    // We received an invalid response
+                    // 收到非预期响应。
                     warn!(
                         LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                             "Got unexpected response type: {:?}",
@@ -346,7 +345,7 @@ impl SubscriptionManager {
                     );
                 },
                 Err(error) => {
-                    // We encountered an error while sending the request
+                    // unsubscribe RPC 发送失败。
                     warn!(
                         LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                             "Failed to send unsubscribe request to peer: {}! Error: {:?}",
@@ -358,25 +357,26 @@ impl SubscriptionManager {
         });
     }
 
-    /// Verifies that the message is from an active
-    /// subscription. If not, an error is returned.
+    /// 校验消息是否来自 active subscription。
+    ///
+    /// 这是 observer 的来源信任边界：非 active peer 即使能连上网络，也不能向本地
+    /// observer 注入 ordered blocks 或 payload。
     pub fn verify_message_for_subscription(
         &mut self,
         message_sender: PeerNetworkId,
     ) -> Result<(), Error> {
-        // Check if the message is from an active subscription
+        // 只有 active subscription peer 的消息可继续处理。
         if let Some(active_subscription) = self
             .active_observer_subscriptions
             .lock()
             .get_mut(&message_sender)
         {
-            // Update the last message receive time and return early
+            // 刷新最近消息时间，维持订阅健康。
             active_subscription.update_last_message_receive_time();
             return Ok(());
         }
 
-        // Otherwise, the message is not from an active subscription.
-        // Send another unsubscribe request, and return an error.
+        // 非 active peer 的消息会触发 unsubscribe，并作为无效输入返回错误。
         self.unsubscribe_from_peer(message_sender);
         Err(Error::InvalidMessageError(format!(
             "Received message from unexpected peer, and not an active subscription: {}!",
@@ -385,12 +385,12 @@ impl SubscriptionManager {
     }
 }
 
-/// Updates the subscription creation and termination metrics
+/// 更新订阅创建和终止指标。
 fn update_subscription_change_metrics(
     new_subscription_peers: Vec<PeerNetworkId>,
     terminated_subscription_peers: Vec<(PeerNetworkId, Error)>,
 ) {
-    // Update the created subscriptions metrics
+    // 更新创建订阅指标。
     for peer_network_id in new_subscription_peers {
         metrics::increment_counter(
             &metrics::OBSERVER_CREATED_SUBSCRIPTIONS,
@@ -399,7 +399,7 @@ fn update_subscription_change_metrics(
         );
     }
 
-    // Update the terminated subscriptions metrics
+    // 更新终止订阅指标。
     for (peer_network_id, termination_reason) in terminated_subscription_peers {
         metrics::increment_counter(
             &metrics::OBSERVER_TERMINATED_SUBSCRIPTIONS,
@@ -409,14 +409,14 @@ fn update_subscription_change_metrics(
     }
 }
 
-/// Updates the total subscription metrics (grouped by network ID)
+/// 按 network id 更新 active subscription 总数指标。
 fn update_total_subscription_metrics(active_subscription_peers: &[PeerNetworkId]) {
-    // Reset the total subscription metrics for all network IDs
+    // 先将所有 network id 的 gauge 归零，避免旧值残留。
     for network_id in NetworkId::iter() {
         metrics::set_gauge(&metrics::OBSERVER_NUM_ACTIVE_SUBSCRIPTIONS, &network_id, 0);
     }
 
-    // Update the total subscription metrics for all connected network IDs
+    // 再按 active subscription 所属 network id 写入当前数量。
     for (network_id, active_subscription_peers) in &active_subscription_peers
         .iter()
         .chunk_by(|peer_network_id| peer_network_id.network_id())

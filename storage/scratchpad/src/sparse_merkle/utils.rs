@@ -4,12 +4,15 @@
 use crate::sparse_merkle::HashValueRef;
 use aptos_crypto::HashValue;
 
-/// Returns the shard id of the hashed key.
+/// 返回 hashed state key 所属 shard。
+///
+/// 当前 scratchpad/JMT shard 以第一个 nibble 划分，因此 shard id 是 key hash 的第 0 个
+/// nibble。
 pub fn get_state_shard_id(key: &HashValue) -> u8 {
     key.nibble(0)
 }
 
-/// Swap template-type values if 'cond'=true - useful to determine left/right parameters.
+/// `cond=true` 时交换两个泛型值，常用于按某一 bit 决定左右子树参数。
 pub(crate) fn swap_if<T>(first: T, second: T, cond: bool) -> (T, T) {
     if cond {
         (second, first)
@@ -18,8 +21,9 @@ pub(crate) fn swap_if<T>(first: T, second: T, cond: bool) -> (T, T) {
     }
 }
 
-/// Return the index of the first bit that is 1 at the given depth when updates are
-/// lexicographically sorted.
+/// 在已按 key hash 字典序排序的 updates 中，返回给定 depth 上第一个 bit 为 1 的下标。
+///
+/// 返回值可直接作为左右子树更新切分点：`[..idx]` 进入左子树，`[idx..]` 进入右子树。
 pub(crate) fn partition<T>(updates: &[(impl HashValueRef, T)], depth: usize) -> usize {
     if let Some(first) = updates.first() {
         updates.iter().skip(1).for_each(|u| {
@@ -29,6 +33,6 @@ pub(crate) fn partition<T>(updates: &[(impl HashValueRef, T)], depth: usize) -> 
             );
         });
     }
-    // Find the first index that starts with bit 1.
+    // 找到第一个在当前 depth 上走右子树的 update。
     updates.partition_point(|u| !u.0.hash_ref().bit(depth))
 }

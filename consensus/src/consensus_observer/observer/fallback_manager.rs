@@ -15,21 +15,25 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The manager for fallback mode in consensus observer
+/// consensus observer fallback 模式的触发判定器。
+///
+/// observer 正常依赖 publisher 推送共识数据；当本地 DB 提交版本停滞或落后网络过多
+/// 时，该 manager 返回错误，让上层切换到 state sync fallback。它只观察存储进度，
+/// 不直接执行同步。
 pub struct ObserverFallbackManager {
-    // The configuration of the consensus observer
+    // observer 配置，包含启动宽限期、进度阈值和落后阈值。
     consensus_observer_config: ConsensusObserverConfig,
 
-    // A handle to storage (used to read the latest state and check progress)
+    // storage 读句柄，用于读取最新提交版本和 block timestamp。
     db_reader: Arc<dyn DbReader>,
 
-    // The highest synced version we've seen from storage, along with the time at which it was seen
+    // 已观察到的最高同步版本，以及首次/最近看到该最高版本的时间。
     highest_synced_version_and_time: (u64, Instant),
 
-    // The time at which the fallback manager started running
+    // fallback manager 启动时间，用于启动宽限期。
     start_time: Instant,
 
-    // The time service (used to check the storage update time)
+    // 时间服务，用于进度和 timestamp lag 判断。
     time_service: TimeService,
 }
 
@@ -39,10 +43,10 @@ impl ObserverFallbackManager {
         db_reader: Arc<dyn DbReader>,
         time_service: TimeService,
     ) -> Self {
-        // Get the current time
+        // 记录当前时间作为启动和初始进度时间。
         let time_now = time_service.now();
 
-        // Create a new fallback manager
+        // 创建新的 fallback manager。
         Self {
             consensus_observer_config,
             db_reader,
@@ -52,21 +56,21 @@ impl ObserverFallbackManager {
         }
     }
 
-    /// Verifies that the DB is continuing to sync and commit new data, and that
-    /// the node has not fallen too far behind the rest of the network.
-    /// If not, an error is returned, indicating that we should enter fallback mode.
+    /// 校验 DB 是否仍在提交新数据且没有明显落后。
+    ///
+    /// 返回错误表示 observer 路径已经无法可靠追赶，应进入 state sync fallback。
     pub fn check_syncing_progress(&mut self) -> Result<(), Error> {
-        // If we're still within the startup period, we don't need to verify progress
+        // 启动宽限期内不检查进度，避免节点刚启动时误触发 fallback。
         let time_now = self.time_service.now();
         let startup_period = Duration::from_millis(
             self.consensus_observer_config
                 .observer_fallback_startup_period_ms,
         );
         if time_now.duration_since(self.start_time) < startup_period {
-            return Ok(()); // We're still in the startup period
+            return Ok(()); // 仍处于启动宽限期。
         }
 
-        // Fetch the synced ledger info version from storage
+        // 从存储读取最新 synced ledger info version。
         let latest_ledger_info_version =
             self.db_reader
                 .get_latest_ledger_info_version()
@@ -77,25 +81,26 @@ impl ObserverFallbackManager {
                     ))
                 })?;
 
-        // Verify that the synced version is increasing appropriately
+        // 校验 synced version 是否持续增长。
         self.verify_increasing_sync_versions(latest_ledger_info_version, time_now)?;
 
-        // Verify that the sync lag is within acceptable limits
+        // 校验 block timestamp lag 是否在可接受范围内。
         self.verify_sync_lag_health(latest_ledger_info_version)
     }
 
-    /// Verifies that the synced version is increasing appropriately. If not
-    /// (i.e., too much time has passed without an increase), an error is returned.
+    /// 校验 synced version 是否按预期增长。
+    ///
+    /// 如果版本长时间没有增加，返回错误触发 fallback。
     fn verify_increasing_sync_versions(
         &mut self,
         latest_ledger_info_version: Version,
         time_now: Instant,
     ) -> Result<(), Error> {
-        // Verify that the synced version is increasing appropriately
+        // 比较当前存储版本和历史最高版本。
         let (highest_synced_version, highest_version_timestamp) =
             self.highest_synced_version_and_time;
         if latest_ledger_info_version <= highest_synced_version {
-            // The synced version hasn't increased. Check if we should enter fallback mode.
+            // synced version 未增长，检查是否超过 fallback 进度阈值。
             let duration_since_highest_seen = time_now.duration_since(highest_version_timestamp);
             let fallback_threshold = Duration::from_millis(
                 self.consensus_observer_config
@@ -107,39 +112,39 @@ impl ObserverFallbackManager {
                     highest_synced_version, duration_since_highest_seen
                 )))
             } else {
-                Ok(()) // We haven't passed the fallback threshold yet
+                Ok(()) // 尚未超过 fallback 阈值。
             }
         } else {
-            // The synced version has increased. Update the highest synced version and time.
+            // synced version 增长，更新最高版本和观察时间。
             self.highest_synced_version_and_time = (latest_ledger_info_version, time_now);
             Ok(())
         }
     }
 
-    /// Verifies that the sync lag is within acceptable limits. If not, an error is returned.
+    /// 校验当前同步结果的 timestamp lag 是否在可接受范围内。
     fn verify_sync_lag_health(&self, latest_ledger_info_version: Version) -> Result<(), Error> {
-        // Get the latest block timestamp from storage
+        // 从存储读取最新 committed block timestamp。
         let latest_block_timestamp_usecs = match self
             .db_reader
             .get_block_timestamp(latest_ledger_info_version)
         {
             Ok(block_timestamp_usecs) => block_timestamp_usecs,
             Err(error) => {
-                // Log a warning and return without entering fallback mode
+                // 读取 timestamp 失败时仅记录告警，不直接触发 fallback。
                 warn!(LogSchema::new(LogEntry::ConsensusObserver)
                     .message(&format!("Failed to read block timestamp: {:?}", error)));
                 return Ok(());
             },
         };
 
-        // Get the current time (in microseconds)
+        // 获取当前 Unix 时间（微秒）。
         let timestamp_now_usecs = self.time_service.now_unix_time().as_micros() as u64;
 
-        // Calculate the block timestamp lag (saturating at 0)
+        // 计算 block timestamp lag，使用 saturating_sub 避免时钟偏移导致 underflow。
         let timestamp_lag_usecs = timestamp_now_usecs.saturating_sub(latest_block_timestamp_usecs);
         let timestamp_lag_duration = Duration::from_micros(timestamp_lag_usecs);
 
-        // Check if the sync lag is within acceptable limits
+        // 超过 lag 阈值表示 observer 已明显落后，需要 fallback。
         let sync_lag_threshold_ms = self
             .consensus_observer_config
             .observer_fallback_sync_lag_threshold_ms;
@@ -153,13 +158,13 @@ impl ObserverFallbackManager {
         Ok(())
     }
 
-    /// Resets the syncing progress to the latest synced ledger info and current time
+    /// 用最新 synced ledger info 和当前时间重置进度观察点。
     pub fn reset_syncing_progress(&mut self, latest_synced_ledger_info: &LedgerInfoWithSignatures) {
-        // Get the current time and highest synced version
+        // 取当前时间和最新 synced version。
         let time_now = self.time_service.now();
         let highest_synced_version = latest_synced_ledger_info.ledger_info().version();
 
-        // Update the highest synced version and time
+        // 更新最高 synced version 和时间。
         self.highest_synced_version_and_time = (highest_synced_version, time_now);
     }
 }

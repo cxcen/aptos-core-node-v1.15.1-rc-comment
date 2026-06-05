@@ -1,6 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! algebra element 序列化/反序列化 native。
+//!
+//! `serialize_internal<S, F>` 从 handle 表读取结构 `S` 并按格式 `F` 输出字节；
+//! `deserialize_internal<S, F>` 从 `VectorRef` 借用输入字节，先做固定长度检查以保证 gas
+//! 安全，再用 arkworks 反序列化并返回 `(bool, handle)`。无效字节返回 `(false, 0)`；
+//! 不支持的结构/格式或 feature gate 关闭返回 not-implemented abort；arkworks 非预期错误
+//! 是 invariant violation。
+
 use crate::{
     abort_unless_feature_flag_enabled,
     cryptography::algebra::{
@@ -83,6 +91,7 @@ macro_rules! serialize_element {
             let handle = safely_pop_arg!($args, u64) as usize;
             safe_borrow_element!($context, handle, $field_ty, element_ptr, element);
             let mut buf = vec![];
+            // 字段元素序列化按格式固定扣 gas；MSB 格式通过反转 little-endian 缓冲区实现。
             $context.charge($field_serialization_gas)?;
             element
                 .$field_serialization_func(&mut buf)
@@ -108,6 +117,7 @@ macro_rules! serialize_element {
             }
             let element_affine = element.into_affine();
             let mut buf = Vec::new();
+            // 曲线点先转 affine，再按 compressed/uncompressed 格式序列化。
             $context.charge($curve_serialization_gas)?;
             element_affine
                 .$curve_serialization_func(&mut buf)
@@ -289,7 +299,7 @@ pub fn serialize_internal(
     }
 }
 
-/// Macros that implements `deserialize_internal()` using arkworks libraries.
+/// 使用 arkworks 实现字段/GT 反序列化的宏。
 macro_rules! ark_deserialize_internal {
     ($context:expr, $bytes:expr, $ark_typ:ty, $ark_deser_func:ident, $gas:expr) => {{
         $context.charge($gas)?;
@@ -300,6 +310,7 @@ macro_rules! ark_deserialize_internal {
             },
             Err(ark_serialize::SerializationError::InvalidData)
             | Err(ark_serialize::SerializationError::UnexpectedFlags) => {
+                // 输入字节不是合法编码，按 Move API 语义返回 false 而不是 abort。
                 Ok(smallvec![Value::bool(false), Value::u64(0)])
             },
             _ => Err(SafeNativeError::InvariantViolation(
@@ -320,6 +331,7 @@ macro_rules! ark_ec_point_deserialize_internal {
             },
             Err(ark_serialize::SerializationError::InvalidData)
             | Err(ark_serialize::SerializationError::UnexpectedFlags) => {
+                // 输入字节不是合法曲线点编码，按 Move API 语义返回 false。
                 Ok(smallvec![Value::bool(false), Value::u64(0)])
             },
             _ => Err(SafeNativeError::InvariantViolation(
@@ -343,9 +355,8 @@ pub fn deserialize_internal(
     let bytes = bytes_ref.as_slice();
     match (structure_opt, format_opt) {
         (Some(Structure::BLS12381Fr), Some(SerializationFormat::BLS12381FrLsb)) => {
-            // Valid BLS12381FrLsb serialization should be 32-byte.
-            // NOTE: Arkworks deserialization cost grows as the input size grows.
-            // So exit early if the size is incorrect, for gas safety. (Also applied to other cases across this file.)
+            // 合法 BLS12381FrLsb 编码固定 32 字节。Arkworks 反序列化成本随输入长度增长，
+            // 因此长度不对时先返回 false 以保证 gas 安全；本文件其它分支同理。
             if bytes.len() != 32 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -358,7 +369,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BLS12381Fr), Some(SerializationFormat::BLS12381FrMsb)) => {
-            // Valid BLS12381FrMsb serialization should be 32-byte.
+            // 合法 BLS12381FrMsb 编码固定 32 字节。
             if bytes.len() != 32 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -374,7 +385,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BLS12381Fq12), Some(SerializationFormat::BLS12381Fq12LscLsb)) => {
-            // Valid BLS12381Fq12LscLsb serialization should be 576-byte.
+            // 合法 BLS12381Fq12LscLsb 编码固定 576 字节。
             if bytes.len() != 576 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -387,7 +398,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BLS12381G1), Some(SerializationFormat::BLS12381G1Uncompressed)) => {
-            // Valid BLS12381G1AffineUncompressed serialization should be 96-byte.
+            // 合法 BLS12381G1 affine uncompressed 编码固定 96 字节。
             if bytes.len() != 96 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -400,7 +411,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BLS12381G1), Some(SerializationFormat::BLS12381G1Compressed)) => {
-            // Valid BLS12381G1AffineCompressed serialization should be 48-byte.
+            // 合法 BLS12381G1 affine compressed 编码固定 48 字节。
             if bytes.len() != 48 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -413,7 +424,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BLS12381G2), Some(SerializationFormat::BLS12381G2Uncompressed)) => {
-            // Valid BLS12381G2AffineUncompressed serialization should be 192-byte.
+            // 合法 BLS12381G2 affine uncompressed 编码固定 192 字节。
             if bytes.len() != 192 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -426,7 +437,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BLS12381G2), Some(SerializationFormat::BLS12381G2Compressed)) => {
-            // Valid BLS12381G2AffineCompressed serialization should be 96-byte.
+            // 合法 BLS12381G2 affine compressed 编码固定 96 字节。
             if bytes.len() != 96 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -439,7 +450,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BLS12381Gt), Some(SerializationFormat::BLS12381Gt)) => {
-            // Valid BLS12381Gt serialization should be 576-byte.
+            // 合法 BLS12381Gt 编码固定 576 字节，且必须满足 r 阶子群检查。
             if bytes.len() != 576 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -520,7 +531,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BN254Fq12), Some(SerializationFormat::BN254Fq12LscLsb)) => {
-            // Valid BN254Fq12LscLsb serialization should be 32*12 = 64-byte.
+            // 合法 BN254Fq12LscLsb 编码固定 32*12 = 384 字节。
             if bytes.len() != 384 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -533,7 +544,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BN254G1), Some(SerializationFormat::BN254G1Uncompressed)) => {
-            // Valid BN254G1AffineUncompressed serialization should be 64-byte.
+            // 合法 BN254G1 affine uncompressed 编码固定 64 字节。
             if bytes.len() != 64 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -546,7 +557,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BN254G1), Some(SerializationFormat::BN254G1Compressed)) => {
-            // Valid BN254G1AffineCompressed serialization should be 32-byte.
+            // 合法 BN254G1 affine compressed 编码固定 32 字节。
             if bytes.len() != 32 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -559,7 +570,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BN254G2), Some(SerializationFormat::BN254G2Uncompressed)) => {
-            // Valid BN254G2AffineUncompressed serialization should be 128-byte.
+            // 合法 BN254G2 affine uncompressed 编码固定 128 字节。
             if bytes.len() != 128 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -572,7 +583,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BN254G2), Some(SerializationFormat::BN254G2Compressed)) => {
-            // Valid BN254G2AffineCompressed serialization should be 64-byte.
+            // 合法 BN254G2 affine compressed 编码固定 64 字节。
             if bytes.len() != 64 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }
@@ -585,7 +596,7 @@ pub fn deserialize_internal(
             )
         },
         (Some(Structure::BN254Gt), Some(SerializationFormat::BN254Gt)) => {
-            // Valid BN254Gt serialization should be 32*12=384-byte.
+            // 合法 BN254Gt 编码固定 32*12 = 384 字节，且必须满足 r 阶子群检查。
             if bytes.len() != 384 {
                 return Ok(smallvec![Value::bool(false), Value::u64(0)]);
             }

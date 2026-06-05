@@ -26,20 +26,23 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::time::interval;
 use tokio_stream::wrappers::IntervalStream;
 
-/// The consensus publisher sends consensus updates to downstream observers
+/// consensus publisher 向下游 observer 推送共识更新。
+///
+/// publisher 运行在 validator consensus 路径旁边，只负责管理 subscriber 集合和发送
+/// direct send。observer 端仍必须验证所有 proof 和 payload digest。
 #[derive(Clone)]
 pub struct ConsensusPublisher {
-    // The consensus observer client to send network messages
+    // 发送 observer 网络消息的 client。
     consensus_observer_client:
         Arc<ConsensusObserverClient<NetworkClient<ConsensusObserverMessage>>>,
 
-    // The configuration for the consensus observer
+    // observer/publisher 配置。
     consensus_observer_config: ConsensusObserverConfig,
 
-    // The set of active subscribers that have subscribed to consensus updates
+    // 已订阅共识更新的 active subscribers。
     active_subscribers: Arc<RwLock<HashSet<PeerNetworkId>>>,
 
-    // The sender for outbound network messages
+    // 发往异步序列化/发送任务的 outbound message sender。
     outbound_message_sender: mpsc::Sender<(PeerNetworkId, ConsensusObserverDirectSend)>,
 }
 
@@ -53,12 +56,12 @@ impl ConsensusPublisher {
         Self,
         mpsc::Receiver<(PeerNetworkId, ConsensusObserverDirectSend)>,
     ) {
-        // Create the outbound message sender and receiver
+        // 创建 outbound message channel，容量由 observer 配置限制。
         let max_network_channel_size = consensus_observer_config.max_network_channel_size as usize;
         let (outbound_message_sender, outbound_message_receiver) =
             mpsc::channel(max_network_channel_size);
 
-        // Create the consensus publisher
+        // 组装 publisher。
         let consensus_publisher = Self {
             consensus_observer_client,
             consensus_observer_config,
@@ -66,12 +69,12 @@ impl ConsensusPublisher {
             outbound_message_sender,
         };
 
-        // Return the publisher and the outbound message receiver
+        // 返回 publisher 和发送任务需要消费的 receiver。
         (consensus_publisher, outbound_message_receiver)
     }
 
     #[cfg(test)]
-    /// Creates a new consensus publisher with the given active subscribers
+    /// 使用指定 active subscribers 创建测试用 publisher。
     pub fn new_with_active_subscribers(
         consensus_observer_config: ConsensusObserverConfig,
         consensus_observer_client: Arc<
@@ -79,34 +82,34 @@ impl ConsensusPublisher {
         >,
         active_subscribers: HashSet<PeerNetworkId>,
     ) -> Self {
-        // Create the consensus publisher
+        // 创建 publisher。
         let (consensus_publisher, _) =
             ConsensusPublisher::new(consensus_observer_config, consensus_observer_client);
 
-        // Update the active subscribers
+        // 写入测试指定的 active subscribers。
         *consensus_publisher.active_subscribers.write() = active_subscribers;
 
-        // Return the publisher
+        // 返回测试 publisher。
         consensus_publisher
     }
 
-    /// Adds the given subscriber to the set of active subscribers
+    /// 将给定 peer 加入 active subscribers。
     fn add_active_subscriber(&self, peer_network_id: PeerNetworkId) {
         self.active_subscribers.write().insert(peer_network_id);
     }
 
-    /// Garbage collect inactive subscriptions by removing peers that are no longer connected
+    /// GC 已断连 peer 对应的 subscriber。
     fn garbage_collect_subscriptions(&self) {
-        // Get the set of active subscribers
+        // 获取 active subscribers 快照。
         let active_subscribers = self.get_active_subscribers();
 
-        // Get the connected peers and metadata
+        // 获取当前已连接 peers 和 metadata。
         let peers_and_metadata = self.consensus_observer_client.get_peers_and_metadata();
         let connected_peers_and_metadata =
             match peers_and_metadata.get_connected_peers_and_metadata() {
                 Ok(connected_peers_and_metadata) => connected_peers_and_metadata,
                 Err(error) => {
-                    // We failed to get the connected peers and metadata
+                    // metadata 获取失败时无法安全判断断连 subscriber。
                     warn!(LogSchema::new(LogEntry::ConsensusPublisher)
                         .event(LogEvent::UnexpectedError)
                         .message(&format!(
@@ -117,7 +120,7 @@ impl ConsensusPublisher {
                 },
             };
 
-        // Identify the active subscribers that are no longer connected
+        // 找出 active subscribers 中已经不再连接的 peers。
         let connected_peers: HashSet<PeerNetworkId> =
             connected_peers_and_metadata.keys().cloned().collect();
         let disconnected_subscribers: HashSet<PeerNetworkId> = active_subscribers
@@ -125,7 +128,7 @@ impl ConsensusPublisher {
             .cloned()
             .collect();
 
-        // Remove any subscriptions from peers that are no longer connected
+        // 移除已断连 peers 的订阅。
         for peer_network_id in &disconnected_subscribers {
             self.remove_active_subscriber(peer_network_id);
             info!(LogSchema::new(LogEntry::ConsensusPublisher)
@@ -136,16 +139,16 @@ impl ConsensusPublisher {
                 )));
         }
 
-        // Update the number of active subscribers for each network
+        // 按 network 更新 active subscriber 数量。
         let active_subscribers = self.get_active_subscribers();
         for network_id in peers_and_metadata.get_registered_networks() {
-            // Calculate the number of active subscribers for the network
+            // 计算该 network 上的 active subscribers。
             let num_active_subscribers = active_subscribers
                 .iter()
                 .filter(|peer_network_id| peer_network_id.network_id() == network_id)
                 .count() as i64;
 
-            // Update the active subscriber metric
+            // 更新 active subscriber 指标。
             metrics::set_gauge(
                 &metrics::PUBLISHER_NUM_ACTIVE_SUBSCRIBERS,
                 &network_id,
@@ -154,32 +157,32 @@ impl ConsensusPublisher {
         }
     }
 
-    /// Returns a clone of the currently active subscribers
+    /// 返回 active subscribers 的快照克隆。
     pub fn get_active_subscribers(&self) -> HashSet<PeerNetworkId> {
         self.active_subscribers.read().clone()
     }
 
-    /// Removes the given subscriber from the set of active subscribers
+    /// 从 active subscribers 中移除指定 peer。
     fn remove_active_subscriber(&self, peer_network_id: &PeerNetworkId) {
         self.active_subscribers.write().remove(peer_network_id);
     }
 
-    /// Processes a network message received by the consensus publisher
+    /// 处理 publisher 收到的订阅 RPC 请求。
     fn process_network_message(&self, network_message: ConsensusPublisherNetworkMessage) {
-        // Unpack the network message
+        // 拆出来源 peer、请求和响应通道。
         let (peer_network_id, message, response_sender) = network_message.into_parts();
 
-        // Update the RPC request counter
+        // 更新 publisher 收到 RPC 请求的指标。
         metrics::increment_counter(
             &metrics::PUBLISHER_RECEIVED_REQUESTS,
             message.get_label(),
             &peer_network_id,
         );
 
-        // Handle the message
+        // 根据请求类型更新 active subscriber 集合并回 ACK。
         match message {
             ConsensusObserverRequest::Subscribe => {
-                // Add the peer to the set of active subscribers
+                // Subscribe 请求会把 peer 加入 active subscribers。
                 self.add_active_subscriber(peer_network_id);
                 info!(LogSchema::new(LogEntry::ConsensusPublisher)
                     .event(LogEvent::Subscription)
@@ -188,11 +191,11 @@ impl ConsensusPublisher {
                         peer_network_id
                     )));
 
-                // Send a simple subscription ACK
+                // 返回订阅 ACK。
                 response_sender.send(ConsensusObserverResponse::SubscribeAck);
             },
             ConsensusObserverRequest::Unsubscribe => {
-                // Remove the peer from the set of active subscribers
+                // Unsubscribe 请求会把 peer 从 active subscribers 移除。
                 self.remove_active_subscriber(&peer_network_id);
                 info!(LogSchema::new(LogEntry::ConsensusPublisher)
                     .event(LogEvent::Subscription)
@@ -201,26 +204,28 @@ impl ConsensusPublisher {
                         peer_network_id
                     )));
 
-                // Send a simple unsubscription ACK
+                // 返回取消订阅 ACK。
                 response_sender.send(ConsensusObserverResponse::UnsubscribeAck);
             },
         }
     }
 
-    /// Publishes a direct send message to all active subscribers. Note: this method
-    /// is non-blocking (to avoid blocking callers during publishing, e.g., consensus).
+    /// 向所有 active subscribers 发布 direct send 消息。
+    ///
+    /// 该方法是非阻塞的，避免 validator consensus 路径在发布 observer 消息时被网络
+    /// 序列化或发送阻塞。
     pub fn publish_message(&self, message: ConsensusObserverDirectSend) {
-        // Get the active subscribers
+        // 获取 active subscribers 快照。
         let active_subscribers = self.get_active_subscribers();
 
-        // Send the message to all active subscribers
+        // 为每个 subscriber 入队一条 outbound 消息。
         for peer_network_id in &active_subscribers {
-            // Send the message to the outbound receiver for publishing
+            // 发送给异步 publisher 发送任务。
             let mut outbound_message_sender = self.outbound_message_sender.clone();
             if let Err(error) =
                 outbound_message_sender.try_send((*peer_network_id, message.clone()))
             {
-                // The message send failed
+                // outbound channel 满或关闭时记录失败。
                 warn!(LogSchema::new(LogEntry::ConsensusPublisher)
                         .event(LogEvent::SendDirectSendMessage)
                         .message(&format!(
@@ -231,27 +236,27 @@ impl ConsensusPublisher {
         }
     }
 
-    /// Starts the consensus publisher
+    /// 启动 consensus publisher。
     pub async fn start(
         self,
         outbound_message_receiver: mpsc::Receiver<(PeerNetworkId, ConsensusObserverDirectSend)>,
         mut publisher_message_receiver: Receiver<(), ConsensusPublisherNetworkMessage>,
     ) {
-        // Spawn the message serializer and sender
+        // 启动消息序列化和发送任务。
         spawn_message_serializer_and_sender(
             self.consensus_observer_client.clone(),
             self.consensus_observer_config,
             outbound_message_receiver,
         );
 
-        // Create a garbage collection ticker
+        // 创建 subscriber GC 定时器。
         let mut garbage_collection_interval = IntervalStream::new(interval(Duration::from_millis(
             self.consensus_observer_config
                 .garbage_collection_interval_ms,
         )))
         .fuse();
 
-        // Start the publisher garbage collection loop
+        // 启动 publisher 主循环，处理订阅 RPC 和定期 GC。
         info!(LogSchema::new(LogEntry::ConsensusPublisher)
             .message("Starting the consensus publisher garbage collection loop!"));
         loop {
@@ -263,19 +268,21 @@ impl ConsensusPublisher {
                     self.garbage_collect_subscriptions();
                 },
                 else => {
-                    break; // Exit the consensus publisher loop
+                    break; // publisher channel 关闭，退出主循环。
                 }
             }
         }
 
-        // Log the exit of the consensus publisher loop
+        // publisher 主循环异常退出时记录错误。
         error!(LogSchema::new(LogEntry::ConsensusPublisher)
             .message("The consensus publisher loop exited unexpectedly!"));
     }
 }
 
-/// Spawns a message serialization task that serializes outbound publisher
-/// messages in parallel but guarantees in order sends to the receiver.
+/// 启动 publisher outbound 消息序列化和发送任务。
+///
+/// 序列化在 blocking task 中并行执行，`buffered` 保持输出顺序，避免慢序列化阻塞
+/// consensus 调用方，同时不打乱 outbound channel 的消息顺序。
 fn spawn_message_serializer_and_sender(
     consensus_observer_client: Arc<
         ConsensusObserverClient<NetworkClient<ConsensusObserverMessage>>,
@@ -284,11 +291,11 @@ fn spawn_message_serializer_and_sender(
     outbound_message_receiver: mpsc::Receiver<(PeerNetworkId, ConsensusObserverDirectSend)>,
 ) {
     tokio::spawn(async move {
-        // Create the message serialization task
+        // 为每条 outbound 消息创建序列化任务。
         let consensus_observer_client_clone = consensus_observer_client.clone();
         let serialization_task =
             outbound_message_receiver.map(move |(peer_network_id, message)| {
-                // Spawn a new blocking task to serialize the message
+                // 序列化可能较重，放到 blocking task 中执行。
                 let consensus_observer_client_clone = consensus_observer_client_clone.clone();
                 tokio::task::spawn_blocking(move || {
                     let message_label = message.get_label();
@@ -298,17 +305,17 @@ fn spawn_message_serializer_and_sender(
                 })
             });
 
-        // Execute the serialization task with in-order buffering
+        // 按配置的并行度执行序列化，并保持发送顺序。
         let consensus_observer_client_clone = consensus_observer_client.clone();
         serialization_task
             .buffered(consensus_observer_config.max_parallel_serialization_tasks)
             .map(|serialization_result| {
-                // Attempt to send the serialized message to the peer
+                // 尝试把序列化结果发送给目标 peer。
                 match serialization_result {
                     Ok((peer_network_id, serialized_message, message_label)) => {
                         match serialized_message {
                             Ok(serialized_message) => {
-                                // Send the serialized message to the peer
+                                // 发送已序列化 direct send bytes。
                                 if let Err(error) = consensus_observer_client_clone
                                     .send_serialized_message_to_peer(
                                         &peer_network_id,
@@ -316,7 +323,7 @@ fn spawn_message_serializer_and_sender(
                                         message_label,
                                     )
                                 {
-                                    // We failed to send the message
+                                    // 网络发送失败。
                                     warn!(LogSchema::new(LogEntry::ConsensusPublisher)
                                         .event(LogEvent::SendDirectSendMessage)
                                         .message(&format!(
@@ -326,7 +333,7 @@ fn spawn_message_serializer_and_sender(
                                 }
                             },
                             Err(error) => {
-                                // We failed to serialize the message
+                                // 序列化失败。
                                 warn!(LogSchema::new(LogEntry::ConsensusPublisher)
                                     .event(LogEvent::SendDirectSendMessage)
                                     .message(&format!(
@@ -337,7 +344,7 @@ fn spawn_message_serializer_and_sender(
                         }
                     },
                     Err(error) => {
-                        // We failed to spawn the serialization task
+                        // blocking 序列化任务 join 失败。
                         warn!(LogSchema::new(LogEntry::ConsensusPublisher)
                             .event(LogEvent::SendDirectSendMessage)
                             .message(&format!("Failed to spawn the serializer task: {:?}", error)));

@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// coin 模块 `CoinDeposit` 事件的 Rust 表示。
 pub struct CoinDeposit {
     pub coin_type: String,
     pub account: AccountAddress,

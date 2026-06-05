@@ -5,7 +5,7 @@ use crate::{backup::restore_handler::RestoreHandler, db::AptosDB};
 use std::sync::Arc;
 
 pub trait GetRestoreHandler {
-    /// Gets an instance of `RestoreHandler` for data restore purpose.
+    /// 获取用于备份恢复流程的 `RestoreHandler`；handler 直接复用同一个 `AptosDB` 实例的读写边界。
     fn get_restore_handler(&self) -> RestoreHandler;
 }
 

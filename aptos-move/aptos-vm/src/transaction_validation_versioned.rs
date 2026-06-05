@@ -25,8 +25,7 @@ use move_vm_runtime::{
 use move_vm_types::gas::UnmeteredGasMeter;
 use serde::Serialize;
 
-/// Mirrors Move enum in `transaction_validation.move` and needs to have the
-/// same BCS serialization.
+/// 镜像 `transaction_validation.move` 中的 Move enum，必须保持相同 BCS 序列化格式。
 #[derive(Serialize)]
 enum PrologueArgs {
     V1 {
@@ -45,8 +44,9 @@ enum PrologueArgs {
     },
 }
 
-/// Builder that collects prologue arguments and selects the appropriate enum
-/// variant to build.
+/// 收集 prologue 参数并选择对应 enum variant 的 builder。
+///
+/// 该类型只负责构造传给链上 prologue 的 BCS 参数，不执行校验、不提交状态。
 pub(crate) struct PrologueBuilder {
     needs_fee_payer_auth_check: bool,
     txn_sender_public_key: Option<Vec<u8>>,
@@ -94,8 +94,8 @@ impl PrologueBuilder {
         }
     }
 
-    /// Selects the highest supported variant based on feature flags and BCS-serializes it.
-    /// Currently only V1 exists.
+    /// 根据 feature flag 选择当前支持的最高版本并进行 BCS 序列化。
+    /// 目前只有 V1。
     pub fn build(self) -> Vec<u8> {
         let args = PrologueArgs::V1 {
             needs_fee_payer_auth_check: self.needs_fee_payer_auth_check,
@@ -145,8 +145,7 @@ pub(crate) fn run_prologue(
         .or_else(|err| convert_prologue_error(err, log_context))
 }
 
-/// Mirrors Move enum in `transaction_validation.move` and needs to have the
-/// same BCS serialization.
+/// 镜像 `transaction_validation.move` 中的 Move enum，必须保持相同 BCS 序列化格式。
 #[derive(Serialize)]
 enum EpilogueArgs {
     V1 {
@@ -159,8 +158,10 @@ enum EpilogueArgs {
     },
 }
 
-/// Builder that collects epilogue arguments and selects the appropriate enum
-/// variant based on feature flags.
+/// 收集 epilogue 参数并按 feature flag 选择 enum variant 的 builder。
+///
+/// epilogue 参数描述费用和执行剩余 gas；真正的费用扣除逻辑在 Move epilogue 中运行，
+/// Rust 侧只负责参数编码和调用。
 pub(crate) struct EpilogueBuilder {
     fee_statement: FeeStatement,
     txn_gas_price: u64,
@@ -187,8 +188,8 @@ impl EpilogueBuilder {
         }
     }
 
-    /// Selects the highest supported variant based on feature flags and BCS-serializes it.
-    /// Currently only V1 exists.
+    /// 根据 feature flag 选择当前支持的最高版本并进行 BCS 序列化。
+    /// 目前只有 V1。
     pub fn build(self) -> Vec<u8> {
         let args = EpilogueArgs::V1 {
             fee_statement: self.fee_statement,

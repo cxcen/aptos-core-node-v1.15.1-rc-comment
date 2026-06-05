@@ -10,7 +10,9 @@ use std::marker::PhantomData;
 
 #[derive(PartialEq)]
 pub enum ScanDirection {
+    /// 按 RocksDB key 字节序递增扫描。
     Forward,
+    /// 按 RocksDB key 字节序递减扫描。
     Backward,
 }
 
@@ -21,8 +23,11 @@ enum Status {
     Invalid,
 }
 
-/// DB Iterator parameterized on [`Schema`] that seeks with [`Schema::Key`] and yields
-/// [`Schema::Key`] and [`Schema::Value`]
+/// 绑定 [`Schema`] 的 DB iterator。
+///
+/// seek 使用 `SeekKeyCodec` 编码 raw seek key，产出时再用 `KeyCodec`/`ValueCodec` 解码。
+/// 第一次 `next` 会返回 seek 定位到的当前记录；之后才根据 `ScanDirection` 调用 raw
+/// iterator 的 `next` 或 `prev`。raw iterator 失效后不能继续推进，否则 RocksDB 可能崩溃。
 pub struct SchemaIterator<'a, S> {
     db_iter: rocksdb::DBRawIterator<'a>,
     direction: ScanDirection,
@@ -43,7 +48,7 @@ where
         }
     }
 
-    /// Seeks to the first key.
+    /// 定位到 column family 中的第一条 key。
     pub fn seek_to_first(&mut self) {
         let _timer = APTOS_SCHEMADB_SEEK_LATENCY_SECONDS
             .timer_with(&[S::COLUMN_FAMILY_NAME, "seek_to_first"]);
@@ -51,7 +56,7 @@ where
         self.status = Status::DoneSeek;
     }
 
-    /// Seeks to the last key.
+    /// 定位到 column family 中的最后一条 key。
     pub fn seek_to_last(&mut self) {
         let _timer = APTOS_SCHEMADB_SEEK_LATENCY_SECONDS
             .timer_with(&[S::COLUMN_FAMILY_NAME, "seek_to_last"]);
@@ -59,8 +64,7 @@ where
         self.status = Status::DoneSeek;
     }
 
-    /// Seeks to the first key whose binary representation is equal to or greater than that of the
-    /// `seek_key`.
+    /// 定位到第一条 raw key 大于等于 `seek_key` 编码结果的记录。
     pub fn seek<SK>(&mut self, seek_key: &SK) -> aptos_storage_interface::Result<()>
     where
         SK: SeekKeyCodec<S>,
@@ -73,8 +77,7 @@ where
         Ok(())
     }
 
-    /// Seeks to the last key whose binary representation is less than or equal to that of the
-    /// `seek_key`.
+    /// 定位到最后一条 raw key 小于等于 `seek_key` 编码结果的记录。
     ///
     /// See example in [`RocksDB doc`](https://github.com/facebook/rocksdb/wiki/SeekForPrev).
     pub fn seek_for_prev<SK>(&mut self, seek_key: &SK) -> aptos_storage_interface::Result<()>
@@ -103,7 +106,7 @@ where
 
         if !self.db_iter.valid() {
             self.db_iter.status().into_db_res()?;
-            // advancing an invalid raw iter results in seg fault
+            // raw iterator 失效后继续推进可能触发 RocksDB 层崩溃，必须转入 Invalid 状态。
             self.status = Status::Invalid;
             return Ok(None);
         }

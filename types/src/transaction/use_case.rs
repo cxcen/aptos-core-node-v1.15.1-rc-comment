@@ -8,10 +8,14 @@ use crate::transaction::{
 use move_core_types::account_address::AccountAddress;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
+/// 交易按用途分类后的 key。
+///
+/// 平台地址下的入口函数归为 `Platform`，普通合约入口函数按合约地址聚合，无法解析为入口函数的
+/// 载荷归为 `Others`。
 pub enum UseCaseKey {
     Platform,
     ContractAddress(AccountAddress),
-    // ModuleBundle (deprecated anyway), scripts, Multisig.
+    // ModuleBundle（已废弃）、脚本、多签以及无法解析为入口函数的载荷。
     Others,
 }
 
@@ -65,6 +69,7 @@ fn parse_use_case(payload: &TransactionPayload) -> UseCaseKey {
     }
 }
 
+/// 可解析发送方和用途分类的交易抽象。
 pub trait UseCaseAwareTransaction {
     fn parse_sender(&self) -> AccountAddress;
 
@@ -98,7 +103,7 @@ impl UseCaseAwareTransaction for SignatureVerifiedTransaction {
                 | Transaction::BlockMetadataExt(_)
                 | Transaction::BlockEpilogue(_) => None,
             },
-            // TODO I don't think we want invalid transactions during shuffling, but double check this logic...
+            // TODO: shuffle 阶段理论上不希望包含无效交易，但仍需复核这里的逻辑。
             SignatureVerifiedTransaction::Invalid(_) => None,
         };
 
@@ -137,7 +142,7 @@ mod tests {
         let (private_key, public_key) = create_test_keys();
         let sender = AccountAddress::from_str("0x1").unwrap();
 
-        // Test platform entry function
+        // 测试平台入口函数。
         let platform_module = ModuleId::new(
             AccountAddress::from_str("0x1").unwrap(),
             Identifier::new("test").unwrap(),
@@ -161,7 +166,7 @@ mod tests {
         let signed_txn = SignedTransaction::new(raw_txn, public_key.clone(), signature);
         assert!(matches!(signed_txn.parse_use_case(), UseCaseKey::Platform));
 
-        // Test contract entry function
+        // 测试合约入口函数。
         let contract_module = ModuleId::new(
             AccountAddress::from_str("0x123").unwrap(),
             Identifier::new("test").unwrap(),
@@ -249,7 +254,7 @@ mod tests {
         let signed_txn = SignedTransaction::new(raw_txn, public_key.clone(), signature);
         assert!(matches!(signed_txn.parse_use_case(), UseCaseKey::Others));
 
-        // Test contract entry function
+        // 测试合约入口函数。
         let contract_module = ModuleId::new(
             AccountAddress::from_str("0x123").unwrap(),
             Identifier::new("test").unwrap(),
@@ -290,7 +295,7 @@ mod tests {
         let (private_key, public_key) = create_test_keys();
         let sender = AccountAddress::from_str("0x1").unwrap();
 
-        // Test platform entry function
+        // 测试平台入口函数。
         let platform_module = ModuleId::new(
             AccountAddress::from_str("0x1").unwrap(),
             Identifier::new("test").unwrap(),
@@ -319,7 +324,7 @@ mod tests {
             UseCaseKey::Platform
         ));
 
-        // Test script transaction
+        // 测试脚本交易。
         let script = Script::new(vec![1, 2, 3], vec![], vec![]);
         let raw_txn = RawTransaction::new(
             sender,
@@ -336,7 +341,7 @@ mod tests {
             SignatureVerifiedTransaction::Valid(Transaction::UserTransaction(signed_txn));
         assert!(matches!(verified_txn.parse_use_case(), UseCaseKey::Others));
 
-        // Test multisig transaction
+        // 测试多签交易。
         let multisig_payload = TransactionPayload::Multisig(Multisig {
             multisig_address: AccountAddress::from_str("0x4").unwrap(),
             transaction_payload: Some(MultisigTransactionPayload::EntryFunction(

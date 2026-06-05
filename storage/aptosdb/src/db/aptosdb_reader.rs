@@ -152,7 +152,9 @@ impl DbReader for AptosDB {
         })
     }
 
-    /// This API is best-effort in that it CANNOT provide absence proof.
+    /// 该 API 是 best-effort：它不能提供 absence proof。
+    ///
+    /// 调用方只能把返回值当作当前本地存储中的提示，不能据此向外证明某个 key 在指定版本不存在。
     fn get_transaction_by_hash(
         &self,
         hash: HashValue,
@@ -168,8 +170,9 @@ impl DbReader for AptosDB {
         })
     }
 
-    /// Returns the transaction by version, delegates to `AptosDB::get_transaction_with_proof`.
-    /// Returns an error if the provided version is not found.
+    /// 按版本返回交易，实际委托给 `AptosDB::get_transaction_with_proof`。
+    ///
+    /// 如果指定版本不存在或已被裁剪，则返回错误。
     fn get_transaction_by_version(
         &self,
         version: Version,
@@ -181,13 +184,13 @@ impl DbReader for AptosDB {
         })
     }
 
-    // ======================= State Synchronizer Internal APIs ===================================
-    /// Returns batch of transactions for the purpose of synchronizing state to another node.
+    // ======================= State Synchronizer 内部 API ===================================
+    /// 返回用于把状态同步给另一个节点的一批交易。
     ///
-    /// If any version beyond ledger_version is requested, it is ignored.
-    /// Returns an error if any version <= ledger_version is requested but not found.
+    /// 请求范围中超过 `ledger_version` 的版本会被忽略；如果请求了 `ledger_version` 及以前的版本但
+    /// 本地找不到，则返回错误。
     ///
-    /// This is used by the State Synchronizer module internally.
+    /// 该接口仅供 State Synchronizer 内部使用。
     fn get_transactions(
         &self,
         start_version: Version,
@@ -249,14 +252,14 @@ impl DbReader for AptosDB {
         })
     }
 
-    /// Get the first version that txn starts existent.
+    /// 获取交易数据开始存在的第一个版本，也就是 ledger pruner 之后的最小可读版本。
     fn get_first_txn_version(&self) -> Result<Option<Version>> {
         gauged_api("get_first_txn_version", || {
             Ok(Some(self.ledger_pruner.get_min_readable_version()))
         })
     }
 
-    /// Get the first block version / height that will likely not be pruned soon.
+    /// 获取短期内大概率不会被裁剪的第一个 block version / height。
     fn get_first_viable_block(&self) -> Result<(Version, BlockHeight)> {
         gauged_api("get_first_viable_block", || {
             let min_version = self.ledger_pruner.get_min_viable_version();
@@ -266,19 +269,19 @@ impl DbReader for AptosDB {
         })
     }
 
-    /// Get the first version that write set starts existent.
+    /// 获取 write set 数据开始存在的第一个版本。
     fn get_first_write_set_version(&self) -> Result<Option<Version>> {
         gauged_api("get_first_write_set_version", || {
             Ok(Some(self.ledger_pruner.get_min_readable_version()))
         })
     }
 
-    /// Returns a batch of transactions for the purpose of synchronizing state to another node.
+    /// 返回用于把状态同步给另一个节点的一批交易。
     ///
-    /// If any version beyond ledger_version is requested, it is ignored.
-    /// Returns an error if any version <= ledger_version is requested but not found.
+    /// 请求范围中超过 `ledger_version` 的版本会被忽略；如果请求了 `ledger_version` 及以前的版本但
+    /// 本地找不到，则返回错误。
     ///
-    /// This is used by the State Synchronizer module internally.
+    /// 该接口仅供 State Synchronizer 内部使用。
     fn get_transaction_outputs(
         &self,
         start_version: Version,
@@ -348,9 +351,9 @@ impl DbReader for AptosDB {
         })
     }
 
-    /// Returns an iterator that yields the requested number of persisted auxiliary
-    /// info's starting from the specified version. Note: the caller should ensure
-    /// that the iterator does not query data beyond the latest version.
+    /// 返回从指定版本开始的 persisted auxiliary info 迭代器。
+    ///
+    /// 调用方需要保证迭代器不会查询最新版本之后的数据。
     fn get_persisted_auxiliary_info_iterator(
         &self,
         start_version: Version,
@@ -454,7 +457,7 @@ impl DbReader for AptosDB {
         })
     }
 
-    /// Gets ledger info at specified version and ensures it's an epoch ending.
+    /// 获取指定版本的 ledger info，并确认该版本是 epoch ending。
     fn get_epoch_ending_ledger_info(&self, version: u64) -> Result<LedgerInfoWithSignatures> {
         gauged_api("get_epoch_ending_ledger_info", || {
             self.ledger_db
@@ -548,7 +551,7 @@ impl DbReader for AptosDB {
         })
     }
 
-    /// Returns the proof of the given state key and version.
+    /// 返回指定 state key 在指定版本下的证明。
     fn get_state_proof_by_version_ext(
         &self,
         key_hash: &HashValue,
@@ -589,7 +592,7 @@ impl DbReader for AptosDB {
         root_depth: usize,
     ) -> Result<(Option<HotStateValue>, SparseMerkleProofExt)> {
         gauged_api("get_hot_state_value_with_proof_by_version_ext", || {
-            // TODO(HotState): check `hot_state_kv_pruner` / `hot_state_merkle_pruner` instead.
+            // TODO(HotState): 后续应改为检查 `hot_state_kv_pruner` / `hot_state_merkle_pruner`。
             self.error_if_state_kv_pruned("HotStateValue", version)?;
             self.error_if_state_merkle_pruned("State merkle", version)?;
 
@@ -642,8 +645,8 @@ impl DbReader for AptosDB {
         })
     }
 
-    // Returns latest `num_events` NewBlockEvents and their versions.
-    // TODO(grao): Remove after DAG.
+    // 返回最新 `num_events` 个 NewBlockEvent 及其版本。
+    // TODO(grao): 等 DAG 路径稳定后删除。
     fn get_latest_block_events(&self, num_events: usize) -> Result<Vec<EventWithVersion>> {
         gauged_api("get_latest_block_events", || {
             let latest_version = self.get_synced_version()?;
@@ -874,10 +877,10 @@ impl DbReader for AptosDB {
 }
 
 impl AptosDB {
-    /// Returns ledger infos reflecting epoch bumps starting with the given epoch. If there are no
-    /// more than `MAX_NUM_EPOCH_ENDING_LEDGER_INFO` results, this function returns all of them,
-    /// otherwise the first `MAX_NUM_EPOCH_ENDING_LEDGER_INFO` results are returned and a flag
-    /// (when true) will be used to indicate the fact that there is more.
+    /// 返回从给定 epoch 开始、反映 epoch bump 的 ledger info 列表。
+    ///
+    /// 如果结果数不超过 `MAX_NUM_EPOCH_ENDING_LEDGER_INFO`，则全部返回；否则只返回前
+    /// `MAX_NUM_EPOCH_ENDING_LEDGER_INFO` 条，并用布尔标记提示后续还有更多结果。
     fn get_epoch_ending_ledger_infos(
         &self,
         start_epoch: u64,
@@ -901,8 +904,8 @@ impl AptosDB {
             start_epoch,
             end_epoch,
         );
-        // Note that the latest epoch can be the same with the current epoch (in most cases), or
-        // current_epoch + 1 (when the latest ledger_info carries next validator set)
+        // 最新 epoch 通常等于 current epoch；当最新 ledger_info 携带下一个 validator set 时，
+        // 它也可能是 current_epoch + 1。
 
         let latest_epoch = self
             .ledger_db
@@ -949,8 +952,7 @@ impl AptosDB {
         Ok((lis, more))
     }
 
-    /// Returns the transaction with proof for a given version, or error if the transaction is not
-    /// found.
+    /// 返回指定版本的交易及证明；如果交易不存在或已被裁剪则返回错误。
     pub(super) fn get_transaction_with_proof(
         &self,
         version: Version,
@@ -970,7 +972,7 @@ impl AptosDB {
 
         let transaction = self.ledger_db.transaction_db().get_transaction(version)?;
 
-        // If events were requested, also fetch those.
+        // 调用方请求 events 时，一并读取该交易产生的 events。
         let events = if fetch_events {
             Some(self.ledger_db.event_db().get_events_by_version(version)?)
         } else {

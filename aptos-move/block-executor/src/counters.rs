@@ -53,9 +53,9 @@ fn output_buckets() -> std::vec::Vec<f64> {
 
 pub static BLOCK_EXECUTOR_INNER_EXECUTE_BLOCK: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名称。
         "aptos_executor_block_executor_inner_execute_block_seconds",
-        // metric description
+        // 指标说明。
         "The time spent in the most-inner part of executing a block of transactions, \
         i.e. for BlockSTM that is how long parallel or sequential execution took.",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
@@ -63,7 +63,7 @@ pub static BLOCK_EXECUTOR_INNER_EXECUTE_BLOCK: Lazy<Histogram> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of speculative transaction re-executions due to a failed validation.
+/// 因 validation 失败而发生的推测交易重新执行次数。
 pub static SPECULATIVE_ABORT_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_execution_speculative_abort_count",
@@ -72,7 +72,7 @@ pub static SPECULATIVE_ABORT_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of times the BlockSTM is early halted due to exceeding the per-block gas limit.
+/// Block-STM 因超过 per-block gas limit 而提前 halt 的次数。
 pub static EXCEED_PER_BLOCK_GAS_LIMIT_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_execution_gas_limit_count",
@@ -82,7 +82,7 @@ pub static EXCEED_PER_BLOCK_GAS_LIMIT_COUNT: Lazy<IntCounterVec> = Lazy::new(|| 
     .unwrap()
 });
 
-/// Count of times the BlockSTM is early halted due to exceeding the per-block output size limit.
+/// Block-STM 因超过 per-block output size limit 而提前 halt 的次数。
 pub static EXCEED_PER_BLOCK_OUTPUT_LIMIT_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_execution_output_limit_count",
@@ -94,9 +94,9 @@ pub static EXCEED_PER_BLOCK_OUTPUT_LIMIT_COUNT: Lazy<IntCounterVec> = Lazy::new(
 
 pub static PARALLEL_EXECUTION_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名称。
         "aptos_parallel_execution_seconds",
-        // metric description
+        // 指标说明。
         "The time spent in seconds in parallel execution",
         time_buckets(),
     )
@@ -105,9 +105,9 @@ pub static PARALLEL_EXECUTION_SECONDS: Lazy<Histogram> = Lazy::new(|| {
 
 pub static RAYON_EXECUTION_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名称。
         "aptos_rayon_execution_seconds",
-        // metric description
+        // 指标说明。
         "The time spent in seconds in rayon thread pool in parallel execution",
         time_buckets(),
     )
@@ -116,9 +116,9 @@ pub static RAYON_EXECUTION_SECONDS: Lazy<Histogram> = Lazy::new(|| {
 
 pub static PARALLEL_FINALIZE_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名称。
         "aptos_finalize_parallel_execution_seconds",
-        // metric description
+        // 指标说明。
         "The time spent in seconds in finalizing parallel execution",
         time_buckets(),
     )
@@ -127,9 +127,9 @@ pub static PARALLEL_FINALIZE_SECONDS: Lazy<Histogram> = Lazy::new(|| {
 
 pub static VM_INIT_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名称。
         "aptos_execution_vm_init_seconds",
-        // metric description
+        // 指标说明。
         "The time spent in seconds in initializing the VM in the block executor",
         time_buckets(),
     )
@@ -138,9 +138,9 @@ pub static VM_INIT_SECONDS: Lazy<Histogram> = Lazy::new(|| {
 
 pub static TASK_VALIDATE_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名称。
         "aptos_execution_task_validate_seconds",
-        // metric description
+        // 指标说明。
         "The time spent in task validation in Block STM",
         time_buckets(),
     )
@@ -149,9 +149,9 @@ pub static TASK_VALIDATE_SECONDS: Lazy<Histogram> = Lazy::new(|| {
 
 pub static WORK_WITH_TASK_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名称。
         "aptos_execution_work_with_task_seconds",
-        // metric description
+        // 指标说明。
         "The time spent in work task with scope call in Block STM",
         time_buckets(),
     )
@@ -160,9 +160,9 @@ pub static WORK_WITH_TASK_SECONDS: Lazy<Histogram> = Lazy::new(|| {
 
 pub static TASK_EXECUTE_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名称。
         "aptos_execution_task_execute_seconds",
-        // metric description
+        // 指标说明。
         "The time spent in seconds for task execution in Block STM",
         time_buckets(),
     )
@@ -171,9 +171,9 @@ pub static TASK_EXECUTE_SECONDS: Lazy<Histogram> = Lazy::new(|| {
 
 pub static TRACE_REPLAY_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名称。
         "user_txn_trace_replay_seconds",
-        // metric description
+        // 指标说明。
         "The time spent when replaying trace for async paranoid checks",
         time_buckets(),
     )
@@ -387,9 +387,9 @@ pub static GLOBAL_MODULE_CACHE_NUM_MODULES: Lazy<IntGauge> = Lazy::new(|| {
 
 pub static GLOBAL_MODULE_CACHE_MISS_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名称。
         "global_module_cache_miss_seconds",
-        // metric description
+        // 指标说明。
         "The time spent in seconds after global module cache miss to access per-block module cache",
         time_buckets(),
     )
@@ -422,11 +422,11 @@ pub static STRUCT_NAME_INDEX_MAP_NUM_ENTRIES: Lazy<IntGauge> = Lazy::new(|| {
 
 pub static HOT_STATE_OP_ACCUMULATOR_COUNTER: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
-        // metric name
+        // 指标名称。
         "aptos_hot_state_op_accumulator_counter",
-        // metric description
+        // 指标说明。
         "Various counters for BlockHotStateOpAccumulator",
-        // metric labels (dimensions)
+        // 指标标签（维度）。
         &["name"],
     )
     .unwrap()
@@ -456,8 +456,7 @@ pub static NUM_INTERNED_MODULE_IDS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Collection of counters for gathering statistics about the execution trace of the user
-/// transaction.
+/// 收集用户交易 execution trace 统计信息的一组 counters。
 static TRACE_COUNTERS: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "trace_counters",
@@ -467,7 +466,7 @@ static TRACE_COUNTERS: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Records statistics about trace size.
+/// 记录 trace 大小相关统计。
 pub(crate) fn update_txn_trace_counters(trace: &Trace) {
     TRACE_COUNTERS.set_with(
         &["num_instructions"],

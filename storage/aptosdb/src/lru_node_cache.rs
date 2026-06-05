@@ -23,7 +23,7 @@ impl fmt::Debug for LruNodeCache {
 impl LruNodeCache {
     pub fn new(max_nodes_per_shard: NonZeroUsize) -> Self {
         Self {
-            // `arr!()` doesn't allow a const in place of the integer literal
+            // `arr!()` 这里不能用 const 替代整数字面量。
             shards: arr_macro::arr![Mutex::new(LruCache::new(max_nodes_per_shard)); 256],
         }
     }

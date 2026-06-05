@@ -1,23 +1,19 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Per-caller-thread rayon pools for Move native functions that spawn rayon
-//! work (directly or transitively, e.g. via `ark_ec` MSM / pairing).
+//! 给会启动 rayon 工作的 Move native function 使用的 per-caller-thread rayon pool。
 //!
-//! Why this exists: block execution runs on the `par_exec` rayon pool. If a
-//! native running on a `par_exec` worker invokes code that calls `par_iter` /
-//! `rayon::scope` without installing its own pool, the sub-tasks land on
-//! `par_exec`'s deques and rayon's `wait_until` work-steals other block-executor
-//! jobs onto the same thread. Combined with writer-preferring RwLocks on
-//! per-txn scheduler state, this can close into a deadlock.
+//! 背景：block execution 运行在 `par_exec` rayon pool 上。如果某个 `par_exec` worker 中执行的
+//! native 调用了会触发 `par_iter` / `rayon::scope` 的代码，却没有安装独立 pool，子任务会落到
+//! `par_exec` 的 deque 中，rayon 的 `wait_until` 可能把其他 block-executor job work-steal 到同一线程。
+//! 再叠加 per-txn scheduler state 上偏向 writer 的 RwLock，可能形成死锁。
 //!
-//! Each calling thread (typically a `par_exec` worker) lazily builds its own
-//! private rayon pool on first use and reuses it thereafter. Because the pool
-//! is per-thread, concurrent native calls from different `par_exec` workers
-//! never queue behind each other for native worker slots.
+//! 因此每个 calling thread（通常是 `par_exec` worker）首次使用时延迟创建自己的私有 rayon pool，
+//! 后续复用。pool 是 per-thread 的，不同 `par_exec` worker 上的并发 native 调用不会抢同一组
+//! native worker slots。
 //!
-//! Natives that reach into rayon-using code must wrap the relevant section in
-//! [`with_native_rayon`] so the work executes on this isolated pool instead.
+//! 任何会直接或间接进入 rayon 代码的 native，都必须用 [`with_native_rayon`] 包裹相关代码段，
+//! 让工作在隔离 pool 上执行。
 
 use anyhow::{anyhow, Result};
 use std::{
@@ -28,15 +24,16 @@ use std::{
     },
 };
 
-/// Fallback used when [`init_native_rayon_pool`] is never called (tests,
-/// tooling). Production callers always initialize via the node config.
+/// [`init_native_rayon_pool`] 未被调用时的兜底值，主要用于测试和工具路径。
+///
+/// 生产调用方应始终通过 node config 初始化。
 const DEFAULT_THREADS_PER_POOL: usize = 1;
 
-/// Threads per per-caller native rayon pool. Set once at startup via
-/// [`init_native_rayon_pool`]; falls back to [`DEFAULT_THREADS_PER_POOL`]
-/// if uninitialized.
+/// 每个 per-caller native rayon pool 的线程数。
+///
+/// 进程启动时通过 [`init_native_rayon_pool`] 设置一次；未初始化时使用 [`DEFAULT_THREADS_PER_POOL`]。
 static THREADS_PER_POOL: OnceLock<usize> = OnceLock::new();
-/// Monotonic id assigned to each per-caller pool, only used for thread naming.
+/// 分配给每个 per-caller pool 的单调递增 id，仅用于线程命名。
 static NEXT_POOL_ID: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -58,23 +55,20 @@ fn build_pool() -> Arc<rayon::ThreadPool> {
     )
 }
 
-/// Set the number of threads in each per-caller native rayon pool.
+/// 设置每个 per-caller native rayon pool 的线程数。
 ///
-/// Intended to be called once at process startup from the same site that reads
-/// the block-executor concurrency level. Returns an error on subsequent calls
-/// — the size is read by every per-caller pool's lazy init and cannot be
-/// retroactively applied to pools that have already been built.
+/// 该函数应在进程启动时调用一次，通常与读取 block-executor concurrency level 的位置相同。
+/// 后续重复调用会返回错误；线程数由每个 per-caller pool 延迟初始化时读取，无法回溯应用到已创建的 pool。
 pub fn init_native_rayon_pool(threads_per_pool: usize) -> Result<()> {
     THREADS_PER_POOL
         .set(std::cmp::max(1, threads_per_pool))
         .map_err(|_| anyhow!("native rayon pool size already initialized"))
 }
 
-/// Run `op` on the calling thread's dedicated native rayon pool.
+/// 在当前 calling thread 专属的 native rayon pool 上运行 `op`。
 ///
-/// Use this to wrap any Move native code path that invokes rayon directly or
-/// via a third-party crate (ark_ec, ark_bls12_381, etc.). The call blocks the
-/// current thread until `op` completes.
+/// 任何直接调用 rayon，或通过第三方 crate（如 ark_ec、ark_bls12_381）间接调用 rayon 的 Move native
+/// 路径，都应使用该函数包裹。调用会阻塞当前线程直到 `op` 完成。
 pub fn with_native_rayon<F, R>(op: F) -> R
 where
     F: FnOnce() -> R + Send,
@@ -138,8 +132,8 @@ mod tests {
 
     #[test]
     fn distinct_caller_threads_get_distinct_pools() {
-        // Two threads concurrently entering with_native_rayon must end up on
-        // different per-caller pools (different `native-rayon-{id}-*` prefix).
+        // 两个线程并发进入 `with_native_rayon` 时，必须落到不同 per-caller pool
+        // （即拥有不同 `native-rayon-{id}-*` 前缀）。
         let join_a = std::thread::spawn(|| {
             with_native_rayon(|| {
                 std::thread::current()
@@ -160,7 +154,7 @@ mod tests {
         let name_b = join_b.join().unwrap();
         assert!(name_a.starts_with("native-rayon-"));
         assert!(name_b.starts_with("native-rayon-"));
-        // Strip the trailing thread-index, compare the per-caller pool prefix.
+        // 去掉末尾 thread index 后比较 per-caller pool 前缀。
         let prefix_a = name_a.rsplit_once('-').unwrap().0;
         let prefix_b = name_b.rsplit_once('-').unwrap().0;
         assert_ne!(

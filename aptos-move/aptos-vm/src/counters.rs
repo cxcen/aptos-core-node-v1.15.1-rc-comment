@@ -14,9 +14,9 @@ const BLOCK_EXECUTION_TIME_BUCKETS: [f64; 16] = [
 
 pub static BLOCK_EXECUTOR_EXECUTE_BLOCK_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名：只用于观测区块执行耗时，不参与执行正确性判断。
         "block_executor_execute_block_seconds",
-        // metric description
+        // 指标说明：记录 block executor 执行一个区块的秒级耗时。
         "The time spent in seconds for executing a block in block executor",
         BLOCK_EXECUTION_TIME_BUCKETS.to_vec()
     )
@@ -33,16 +33,19 @@ pub static BLOCK_EXECUTOR_CONCURRENCY: Lazy<IntGauge> = Lazy::new(|| {
 
 pub static BLOCK_EXECUTOR_SIGNATURE_VERIFICATION_SECONDS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名：记录区块签名校验阶段耗时。
         "block_executor_signature_verification_seconds",
-        // metric description
+        // 指标说明：签名校验失败会体现在 VM 输出或校验状态里，指标本身不改变结果。
         "The time spent in seconds for signature verification of a block in executor",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
     )
     .unwrap()
 });
 
-/// Count the number of transactions that brake invariants of VM.
+/// 统计破坏 VM 不变量的交易数量。
+///
+/// 这类计数只服务于告警和排障；不变量错误仍通过执行输出或状态码向上层传播，
+/// Move VM 不会因为指标写入而直接提交或回滚存储。
 pub static TRANSACTIONS_INVARIANT_VIOLATION: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_vm_transactions_invariant_violation",
@@ -51,8 +54,9 @@ pub static TRANSACTIONS_INVARIANT_VIOLATION: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count the number of transactions validated, with a "status" label to
-/// distinguish success or failure results.
+/// 统计经过交易校验的交易数量。
+///
+/// `status` 标签用于区分成功和失败；计数发生在校验路径上，不表示交易最终进入共识或上链。
 pub static TRANSACTIONS_VALIDATED: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_vm_transactions_validated",
@@ -62,8 +66,10 @@ pub static TRANSACTIONS_VALIDATED: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count the number of user transactions executed, with a "status" label to
-/// distinguish completed vs. discarded transactions.
+/// 统计已执行的用户交易数量。
+///
+/// `status` 标签区分完成与丢弃；这里观测的是 VM 执行输出，真正提交仍由 executor/storage
+/// 后续阶段决定。
 pub static USER_TRANSACTIONS_EXECUTED: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_vm_user_transactions_executed",
@@ -73,7 +79,9 @@ pub static USER_TRANSACTIONS_EXECUTED: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count the number of system transactions executed.
+/// 统计已执行的系统交易数量。
+///
+/// 系统交易同样只在 VM 侧产生输出，计数器不代表状态已经持久化。
 pub static SYSTEM_TRANSACTIONS_EXECUTED: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_vm_system_transactions_executed",

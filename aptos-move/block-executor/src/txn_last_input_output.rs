@@ -43,7 +43,7 @@ use triomphe::Arc as TriompheArc;
 type TxnInput<T> = CapturedReads<T, ModuleId, CompiledModule, Module, AptosModuleExtension>;
 
 macro_rules! with_success_or_skip_rest {
-    // The simple form for a single method call.
+    // 单个方法调用的简化形式。
     ($self:ident, $txn_idx:ident, $f:ident, $fallback:expr) => {
         with_success_or_skip_rest!(
             $self,
@@ -52,7 +52,7 @@ macro_rules! with_success_or_skip_rest {
             Ok($fallback)
         )
     };
-    // The flexible form for any expression.
+    // 任意表达式的灵活形式。
     ($self:ident, $txn_idx:ident, | $t:ident | $body:expr, $fallback:expr) => {{
         let wrapper = $self.output_wrappers[$txn_idx as usize].lock();
         let status_kind = wrapper.output_status_kind.clone();
@@ -62,7 +62,7 @@ macro_rules! with_success_or_skip_rest {
             | (OutputStatusKind::SpeculativeExecutionAbortError, None)
             | (OutputStatusKind::DelayedFieldsCodeInvariantError, None)
             | (OutputStatusKind::None, None) => $fallback,
-            // The remaining arms are all unreachable.
+            // 剩余分支都表示状态和 output 是否存在不一致，理论上不可达。
             (OutputStatusKind::Success, None)
             | (OutputStatusKind::SkipRest, None)
             | (OutputStatusKind::Abort(_), Some(_))
@@ -76,7 +76,7 @@ macro_rules! with_success_or_skip_rest {
             },
         }
     }};
-    // The flexible form for any expression where the output needs to be mutable.
+    // output 需要可变访问时使用的灵活形式。
     ($self:ident, $txn_idx:ident, | mut $t:ident | $body:expr, $fallback:expr) => {{
         let mut wrapper = $self.output_wrappers[$txn_idx as usize].lock();
         let status_kind = wrapper.output_status_kind.clone();
@@ -86,7 +86,7 @@ macro_rules! with_success_or_skip_rest {
             | (OutputStatusKind::SpeculativeExecutionAbortError, None)
             | (OutputStatusKind::DelayedFieldsCodeInvariantError, None)
             | (OutputStatusKind::None, None) => $fallback,
-            // The remaining arms are all unreachable.
+            // 剩余分支都表示状态和 output 是否存在不一致，理论上不可达。
             (OutputStatusKind::Success, None)
             | (OutputStatusKind::SkipRest, None)
             | (OutputStatusKind::Abort(_), Some(_))
@@ -212,14 +212,14 @@ pub struct TxnLastInputOutput<T: Transaction, O: TransactionOutput<Txn = T>> {
     inputs: Vec<CachePadded<Mutex<Option<Arc<TxnInput<T>>>>>>, // txn_idx -> input (read set).
 
     output_wrappers: Vec<CachePadded<Mutex<OutputWrapper<T, O>>>>,
-    // Used to record if the latest incarnation of a txn was a failure due to the
-    // speculative nature of parallel execution.
+    // 记录交易最新 incarnation 是否因并行执行的推测性而失败。`Relaxed` 足够，因为该标志只随
+    // 对应交易索引的读集一起读取，不用于跨线程发布 output 内容。
     speculative_failures: Vec<CachePadded<AtomicBool>>,
 }
 
 impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
-    /// num_txns passed here is typically larger than the number of txns in the block,
-    /// currently by 1 to account for the block epilogue txn.
+    /// 这里传入的 `num_txns` 通常大于 block 中的普通交易数；当前会额外多 1 个槽位，用于
+    /// block epilogue 交易。
     pub fn new(num_txns: TxnIndex) -> Self {
         Self {
             inputs: (0..num_txns)
@@ -282,8 +282,7 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
         }
     }
 
-    // Alongside the latest read set, returns the indicator of whether the latest
-    // incarnation of the txn resulted in a speculative failure.
+    // 返回最新读集，同时返回该交易最新 incarnation 是否发生过推测失败。
     pub(crate) fn read_set(&self, txn_idx: TxnIndex) -> Option<(Arc<TxnInput<T>>, bool)> {
         let input = Arc::clone(self.inputs[txn_idx as usize].lock().as_ref()?);
         let speculative_failure =
@@ -291,18 +290,15 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
         Some((input, speculative_failure))
     }
 
-    // Should be called when txn_idx is committed, while holding commit lock.
+    // 应在持有 commit lock 且 txn_idx 正在提交时调用。
     //
-    // Records fee statement separately for block epilogue txn. This is done because the
-    // recorded output will be taken by materialization which can be concurrent with the
-    // block epilogue txn.
+    // block epilogue 交易需要单独记录 fee statement，因为已记录 output 可能被 materialization
+    // 取走，而 materialization 可与 block epilogue 交易并发。
     //
-    // Returns whether the block epilogue txn should be created. This is true when both
-    // of the following conditions hold:
-    // (1) the last txn in the block was committed (if any txns are left over, they must
-    // all be skipped), and
-    // (2) the last txn did not emit a new epoch event.
-    // To avoid unnecessarily inspecting events, we only check (2) if (1) is true.
+    // 该流程会判断是否需要创建 block epilogue 交易。只有同时满足以下条件才会创建：
+    // (1) block 中最后一笔交易已经提交；如果后面还有交易，它们必须全部被 skip。
+    // (2) 最后一笔交易没有产生 new epoch event。
+    // 为避免不必要地检查事件，只有满足 (1) 时才检查 (2)。
     pub(crate) fn commit(
         &self,
         txn_idx: TxnIndex,
@@ -315,15 +311,13 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
         let mut output_wrapper = self.output_wrappers[txn_idx as usize].lock();
         let maybe_read_write_summary = output_wrapper.maybe_read_write_summary.take();
 
-        // Transaction cannot be committed with below statuses, as:
-        // - Speculative error must have failed validation.
-        // - Execution w. delayed field code error propagates the error directly
-        // and does not finish execution. Similar for FatalVMError / abort.
-        // - None means there is no output to commit.
-        // check_success_or_skip_status below returns an invariant error for all
-        // these cases, but we handle Abort case separately first.
+        // 以下状态不能提交交易：
+        // - 推测错误必须已经导致 validation 失败。
+        // - delayed field code error 会直接传播错误，不会完成执行；FatalVMError/abort 同理。
+        // - None 表示没有可提交 output。
+        // check_success_or_skip_status 会为这些情况返回不变量错误，但 Abort 需要先单独处理。
         if let OutputStatusKind::Abort(msg) = &output_wrapper.output_status_kind {
-            // Fatal VM error.
+            // VM 返回不可恢复错误。
             error!(
                 "FatalVMError from parallel execution {:?} at txn {}",
                 msg, txn_idx
@@ -346,7 +340,7 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
             };
         let fee_statement = output_before_guard.fee_statement();
 
-        // For committed txns, calculate the accumulated gas costs.
+        // 对已提交交易累计 gas/输出大小/冲突惩罚相关成本。
         block_limit_processor.accumulate_fee_statement(
             fee_statement,
             maybe_read_write_summary,
@@ -365,19 +359,17 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
             skips_rest = true;
         }
 
-        // Add before halt, so SchedulerV2 can organically observe and process post commit
-        // processing tasks even after it has halted.
+        // 先加入 post-commit 队列再 halt，让 SchedulerV2 即使进入 halted 状态也能自然观察并处理
+        // post-commit 任务。
         scheduler.add_to_post_commit(txn_idx)?;
 
-        // !!! CAUTION !!! after the txn_idx is added to the post commit queue, it is no longer
-        // safe to expect an output be stored for txn_idx: post-commit materialization takes
-        // the output (instead of cloning for efficiency) for parallel post-processing.
+        // 注意：txn_idx 加入 post-commit 队列后，就不能再假设该索引仍保存 output。出于效率考虑，
+        // post-commit materialization 会取走 output，而不是 clone 一份用于并行后处理。
 
-        // While panic errors can lead to halting parallel execution (and fallback),
-        // below we may halt the execution by design (no errors) in cases when:
-        // a) all transactions are scheduled for committing, or
-        // b) we skip_rest after a transaction
-        // Either all txn committed, or a committed txn caused an early halt.
+        // panic error 会让并行执行 halt 并可能 fallback；下面则是无错误的设计性 halt：
+        // a) 所有交易都已进入提交调度；或
+        // b) 某笔交易之后触发 skip_rest。
+        // 也就是，要么全部交易已提交，要么某个已提交交易导致提前结束。
         if (txn_idx + 1 == num_txns || skips_rest) && scheduler.halt() {
             block_limit_processor.finish_parallel_update_counters_and_log_info(
                 txn_idx + 1,
@@ -385,8 +377,7 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
                 num_workers,
             );
 
-            // failpoint triggering error at the last committed transaction,
-            // to test that next transaction is handled correctly
+            // failpoint 在最后一笔已提交交易处触发错误，用于测试下一笔交易是否被正确处理。
             fail_point!("commit-all-halt-err", |_| Err(code_invariant_error(
                 "fail points: Last committed transaction halted"
             )
@@ -448,7 +439,7 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
         Ok(())
     }
 
-    /// Returns an error if callback returns an error.
+    /// 如果 callback 返回错误，则把该错误向上传播。
     pub(crate) fn for_each_resource_group_key_and_tags(
         &self,
         txn_idx: TxnIndex,
@@ -472,11 +463,9 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
             .expect("Output must be set")
     }
 
-    // Extracts a set of resource paths (keys) written or updated during execution from
-    // transaction output. The group keys are not included, and the boolean indicates
-    // whether the resource is used as an AggregatorV1.
-    // Used only in BlockSTMv1. BlockSTMv2 uses modified_resource_keys_no_aggregator_v1
-    // and modified_aggregator_v1_keys methods below.
+    // 从交易输出中提取执行期间写入或更新过的 resource path（key）。这里不包含 group key；
+    // bool 表示该 resource 是否作为 AggregatorV1 使用。仅 BlockSTMv1 使用；BlockSTMv2 使用
+    // 下面的 modified_resource_keys_no_aggregator_v1 和 modified_aggregator_v1_keys。
     pub(crate) fn modified_resource_keys(
         &self,
         txn_idx: TxnIndex,
@@ -529,7 +518,7 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
         )
     }
 
-    // The output needs to be Success or SkipRest, o.w. invariant error is returned.
+    // output 必须是 Success 或 SkipRest，否则返回不变量错误。
     pub(crate) fn publish_module_write_set(
         &self,
         txn_idx: TxnIndex,
@@ -564,7 +553,7 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
             )?;
         }
         if published {
-            // Record validation requirements after the modules are published.
+            // 模块发布后再记录 validation requirements，确保后续交易按新模块版本校验。
             scheduler.record_validation_requirements(txn_idx, module_ids_for_v2)?;
         }
         Ok(published)
@@ -657,9 +646,8 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
         with_success_or_skip_rest!(self, txn_idx, resource_write_set, HashMap::new())
     }
 
-    // Called when a transaction is committed to record WriteOps for materialized aggregator values
-    // corresponding to the (deltas) in the recorded final output of the transaction, as well as
-    // finalized group updates.
+    // 交易提交时调用，用于把已 materialized aggregator value 对应的 WriteOps（来自记录在最终输出中
+    // 的 deltas）以及 finalized group updates 写回 output。
     pub(crate) fn record_materialized_txn_output(
         &self,
         txn_idx: TxnIndex,
@@ -679,7 +667,7 @@ impl<T: Transaction, O: TransactionOutput<Txn = T>> TxnLastInputOutput<T, O> {
         )
     }
 
-    // Must be executed after parallel execution is done, grabs outputs.
+    // 必须在并行执行完成后调用；该方法会取走 output 的所有权。
     pub(crate) fn take_output(&self, txn_idx: TxnIndex) -> Result<O, PanicError> {
         self.output_wrappers[txn_idx as usize].lock().take_output()
     }

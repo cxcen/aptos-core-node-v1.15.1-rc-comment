@@ -12,6 +12,11 @@ use aptos_storage_interface::Result;
 use aptos_types::transaction::Version;
 use std::sync::Arc;
 
+/// 清理 `TransactionInfo` 的 ledger 子 pruner。
+///
+/// `TransactionInfo` 连接交易版本、state checkpoint hash、event root 和 accumulator proof。
+/// 旧版本被裁剪后，读取侧不能再为这些版本构造完整账本证明；但最新提交版本的
+/// ledger/state 一致性必须由 manager 的安全窗口保证。
 #[derive(Debug)]
 pub struct TransactionInfoPruner {
     ledger_db: Arc<LedgerDb>,
@@ -24,6 +29,7 @@ impl DBSubPruner for TransactionInfoPruner {
 
     fn prune(&self, current_progress: Version, target_version: Version) -> Result<()> {
         let mut batch = SchemaBatch::new();
+        // 删除范围和 progress 元数据必须原子写入同一个 SchemaBatch。
         TransactionInfoDb::prune(current_progress, target_version, &mut batch)?;
         batch.put::<DbMetadataSchema>(
             &DbMetadataKey::TransactionInfoPrunerProgress,
@@ -34,6 +40,7 @@ impl DBSubPruner for TransactionInfoPruner {
 }
 
 impl TransactionInfoPruner {
+    /// 创建 transaction info 子 pruner，并在启动时完成 catch-up。
     pub(in crate::pruner) fn new(
         ledger_db: Arc<LedgerDb>,
         metadata_progress: Version,

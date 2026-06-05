@@ -37,8 +37,12 @@ use aptos_vm::aptos_vm::AptosVMBlockExecutor;
 use std::sync::Arc;
 use tokio::runtime::Handle;
 
-/// Creates the event subscription service and two reconfiguration
-/// notification listeners (for mempool and consensus, respectively).
+/// 创建事件订阅服务，并为需要感知链上配置变化的组件分配 listener。
+///
+/// `EventSubscriptionService` 背后持有可替换的 `DbReaderWriter`，state sync 提交新版本后
+/// 会通过它把 reconfiguration 和特定链上事件分发给 mempool、consensus、observer、
+/// DKG 和 JWK consensus。每个 listener 都是组件专属消费端，避免一个组件消费事件后
+/// 影响其他组件。
 pub fn create_event_subscription_service(
     node_config: &NodeConfig,
     db_rw: &DbReaderWriter,
@@ -50,22 +54,22 @@ pub fn create_event_subscription_service(
     Option<(
         ReconfigNotificationListener<DbBackedOnChainConfig>,
         EventNotificationListener,
-    )>, // (reconfig_events, dkg_start_events) for DKG
+    )>, // DKG 使用的 `(reconfig_events, dkg_start_events)`。
     Option<(
         ReconfigNotificationListener<DbBackedOnChainConfig>,
         EventNotificationListener,
-    )>, // (reconfig_events, jwk_updated_events) for JWK consensus
+    )>, // JWK consensus 使用的 `(reconfig_events, jwk_updated_events)`。
 ) {
-    // Create the event subscription service
+    // 事件订阅服务共享 DB 句柄，用于在提交版本推进后读取链上配置和事件。
     let mut event_subscription_service =
         EventSubscriptionService::new(Arc::new(RwLock::new(db_rw.clone())));
 
-    // Create a reconfiguration subscription for mempool
+    // mempool 必须感知 reconfiguration，以便刷新交易校验器和广播策略。
     let mempool_reconfig_subscription = event_subscription_service
         .subscribe_to_reconfigurations()
         .expect("Mempool must subscribe to reconfigurations");
 
-    // Create a reconfiguration subscription for consensus observer (if enabled)
+    // consensus observer 只有在启用 observer 模式时才需要跟随 epoch/config 变化。
     let consensus_observer_reconfig_subscription =
         if node_config.consensus_observer.observer_enabled {
             Some(
@@ -77,7 +81,7 @@ pub fn create_event_subscription_service(
             None
         };
 
-    // Create a reconfiguration subscription for consensus
+    // 只有 validator 运行 consensus；fullnode 不创建 consensus reconfig listener。
     let consensus_reconfig_subscription = if node_config.base.role.is_validator() {
         Some(
             event_subscription_service
@@ -88,7 +92,8 @@ pub fn create_event_subscription_service(
         None
     };
 
-    // Create reconfiguration subscriptions for DKG
+    // DKG 需要同时接收 reconfiguration 和 DKG start 事件；二者共同决定 epoch 内密钥
+    // 生成任务何时启动和何时结束。
     let dkg_subscriptions = if node_config.base.role.is_validator() {
         let reconfig_events = event_subscription_service
             .subscribe_to_reconfigurations()
@@ -104,7 +109,8 @@ pub fn create_event_subscription_service(
         None
     };
 
-    // Create reconfiguration subscriptions for JWK consensus
+    // JWK consensus 需要 reconfiguration 和 ObservedJWKsUpdated 事件，前者切换 epoch，
+    // 后者触发 keyless/JWK 相关共识输入更新。
     let jwk_consensus_subscriptions = if node_config.base.role.is_validator() {
         let reconfig_events = event_subscription_service
             .subscribe_to_reconfigurations()
@@ -127,7 +133,11 @@ pub fn create_event_subscription_service(
     )
 }
 
-/// Sets up all state sync runtimes and return the notification endpoints
+/// 启动 state sync 相关 runtime，并返回跨组件 notification 端点。
+///
+/// state sync 共享一个 runtime 承载 data client、data streaming service、storage service
+/// server 和 driver。driver 持有 `ChunkExecutor` 提交同步数据，并通过返回的 listener
+/// 或 notifier 与 mempool、consensus 和 storage service 交接提交进度。
 pub fn start_state_sync_and_get_notification_handles(
     node_config: &NodeConfig,
     storage_network_interfaces: ApplicationNetworkInterfaces<StorageServiceMessage>,
@@ -140,7 +150,7 @@ pub fn start_state_sync_and_get_notification_handles(
     MempoolNotificationListener,
     ConsensusNotifier,
 )> {
-    // Create a single shared runtime for all state sync subsystems
+    // state sync 子系统共享一个 runtime，避免每个取数/流式/提交组件单独创建线程池。
     let state_sync_config = node_config.state_sync;
     let runtime = aptos_runtimes::spawn_named_runtime(
         "state-sync".into(),
@@ -148,24 +158,26 @@ pub fn start_state_sync_and_get_notification_handles(
     );
     let handle = runtime.handle().clone();
 
-    // Get the network client and events
+    // storage service 网络接口同时供本地 data client 主动取数和本地 server 接收入站 RPC。
     let network_client = storage_network_interfaces.network_client;
     let network_service_events = storage_network_interfaces.network_service_events;
 
-    // Start the data client
+    // data client 负责选择 peer、发送 storage service 请求并维护数据摘要。
     let peers_and_metadata = network_client.get_peers_and_metadata();
     let aptos_data_client =
         setup_aptos_data_client(node_config, network_client, db_rw.reader.clone(), &handle)?;
 
-    // Start the data streaming service
+    // streaming service 在 data client 之上提供连续数据流，driver 通过 client 端拉取 chunk。
     let streaming_service_client =
         setup_data_streaming_service(state_sync_config, aptos_data_client.clone(), &handle)?;
 
-    // Create the chunk executor and persistent storage
+    // chunk executor 负责把同步到的 transaction/output chunk 执行并提交到 DB；
+    // metadata storage 记录 state sync driver 自己的恢复进度。
     let chunk_executor = Arc::new(ChunkExecutor::<AptosVMBlockExecutor>::new(db_rw.clone()));
     let metadata_storage = PersistentMetadataStorage::new(&node_config.storage.dir());
 
-    // Create notification senders and listeners for mempool, consensus and the storage service
+    // 创建跨组件通知通道：state sync 提交新版本后通知 mempool 清理交易，向 consensus
+    // 回复同步请求，并通知 storage service 刷新可服务范围。
     let (mempool_notifier, mempool_listener) =
         aptos_mempool_notifications::new_mempool_notifier_listener_pair(
             state_sync_config
@@ -181,7 +193,7 @@ pub fn start_state_sync_and_get_notification_handles(
     let (storage_service_notifier, storage_service_listener) =
         aptos_storage_service_notifications::new_storage_service_notifier_listener_pair();
 
-    // Start the state sync storage service
+    // 先启动 storage service server，使本节点可以响应其他 peer 的取数请求。
     setup_state_sync_storage_service(
         state_sync_config,
         peers_and_metadata,
@@ -191,7 +203,8 @@ pub fn start_state_sync_and_get_notification_handles(
         &handle,
     )?;
 
-    // Create the state sync driver factory
+    // 创建并启动 driver。driver 会消费 consensus listener、event subscription 和 streaming
+    // client，并在必要时通过 chunk executor 推进本地存储版本。
     let state_sync = DriverFactory::create_and_spawn_driver(
         Some(handle),
         node_config,
@@ -208,7 +221,7 @@ pub fn start_state_sync_and_get_notification_handles(
         TimeService::real(),
     );
 
-    // Create a new state sync runtime handle
+    // 用 runtime 和 driver handle 包装成 `StateSyncRuntime`，外层可等待初始化完成。
     let state_sync_runtime = StateSyncRuntime::new(runtime, state_sync);
 
     Ok((
@@ -219,13 +232,16 @@ pub fn start_state_sync_and_get_notification_handles(
     ))
 }
 
-/// Sets up the data streaming service on the given runtime handle
+/// 在共享 state sync runtime 上启动 data streaming service。
+///
+/// 返回的 client 是 driver 请求数据流的入口；listener 被 service 任务持有。若 runtime
+/// 被 drop，已有流会终止，driver 需要通过错误路径重新决策。
 fn setup_data_streaming_service(
     state_sync_config: StateSyncConfig,
     aptos_data_client: AptosDataClient,
     handle: &Handle,
 ) -> anyhow::Result<StreamingServiceClient> {
-    // Create the data streaming service
+    // 创建 client/listener 对：driver 持有 client，service 任务持有 listener。
     let (streaming_service_client, streaming_service_listener) =
         new_streaming_service_client_listener_pair();
     let data_streaming_service = DataStreamingService::new(
@@ -236,23 +252,26 @@ fn setup_data_streaming_service(
         TimeService::real(),
     );
 
-    // Spawn the data streaming service on the shared runtime
+    // service 在共享 runtime 上运行，内部根据 data client 响应推进各个 stream。
     handle.spawn(data_streaming_service.start_service());
 
     Ok(streaming_service_client)
 }
 
-/// Sets up the aptos data client on the given runtime handle
+/// 在共享 state sync runtime 上启动 Aptos data client 和数据摘要 poller。
+///
+/// data client 封装 storage service client、peer metadata 和本地 storage reader。poller
+/// 周期性拉取/刷新 peer 数据摘要，供 streaming service 选择可用数据源。
 fn setup_aptos_data_client(
     node_config: &NodeConfig,
     network_client: NetworkClient<StorageServiceMessage>,
     storage: Arc<dyn DbReader>,
     handle: &Handle,
 ) -> anyhow::Result<AptosDataClient> {
-    // Create the storage service client
+    // storage service client 通过网络 RPC 向 peer 请求 ledger/state 数据。
     let storage_service_client = StorageServiceClient::new(network_client);
 
-    // Create the data client and spawn the data poller
+    // 创建 data client 后立即启动 poller；poller 生命周期由 state sync runtime 约束。
     let (aptos_data_client, data_summary_poller) = AptosDataClient::new(
         node_config.state_sync.aptos_data_client,
         node_config.base.clone(),
@@ -266,7 +285,10 @@ fn setup_aptos_data_client(
     Ok(aptos_data_client)
 }
 
-/// Sets up the state sync storage service on the given runtime handle
+/// 在共享 state sync runtime 上启动本地 storage service server。
+///
+/// server 消费 storage service 网络事件，读取本地 DB，并通过 notification listener 感知
+/// 新提交版本。它只服务读取请求，不参与本地 chunk 提交。
 fn setup_state_sync_storage_service(
     config: StateSyncConfig,
     peers_and_metadata: Arc<PeersAndMetadata>,
@@ -275,7 +297,7 @@ fn setup_state_sync_storage_service(
     storage_service_listener: StorageServiceNotificationListener,
     handle: &Handle,
 ) -> anyhow::Result<()> {
-    // Spawn the state sync storage service servers on the shared runtime
+    // `StorageReader` 包装 DB reader 和服务配置，用于限制历史读取、压缩和响应大小。
     let storage_reader = StorageReader::new(
         config.storage_service,
         Arc::clone(&db_rw.reader),

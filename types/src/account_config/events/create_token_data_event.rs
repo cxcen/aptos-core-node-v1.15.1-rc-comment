@@ -17,6 +17,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token 模块 `CreateTokenDataEvent` legacy 事件的 Rust 表示。
 pub struct CreateTokenDataEvent {
     id: TokenDataId,
     description: String,

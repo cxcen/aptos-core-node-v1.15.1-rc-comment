@@ -1,16 +1,17 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Similar to `state_node_index`, this records the same node replacement information except that
-//! the stale nodes here are the latest in at least one epoch.
+//! 本模块记录跨 epoch 仍需保留边界信息的 stale JMT node 索引。
+//!
+//! 它与普通 stale node 索引使用相同 key layout，但只收录至少在某个 epoch 内曾是最新节点
+//! 的条目，供跨 epoch pruning 判断安全删除边界。
 //!
 //! ```text
 //! |<--------------key-------------->|
 //! | stale_since_version | node_key |
 //! ```
 //!
-//! `stale_since_version` is serialized in big endian so that records in RocksDB will be in order of
-//! its numeric value.
+//! `stale_since_version` 使用 big-endian 编码，使按字节顺序扫描等价于按 stale 版本递增。
 
 use crate::schema::{
     ensure_slice_len_eq, ensure_slice_len_gt, STALE_NODE_INDEX_CROSS_EPOCH_CF_NAME,

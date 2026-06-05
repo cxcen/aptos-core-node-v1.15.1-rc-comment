@@ -13,7 +13,7 @@ pub enum CrossShardMsg {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RemoteTxnWrite {
     state_key: StateKey,
-    // The write op is None if the transaction is aborted.
+    // 交易 aborted 时 write op 为 `None`，接收 shard 会把对应远端值视为不存在。
     write_op: Option<WriteOp>,
 }
 

@@ -21,6 +21,11 @@ use aptos_vm_types::{
 use derive_more::{Deref, DerefMut};
 use move_core_types::vm_status::VMStatus;
 
+/// 用户交易 prologue 阶段的 session。
+///
+/// prologue 从基础状态开始运行，产出的系统 change set 会成为用户主体 session 的可见基础。
+/// gas feature version 较新时会显式结束 prologue session 并重新创建 user session，从而刷新
+/// data cache 和 resource group cache，保证用户主体的读成本按真实加载计费。
 #[derive(Deref, DerefMut)]
 pub struct PrologueSession<'r> {
     #[deref]
@@ -57,13 +62,11 @@ impl<'r> PrologueSession<'r> {
         let Self { session } = self;
 
         if vm.gas_feature_version() >= 1 {
-            // Create a new session so that the data cache is flushed.
-            // This is to ensure we correctly charge for loading certain resources, even if they
-            // have been previously cached in the prologue.
+            // 创建新 session 以刷新 data cache，确保用户主体重新加载 prologue 已读资源时仍按
+            // 真实成本计费。
             //
-            // TODO(Gas): Do this in a better way in the future, perhaps without forcing the data cache to be flushed.
-            // By releasing resource group cache, we start with a fresh slate for resource group
-            // cost accounting.
+            // TODO(Gas)：未来应寻找更精细的计费方式，避免为了成本边界强制刷新整个 data cache。
+            // 同时释放 resource group cache，让资源组成本统计从用户主体阶段重新开始。
 
             let change_set = session.finish_with_squashed_change_set(
                 change_set_configs,

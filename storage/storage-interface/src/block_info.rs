@@ -8,6 +8,11 @@ use aptos_types::{
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 
+/// 从 `NewBlockEvent` 中抽取出的轻量块信息。
+///
+/// 该结构随交易版本一起存储，帮助读取侧把账本版本映射回共识块边界。
+/// `Version` 仍然是交易级递增序号；这里的 `first_version` 表示该块第一笔交易
+/// 在账本中的版本，因此它不能单独代表块是否已经完成提交。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(proptest_derive::Arbitrary))]
 pub enum BlockInfo {
@@ -51,12 +56,17 @@ impl Deref for BlockInfo {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(proptest_derive::Arbitrary))]
 pub struct BlockInfoV0 {
-    /// Block hash.
+    /// 块哈希，对应 `NewBlockEvent::hash`。
     id: HashValue,
+    /// 块所属 epoch，用于和 LedgerInfo 的 epoch 边界对齐。
     epoch: u64,
+    /// 共识轮次；同一 epoch 内递增但不等同于交易版本。
     round: u64,
+    /// 提议该块的验证者地址。
     proposer: AccountAddress,
+    /// 该块第一笔交易的账本版本，是块信息与交易序列之间的连接点。
     first_version: Version,
+    /// 块时间戳，单位为微秒，来自链上 new block event。
     timestamp_usecs: u64,
 }
 

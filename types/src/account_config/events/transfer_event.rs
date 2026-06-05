@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// object 模块 `TransferEvent` legacy 事件的 Rust 表示。
 pub struct TransferEvent {
     object: AccountAddress,
     from: AccountAddress,

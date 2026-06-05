@@ -4,26 +4,25 @@
 use crate::liveness::proposer_election::ProposerElection;
 use aptos_consensus_types::common::{Author, Round};
 
-/// The rotating proposer maps a round to an author according to a round-robin rotation.
-/// A fixed proposer strategy loses liveness when the fixed proposer is down. Rotating proposers
-/// won't gather quorum certificates to machine loss/byzantine behavior on f/n rounds.
+/// 按 round-robin 将 round 映射到 proposer。
+///
+/// 固定 proposer 下，唯一 proposer 宕机会直接损害 liveness；轮换 proposer
+/// 把机器故障或 Byzantine proposer 的影响分散到其负责的 round。
 pub struct RotatingProposer {
-    // Ordering of proposers to rotate through (all honest replicas must agree on this)
+    // proposer 轮换顺序；所有诚实副本必须使用同一顺序。
     proposers: Vec<Author>,
-    // Number of contiguous rounds (i.e. round numbers increase by 1) a proposer is active
-    // in a row
+    // 同一 proposer 连续负责的 round 数。
     contiguous_rounds: u32,
 }
 
-/// Choose a proposer that is going to be the single leader (relevant for a mock fixed proposer
-/// election only).
+/// 为 mock 固定 proposer 选出唯一 leader。
 pub fn choose_leader(peers: Vec<Author>) -> Author {
-    // As it is just a tmp hack function, pick the min PeerId to be a proposer.
+    // 临时测试策略：选择最小 PeerId 作为 proposer。
     peers.into_iter().min().expect("No trusted peers found!")
 }
 
 impl RotatingProposer {
-    /// With only one proposer in the vector, it behaves the same as a fixed proposer strategy.
+    /// 当列表中只有一个 proposer 时，行为等价于固定 proposer。
     pub fn new(proposers: Vec<Author>, contiguous_rounds: u32) -> Self {
         Self {
             proposers,

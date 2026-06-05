@@ -33,11 +33,10 @@ use thiserror::Error;
 #[cfg(test)]
 mod tests;
 
-// Maximum channel sizes for each notification subscriber. If messages are not
-// consumed, they will be dropped (oldest messages first). The remaining messages
-// will be retrieved using FIFO ordering.
+// 每个事件订阅者的最大通知队列长度。使用 KLAST 时，消费者落后会丢弃旧消息，保留较新的
+// 通知；剩余消息仍按 FIFO 交付。
 const EVENT_NOTIFICATION_CHANNEL_SIZE: usize = 100;
-const RECONFIG_NOTIFICATION_CHANNEL_SIZE: usize = 1; // Note: this should be 1 to ensure only the latest reconfig is consumed
+const RECONFIG_NOTIFICATION_CHANNEL_SIZE: usize = 1; // 只保留最新 reconfig，避免组件处理过期 epoch。
 
 #[derive(Clone, Debug, Deserialize, Error, PartialEq, Eq, Serialize)]
 pub enum Error {
@@ -57,34 +56,37 @@ impl From<SendError> for Error {
     }
 }
 
-/// The interface between state sync and the subscription notification service,
-/// allowing state sync to notify the subscription service of new events.
+/// state sync 通知事件订阅服务的接口。
+///
+/// state sync 在提交版本推进后调用该接口，事件订阅服务根据 EventKey、v2 tag 和
+/// reconfiguration 事件把通知分发给各组件。通知失败只说明订阅端通道异常，不回滚已提交版本。
 pub trait EventNotificationSender: Send {
-    /// Notify the subscription service of the events at the specified version.
+    /// 通知指定版本产生的事件。
     fn notify_events(&mut self, version: Version, events: Vec<ContractEvent>) -> Result<(), Error>;
 
-    /// Forces the subscription service to notify subscribers of the current
-    /// on-chain configurations at the specified version.
-    /// This is useful for forcing reconfiguration notifications even if no
-    /// reconfiguration event was processed (e.g., on startup).
+    /// 强制向 reconfiguration 订阅者发送指定版本的当前链上配置。
+    ///
+    /// 启动阶段可能没有实际处理到 new epoch event，但组件仍需要收到一次初始配置快照。
     fn notify_initial_configs(&mut self, version: Version) -> Result<(), Error>;
 }
 
-/// The subscription service offered by state sync, responsible for notifying
-/// subscribers of on-chain events.
+/// state sync 提供的链上事件订阅服务。
+///
+/// 该服务维护订阅索引和 listener channel。它不持久化事件，只在 state sync 提交版本后按
+/// 当前订阅关系分发通知；订阅者消费太慢时，KLAST 队列会丢弃旧通知。
 pub struct EventSubscriptionService {
-    // Event subscription registry
+    // 普通事件订阅索引。
     event_key_subscriptions: HashMap<EventKey, HashSet<SubscriptionId>>,
     event_v2_tag_subscriptions: HashMap<String, HashSet<SubscriptionId>>,
     subscription_id_to_event_subscription: HashMap<SubscriptionId, EventSubscription>,
 
-    // Reconfig subscription registry
+    // reconfiguration 订阅索引。
     reconfig_subscriptions: HashMap<SubscriptionId, ReconfigSubscription>,
 
-    // Database to fetch on-chain configuration data
+    // 读取指定版本链上配置所需的 DB 句柄。
     storage: Arc<RwLock<DbReaderWriter>>,
 
-    // Internal subscription ID generator
+    // 本地订阅 ID 生成器，只在当前进程内唯一。
     subscription_id_generator: U64IdGenerator,
 }
 
@@ -100,13 +102,10 @@ impl EventSubscriptionService {
         }
     }
 
-    /// Returns an EventNotificationListener that can be monitored for
-    /// subscribed events. If an event key is subscribed to, it means the
-    /// EventNotificationListener will be sent a notification every time an
-    /// event with the matching key occurs on-chain. Note: if the notification
-    /// buffer fills up too quickly, older notifications will be dropped. As
-    /// such, it is the responsibility of the subscriber to ensure notifications
-    /// are processed in a timely manner.
+    /// 创建普通事件订阅 listener。
+    ///
+    /// 订阅可以按 v1 `EventKey` 或 v2 type tag 匹配。listener 的 channel 是有界 KLAST；
+    /// 如果订阅者消费太慢，旧通知会被丢弃，因此订阅者需要自行保证处理及时性。
     pub fn subscribe_to_events(
         &mut self,
         event_keys: Vec<EventKey>,
@@ -119,14 +118,14 @@ impl EventSubscriptionService {
         let (notification_sender, notification_receiver) =
             aptos_channel::new(QueueStyle::KLAST, EVENT_NOTIFICATION_CHANNEL_SIZE, None);
 
-        // Create a new event subscription
+        // 创建订阅记录和独立通知通道。
         let subscription_id = self.get_new_subscription_id();
         let event_subscription = EventSubscription {
             notification_sender,
             event_buffer: vec![],
         };
 
-        // Store the new subscription
+        // subscription id 理论上由生成器保证唯一；若冲突说明本地状态已损坏。
         if let Some(old_subscription) = self
             .subscription_id_to_event_subscription
             .insert(subscription_id, event_subscription)
@@ -137,7 +136,7 @@ impl EventSubscriptionService {
             )));
         }
 
-        // Update the event key subscriptions to include the new subscription
+        // 建立 EventKey 到 subscription id 的反向索引。
         for event_key in event_keys {
             self.event_key_subscriptions
                 .entry(event_key)
@@ -147,7 +146,7 @@ impl EventSubscriptionService {
                 .or_insert_with(|| HashSet::from_iter([subscription_id].iter().cloned()));
         }
 
-        // Update the event v2 tag subscriptions to include the new subscription
+        // 建立 v2 tag 到 subscription id 的反向索引。
         for event_tag in event_v2_tags {
             self.event_v2_tag_subscriptions
                 .entry(event_tag)
@@ -162,25 +161,23 @@ impl EventSubscriptionService {
         })
     }
 
-    /// Returns a ReconfigNotificationListener that can be monitored for
-    /// reconfiguration events. Subscribers will be sent a notification
-    /// containing all new on-chain configuration values whenever a new epoch
-    /// begins. Note: if the notification buffer fills up too quickly, older
-    /// notifications will be dropped. As such, it is the responsibility of the
-    /// subscriber to ensure notifications are processed in a timely manner.
+    /// 创建 reconfiguration 订阅 listener。
+    ///
+    /// 每当新 epoch 事件出现，订阅者会收到该版本的链上配置 payload。队列深度为 1，只保留
+    /// 最新 reconfig，避免组件处理过期配置。
     pub fn subscribe_to_reconfigurations(
         &mut self,
     ) -> Result<ReconfigNotificationListener<DbBackedOnChainConfig>, Error> {
         let (notification_sender, notification_receiver) =
             aptos_channel::new(QueueStyle::KLAST, RECONFIG_NOTIFICATION_CHANNEL_SIZE, None);
 
-        // Create a new reconfiguration subscription
+        // 创建 reconfiguration 订阅记录。
         let subscription_id = self.get_new_subscription_id();
         let reconfig_subscription = ReconfigSubscription {
             notification_sender,
         };
 
-        // Store the new subscription
+        // subscription id 冲突表示本地生成器或 map 状态异常。
         if self
             .reconfig_subscriptions
             .insert(subscription_id, reconfig_subscription)
@@ -201,9 +198,10 @@ impl EventSubscriptionService {
         self.subscription_id_generator.next()
     }
 
-    /// This notifies all the event subscribers of the new events found at the
-    /// specified version. If a reconfiguration event (i.e., new epoch) is found,
-    /// this method will return true.
+    /// 向所有匹配订阅者发送指定版本的新事件。
+    ///
+    /// 返回值表示本批事件中是否包含 new epoch 事件；调用方据此决定是否继续发送
+    /// reconfiguration 通知。
     fn notify_event_subscribers(
         &mut self,
         version: Version,
@@ -213,7 +211,7 @@ impl EventSubscriptionService {
         let mut event_subscription_ids_to_notify = HashSet::new();
 
         for event in events.iter() {
-            // Process all subscriptions for the current event
+            // 处理当前 event 对应的全部订阅。
             let maybe_subscription_ids = match event {
                 ContractEvent::V1(evt) => self.event_key_subscriptions.get(evt.key()),
                 ContractEvent::V2(evt) => {
@@ -222,9 +220,8 @@ impl EventSubscriptionService {
                 },
             };
             if let Some(subscription_ids) = maybe_subscription_ids {
-                // Add the event to the subscription's pending event buffer
-                // and store the subscriptions that will need to notified once all
-                // events have been processed.
+                // 先把事件加入订阅者的临时 buffer，等本版本所有事件扫描完后再一次性发送，
+                // 保证同一版本的多个匹配事件出现在同一条通知中。
                 for subscription_id in subscription_ids.iter() {
                     if let Some(event_subscription) = self
                         .subscription_id_to_event_subscription
@@ -238,13 +235,13 @@ impl EventSubscriptionService {
                 }
             }
 
-            // Take note if a reconfiguration (new epoch) has occurred
+            // new epoch 事件会触发后续链上配置通知。
             if event.is_new_epoch_event() {
                 reconfig_event_found = true;
             }
         }
 
-        // Notify event subscribers of the new events
+        // 扫描完成后再通知订阅者，避免同一版本被拆成多条通知。
         for event_subscription_id in event_subscription_ids_to_notify {
             if let Some(event_subscription) = self
                 .subscription_id_to_event_subscription
@@ -259,11 +256,10 @@ impl EventSubscriptionService {
         Ok(reconfig_event_found)
     }
 
-    /// This notifies all the reconfiguration subscribers of the on-chain
-    /// configurations at the specified version.
+    /// 向所有 reconfiguration 订阅者发送指定版本的链上配置 payload。
     fn notify_reconfiguration_subscribers(&mut self, version: Version) -> Result<(), Error> {
         if self.reconfig_subscriptions.is_empty() {
-            return Ok(()); // No reconfiguration subscribers!
+            return Ok(()); // 没有 reconfiguration 订阅者。
         }
 
         let new_configs = self.read_on_chain_configs(version)?;
@@ -274,10 +270,10 @@ impl EventSubscriptionService {
         Ok(())
     }
 
-    /// Fetches the configs on-chain at the specified version.
-    /// Note: We cannot assume that all configs will exist on-chain. As such, we
-    /// must fetch each resource one at a time. Reconfig subscribers must be able
-    /// to handle on-chain configs not existing in a reconfiguration notification.
+    /// 读取指定版本的链上配置 payload。
+    ///
+    /// 不能假设所有配置资源都存在；payload 会按需逐项从 DB 读取。订阅者必须能处理某些
+    /// on-chain config 在通知版本不存在的情况。
     fn read_on_chain_configs(
         &self,
         version: Version,
@@ -299,7 +295,7 @@ impl EventSubscriptionService {
             })?
             .epoch();
 
-        // Return the new on-chain config payload (containing all found configs at this version).
+        // payload 内部保留 DB reader 和 version，具体配置由订阅者按类型延迟读取。
         Ok(OnChainConfigPayload::new(
             epoch,
             DbBackedOnChainConfig::new(self.storage.read().reader.clone(), version),
@@ -310,14 +306,13 @@ impl EventSubscriptionService {
 impl EventNotificationSender for EventSubscriptionService {
     fn notify_events(&mut self, version: Version, events: Vec<ContractEvent>) -> Result<(), Error> {
         if events.is_empty() {
-            return Ok(()); // No events!
+            return Ok(()); // 没有事件需要分发。
         }
 
-        // Notify event subscribers and check if a reconfiguration event was processed
+        // 先分发普通事件，并记录是否处理到 reconfiguration 事件。
         let reconfig_event_processed = self.notify_event_subscribers(version, events)?;
 
-        // If a reconfiguration event was found, also notify the reconfig subscribers
-        // of the new configuration values.
+        // 只有出现 new epoch 事件时才发送新配置。
         if reconfig_event_processed {
             self.notify_reconfiguration_subscribers(version)
         } else {
@@ -330,11 +325,13 @@ impl EventNotificationSender for EventSubscriptionService {
     }
 }
 
-/// A unique ID used to identify each subscription.
+/// 当前进程内用于标识订阅的唯一 ID。
 type SubscriptionId = u64;
 
-/// A single event subscription, holding the subscription identifier, channel to
-/// send the corresponding notifications and a buffer to hold pending events.
+/// 单个事件订阅。
+///
+/// `event_buffer` 临时收集同一版本内的所有匹配事件，`notification_sender` 是该订阅者的
+/// 专属有界 channel。
 #[derive(Debug)]
 struct EventSubscription {
     pub event_buffer: Vec<ContractEvent>,
@@ -358,8 +355,7 @@ impl EventSubscription {
     }
 }
 
-/// A single reconfig subscription, holding the channel to send the
-/// corresponding notifications.
+/// 单个 reconfiguration 订阅。
 struct ReconfigSubscription {
     pub notification_sender:
         aptos_channels::aptos_channel::Sender<(), ReconfigNotification<DbBackedOnChainConfig>>,
@@ -382,6 +378,10 @@ impl ReconfigSubscription {
     }
 }
 
+/// 基于 DB 的链上配置 provider。
+///
+/// provider 只保存 reader 和 version；每次 `get<T>()` 都从指定版本读取对应配置资源，
+/// 因此通知创建时不需要预先加载所有配置。
 #[derive(Clone)]
 pub struct DbBackedOnChainConfig {
     pub reader: Arc<dyn DbReader>,
@@ -418,27 +418,30 @@ impl fmt::Debug for DbBackedOnChainConfig {
     }
 }
 
-/// A notification for events.
+/// 普通事件通知。
 #[derive(Debug)]
 pub struct EventNotification {
     pub version: Version,
     pub subscribed_events: Vec<ContractEvent>,
 }
 
-/// A notification for reconfigurations.
+/// reconfiguration 通知。
 #[derive(Debug)]
 pub struct ReconfigNotification<P: OnChainConfigProvider> {
     pub version: Version,
     pub on_chain_configs: OnChainConfigPayload<P>,
 }
 
-/// A subscription listener for on-chain events.
+/// 链上事件订阅 listener。
 pub type EventNotificationListener = NotificationListener<EventNotification>;
 
-/// A subscription listener for reconfigurations.
+/// reconfiguration 订阅 listener。
 pub type ReconfigNotificationListener<P> = NotificationListener<ReconfigNotification<P>>;
 
-/// The component responsible for listening to subscription notifications.
+/// 订阅者侧消费通知的 listener。
+///
+/// listener 实现 `Stream`，上层组件通过 `poll_next` 消费事件；所有 sender 被 drop 后，
+/// `FusedStream::is_terminated()` 会反映通道终止状态。
 #[derive(Debug)]
 pub struct NotificationListener<T> {
     pub notification_receiver: aptos_channels::aptos_channel::Receiver<(), T>,
@@ -448,6 +451,7 @@ impl<T> Stream for NotificationListener<T> {
     type Item = T;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // aptos channel receiver 负责 wake 和终止状态；listener 只是把 Stream 语义暴露给订阅者。
         Pin::new(&mut self.get_mut().notification_receiver).poll_next(cx)
     }
 }

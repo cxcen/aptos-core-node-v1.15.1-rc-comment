@@ -11,21 +11,19 @@ use aptos_types::{
 };
 use std::{collections::HashMap, sync::Arc};
 
-/// Result of the order vote processing. The failure case (Verification error) is returned
-/// as the Error part of the result.
+/// order vote 处理结果；验证类失败通过枚举中的错误分支返回。
 #[derive(Debug, PartialEq, Eq)]
 pub enum OrderVoteReceptionResult {
-    /// The vote has been added but QC has not been formed yet. Return the amount of voting power
-    /// QC currently has.
+    /// vote 已加入，但尚未形成 order certificate；返回当前累计 voting power。
     VoteAdded(u128),
-    /// This block has just been certified after adding the vote.
-    /// Returns the created order certificate and the QC on which the order certificate is based.
+    /// 加入该 vote 后刚形成 order certificate。
+    /// 返回新建的 order certificate 以及它所基于的 QC。
     NewLedgerInfoWithSignatures((Arc<QuorumCert>, LedgerInfoWithSignatures)),
-    /// There might be some issues adding a vote
+    /// 加入 vote 时发生验证问题。
     ErrorAddingVote(VerifyError),
-    /// Error happens when aggregating signature
+    /// 聚合签名时发生错误。
     ErrorAggregatingSignature(VerifyError),
-    /// The author of the order vote is unknown
+    /// order vote author 不在当前 validator set 中。
     UnknownAuthor(Author),
 }
 
@@ -35,17 +33,18 @@ enum OrderVoteStatus {
     NotEnoughVotes(SignatureAggregator<LedgerInfo>),
 }
 
-/// A PendingVotes structure keep track of order votes for the last few rounds
+/// 最近若干 round 的 order vote 聚合状态。
 pub struct PendingOrderVotes {
-    /// Maps LedgerInfo digest to associated signatures.
-    /// Order vote status stores caches the information on whether the votes are enough to form a QC.
-    /// We also store the QC that the order votes certify.
+    /// LedgerInfo digest 到签名聚合状态的映射。
+    ///
+    /// 状态缓存是否已有足够 vote 形成 order certificate，并保存这些 order vote
+    /// 所认证的 QC。
     li_digest_to_votes:
         HashMap<HashValue /* LedgerInfo digest */, (QuorumCert, OrderVoteStatus)>,
 }
 
 impl PendingOrderVotes {
-    /// Creates an empty PendingOrderVotes structure
+    /// 创建空的 order vote 聚合状态。
     pub fn new() -> Self {
         Self {
             li_digest_to_votes: HashMap::new(),
@@ -56,20 +55,20 @@ impl PendingOrderVotes {
         self.li_digest_to_votes.contains_key(li_digest)
     }
 
-    /// Add a vote to the pending votes
-    // TODO: Should we add any counters here?
+    /// 将 order vote 加入待聚合集合。
+    // TODO: 评估这里是否需要增加指标。
     pub fn insert_order_vote(
         &mut self,
         order_vote: &OrderVote,
         validator_verifier: &ValidatorVerifier,
         verified_quorum_cert: Option<QuorumCert>,
     ) -> OrderVoteReceptionResult {
-        // derive data from order vote
+        // 从 order vote 派生聚合 key。
         let li_digest = order_vote.ledger_info().hash();
 
-        // obtain the ledger info with signatures associated to the order vote's ledger info
+        // 取得该 order vote 对应 LedgerInfo 的签名聚合状态。
         let (quorum_cert, status) = self.li_digest_to_votes.entry(li_digest).or_insert_with(|| {
-            // if the ledger info with signatures doesn't exist yet, create it
+            // 首次看到该 LedgerInfo 时创建聚合器，并保存其基础 QC。
             (
                 verified_quorum_cert.expect(
                     "Quorum Cert is expected when creating a new entry in pending order votes",
@@ -82,14 +81,14 @@ impl PendingOrderVotes {
 
         match status {
             OrderVoteStatus::EnoughVotes(li_with_sig) => {
-                // we already have enough votes for this ledger info
+                // 该 LedgerInfo 已有足够 vote，直接返回缓存结果。
                 OrderVoteReceptionResult::NewLedgerInfoWithSignatures((
                     Arc::new(quorum_cert.clone()),
                     li_with_sig.clone(),
                 ))
             },
             OrderVoteStatus::NotEnoughVotes(sig_aggregator) => {
-                // we don't have enough votes for this ledger info yet
+                // 该 LedgerInfo 尚未达到足够 voting power，继续聚合。
                 let validator_voting_power =
                     validator_verifier.get_voting_power(&order_vote.author());
                 if validator_voting_power.is_none() {
@@ -156,7 +155,7 @@ impl PendingOrderVotes {
         }
     }
 
-    // Removes votes older than highest_ordered_round
+    // 移除不高于 `highest_ordered_round` 的旧 order votes。
     pub fn garbage_collect(&mut self, highest_ordered_round: u64) {
         self.li_digest_to_votes
             .retain(|_, (_, status)| match status {
@@ -189,7 +188,7 @@ mod tests {
         validator_verifier::random_validator_verifier,
     };
 
-    /// Creates a random ledger info for epoch 1 and round 1.
+    /// 创建 epoch 1、round 1 的随机 ledger info。
     fn random_ledger_info() -> LedgerInfo {
         LedgerInfo::new(
             BlockInfo::new(1, 0, HashValue::random(), HashValue::random(), 0, 0, None),
@@ -200,12 +199,12 @@ mod tests {
     #[test]
     fn order_vote_aggregation() {
         ::aptos_logger::Logger::init_for_testing();
-        // set up 4 validators
+        // 设置 4 个 validators。
         let (signers, verifier) = random_validator_verifier(4, Some(2), false);
 
         let mut pending_order_votes = PendingOrderVotes::new();
 
-        // create random vote from validator[0]
+        // 创建来自 validator[0] 的随机 order vote。
         let li1 = random_ledger_info();
         let qc = QuorumCert::dummy();
         let order_vote_1_author_0 = OrderVote::new_with_signature(
@@ -214,7 +213,7 @@ mod tests {
             signers[0].sign(&li1).expect("Unable to sign ledger info"),
         );
 
-        // first time a new order vote is added -> OrderVoteAdded
+        // 首次加入新 order vote -> VoteAdded。
         assert_eq!(
             pending_order_votes.insert_order_vote(
                 &order_vote_1_author_0,
@@ -224,13 +223,13 @@ mod tests {
             OrderVoteReceptionResult::VoteAdded(1)
         );
 
-        // same author voting for the same thing -> OrderVoteAdded
+        // 同一 author 为同一结果投票 -> VoteAdded。
         assert_eq!(
             pending_order_votes.insert_order_vote(&order_vote_1_author_0, &verifier, None),
             OrderVoteReceptionResult::VoteAdded(1)
         );
 
-        // same author voting for a different result -> EquivocateVote
+        // 不同 author 为不同结果投票 -> VoteAdded。
         let li2 = random_ledger_info();
         let order_vote_2_author_1 = OrderVote::new_with_signature(
             signers[1].author(),
@@ -279,7 +278,7 @@ mod tests {
         let mut partial_signatures = PartialSignatures::empty();
         let qc = QuorumCert::dummy();
 
-        // create random vote from validator[0]
+        // 创建来自 validator[0] 的随机 order vote。
         let li = random_ledger_info();
         let li_hash = li.hash();
         let vote_0 = OrderVote::new_with_signature(

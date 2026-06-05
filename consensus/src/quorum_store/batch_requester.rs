@@ -21,6 +21,8 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, time};
 
 struct BatchRequesterState {
+    /// 当前可请求的 responders 来自 ProofOfStore 的签名者集合。
+    /// ProofOfStore 证明这些节点签收过 batch，但请求仍可能因为本地 DB 清理、过期或网络失败而返回 NotFound。
     signers: Arc<Mutex<BTreeSet<PeerId>>>,
     next_index: usize,
     num_retries: usize,
@@ -41,7 +43,7 @@ impl BatchRequesterState {
         let signers = self.signers.lock();
         if self.num_retries == 0 {
             let mut rng = rand::thread_rng();
-            // make sure nodes request from the different set of nodes
+            // 首轮随机起点，避免所有节点总是向同一批 signer 拉取 payload。
             self.next_index = rng.r#gen::<usize>() % signers.len();
             counters::SENT_BATCH_REQUEST_COUNT.inc_by(num_peers as u64);
         } else {
@@ -105,6 +107,8 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
         responders: Arc<Mutex<BTreeSet<PeerId>>>,
         mut subscriber_rx: oneshot::Receiver<PersistedValue<BatchInfoExt>>,
     ) -> ExecutorResult<Vec<SignedTransaction>> {
+        // 请求边界：digest/expiration 来自 proposal 中的 batch info；只有拿到完整 payload
+        // 或本地订阅到持久化 batch 时才返回交易。ProofOfStore 不携带交易本体，也不代表执行/提交。
         let validator_verifier = self.validator_verifier.clone();
         let mut request_state = BatchRequesterState::new(responders, self.retry_limit);
         let network_sender = self.network_sender.clone();
@@ -138,7 +142,8 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                                 let payload = batch.into_transactions();
                                 return Ok(payload);
                             }
-                            // Short-circuit if the chain has moved beyond expiration
+                            // 如果对端用有效 LI 证明链上时间已经超过 batch expiration，
+                            // 则该 digest 不再需要继续重试；否则 NotFound 可能只是对端暂时没有本地 payload。
                             Ok(BatchResponse::NotFound(ledger_info)) => {
                                 counters::RECEIVED_BATCH_NOT_FOUND_COUNT.inc();
                                 if ledger_info.commit_info().epoch() == epoch
@@ -164,6 +169,7 @@ impl<T: QuorumStoreSender + Sync + 'static> BatchRequester<T> {
                     result = &mut subscriber_rx => {
                         match result {
                             Ok(persisted_value) => {
+                                // 本地 batch_store 持久化后的订阅回调优先返回，避免继续占用网络重试窗口。
                                 counters::RECEIVED_BATCH_FROM_SUBSCRIPTION_COUNT.inc();
                                 let (_, maybe_payload) = persisted_value.unpack();
                                 return Ok(maybe_payload.expect("persisted value must exist"));

@@ -51,10 +51,10 @@ impl PersistedAuxiliaryInfoDb {
         self.db.get::<PersistedAuxiliaryInfoSchema>(&version)
     }
 
-    /// Returns an iterator that yields `num_persisted_auxiliary_info` persisted_auxiliary_info
-    /// starting from `start_version`.
+    /// 返回从 `start_version` 开始的连续 `PersistedAuxiliaryInfo` 迭代器。
     ///
-    /// Requires the caller to not query the data beyond the latest version.
+    /// 调用方必须保证请求范围不超过最新已提交版本。对于早期数据库缺少辅助信息的版本，该接口会
+    /// 用 `PersistedAuxiliaryInfo::None` 补齐前缀，以保持与交易版本数量对齐。
     pub(crate) fn get_persisted_auxiliary_info_iter(
         &self,
         start_version: Version,
@@ -67,11 +67,10 @@ impl PersistedAuxiliaryInfoDb {
         )
     }
 
-    /// Same as `get_persisted_auxiliary_info_iter`, but with custom `ReadOptions`.
+    /// 与 `get_persisted_auxiliary_info_iter()` 相同，但通过工厂函数提供 `ReadOptions`。
     ///
-    /// Takes a factory closure instead of a single `ReadOptions` because this method
-    /// may create more than one RocksDB iterator internally, and `ReadOptions` is not
-    /// `Clone`.
+    /// 这里接收工厂闭包而不是单个 `ReadOptions`，因为函数在空库判定路径可能创建多个
+    /// RocksDB iterator，而 `ReadOptions` 不是 `Clone`。每次创建 iterator 都获得独立配置。
     pub(crate) fn get_persisted_auxiliary_info_iter_with_opts(
         &self,
         start_version: Version,
@@ -93,9 +92,8 @@ impl PersistedAuxiliaryInfoDb {
             if iter.next().transpose()?.is_some() {
                 return Ok(Box::new(std::iter::empty()));
             }
-            // Note in this case we return all Nones. We rely on the caller to not query future
-            // data when the DB is empty.
-            // TODO(grao): This will be unreachable in the future, consider make it an error later.
+            // 数据库完全为空时返回全 `None`，兼容早期没有持久化辅助信息的账本。调用方仍必须
+            // 保证没有查询未来版本；待所有数据库都具备该列族进度后，可考虑把该分支改为错误。
             start_version + num_persisted_auxiliary_info as u64
         };
         let num_none = std::cmp::min(
@@ -138,7 +136,10 @@ impl PersistedAuxiliaryInfoDb {
         batch.put::<PersistedAuxiliaryInfoSchema>(&version, persisted_info)
     }
 
-    /// Deletes the persisted auxiliary info between a range of version in [begin, end)
+    /// 删除 `[begin, end)` 范围内的持久化辅助信息。
+    ///
+    /// 该函数只写入删除操作，不更新裁剪进度；调用方负责把它和其他 ledger 子表的裁剪放在同一
+    /// 批次或同一调度轮次中。
     pub(crate) fn prune(begin: Version, end: Version, batch: &mut SchemaBatch) -> Result<()> {
         for version in begin..end {
             batch.delete::<PersistedAuxiliaryInfoSchema>(&version)?;

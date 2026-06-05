@@ -37,19 +37,22 @@ pub(crate) fn next_round(round: Round) -> Result<Round, Error> {
     u64::checked_add(round, 1).ok_or(Error::IncorrectRound(round))
 }
 
-/// @TODO consider a cache of verified QCs to cut down on verification costs
+/// SafetyRules 持有 consensus 私钥，并在签名前执行本地安全规则。
+///
+/// 持久化状态由 PersistentSafetyStorage 管理；last_voted_round、preferred_round、
+/// one_chain_round 和 highest_timeout_round 共同约束后续 proposal、vote、timeout 和 order vote。
+/// TODO：考虑缓存已验证的 QC，减少重复验签成本。
 pub struct SafetyRules {
     pub(crate) persistent_storage: PersistentSafetyStorage,
     pub(crate) validator_signer: Option<ValidatorSigner>,
     pub(crate) epoch_state: Option<EpochState>,
-    // Skip verification of signatures and well-formed, this can be set if it's used in local mode
-    // where consensus already verifies.
+    // local 模式下 consensus 已完成签名和结构校验，因此可以跳过 SafetyRules 内部的重复验签。
     pub(crate) skip_sig_verify: bool,
 }
 
 impl SafetyRules {
-    /// Constructs a new instance of SafetyRules with the given persistent storage and the
-    /// consensus private keys
+    /// 使用给定持久化存储创建 SafetyRules 实例。
+    /// consensus 私钥会在 initialize 时根据 epoch_state 和存储中的 key 完成绑定。
     pub fn new(persistent_storage: PersistentSafetyStorage, skip_sig_verify: bool) -> Self {
         Self {
             persistent_storage,
@@ -59,7 +62,8 @@ impl SafetyRules {
         }
     }
 
-    /// Validity checks
+    /// 对 vote proposal 做基础合法性检查，并生成后续签名用的 VoteData。
+    /// 这里验证 epoch、QC、可选的 proposal 签名以及 accumulator extension。
     pub(crate) fn verify_proposal(
         &mut self,
         vote_proposal: &VoteProposal,
@@ -169,7 +173,8 @@ impl SafetyRules {
         }
     }
 
-    /// Second voting rule
+    /// preferred_round 规则：proposal 的 1-chain round 不能低于持久化的 preferred_round。
+    /// 通过后会观察 QC，并可能推进 one_chain_round/preferred_round。
     fn verify_and_update_preferred_round(
         &mut self,
         quorum_cert: &QuorumCert,
@@ -187,7 +192,7 @@ impl SafetyRules {
         Ok(self.observe_qc(quorum_cert, safety_data))
     }
 
-    /// This verifies whether the author of one proposal is the validator signer
+    /// 验证 proposal author 是否等于本地 validator signer 的 author。
     fn verify_author(&self, author: Option<Author>) -> Result<(), Error> {
         let validator_signer_author = &self.signer()?.author();
         let author = author
@@ -200,7 +205,7 @@ impl SafetyRules {
         Ok(())
     }
 
-    /// This verifies the epoch given against storage for consistent verification
+    /// 用持久化 SafetyData 中的 epoch 校验输入 epoch，防止跨 epoch 使用旧提案或旧证明签名。
     pub(crate) fn verify_epoch(&self, epoch: u64, safety_data: &SafetyData) -> Result<(), Error> {
         if epoch != safety_data.epoch {
             return Err(Error::IncorrectEpoch(epoch, safety_data.epoch));
@@ -209,7 +214,8 @@ impl SafetyRules {
         Ok(())
     }
 
-    /// First voting rule
+    /// round 单调性规则：同一 epoch 内只能为严格递增的 round 投票或签 timeout。
+    /// 通过后立即更新 last_voted_round，调用方负责把 SafetyData 写回持久化存储。
     pub(crate) fn verify_and_update_last_vote_round(
         &self,
         round: Round,
@@ -231,7 +237,7 @@ impl SafetyRules {
         Ok(())
     }
 
-    /// This verifies a QC has valid signatures.
+    /// 验证 QC 聚合签名是否符合当前 epoch 的 validator verifier。
     pub(crate) fn verify_qc(&self, qc: &QuorumCert) -> Result<(), Error> {
         let epoch_state = self.epoch_state()?;
 
@@ -242,7 +248,7 @@ impl SafetyRules {
         Ok(())
     }
 
-    // Internal functions mapped to the public interface to enable exhaustive logging and metrics
+    // public 接口映射到这些 guarded_* 内部函数，统一记录日志和 metrics。
 
     fn guarded_consensus_state(&mut self) -> Result<ConsensusState, Error> {
         let waypoint = self.persistent_storage.waypoint()?;
@@ -273,7 +279,7 @@ impl SafetyRules {
             .cloned()
             .ok_or(Error::InvalidLedgerInfo)?;
 
-        // Update the waypoint to a newer value, this might still be older than the current epoch.
+        // 尝试把 waypoint 推进到证明携带的更新版本；它仍可能落后于当前持久化 epoch。
         let new_waypoint = &Waypoint::new_epoch_boundary(ledger_info)
             .map_err(|error| Error::InternalError(error.to_string()))?;
         if new_waypoint.version() > waypoint.version() {
@@ -283,7 +289,7 @@ impl SafetyRules {
         let current_epoch = self.persistent_storage.safety_data()?.epoch;
         match current_epoch.cmp(&epoch_state.epoch) {
             Ordering::Greater => {
-                // waypoint is not up to the current epoch.
+                // waypoint 还没有追上当前持久化 epoch，不能用更旧的证明重新初始化。
                 return Err(Error::WaypointOutOfDate(
                     waypoint.version(),
                     new_waypoint.version(),
@@ -292,7 +298,7 @@ impl SafetyRules {
                 ));
             },
             Ordering::Less => {
-                // start new epoch
+                // 进入新 epoch 时重置 round 相关安全状态，后续签名从 round 0 约束重新开始。
                 self.persistent_storage.set_safety_data(SafetyData::new(
                     epoch_state.epoch,
                     0,
@@ -322,7 +328,7 @@ impl SafetyRules {
                     );
                     Ok(())
                 } else {
-                    // Try to export the consensus key directly from storage.
+                    // 按 ValidatorSet 中的 public key 直接从存储导出匹配的 consensus 私钥。
                     match self.persistent_storage.consensus_sk_by_pk(expected_key) {
                         Ok(consensus_key) => {
                             self.validator_signer =
@@ -363,7 +369,8 @@ impl SafetyRules {
 
         self.verify_qc(block_data.quorum_cert())?;
         self.verify_and_update_preferred_round(block_data.quorum_cert(), &mut safety_data)?;
-        // we don't persist the updated preferred round to save latency (it'd be updated upon voting)
+        // 这里只为提案签名做 preferred_round 检查；为降低延迟，不持久化 observe_qc 产生的更新。
+        // 真正投票时会再次更新并写回 SafetyData。
 
         let signature = self.sign(block_data)?;
         Ok(signature)
@@ -378,20 +385,23 @@ impl SafetyRules {
 
         let old_ledger_info = ledger_info.ledger_info();
 
+        // commit vote 只为“已排序但待提交”的 LedgerInfo 补执行结果签名。旧 LedgerInfo 必须是
+        // ordered-only，或是 fast-forward 恢复时与新 LedgerInfo 指向同一 commit_info 的根证书；
+        // 否则调用方可能把已经提交的不同分支拿来请求签名。
         if !old_ledger_info.commit_info().is_ordered_only()
-            // When doing fast forward sync, we pull the latest blocks and quorum certs from peers
-            // and store them in storage. We then compute the root ordered cert and root commit cert
-            // from storage and start the consensus from there. But given that we are not storing the
-            // ordered cert obtained from order votes in storage, instead of obtaining the root ordered cert
-            // from storage, we set root ordered cert to commit certificate.
-            // This means, the root ordered cert will not have a dummy executed_state_id in this case.
-            // To handle this, we do not raise error if the old_ledger_info.commit_info() matches with
-            // new_ledger_info.commit_info().
+            // fast forward sync 会从 peers 拉取最新 blocks 和 quorum certs 并写入存储，
+            // 然后从存储计算 root ordered cert 和 root commit cert 作为共识启动点。
+            // order vote 产生的 ordered cert 当前不会落库，因此这里用 commit certificate 代替
+            // root ordered cert；这种情况下 root ordered cert 的 executed_state_id 不一定是 dummy。
+            // 如果 old_ledger_info.commit_info() 与 new_ledger_info.commit_info() 完全一致，
+            // 就不把它当作错误。
             && old_ledger_info.commit_info() != new_ledger_info.commit_info()
         {
             return Err(Error::InvalidOrderedLedgerInfo(old_ledger_info.to_string()));
         }
 
+        // 新 LedgerInfo 的 commit_info 必须与 ordered-only 证明里的 block 身份匹配，只允许执行结果字段
+        // 从 dummy/ordered-only 状态变为真实执行输出；这里不重新执行 block，也不替代 pipeline 的一致性检查。
         if !old_ledger_info
             .commit_info()
             .match_ordered_only(new_ledger_info.commit_info())
@@ -402,15 +412,16 @@ impl SafetyRules {
             ));
         }
 
-        // Verify that ledger_info contains at least 2f + 1 dostinct signatures
+        // 验证 ordered proof 至少包含 2f + 1 个不同 validator 的有效签名；commit vote 的签名对象
+        // 是下方的 new_ledger_info，不是这个旧 proof。
         if !self.skip_sig_verify {
             ledger_info
                 .verify_signatures(&self.epoch_state()?.verifier)
                 .map_err(|error| Error::InvalidQuorumCertificate(error.to_string()))?;
         }
 
-        // TODO: add guarding rules in unhappy path
-        // TODO: add extension check
+        // TODO：为 unhappy path 增加保护规则；当前仅保护 ordered-only 到 executed LedgerInfo 的转换。
+        // TODO：增加 extension 检查，避免调用方把不匹配的执行扩展数据带入签名。
 
         let signature = self.sign(&new_ledger_info)?;
 

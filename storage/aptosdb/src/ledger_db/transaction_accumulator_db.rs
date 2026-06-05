@@ -57,12 +57,19 @@ impl TransactionAccumulatorDb {
 }
 
 impl TransactionAccumulatorDb {
-    /// Returns frozen subtree root hashes of the accumulator, from left to right.
+    /// 返回交易 accumulator 的 frozen subtree 根哈希，顺序为从左到右。
+    ///
+    /// `num_transactions` 表示当前账本包含的叶子数量，而不是最新版本号。返回值用于状态同步
+    /// 和证明构造，调用方必须保证该叶子数已经被持久化，否则底层 `HashReader` 会报告缺失节点。
     pub fn get_frozen_subtree_hashes(&self, num_transactions: LeafCount) -> Result<Vec<HashValue>> {
         Accumulator::get_frozen_subtree_hashes(self, num_transactions).map_err(Into::into)
     }
 
-    /// Returns proof for transaction at `version` towards root of ledger at `ledger_version`.
+    /// 返回 `version` 处交易相对于 `ledger_version` 账本根的 accumulator 证明。
+    ///
+    /// `ledger_version + 1` 会转换为叶子数量；调用方必须保证 `version <= ledger_version`，
+    /// 且对应区间未被裁剪。证明只覆盖交易信息哈希在账本 accumulator 中的位置，不代表交易
+    /// 输出或状态值本身已经被读取。
     pub fn get_transaction_proof(
         &self,
         version: Version,
@@ -72,8 +79,10 @@ impl TransactionAccumulatorDb {
             .map_err(Into::into)
     }
 
-    /// Returns proof for `num_txns` consecutive transactions starting from `start_version` towards
-    /// root of ledger at `ledger_version`.
+    /// 返回从 `start_version` 开始连续 `num_txns` 笔交易相对于 `ledger_version` 的范围证明。
+    ///
+    /// `start_version = None` 表示从 accumulator 的起始边界构造证明。该证明用于批量同步或
+    /// 交易范围响应，要求请求区间完全落在 `ledger_version` 已确认的叶子范围内。
     pub fn get_transaction_range_proof(
         &self,
         start_version: Option<Version>,
@@ -89,8 +98,10 @@ impl TransactionAccumulatorDb {
         .map_err(Into::into)
     }
 
-    /// Returns proof that shows the ledger at `ledger_version` is consistent with the ledger at
-    /// `client_known_version`.
+    /// 返回一致性证明，说明 `ledger_version` 的账本是从 `client_known_version` 单调扩展而来。
+    ///
+    /// 客户端未知版本时使用 `0` 个已知叶子。这里使用 `saturating_add(1)` 把版本转换为叶子数，
+    /// 避免边界输入溢出；实际版本合法性仍由 accumulator 读取路径和上层账本信息校验负责。
     pub fn get_consistency_proof(
         &self,
         client_known_version: Option<Version>,
@@ -104,7 +115,11 @@ impl TransactionAccumulatorDb {
             .map_err(Into::into)
     }
 
-    /// Saves a batch of txn_info hashes starting from `first_version` in accumulator.
+    /// 把从 `first_version` 开始的连续 `TransactionInfo` 哈希追加到 accumulator 写入 batch。
+    ///
+    /// 函数返回追加后的 root hash，但只把节点写入传入的 `SchemaBatch`，不会自行提交。外层必须
+    /// 与 `TransactionInfoSchema`、交易输出和 ledger metadata 同一提交边界写入，才能保证崩溃
+    /// 后证明节点和交易信息不会互相缺失。
     pub fn put_transaction_accumulator(
         &self,
         first_version: Version,
@@ -125,7 +140,10 @@ impl TransactionAccumulatorDb {
         Ok(root_hash)
     }
 
-    /// Returns the root hash at given `version`.
+    /// 返回指定版本对应的交易 accumulator 根哈希。
+    ///
+    /// 优先读取显式缓存的根哈希；缺失时根据 accumulator 节点重新计算。这里的 `version`
+    /// 仍是交易版本，因此传给 accumulator 时转换为 `version + 1` 个叶子。
     pub fn get_root_hash(&self, version: Version) -> Result<HashValue> {
         if let Some(hash) = self
             .db
@@ -136,20 +154,21 @@ impl TransactionAccumulatorDb {
         Accumulator::get_root_hash(self, version + 1).map_err(Into::into)
     }
 
-    /// Deletes the transaction accumulator between a range of version in [begin, end).
+    /// 删除 `[begin, end)` 版本范围内不再需要的交易 accumulator 节点。
     ///
-    /// To avoid always pruning a full left subtree, we uses the following algorithm.
-    /// For each leaf with an odd leaf index.
-    /// 1. From the bottom upwards, find the first ancestor that's a left child of its parent.
-    /// (the position of which can be got by popping "1"s from the right of the leaf address).
-    /// Note that this node DOES NOT become non-useful.
-    /// 2. From the node found from the previous step, delete both its children non-useful, and go
-    /// to the right child to repeat the process until we reach a leaf node.
-    /// More details are in this issue https://github.com/aptos-labs/aptos-core/issues/1288.
+    /// 为了避免每次都删除完整左子树，裁剪按奇数叶子推进：
+    ///
+    /// 1. 对每个奇数叶子，从叶子向上寻找第一个“作为父节点左孩子”的祖先；该祖先本身仍可能被
+    ///    后续证明使用，因此不会被删除。
+    /// 2. 从该祖先开始，沿右孩子方向向下，删除每一层左右孩子中已变为无用的节点，直到叶子。
+    ///
+    /// 偶数叶子对应的节点会在相邻奇数叶子的迭代中被处理。更多背景见
+    /// https://github.com/aptos-labs/aptos-core/issues/1288。调用方必须保证目标范围已经低于
+    /// 账本最小可读版本，否则会破坏历史交易证明。
     pub(crate) fn prune(begin: Version, end: Version, db_batch: &mut SchemaBatch) -> Result<()> {
         for version_to_delete in begin..end {
             db_batch.delete::<TransactionAccumulatorRootHashSchema>(&version_to_delete)?;
-            // The even version will be pruned in the iteration of version + 1.
+            // 偶数叶子的可删节点会在 `version + 1` 的奇数叶子迭代中统一删除。
             if version_to_delete % 2 == 0 {
                 continue;
             }
@@ -157,8 +176,7 @@ impl TransactionAccumulatorDb {
             let first_ancestor_that_is_a_left_child =
                 Self::find_first_ancestor_that_is_a_left_child(version_to_delete);
 
-            // This assertion is true because we skip the leaf nodes with address which is a
-            // a multiple of 2.
+            // 前面跳过了地址为 2 的倍数的叶子，因此找到的第一个左孩子祖先必定位于叶子之上。
             assert!(!first_ancestor_that_is_a_left_child.is_leaf());
 
             let mut current = first_ancestor_that_is_a_left_child;
@@ -171,21 +189,18 @@ impl TransactionAccumulatorDb {
         Ok(())
     }
 
-    /// Returns the first ancestor that is a child of its parent.
+    /// 返回从给定叶子向上遇到的第一个“作为父节点左孩子”的祖先位置。
     fn find_first_ancestor_that_is_a_left_child(version: Version) -> Position {
-        // We can get the first ancestor's position based on the two observations:
-        // - floor(level position of a node / 2) = level position of its parent.
-        // - if a node is a left child of its parent, its level position should be a multiple of 2.
-        // - level position means the position counted from 0 of a single tree level. For example,
-        //                a (level position = 0)
+        // 位置计算依赖三条性质：
+        // - 某层节点的位置除以 2 后向下取整，就是父节点在上一层的位置。
+        // - 如果节点是父节点的左孩子，它在本层的位置一定是 2 的倍数。
+        // - “层内位置”从 0 开始计数，例如：
+        //                a（层内位置 = 0）
         //         /                                \
-        //    b (level position = 0)      c(level position = 1)
+        //    b（层内位置 = 0）          c（层内位置 = 1）
         //
-        // To find the first ancestor which is a left child of its parent, we can keep diving the
-        // version by 2 (to find the ancestor) until we get a number which is a multiple of 2
-        // (to make sure the ancestor is a left child of its parent). The number of time we
-        // divide the version is the level of the ancestor. The remainder is the level position
-        // of the ancestor.
+        // 因此可以不断把叶子版本除以 2 来向上找祖先，直到得到 2 的倍数。除法次数就是祖先
+        // 所在层级，剩余值就是祖先的层内位置。
         let first_ancestor_that_is_a_left_child_level = version.trailing_ones();
         let index_in_level = version >> first_ancestor_that_is_a_left_child_level;
         Position::from_level_and_pos(first_ancestor_that_is_a_left_child_level, index_in_level)

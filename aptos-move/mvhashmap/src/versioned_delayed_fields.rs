@@ -24,59 +24,53 @@ pub enum CommitError {
     ReExecutionNeeded(String),
 }
 
-// When an AggregatorEntry (see below) is transformed to an Estimate, internally we store
-// a potential bypass (based on the previously stored entry), which may allow a read
-// operation to not wait for the corresponding dependency.
+// 当某个 delayed field 版本被标记为 `Estimate` 时，可以把旧 entry 中携带的 apply 信息保留下来。
+// 如果下一次读取只需要这个 apply 关系，而不依赖最终 materialized value，就可以绕过 estimate，
+// 避免把读者阻塞在待重执行交易上。
 #[derive(Clone, Debug, PartialEq)]
 enum EstimatedEntry<K: Clone> {
     NoBypass,
-    // If applicable, can bypass the Estimate by considering a apply change instead.
+    // 可用旧的 apply 关系绕过 estimate；读取时会继续按依赖来源解析 base。
     Bypass(DelayedApplyEntry<K>),
 }
 
-// There is no explicit deletion as it will be impossible to resolve the ID of a deleted
-// aggregator (as the ID will not be contained in a resource anymore). The write on the
-// previously holding resource and Block-STM read validation ensures correctness.
+// delayed field 没有显式 deletion entry。资源删除后，ID 不再出现在任何资源里，也就无法再解析到
+// 被删除的 aggregator；持有该 ID 的资源写入以及 Block-STM 读校验共同保证不会继续使用失效 ID。
 #[derive(Debug)]
 enum VersionEntry<K: Clone> {
-    // If the value is determined by a delta applied to a value read during the execution
-    // of the same transaction, the delta may also be kept in the entry. This is useful
-    // if speculative execution aborts and the entry is marked as estimate, as the delta
-    // may be used to avoid waiting on the Estimate entry. More in comments below.
+    // 已物化的 delayed field 值。第二个字段可携带生成该值时使用的 apply 关系；
+    // 当 speculative 执行 abort 后 entry 被转成 estimate 时，这个 apply 可作为 bypass，
+    // 让后续读取在结果结构未变化时不必等待该交易重执行。
     Value(DelayedFieldValue, Option<DelayedApplyEntry<K>>),
-    // Applies the change on top of the previous entry - either for the same ID corresponding
-    // to this change, or for the apply_base_id given by the change, at a specific point defined
-    // by the it's ApplyBase.
+    // 延迟应用的变化。它可能基于同一个 ID 的前序版本，也可能基于 `apply_base_id` 指向的
+    // 另一个 delayed field；具体读取哪个版本由 `ApplyBase` 决定。
     Apply(DelayedApplyEntry<K>),
-    // Marks the entry as an estimate, indicating that the next incarnation of the
-    // transaction is estimated to populate the entry. May contain a bypass internally
-    // (allowing a read operation to avoid waiting for the corresponding dependency),
-    // encapsulated by the EstimatedEntry.
+    // 估计版本，表示该交易的下一 incarnation 预计会重新产生这个 entry。内部可能保存 bypass，
+    // 读取路径可以在 bypass 仍等价时继续解析，不能绕过时才返回 `Dependency(txn_idx)`。
     Estimate(EstimatedEntry<K>),
 }
 
-// A VersionedValue internally contains a BTreeMap from indices of transactions
-// that update a given aggregator, alongside the corresponding entries.
+// 单个 delayed field ID 的多版本状态。`BTreeMap` 按交易索引排序，使读取可以从当前交易之前的
+// 最近版本向低索引遍历并累积 delta。
 #[derive(Debug)]
 struct VersionedValue<K: Clone> {
     versioned_map: BTreeMap<TxnIndex, Box<CachePadded<VersionEntry<K>>>>,
 
-    // The value of the given aggregator prior to the block execution. None implies that
-    // the aggregator did not exist prior to the block.
+    // 区块执行前的 storage/base 值。`None` 表示该 delayed field 是本区块内创建的，
+    // 读取时若找不到区块内可用 value 会返回 `NotFound`。
     base_value: Option<DelayedFieldValue>,
 
-    // If true, the reads can proceed by using deltas in Estimate entries, if present.
-    // The value is optimistically initialized to true, but changed to false when it is
-    // observed that a later incarnation changed the value of a delta at the same entry.
+    // 是否允许读取通过 estimate 中保存的 delta/apply bypass 继续前进。初始乐观为 `true`；
+    // 一旦同一索引的新 incarnation 产生了不同形态或不同内容的 entry，就降级为 `false`，
+    // 防止后续读者依据旧 bypass 看到错误值。
     read_estimate_deltas: bool,
 }
 
 #[derive(Debug, PartialEq)]
 enum VersionedRead<K: Clone> {
     Value(DelayedFieldValue),
-    // The transaction index records the index at which the Snapshot was encountered.
-    // This is required for the caller to resolve the value of the aggregator (with the
-    // recorded id) from which the snapshot was created at the correct version (index).
+    // 读取 snapshot/derived 时可能需要转到另一个 delayed field。这里记录依赖 ID、应该读取的
+    // 交易边界，以及待应用的 apply；外层调用方会在释放当前 ID 的 guard 后递归解析，避免锁嵌套。
     DependentApply(K, TxnIndex, DelayedApplyEntry<K>),
 }
 
@@ -85,13 +79,13 @@ fn variant_eq<T>(a: &T, b: &T) -> bool {
 }
 
 impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
-    // VersionedValue should only be created when base value of the corresponding aggregator
-    // is known & provided to the constructor.
+    // 只有在调用方已知道该 ID 的 base 状态时才创建 `VersionedValue`。`Some` 代表来自 storage，
+    // `None` 代表本区块创建且尚无 base。
     fn new(base_value: Option<DelayedFieldValue>) -> Self {
         Self {
             versioned_map: BTreeMap::new(),
             base_value,
-            // Enable the optimization to not wait on dependencies during reading by default.
+            // 默认启用 estimate bypass 优化；写入路径会在发现行为变化时关闭。
             read_estimate_deltas: true,
         }
     }
@@ -106,11 +100,9 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
                     Value(_, maybe_apply) => maybe_apply.clone().map_or(NoBypass, Bypass),
                     Apply(apply) => Bypass(apply.clone()),
                     Estimate(_) => {
-                        // No longer asserting here as preparing for block epilogue execution
-                        // can rarely re-mark an entry as estimate (if the block was cut due to
-                        // block gas limit and the txn at the index was aborted before block
-                        // execution was halted). Return value does not matter as the entries
-                        // will be removed before block epilogue execution.
+                        // 准备 block epilogue 时可能再次标记同一 entry 为 estimate：例如区块因
+                        // gas limit 截断，目标交易已 abort，而 block 执行随后停止。这里不再断言；
+                        // 返回值无实际影响，因为 epilogue 前这些 entry 会被移除。
                         NoBypass
                     },
                 };
@@ -124,14 +116,14 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
     fn remove(&mut self, txn_idx: TxnIndex, is_blockstm_v2: bool) {
         let deleted_entry = self.versioned_map.remove(&txn_idx);
 
-        // TODO(BlockSTMv2): deal w. V2 & estimates and potentially bring back the check
-        // that removed entry must be an estimate (but with PanicError).
+        // TODO(BlockSTMv2): 明确 V2 与 estimate 的交互后，恢复“只能删除 estimate entry”的检查，
+        // 并使用 `PanicError` 返回而不是断言。
         if is_blockstm_v2 {
             return;
         }
 
-        // Entries should only be deleted if the transaction that produced them is
-        // aborted and re-executed, but abort must have marked the entry as an Estimate.
+        // V1 中只有产生该 entry 的交易 abort 并准备重执行时才会删除；abort 阶段必须先将 entry
+        // 标记为 `Estimate`，否则删除会破坏仍可能被读者观察到的版本链。
         assert_matches!(
             deleted_entry
                 .expect("Entry must exist to be removed")
@@ -140,12 +132,12 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
             VersionEntry::Estimate(_),
             "Removed entry must be an Estimate",
         );
-        // Incarnation changed output behavior, disable reading through estimates optimization.
+        // 删除 estimate 表示 incarnation 输出行为已变化，禁用后续 estimate bypass 优化。
         self.read_estimate_deltas = false;
     }
 
-    // Insert value computed from speculative transaction execution,
-    // potentially overwritting a previous entry.
+    // 插入 speculative 执行产生的真实 entry，允许覆盖同一交易索引上的旧 estimate。
+    // 直接插入 `Estimate` 会绕过 bypass 构建流程，因此必须使用 `mark_estimate`。
     fn insert_speculative_value(
         &mut self,
         txn_idx: TxnIndex,
@@ -162,8 +154,8 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
         match self.versioned_map.entry(txn_idx) {
             Entry::Occupied(mut o) => {
                 if !match (o.get().as_ref().deref(), &entry) {
-                    // These are the cases where the transaction behavior with respect to the
-                    // aggregator may change (based on the information recorded in the Estimate).
+                    // 旧 estimate 保存了 bypass；若新 entry 的 apply 类型和内容完全一致，
+                    // 读取行为未变化，可以继续允许 estimate bypass。
                     (Estimate(Bypass(apply_l)), Apply(apply_r) | Value(_, Some(apply_r))) => {
                         if variant_eq(apply_l, apply_r) {
                             *apply_l == *apply_r
@@ -174,21 +166,18 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
                             )));
                         }
                     },
-                    // There was a value without fallback delta bypass before and still.
+                    // 旧版本没有 fallback apply，新版本也只是普通 value，读行为保持一致。
                     (Estimate(NoBypass), Value(_, None)) => true,
-                    // Bypass stored in the estimate does not match the new entry.
+                    // estimate 中保存的 bypass 与新 entry 不匹配，读行为已变化。
                     (Estimate(_), _) => false,
 
                     (_cur, _new) => {
-                        // TODO(BlockSTMv2): V2 currently does not mark estimate.
-                        // For V1, used to return Err(code_invariant_error(format!(
-                        //    "Replaced entry must be an Estimate, {:?} to {:?}",
-                        //    cur, new,
-                        //)))
+                        // TODO(BlockSTMv2): 当前 V2 不会标记 estimate。V1 过去会在替换非 estimate
+                        // 时返回代码不变量错误；重构后应统一这类覆盖语义。
                         true
                     },
                 } {
-                    // TODO[agg_v2](optimize): See if we want to invalidate, when we change read_estimate_deltas
+                    // TODO[agg_v2](optimize): 关闭 `read_estimate_deltas` 时评估是否需要主动失效读者。
                     self.read_estimate_deltas = false;
                 }
                 o.insert(Box::new(CachePadded::new(entry)));
@@ -216,12 +205,9 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
         };
     }
 
-    // Given a transaction index which should be committed next, returns the latest value
-    // below this version, or if no such value exists, then the delayed field must have been
-    // created in the same block. In this case predict the value in the first (lowest) entry,
-    // or an error if such an entry cannot be found (must be due to speculation). The lowest
-    // entry is picked without regards to the indices, as it's for optimistic prediction
-    // purposes only (better to have some value than error).
+    // 给定下一步应提交的交易索引，返回该索引之前最新的已物化值。若没有前序值，说明该 delayed
+    // field 可能在当前区块内创建；此时选择最低索引上的 value 作为乐观预测值。预测只用于提交期
+    // materialize apply，宁可得到一个可重执行验证的候选值，也不要因为尚未提交的创建版本而停滞。
     fn read_latest_predicted_value(
         &self,
         next_idx_to_commit: TxnIndex,
@@ -252,9 +238,9 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
             )
     }
 
-    // For an Aggregator, traverse down from txn_idx and accumulate encountered deltas
-    // until resolving it to a value or return an error.
-    // Errors of not finding a value to resolve to take precedence over a DeltaApplicationError.
+    // 针对 Aggregator，从 `txn_idx` 之前向低索引回溯并累积 delta，直到遇到可应用的 value。
+    // 若既找不到 base value 又出现 delta 应用错误，`NotFound` 优先，因为没有解析基准时
+    // delta 溢出/下溢没有确定意义。
     fn apply_aggregator_change_suffix(
         &self,
         iter: &mut dyn DoubleEndedIterator<Item = (&TxnIndex, &Box<CachePadded<VersionEntry<K>>>)>,
@@ -273,7 +259,7 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
         while let Some((idx, entry)) = iter.next_back() {
             let delta = match (entry.as_ref().deref(), self.read_estimate_deltas) {
                 (Value(DelayedFieldValue::Aggregator(v), _), _) => {
-                    // Apply accumulated delta to resolve the aggregator value.
+                    // 找到 materialized aggregator 后，应用累计 delta 得到读取值。
                     return accumulator
                         .apply_to(*v)
                         .map_err(MVDelayedFieldsError::from_panic_or)
@@ -286,7 +272,7 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
                 (Apply(AggregatorDelta { delta }), _)
                 | (Estimate(Bypass(AggregatorDelta { delta })), true) => *delta,
                 (Estimate(NoBypass), _) | (Estimate(_), false) => {
-                    // We must wait on Estimates, or a bypass isn't available.
+                    // 没有 bypass，或全局禁用了 bypass，读者必须等待对应交易重执行。
                     return Err(PanicOr::Or(MVDelayedFieldsError::Dependency(*idx)));
                 },
                 (Apply(_), _) | (Estimate(Bypass(_)), true) => {
@@ -294,16 +280,15 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
                 },
             };
 
-            // Read hit a delta during traversing the block and aggregating other deltas. We merge the
-            // two deltas together. If there is an error, we return appropriate error
-            // (DeltaApplicationError or PanicOr::CodeInvariantError
-            // (there is no determinism concern as DeltaApplicationError may not occur in committed output).
+            // 回溯过程中遇到更早的 delta，需要把它合并进当前累计 delta。合并失败会返回
+            // `DeltaApplicationFailure` 或代码不变量错误；已提交输出不会包含会失败的 delta，
+            // 因此这里不会引入确定性风险。
             accumulator
                 .merge_with_previous_delta(delta)
                 .map_err(MVDelayedFieldsError::from_panic_or)?;
         }
 
-        // Finally, resolve if needed with the base value.
+        // 若区块内没有 materialized value，则尝试用 storage/base value 解析累计 delta。
         self.base_value
             .as_ref()
             .ok_or(PanicOr::Or(MVDelayedFieldsError::NotFound))
@@ -319,9 +304,8 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
             })
     }
 
-    // Reads a given aggregator value at a given version (transaction index) and produces
-    // a ReadResult if successful, which is either a u128 value, or a snapshot specifying
-    // a different aggregator (with ID) at a given version and a delta to apply on top.
+    // 读取给定交易索引之前可见的 delayed field。返回值要么是已解析 value，要么是一个
+    // `DependentApply`，由外层在正确版本上读取另一个 ID 后再应用 delta/formula。
     fn read(&self, txn_idx: TxnIndex) -> Result<VersionedRead<K>, PanicOr<MVDelayedFieldsError>> {
         use EstimatedEntry::*;
         use MVDelayedFieldsError::*;
@@ -330,14 +314,14 @@ impl<K: Copy + Clone + Debug + Eq> VersionedValue<K> {
         let mut iter = self.versioned_map.range(0..txn_idx);
 
         iter.next_back().map_or_else(
-            // No entries in versioned map, use base value.
+            // 没有区块内版本时只能读取 base value。
             || {
                 self.base_value
                     .clone()
                     .ok_or(PanicOr::Or(NotFound))
                     .map(VersionedRead::Value)
             },
-            // Consider the latest entry below the provided version.
+            // 根据当前交易之前的最新 entry 决定是否直接返回、累积 delta 或转向依赖 ID。
             |(idx, entry)| match (entry.as_ref().deref(), self.read_estimate_deltas) {
                 (Value(v, _), _) => Ok(VersionedRead::Value(v.clone())),
                 (Apply(apply), _) | (Estimate(Bypass(apply)), true) => {
@@ -372,11 +356,10 @@ pub trait TVersionedDelayedFieldView<K> {
         txn_idx: TxnIndex,
     ) -> Result<DelayedFieldValue, PanicOr<MVDelayedFieldsError>>;
 
-    /// Returns the committed value from largest transaction index that is smaller than the
-    /// given current_txn_idx (read_position defined whether inclusively or exclusively from
-    /// the current transaction itself). If such a value does not exist, the value might
-    /// be created in the current block, and the value from the first (lowest) entry is taken
-    /// as the prediction.
+    /// 返回当前交易边界之前最近的已提交或已物化预测值。
+    ///
+    /// `read_position` 决定是否把当前交易自身的版本纳入读取范围。若没有更早版本，说明该
+    /// delayed field 可能在本区块内创建，调用方允许读取最低索引上的 value 作为提交期预测。
     fn read_latest_predicted_value(
         &self,
         id: &K,
@@ -385,39 +368,43 @@ pub trait TVersionedDelayedFieldView<K> {
     ) -> Result<DelayedFieldValue, MVDelayedFieldsError>;
 }
 
-/// Maps each ID (access path) to an internal VersionedValue, managing versioned updates to the
-/// specified delayed field (which handles both Aggregator, and AggregatorSnapshot).
+/// 管理 delayed field ID 到内部 `VersionedValue` 的多版本映射。
 ///
-/// There are some invariants that the caller must maintain when using VersionedDelayedFeilds:
-/// -) 'set_base_value' or 'create_aggregator' must be completed for each ID prior to calling
-/// other methods (reading, insert, remove or marking as estimate) for the ID.
-/// -) When a transaction is committed, all transactions with lower indices are also considered
-/// committed. Before an index is committed, all of its deltas and snapshots must be converted
-/// to values by the caller (by recoding the final materialized values).
-/// -) When a transaction aborts, its entries must be converted to estimates until the
-/// transaction can re-execute with the next incarnation. When the next incarnation finishes
-/// and records new entries, all remaining Estimate entries must be removed.
+/// delayed field 覆盖 `Aggregator`、`AggregatorSnapshot` 以及 derived snapshot。Block-STM
+/// 在 speculative 执行时记录 delta/apply，在 abort 时把输出转成 estimate，在提交时按索引顺序
+/// 将所有 apply 物化为 value。
 ///
-/// Another invariant that must be maintained by the caller is that the same delayed field ID
-/// throughout the course of the lifetime of the data-structure may not contain a delta and
-/// a snapshot - even at different times. In particular, this precludes re-using the same ID
-/// between Aggregator and AggregatorSnapshot. It is easy to provide this property from the
-/// caller side, even if IDs are re-used (say among incarnations) by e.g. assigning odd and
-/// even ids to Aggregators and AggregatorSnapshots, and it allows asserting the uses strictly.
+/// # 调用方不变量
+/// - 对每个 ID，调用读取、写入、删除或 estimate 标记前，必须已经执行过 `set_base_value`
+///   或 `initialize_*`，使内部 `VersionedValue` 存在。
+/// - 提交索引单调递增：提交某个交易时，所有更低索引都被视为已提交。提交前，调用方必须把该
+///   索引上的 delta 与 snapshot apply 记录为可物化的最终值。
+/// - 交易 abort 后，相关 entry 必须先转为 `Estimate`，等待下一 incarnation 重新产生输出；
+///   新输出写入完成后，旧 estimate 必须被删除。
+/// - 同一个 delayed field ID 在结构生命周期内不能同时或先后复用为 aggregator delta 与
+///   snapshot/derived。调用方通常通过不同 ID 段区分 Aggregator 与 AggregatorSnapshot，
+///   这样内部代码可以对 entry 类型做严格断言。
 pub struct VersionedDelayedFields<K: Clone> {
     values: DashMap<K, VersionedValue<K>>,
 
-    /// No deltas are allowed below next_idx_to_commit version, as all deltas (and snapshots)
-    /// must be materialized and converted to Values during commit.
+    /// 下一个必须提交的交易索引。
+    ///
+    /// 小于该索引的版本必须已经在 `try_commit` 中转换为 `Value`，不能再保留 delta 或 snapshot
+    /// apply。提交路径使用 `SeqCst` 读写它，给并发提交检查提供单一全序；普通预测读取只需要
+    /// `Relaxed` 上界，因为它只用于限制可见索引，不发布 value 内容。
     next_idx_to_commit: CachePadded<AtomicTxnIndex>,
 
+    // storage/pre-block delayed field base values 的近似内存占用。
+    //
+    // 该计数只用于统计，不发布 delayed field 内容；entry 可见性由 `DashMap`、版本链和提交索引控制。
     total_base_value_size: CachePadded<AtomicU64>,
 }
 
 impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
-    /// Part of the big multi-versioned data-structure, which creates different types of
-    /// versioned maps (including this one for delayed fields), and delegates access. Hence,
-    /// new should only be used from the crate.
+    /// 创建空的 delayed field 多版本表。
+    ///
+    /// 这是更大的 MVHashMap 内部组件；外部调用应通过上层结构分派访问，避免绕过初始化、
+    /// 提交索引和类型隔离不变量。
     pub(crate) fn empty() -> Self {
         Self {
             values: DashMap::new(),
@@ -431,15 +418,18 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
     }
 
     pub(crate) fn total_base_value_size(&self) -> u64 {
+        // `Relaxed` 只读取统计值，不与 delayed field 版本发布或提交顺序建立同步关系。
         self.total_base_value_size.load(Ordering::Relaxed)
     }
 
-    /// Must be called when an delayed field from storage is resolved, with ID replacing the
-    /// base value. This ensures that VersionedValue exists for the delayed field before any
-    /// other uses (adding deltas, etc).
+    /// 记录从 storage 解析出的 delayed field base value。
     ///
-    /// Setting base value multiple times, even concurrently, is okay for the same ID,
-    /// because the corresponding value prior to the block is fixed.
+    /// 首次解析某个 ID 时会创建 `VersionedValue`，使后续 delta、snapshot 或读取都有可挂载的
+    /// base。对同一 ID 重复或并发设置是安全的，因为区块执行前的 base value 是固定的；
+    /// `entry(...).or_insert_with(...)` 只会让一个调用负责增加 `total_base_value_size`。
+    ///
+    /// `total_base_value_size` 使用 `Relaxed`：它只是统计近似内存占用，不参与发布 base value
+    /// 或协调执行顺序。
     pub fn set_base_value(&self, id: K, base_value: DelayedFieldValue) {
         self.values.entry(id).or_insert_with(|| {
             self.total_base_value_size.fetch_add(
@@ -450,8 +440,9 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
         });
     }
 
-    /// Must be called when an delayed field creation with a given ID and initial value is
-    /// observed in the outputs of txn_idx.
+    /// 记录某个交易创建 delayed field 的初始物化值。
+    ///
+    /// 该 ID 不能已经存在；若存在，说明调用方复用了 delayed field ID 或重复记录创建输出。
     pub fn initialize_delayed_field(
         &self,
         id: K,
@@ -470,9 +461,10 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
         }
     }
 
-    /// Must be called when a snapshot (delta or derived) creation with a given ID
-    /// and initial apply is observed.
-    /// This should be only called when apply applies on top of different ID.
+    /// 记录 snapshot 或 derived delayed field 的创建。
+    ///
+    /// `apply` 必须基于另一个 ID，而不是当前 ID 自身；读取时会返回 `DependentApply`，
+    /// 由外层解析源 ID 的正确版本后再应用。
     pub fn initialize_dependent_delayed_field(
         &self,
         id: K,
@@ -512,9 +504,10 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
         Ok(())
     }
 
-    /// The caller must maintain the invariant that prior to calling the methods below w.
-    /// a particular DelayedFieldID, an invocation of either initialize_* (for newly created
-    /// delayed fields), or set_base_value (for existing delayed fields) must have been completed.
+    /// 将指定交易版本标记为 estimate。
+    ///
+    /// 调用前必须已经对该 ID 调用 `initialize_*` 或 `set_base_value`。estimate 表示旧输出因
+    /// abort 暂时不可作为最终值，但可能保留 apply bypass 供读者继续解析。
     pub fn mark_estimate(&self, id: &K, txn_idx: TxnIndex) {
         self.values
             .get_mut(id)
@@ -540,17 +533,16 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
         Ok(())
     }
 
-    /// Moves the commit index, and computes exact values for delayed fields having
-    /// apply changes in this transaction. After it finishes, all versions at or
-    /// before given idx are in Value state.
+    /// 推进提交索引，并把该交易上的 apply entry 物化为确定 value。
     ///
-    /// Must be called for each transaction index, in order.
+    /// 必须按交易索引逐个调用。函数完成后，`idx_to_commit` 及其之前的版本都应处于
+    /// `Value` 状态；若 delta 应用失败，返回 `ReExecutionNeeded`，调用方应重执行对应交易。
     pub fn try_commit(
         &self,
         idx_to_commit: TxnIndex,
         ids_iter: impl Iterator<Item = K>,
     ) -> Result<(), CommitError> {
-        // we may not need to return values here, we can just read them.
+        // 提交阶段只需要把 entry 原地物化，不需要把新值返回给调用方。
         use DelayedApplyEntry::*;
 
         if idx_to_commit != self.next_idx_to_commit.load(Ordering::SeqCst) {
@@ -559,7 +551,8 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
             ));
         }
 
-        // Track separately, todo_deltas need to be done before todo_derived
+        // snapshot delta 依赖 aggregator，derived 又可能依赖本次提交中刚物化的 snapshot，
+        // 因此分两批处理，并保证 delta 先于 derived。
         let mut todo_deltas = Vec::new();
         let mut todo_derived = Vec::new();
 
@@ -575,7 +568,7 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
 
             let new_entry = match entry_to_commit.as_ref().deref() {
                 VersionEntry::Value(_, None) => None,
-                // remove delta in the commit
+                // 提交时去掉 value 携带的 bypass apply，只保留最终 value。
                 VersionEntry::Value(v, Some(_)) => Some(v.clone()),
                 VersionEntry::Apply(AggregatorDelta { delta }) => {
                     let prev_value = versioned_value.read_latest_predicted_value(idx_to_commit)
@@ -605,7 +598,7 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
                     base_snapshot,
                     formula,
                 }) => {
-                    // Because Derived values can depend on the current value, we need to compute other values before it.
+                    // derived 可能依赖当前提交中刚生成的 snapshot，先暂存到第二批处理。
                     todo_derived.push((id, *base_snapshot, formula.clone()));
                     None
                 },
@@ -656,7 +649,7 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
                 let prev_value = self.values
                     .get_mut(&base_snapshot)
                     .ok_or_else(|| CommitError::CodeInvariantError("Cannot find base_aggregator for Apply(SnapshotDelta) during commit".to_string()))?
-                    // Read values committed in this commit
+                    // 读取本轮提交刚物化的值，因此使用 `idx_to_commit + 1` 作为边界。
                     .read_latest_predicted_value(idx_to_commit + 1)
                     .map_err(|e| CommitError::CodeInvariantError(format!("Cannot read latest committed value for base aggregator for ApplySnapshotDelta) during commit: {:?}", e)))?;
 
@@ -677,7 +670,8 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
             versioned_value.insert_final_value(idx_to_commit, new_entry);
         }
 
-        // Need to assert, because if not matching we are in an inconsistent state.
+        // 使用 `SeqCst` 递增提交索引，和入口处的 `SeqCst` load 形成提交顺序的全序检查。
+        // 如果返回的旧值不匹配，说明有乱序提交或重复提交，内部状态已经不一致。
         assert_eq!(
             idx_to_commit,
             self.next_idx_to_commit.fetch_add(1, Ordering::SeqCst)
@@ -697,7 +691,7 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
             .get(id)
             .ok_or(PanicOr::Or(MVDelayedFieldsError::NotFound))?
             .read(txn_idx)?;
-        // The lock on id is out of scope.
+        // 当前 ID 的 `DashMap` guard 在这里释放，递归读取依赖 ID 时不会持有嵌套锁。
 
         match read_res {
             VersionedRead::Value(v) => Ok(v),
@@ -719,7 +713,7 @@ impl<K: Eq + Hash + Clone + Debug + Copy> VersionedDelayedFields<K> {
                     ))
                     .into());
                 }
-                // Read the source aggregator of snapshot.
+                // 读取 snapshot/derived 依赖的源 delayed field，再应用原始 apply。
                 let source_value =
                     self.read_checked_depth(&dependent_id, dependent_txn_idx, cur_depth + 1)?;
 
@@ -742,9 +736,10 @@ impl<K: Eq + Hash + Clone + Debug + Copy> TVersionedDelayedFieldView<K>
         self.read_checked_depth(id, txn_idx, 0)
     }
 
-    /// Returns the committed value from largest transaction index that is
-    /// smaller than the given current_txn_idx (read_position defined whether
-    /// inclusively or exclusively from the current transaction itself).
+    /// 读取提交前缀内最近的已物化值，必要时使用区块内最低 value 做预测。
+    ///
+    /// `read_position` 控制当前交易是否可见；读取提交上界时使用 `Relaxed`，因为这里不依赖
+    /// 原子同步发布数据，只需要避免越过 `try_commit` 已确认的前缀。
     fn read_latest_predicted_value(
         &self,
         id: &K,
@@ -777,7 +772,7 @@ mod test {
     use move_vm_types::delayed_values::delayed_field_id::DelayedFieldID;
     use test_case::test_case;
 
-    // Different type acronyms used for generating different test cases.
+    // 用数字代号生成不同 entry 类型的测试矩阵。
     const NO_ENTRY: usize = 0;
     const VALUE_AGGREGATOR: usize = 1;
     const VALUE_SNAPSHOT: usize = 2;
@@ -787,7 +782,7 @@ mod test {
     const APPLY_DERIVED: usize = 6;
     const ESTIMATE_NO_BYPASS: usize = 7;
 
-    // For compactness, in tests where the Delta contents do not matter.
+    // 构造测试用 delta；在不关心 delta 内容的用例中保持简洁。
     fn test_delta() -> DeltaOp {
         DeltaOp::new(SignedU128::Positive(30), 1000, DeltaHistory {
             max_achieved_positive_delta: 30,
@@ -944,7 +939,7 @@ mod test {
     #[test_case(APPLY_SNAPSHOT)]
     #[test_case(APPLY_DERIVED)]
     #[test_case(ESTIMATE_NO_BYPASS)]
-    // Insert all possible entries at a wrong txn_idx, ensure mark_estimate panics.
+    // 在错误交易索引上插入各种 entry，确认 `mark_estimate` 必须命中已有版本。
     fn mark_estimate_no_entry(type_index: usize) {
         let mut v = VersionedValue::new(None);
         if let Some(entry) = aggregator_entry(type_index) {
@@ -957,7 +952,7 @@ mod test {
     }
 
     #[should_panic]
-    // Inserting estimates isn't allowed, must use mark_estimate.
+    // estimate 只能通过 `mark_estimate` 生成，不能作为 speculative value 直接插入。
     #[test]
     fn insert_estimate() {
         let mut v = VersionedValue::new(None);
@@ -983,7 +978,7 @@ mod test {
         )
         .unwrap();
 
-        // Delta + Value(15)
+        // 当前版本链等价于 `Delta + Value(15)`。
         assert_read_aggregator_value!(v.read(5), 45);
 
         v.mark_estimate(3);
@@ -995,7 +990,7 @@ mod test {
                 DelayedApplyEntry::AggregatorDelta { .. }
             ))
         );
-        // Delta(30) + Value delta bypass(30) + Value(10)
+        // estimate 中的 value bypass 仍携带 delta，读取可继续合成结果。
         assert_read_aggregator_value!(v.read(5), 70);
 
         v.mark_estimate(4);
@@ -1007,7 +1002,7 @@ mod test {
                 DelayedApplyEntry::AggregatorDelta { .. }
             ))
         );
-        // Delta bypass(30) + Value delta bypass(30) + Value(10)
+        // 两个 estimate 都可用 bypass 时，读取无需等待依赖交易。
         assert_read_aggregator_value!(v.read(5), 70);
 
         v.mark_estimate(2);
@@ -1019,9 +1014,8 @@ mod test {
         );
         assert_err_eq!(v.read(5), PanicOr::Or(MVDelayedFieldsError::Dependency(2)));
 
-        // Next, ensure read_estimate_deltas remains true if entries are overwritten
-        // with matching deltas. Check at each point to not rely on the invariant that
-        // read_estimate_deltas can only become false from true.
+        // 接着确认用相同 delta 覆盖 entry 时不会关闭 `read_estimate_deltas`。
+        // 每次覆盖后都检查，避免测试只依赖该标志单向从 `true` 变为 `false` 的事实。
         v.insert_speculative_value(2, aggregator_entry(VALUE_AGGREGATOR).unwrap())
             .unwrap();
         assert!(v.read_estimate_deltas);
@@ -1035,8 +1029,8 @@ mod test {
             .unwrap();
         assert!(v.read_estimate_deltas);
 
-        // Previously value with delta fallback was converted to the delta bypass in
-        // the Estimate. It can match a delta too and not disable read_estimate_deltas.
+        // 之前带 delta fallback 的 value 会在 estimate 中转换为 delta bypass；它可以与新的
+        // delta entry 匹配，因此不应关闭 `read_estimate_deltas`。
         v.mark_estimate(10);
         v.insert_speculative_value(10, aggregator_entry(APPLY_AGGREGATOR).unwrap())
             .unwrap();
@@ -1094,7 +1088,7 @@ mod test {
         }
 
         {
-            // old value shouldn't affect snapshot computation, as it depends on aggregator value.
+            // 旧 snapshot value 不应影响计算，因为 snapshot 读取依赖源 aggregator 的值。
             let mut v = VersionedValue::new(Some(DelayedFieldValue::Snapshot(3)));
             v.insert_speculative_value(10, aggregator_entry(APPLY_SNAPSHOT).unwrap())
                 .unwrap();
@@ -1154,7 +1148,7 @@ mod test {
         }
 
         {
-            // old value shouldn't affect derived computation, as it depends on Snapshot value.
+            // 旧 derived value 不应影响计算，因为 derived 读取依赖源 snapshot 的值。
             let mut v = VersionedValue::new(Some(DelayedFieldValue::Derived(vec![80])));
             v.insert_speculative_value(10, aggregator_entry(APPLY_DERIVED).unwrap())
                 .unwrap();
@@ -1317,10 +1311,10 @@ mod test {
             v.read(9),
             PanicOr::Or(MVDelayedFieldsError::DeltaApplicationFailure)
         );
-        // Ensure without underflow there would not be a failure.
+        // 再加入一个正 delta 后不会下溢，读取应恢复成功。
 
         v.insert_speculative_value(4, aggregator_entry(APPLY_AGGREGATOR).unwrap())
-            .unwrap(); // adds 30.
+            .unwrap(); // 增加 30。
         assert_read_aggregator_value!(v.read(9), 10);
 
         v.insert_speculative_value(
@@ -1334,5 +1328,5 @@ mod test {
         assert_err_eq!(v.read(3), PanicOr::Or(MVDelayedFieldsError::Dependency(2)));
     }
 
-    // TODO[agg_v2](tests): add tests for try-commit
+    // TODO[agg_v2](tests): 增加 `try_commit` 覆盖。
 }

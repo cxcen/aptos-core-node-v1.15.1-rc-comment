@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! aggregator native 的 VM session context。
+//!
+//! 所有 V1/V2 aggregator native 都把交易内变化写入这个扩展，而不是直接提交 storage。
+//! session 结束时 `into_change_set` 将 V1 变化转成 Write/Merge/Delete，将 V2
+//! delayed field change set 和需要 exchange 的普通资源/资源组交给 VM 输出构造。
+//! Block-STM 在最终化边界再根据这些信息合并 delta、替换 delayed field id。
+
 use aptos_aggregator::{
     aggregator_v1_extension::{AggregatorData, AggregatorState},
     bounded_math::SignedU128,
@@ -21,20 +28,21 @@ use std::{
 };
 use triomphe::Arc as TriompheArc;
 
-/// Represents a single aggregator change.
+/// 单个 V1 aggregator 的最终输出意图。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AggregatorChangeV1 {
-    // A value should be written to storage.
+    // 已物化确定值，需要写回 storage。
     Write(u128),
-    // A delta should be merged with the value from storage.
+    // 仍是 delta，需要在最终化时和 storage 基值 merge。
     Merge(DeltaOp),
-    // A value should be deleted from the storage.
+    // 需要从 storage 删除。
     Delete,
 }
 
-/// Represents changes made by all aggregators during this context. This change
-/// set can be converted into appropriate `WriteSet` and `DeltaChangeSet` by the
-/// user, e.g. VM session.
+/// 当前交易内所有 aggregator/delayed field native 产生的变化。
+///
+/// VM session 会把它转换成普通 `WriteSet`、V1 delta change set，以及 V2 delayed
+/// field exchange 需要的资源读集合。
 pub struct AggregatorChangeSet {
     pub aggregator_v1_changes: BTreeMap<StateKey, AggregatorChangeV1>,
     pub delayed_field_changes: BTreeMap<DelayedFieldID, DelayedChange<DelayedFieldID>>,
@@ -43,9 +51,9 @@ pub struct AggregatorChangeSet {
     pub group_reads_needing_exchange: BTreeMap<StateKey, (StateValueMetadata, u64)>,
 }
 
-/// Native context that can be attached to VM `NativeContextExtensions`.
+/// 挂载到 VM `NativeContextExtensions` 的 aggregator native context。
 ///
-/// Note: table resolver is reused for fine-grained storage access.
+/// 注：V1 复用 table resolver 进行细粒度 storage 访问；V2 使用 delayed field resolver。
 #[derive(Tid)]
 pub struct NativeAggregatorContext<'a> {
     session_hash: [u8; 32],
@@ -59,25 +67,24 @@ pub struct NativeAggregatorContext<'a> {
 impl<'a> SessionListener for NativeAggregatorContext<'a> {
     fn start(&mut self, session_hash: &[u8; 32], _script_hash: &[u8], _session_counter: u8) {
         self.session_hash = *session_hash;
-        // TODO(sessions): implement
+        // TODO(sessions): 实现 session start 时的 aggregator 上下文切换。
     }
 
     fn finish(&mut self) {
-        // TODO(sessions): implement
+        // TODO(sessions): 实现 session finish 时的 delayed field 汇总。
     }
 
     fn abort(&mut self) {
-        // TODO(sessions): implement
+        // TODO(sessions): 实现 session abort 时的本地缓存回滚。
     }
 }
 
 impl<'a> NativeRuntimeRefCheckModelsCompleted for NativeAggregatorContext<'a> {
-    // No native functions in this context return references, so no models to add.
+    // aggregator native 不返回引用，不需要 ref-check model。
 }
 
 impl<'a> NativeAggregatorContext<'a> {
-    /// Creates a new instance of a native aggregator context. This must be
-    /// passed into VM session.
+    /// 创建 VM session 使用的 aggregator native context。
     pub fn new(
         session_hash: [u8; 32],
         aggregator_v1_resolver: &'a dyn AggregatorV1Resolver,
@@ -94,13 +101,16 @@ impl<'a> NativeAggregatorContext<'a> {
         }
     }
 
-    /// Returns the hash of session associated with this context.
+    /// 返回当前 context 对应的 session hash，用于 V1 aggregator key 派生。
     pub fn session_hash(&self) -> [u8; 32] {
         self.session_hash
     }
 
-    /// Returns all changes made within this context (i.e. by a single
-    /// transaction).
+    /// 汇总单笔交易内所有 aggregator/delayed field 变化。
+    ///
+    /// `Data` 状态输出 `Write`，正负 delta 输出带 `DeltaHistory` 的 `Merge`，
+    /// 已销毁旧值输出 `Delete`。V2 delayed field 还要计算普通资源和资源组中需要
+    /// delayed value exchange 的读取集合；这些集合本身不提交 storage，只指导输出构造。
     pub fn into_change_set(self) -> PartialVMResult<AggregatorChangeSet> {
         let NativeAggregatorContext {
             aggregator_v1_data,
@@ -111,7 +121,7 @@ impl<'a> NativeAggregatorContext<'a> {
 
         let mut aggregator_v1_changes = BTreeMap::new();
 
-        // First, process all writes and deltas.
+        // 先处理所有确定写入和 delta merge。
         for (id, aggregator) in aggregators {
             let (value, state, limit, history) = aggregator.into();
 
@@ -133,7 +143,7 @@ impl<'a> NativeAggregatorContext<'a> {
             aggregator_v1_changes.insert(id.0, change);
         }
 
-        // Additionally, do not forget to delete destroyed values from storage.
+        // 再补上被销毁的旧 V1 aggregator。
         for id in destroyed_aggregators {
             aggregator_v1_changes.insert(id.0, AggregatorChangeV1::Delete);
         }
@@ -146,9 +156,8 @@ impl<'a> NativeAggregatorContext<'a> {
         Ok(AggregatorChangeSet {
             aggregator_v1_changes,
             delayed_field_changes,
-            // is_empty check covers both whether delayed fields are enabled or not, as well as whether there
-            // are any changes that would require computing reads needing exchange.
-            // TODO[agg_v2](optimize) we only later compute the write set, so cannot pass the correct skip values here.
+            // `is_empty` 同时覆盖 delayed field 未启用以及没有待 exchange 变化两种情况。
+            // TODO[agg_v2](optimize): 当前 write set 稍后才计算，暂时无法传入精确 skip 集合。
             reads_needing_exchange: if delayed_write_set_ids.is_empty() {
                 BTreeMap::new()
             } else {

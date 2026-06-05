@@ -10,14 +10,16 @@ use proptest::prelude::*;
 use proptest_derive::Arbitrary;
 use std::{convert::TryFrom, fmt};
 
-/// A `MempoolStatus` is represented as a required status code that is semantic coupled with an optional sub status and message.
+/// `MempoolStatus` 由必填的语义状态码和可选消息组成。
+///
+/// 状态码用于机器侧判断插入结果，`message` 只承载补充上下文；不要依赖消息文本做协议判断。
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 #[cfg_attr(any(test, feature = "fuzzing"), proptest(no_params))]
 pub struct MempoolStatus {
-    /// insertion status code
+    /// 插入状态码。
     pub code: MempoolStatusCode,
-    /// optional message
+    /// 可选的补充消息。
     pub message: String,
 }
 
@@ -29,7 +31,7 @@ impl MempoolStatus {
         }
     }
 
-    /// Adds a message to the Mempool status.
+    /// 为 Mempool 状态附加补充消息。
     pub fn with_message(mut self, message: String) -> Self {
         self.message = message;
         self
@@ -50,22 +52,22 @@ impl fmt::Display for MempoolStatus {
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 #[repr(u64)]
 pub enum MempoolStatusCode {
-    // Transaction was accepted by Mempool
+    // 交易已被 Mempool 接受。
     Accepted = 0,
-    // Sequence number is old, etc.
+    // 序列号过旧等无效序列号问题。
     InvalidSeqNumber = 1,
-    // Mempool is full (reached max global capacity)
+    // Mempool 已满，达到全局容量上限。
     MempoolIsFull = 2,
-    // Account reached max capacity per account
+    // 账户达到单账户容量上限。
     TooManyTransactions = 3,
-    // Invalid update. Only gas price increase is allowed
+    // 无效更新；只允许提高 gas price。
     InvalidUpdate = 4,
-    // transaction didn't pass vm_validation
+    // 交易未通过 vm_validation。
     VmError = 5,
     UnknownStatus = 6,
-    // The transaction filter has rejected the transaction
+    // 交易过滤器拒绝了该交易。
     RejectedByFilter = 7,
-    // The inbound rate limit was exceeded; the transaction was dropped
+    // 入站速率限制已超出，交易被丢弃。
     RateLimited = 8,
 }
 

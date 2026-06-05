@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// coin 模块 `DepositEvent` legacy 事件的 Rust 表示。
 pub struct DepositEvent {
     amount: u64,
 }
@@ -26,7 +27,7 @@ impl DepositEvent {
         bcs::from_bytes(bytes).map_err(Into::into)
     }
 
-    /// Get the amount sent or received
+    /// 获取发送或接收的金额。
     pub fn amount(&self) -> u64 {
         self.amount
     }

@@ -32,14 +32,14 @@ use move_vm_runtime::module_traversal::{TraversalContext, TraversalStorage};
 use move_vm_types::gas::UnmeteredGasMeter;
 #[derive(Debug)]
 enum ExpectedFailure {
-    // Move equivalent: `errors::invalid_argument(*)`
+    // 对应 Move：`errors::invalid_argument(*)`。
     EpochNotCurrent = 0x10201,
     MultiSigVerificationFailed = 0x010202,
     NotEnoughVotingPower = 0x010203,
     TranscriptDeserializationFailed = 0x010204,
     EncryptionKeyMismatch = 0x010205,
 
-    // Move equivalent: `errors::invalid_state(*)`
+    // 对应 Move：`errors::invalid_state(*)`。
     MissingResourceChunkyDKGState = 0x30201,
     MissingResourceInprogressChunkyDKGSession = 0x30202,
     MissingResourceConfiguration = 0x30203,
@@ -131,12 +131,12 @@ impl AptosVM {
         let verifier = ValidatorVerifier::from(&validator_set);
         let authors = signature.get_signers_addresses(&verifier.get_ordered_account_addresses());
 
-        // Check voting power.
+        // 检查签名者投票权，确保该 chunky DKG 输出由当前 validator quorum 认证。
         verifier
             .check_voting_power(authors.iter(), true)
             .map_err(|_| ExecutionFailure::Expected(ExpectedFailure::NotEnoughVotingPower))?;
 
-        // TODO(ibalajiarun): Figure out how to verify without bcs deserialization
+        // TODO(ibalajiarun)：研究如何在不做 BCS 反序列化的情况下完成验证。
         let trx: AggregatedSubtranscript = bcs::from_bytes(&transcript_bytes).map_err(|_| {
             ExecutionFailure::Expected(ExpectedFailure::TranscriptDeserializationFailed)
         })?;
@@ -147,9 +147,8 @@ impl AptosVM {
             .verify_multi_signatures(&trx, &signature)
             .map_err(|_| ExecutionFailure::Expected(ExpectedFailure::MultiSigVerificationFailed))?;
 
-        // Rederive encryption key from the transcript and verify it matches the claimed key.
-        // When no DigestKey is available (e.g. fullnodes without the blob), skip verification
-        // and trust consensus.
+        // 从 transcript 重新推导 encryption key，并确认它与声明值一致。
+        // 若没有 DigestKey（例如缺少 blob 的 fullnode），则跳过该本地校验并信任共识认证结果。
         if let Some(digest_key) = DIGEST_KEY.as_ref() {
             let derived_key_bytes = trx
                 .derive_encryption_key_bytes(digest_key.tau_g2)

@@ -20,8 +20,10 @@ impl StateKvMetadataPruner {
         Self { state_kv_db }
     }
 
-    /// Records pruning progress. The actual deletion of stale state values
-    /// is handled by `StateKvShardPruner` per shard.
+    /// 记录 state kv 的整体裁剪 progress。
+    ///
+    /// 实际 stale state value 的删除由每个 `StateKvShardPruner` 完成；metadata progress 是重启后
+    /// 恢复的全局边界，因此父 pruner 必须只在所有分片删除成功后调用该函数。
     pub(in crate::pruner) fn prune(&self, target_version: Version) -> Result<()> {
         let mut batch = SchemaBatch::new();
 

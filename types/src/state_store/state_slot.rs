@@ -12,22 +12,20 @@ use crate::{
 use aptos_crypto::{hash::CryptoHash, HashValue};
 use StateSlotKind::*;
 
-/// Represents the content of a state slot along with its key and information about
-/// whether the slot is present in the cold or/and hot state.
+/// 表示 state slot 的内容、对应 key，以及该 slot 是否存在于 cold state 和/或 hot state 中。
 ///
-/// `state_key` is `None` when the slot is loaded from the persisted hot state KV DB,
-/// which stores only the key hash, not the full key.
+/// 当 slot 从已持久化的 hot state KV DB 加载时，`state_key` 为 `None`，因为该 DB 只存 key hash，
+/// 不存完整 key。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StateSlot {
     state_key: Option<StateKey>,
     kind: StateSlotKind,
 }
 
-/// The variant of a state slot.
+/// state slot 的变体。
 ///
-/// value_version: non-empty value changed at this version
-/// hot_since_version: the timestamp of a hot value / vacancy in the hot state, which determines
-///                    the order of eviction
+/// `value_version` 表示非空值在该版本发生变更。
+/// `hot_since_version` 表示热状态中热值/空槽的时间戳，用于决定淘汰顺序。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StateSlotKind {
     ColdVacant,
@@ -48,7 +46,7 @@ pub enum StateSlotKind {
 }
 
 impl StateSlotKind {
-    /// Returns a copy of this kind with the LRU info replaced. Panics on cold variants.
+    /// 返回替换了 LRU 信息的变体副本。对 cold 变体调用会 panic。
     pub fn with_lru_info(self, lru_info: LRUEntry<HashValue>) -> Self {
         match self {
             StateSlotKind::HotOccupied {
@@ -81,8 +79,9 @@ impl StateSlot {
         }
     }
 
-    /// Creates a `StateSlot` without a `StateKey`. Used when loading from the hot state
-    /// KV DB, which only stores the key hash.
+    /// 创建不带 `StateKey` 的 `StateSlot`。
+    ///
+    /// 该构造用于从 hot state KV DB 加载数据；该 DB 只存 key hash，不存完整 key。
     pub fn new_without_state_key(kind: StateSlotKind) -> Self {
         Self {
             state_key: None,
@@ -115,11 +114,9 @@ impl StateSlot {
                 hot_since_version, ..
             } => {
                 if *hot_since_version >= min_version {
-                    // TODO(HotState): revisit after the hot state is exclusive with the cold state
-                    // Can't tell if there was a deletion to the cold state here, not much harm to
-                    // issue a deletion anyway.
-                    // TODO(HotState): query the base version before doing the JMT update to filter
-                    //                 out "empty deletes"
+                    // TODO(HotState): 在 hot state 与 cold state 完全互斥后重新审视。
+                    // 这里无法判断 cold state 是否确实发生删除；即使额外发出一次删除也影响不大。
+                    // TODO(HotState): 执行 JMT 更新前查询 base version，用于过滤“空删除”。
                     Some(None)
                 } else {
                     None
@@ -135,23 +132,22 @@ impl StateSlot {
                 ..
             } => {
                 if *value_version >= min_version {
-                    // an update happened at or after min_version, need to update
+                    // min_version 或之后发生了更新，需要写入。
                     Some(Some(value))
                 } else {
-                    // cached value from before min_version, ignore
+                    // min_version 之前缓存的值，忽略。
                     None
                 }
             },
         }
     }
 
-    /// When committing speculative state to the DB, determine if to make changes to the cold JMT.
+    /// 提交 speculative state 到 DB 时，判断是否需要修改 cold JMT。
     pub fn maybe_update_jmt(
         &self,
         min_version: Version,
     ) -> Option<(HashValue, Option<(HashValue, StateKey)>)> {
-        // Filter out the slots that carry no cold JMT change, including slots that are only changed
-        // because of LRU pointer updates.
+        // 过滤不携带 cold JMT 变化的 slot，包括那些只因为 LRU 指针更新而变化的 slot。
         let value_opt = self.maybe_update_cold_state(min_version)?;
         let state_key = self.expect_state_key();
         Some((
@@ -160,7 +156,7 @@ impl StateSlot {
         ))
     }
 
-    // TODO(HotState): db returns cold slot directly
+    // TODO(HotState): DB 直接返回 cold slot。
     pub fn from_db_get(state_key: StateKey, tuple_opt: Option<(Version, StateValue)>) -> Self {
         let kind = match tuple_opt {
             None => ColdVacant,

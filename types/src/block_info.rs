@@ -11,35 +11,35 @@ use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
-/// The round of a block is a consensus-internal counter, which starts with 0 and increases
-/// monotonically.
+/// 区块 round 是共识内部计数器，从 0 开始并单调递增。
 pub type Round = u64;
 
-// Constants for the initial genesis block.
+// 初始 genesis 区块使用的常量。
 pub const GENESIS_EPOCH: u64 = 0;
 pub const GENESIS_ROUND: Round = 0;
 pub const GENESIS_VERSION: Version = 0;
 pub const GENESIS_TIMESTAMP_USECS: u64 = 0;
 
-/// This structure contains all the information needed for tracking a block
-/// without having access to the block or its execution output state. It
-/// assumes that the block is the last block executed within the ledger.
+/// 在不访问区块本体或其执行输出状态的情况下，用于跟踪区块所需的信息。
+///
+/// 该结构假设当前区块是账本内最近执行的区块；`executed_state_id` 和 `version` 描述执行后的
+/// 输出边界，而 `epoch`、`round`、`id`、`timestamp_usecs` 来自排序/共识输入。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct BlockInfo {
-    /// The epoch to which the block belongs.
+    /// 区块所属的 epoch。
     epoch: u64,
-    /// The consensus protocol is executed in rounds, which monotonically increase per epoch.
+    /// 共识协议按 round 执行，round 在每个 epoch 内单调递增。
     round: Round,
-    /// The identifier (hash) of the block.
+    /// 区块标识符（哈希）。
     id: HashValue,
-    /// The accumulator root hash after executing this block.
+    /// 执行该区块后的 accumulator 根哈希。
     executed_state_id: HashValue,
-    /// The version of the latest transaction after executing this block.
+    /// 执行该区块后最新交易的版本。
     version: Version,
-    /// The timestamp this block was proposed by a proposer.
+    /// proposer 提议该区块时的时间戳。
     timestamp_usecs: u64,
-    /// An optional field containing the next epoch info
+    /// 可选的下一 epoch 信息；存在时表示该区块触发 reconfiguration。
     next_epoch_state: Option<EpochState>,
 }
 
@@ -106,16 +106,13 @@ impl BlockInfo {
         }
     }
 
-    /// Create a new genesis block. The genesis block is effectively the
-    /// blockchain state after executing the initial genesis transaction.
+    /// 创建新的 genesis 区块。genesis 区块实际表示执行初始 genesis 交易后的链状态。
     ///
-    /// * `genesis_state_root_hash` - the state tree root hash after executing the
-    /// initial genesis transaction.
+    /// * `genesis_state_root_hash` - 执行初始 genesis 交易后的状态树根哈希。
     ///
-    /// * `validator_set` - the initial validator set, configured when generating
-    /// the genesis transaction itself and emitted after executing the genesis
-    /// transaction. Using this genesis block means transitioning to a new epoch
-    /// (GENESIS_EPOCH + 1) with this `validator_set`.
+    /// * `validator_set` - 初始验证者集合，在生成 genesis 交易时配置，并在执行 genesis
+    ///   交易后发出。使用该 genesis 区块表示用此 `validator_set` 进入新 epoch
+    ///   （GENESIS_EPOCH + 1）。
     pub fn genesis(genesis_state_root_hash: HashValue, validator_set: ValidatorSet) -> Self {
         let verifier: ValidatorVerifier = (&validator_set).into();
         Self {
@@ -132,15 +129,14 @@ impl BlockInfo {
         }
     }
 
-    /// Create a mock genesis `BlockInfo` with an empty state tree and empty
-    /// validator set.
+    /// 创建状态树和验证者集合都为空的模拟 genesis `BlockInfo`。
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn mock_genesis(validator_set: Option<ValidatorSet>) -> Self {
         let validator_set = validator_set.unwrap_or_else(ValidatorSet::empty);
         Self::genesis(*ACCUMULATOR_PLACEHOLDER_HASH, validator_set)
     }
 
-    /// The epoch after this block committed
+    /// 该区块提交后的 epoch。
     pub fn next_block_epoch(&self) -> u64 {
         self.next_epoch_state().map_or(self.epoch, |e| e.epoch)
     }
@@ -150,10 +146,9 @@ impl BlockInfo {
         self.timestamp_usecs = timestamp;
     }
 
-    /// For reconfiguration suffix blocks only, with decoupled-execution proposal-generator can't
-    /// guarantee suffix blocks have the same timestamp as parent thus violate the invariant that
-    /// block.timestamp should always equal timestamp stored onchain.
-    /// We allow it to be updated backwards to the actual reconfiguration block's timestamp.
+    /// 仅用于 reconfiguration suffix blocks。采用解耦执行时，proposal generator 无法保证 suffix
+    /// block 与父区块拥有相同时间戳，这会破坏 block.timestamp 必须等于链上时间戳的不变量。
+    /// 因此允许这里把时间戳向后更新为实际 reconfiguration 区块的时间戳。
     fn allow_timestamp_change(&self, timestamp: u64) -> bool {
         self.has_reconfiguration() && self.timestamp_usecs >= timestamp
     }
@@ -190,22 +185,18 @@ impl BlockInfo {
         self.version
     }
 
-    /// This function checks if the current BlockInfo has
-    /// exactly the same values in those fields that will not change
-    /// after execution, compared to a given BlockInfo
+    /// 检查当前 `BlockInfo` 与给定 `BlockInfo` 在执行后不会变化的字段上是否完全一致。
     pub fn match_ordered_only(&self, executed_block_info: &BlockInfo) -> bool {
         self.epoch == executed_block_info.epoch
             && self.round == executed_block_info.round
             && self.id == executed_block_info.id
             && (self.timestamp_usecs == executed_block_info.timestamp_usecs
-            // executed block info has changed its timestamp because it's a reconfiguration suffix
+            // 已执行区块信息因 reconfiguration suffix 调整了时间戳。
                 || (self.timestamp_usecs > executed_block_info.timestamp_usecs
                     && executed_block_info.has_reconfiguration()))
     }
 
-    /// This function checks if the current BlockInfo is consistent
-    /// with the dummy values we put in the ordering state computer
-    /// and it is not empty
+    /// 检查当前 `BlockInfo` 是否与 ordering state computer 中放入的占位值一致，且不是空值。
     pub fn is_ordered_only(&self) -> bool {
         *self != BlockInfo::empty()
             && self.next_epoch_state.is_none()
@@ -235,5 +226,5 @@ impl Display for BlockInfo {
     }
 }
 
-/// A continuously increasing sequence number for committed blocks.
+/// 已提交区块的连续递增序号。
 pub type BlockHeight = u64;

@@ -1,9 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-/// Like `pop_arg!` but for safe natives that return `SafeNativeResult<T>`. Will return a
-/// `SafeNativeError::InvariantViolation(UNKNOWN_INVARIANT_VIOLATION_ERROR)` when there aren't
-/// enough arguments on the stack.
+/// `SafeNativeResult<T>` 版本的 `pop_arg!`。
+///
+/// native 参数不足时返回 `SafeNativeError::InvariantViolation(UNKNOWN_INVARIANT_VIOLATION_ERROR)`，
+/// 因为这表示 native 签名与 VM 传参不一致，而不是用户 Move abort。
 #[macro_export]
 macro_rules! safely_pop_arg {
     ($args:ident, $t:ty) => {{
@@ -33,14 +34,14 @@ macro_rules! safely_pop_arg {
     }};
 }
 
-/// Returns a field value of the specified type from a struct at a given index.
-/// If the field access is out of bounds, or type is incorrect, a
-/// `SafeNativeError::InvariantViolation` is returned.
+/// 从 struct 的指定字段读取特定类型的值。
+///
+/// 字段越界或类型不匹配会返回 `SafeNativeError::InvariantViolation`，避免通过隐式 `Into`
+/// 把 VM 内部错误误分类。
 #[macro_export]
 macro_rules! safely_get_struct_field_as {
     ($value:expr, $idx:expr, $t:ty) => {{
-        // Note: we remap errors to safe errors in order to avoid implicit
-        //       conversions via `Into`.
+        // 注意：这里显式映射为 safe error，避免走 `Into` 的隐式转换。
         $value
             .borrow_field($idx)
             .map_err($crate::SafeNativeError::InvariantViolation)?
@@ -53,8 +54,9 @@ macro_rules! safely_get_struct_field_as {
     }};
 }
 
-/// Like `assert_eq!` but for safe natives that return `SafeNativeResult<T>`. Instead of panicking,
-/// will return a `SafeNativeError::InvariantViolation(UNKNOWN_INVARIANT_VIOLATION_ERROR)`.
+/// `SafeNativeResult<T>` 版本的 `assert_eq!`。
+///
+/// 条件不成立时不 panic，而是返回 `SafeNativeError::InvariantViolation`。
 #[macro_export]
 macro_rules! safely_assert_eq {
     ($left:expr, $right:expr $(,)?) => {{
@@ -71,12 +73,13 @@ macro_rules! safely_assert_eq {
     }};
 }
 
-/// Like `pop_vec_arg` but for safe natives that return `SafeNativeResult<T>`.
-/// (Duplicates code from above, unfortunately.)
+/// `SafeNativeResult<T>` 版本的 `pop_vec_arg`。
+///
+/// 这里与上面的参数弹出逻辑有重复，但保持宏展开点的错误分类一致。
 #[macro_export]
 macro_rules! safely_pop_vec_arg {
     ($arguments:ident, $t:ty) => {{
-        // Replicating the code from pop_arg! here
+        // 这里复制 `pop_arg!` 的逻辑，以便把错误显式映射为 `SafeNativeError`。
         use $crate::reexports::move_vm_types::natives::function::{PartialVMError, StatusCode};
         let value_vec = match $arguments.pop_back().map(|v| v.value_as::<Vec<Value>>()) {
             None => {
@@ -88,7 +91,7 @@ macro_rules! safely_pop_vec_arg {
             Some(Ok(v)) => v,
         };
 
-        // Pop each Value from the popped Vec<Value>, cast it as a Vec<u8>, and push it to a Vec<Vec<u8>>
+        // 逐个弹出 `Value` 并转换为目标 `$t`，任一转换失败都视为 native invariant violation。
         let mut vec_vec = vec![];
         for value in value_vec {
             let vec = match value.value_as::<$t>() {

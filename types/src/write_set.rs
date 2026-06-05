@@ -1,8 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! For each transaction the VM executes, the VM will output a `WriteSet` that contains each access
-//! path it updates. For each access path, the VM can either give its new value or delete it.
+//! VM 执行每笔交易后会输出一个 `WriteSet`，其中包含该交易更新的每个 `StateKey`。
+//! 对每个 key，VM 可以写入新值，也可以删除现有值。`WriteSet` 是 `TransactionOutput`
+//! 中被提交和哈希承诺的状态变更主体。
 
 use crate::state_store::{
     state_key::StateKey,
@@ -22,8 +23,7 @@ use std::{
 };
 use strum_macros::AsRefStr;
 
-// Note: in case this changes in the future, it doesn't have to be a constant, and can be read from
-// genesis directly if necessary.
+// 若未来该键发生变化，它不必保持为常量，可按需直接从 genesis 读取。
 pub static TOTAL_SUPPLY_STATE_KEY: Lazy<StateKey> = Lazy::new(|| {
     StateKey::table_item(
         &"1b854694ae746cdbd8d44186ca4929b2b337df21d1c74633be19b2710552fdca"
@@ -36,6 +36,7 @@ pub static TOTAL_SUPPLY_STATE_KEY: Lazy<StateKey> = Lazy::new(|| {
     )
 });
 
+/// 写操作类型。
 #[derive(Eq, Clone, Debug, PartialEq)]
 pub enum WriteOpKind {
     Creation,
@@ -43,6 +44,9 @@ pub enum WriteOpKind {
     Deletion,
 }
 
+/// `WriteOp` 的持久化表示。
+///
+/// 该类型保留兼容旧格式的无 metadata 变体，也支持携带 `StateValueMetadata` 的新格式。
 #[derive(Serialize, Deserialize)]
 #[serde(rename = "WriteOp")]
 pub enum PersistedWriteOp {
@@ -81,7 +85,9 @@ impl PersistedWriteOp {
     }
 }
 
-/// Shared in memory representation between the (value) WriteOp and the (hotness) HotStateOp
+/// `WriteOp` 与 `HotStateOp` 共享的内存表示。
+///
+/// value 写入和 hotness 提升在执行器内部可以统一迭代，但只有 value 写入会持久化为写集。
 #[derive(Clone, Debug, Eq, PartialEq, AsRefStr)]
 pub enum BaseStateOp {
     Creation(StateValue),
@@ -124,7 +130,10 @@ impl BaseStateOp {
     }
 }
 
-/// Represents a change to a state value.
+/// 对单个状态值的变更。
+///
+/// `Creation`/`Modification` 携带写入后的 `StateValue`，`Deletion` 携带删除时需要保留的 metadata。
+/// 该类型描述的是执行后的效果，而不是读取时的增量操作。
 #[derive(Clone, Eq, PartialEq, RefCast)]
 #[repr(transparent)]
 pub struct WriteOp(BaseStateOp);
@@ -156,10 +165,9 @@ impl WriteOp {
         }
     }
 
-    /// Merges two write ops on the same state item.
+    /// 合并同一个状态项上的两个写操作。
     ///
-    /// returns `false` if the result indicates no op has happened -- that's when the first op
-    ///   creates the item and the second deletes it.
+    /// 如果合并结果表示没有实际操作，则返回 `false`，典型场景是先创建该项又删除该项。
     pub fn squash(op: &mut Self, other: Self) -> Result<bool> {
         use BaseStateOp::*;
 
@@ -186,12 +194,9 @@ impl WriteOp {
                 *op = Self(Deletion(d_meta))
             },
             (Deletion(d_meta), Creation(c)) => {
-                // n.b. With write sets from multiple sessions being squashed together, it's possible
-                //   to see two ops carrying different metadata (or one with it the other without)
-                //   due to deleting in one session and recreating in another. The original metadata
-                //   shouldn't change due to the squash.
-                // And because the deposit or refund happens after all squashing is finished, it's
-                // not a concern of fairness.
+                // 多个 session 的写集合并时，可能因为一个 session 删除、另一个 session 重建，
+                // 看到两个操作携带不同 metadata（或一方有 metadata、另一方没有）。原始 metadata
+                // 不应因 squash 发生变化；deposit/refund 在全部 squash 结束后才处理，因此这里不影响公平性。
                 *op = Self(Modification(StateValue::new_with_metadata(c.into_bytes(), d_meta.clone())))
             },
             (Creation(c), Deletion(d_meta)) => {
@@ -207,8 +212,7 @@ impl WriteOp {
         old: &StateValueMetadata,
         new: &StateValueMetadata,
     ) -> Result<()> {
-        // Write ops shouldn't be squashed after the second one is charged for fees, which might
-        // result in metadata change (bytes_deposit increase, for example).
+        // 第二个写操作完成费用收取后不应再 squash，否则可能造成 metadata 变化（例如 bytes_deposit 增加）。
         ensure!(
             old == new,
             "Squashing incompatible metadata: old:{old:?}, new:{new:?}",
@@ -224,7 +228,7 @@ impl WriteOp {
         self.as_state_value_opt().map(StateValue::bytes)
     }
 
-    /// Size not counting metadata.
+    /// 不计 metadata 的写入字节大小。
     pub fn bytes_size(&self) -> usize {
         self.bytes().map_or(0, Bytes::len)
     }
@@ -366,23 +370,19 @@ impl WriteOpSize {
 pub trait TransactionWrite: Debug {
     fn bytes(&self) -> Option<&Bytes>;
 
-    // Returns state value that would be observed by a read following the 'self' write.
+    // 返回在应用 `self` 写操作后，后续读取会观察到的状态值。
     fn as_state_value(&self) -> Option<StateValue>;
 
-    // Returns metadata that would be observed by a read following the 'self' write.
-    // Provided as a separate method to avoid the clone in as_state_value method
-    // (although default implementation below does just that).
+    // 返回在应用 `self` 写操作后，后续读取会观察到的 metadata。
+    // 该独立方法用于避免 `as_state_value` 带来的 clone，尽管默认实现仍会 clone。
     fn as_state_value_metadata(&self) -> Option<StateValueMetadata> {
         self.as_state_value().map(StateValue::into_metadata)
     }
 
-    // Often, the contents of W:TransactionWrite are converted to Option<StateValue>, e.g.
-    // to emulate reading from storage after W has been applied. However, in some contexts,
-    // it is also helpful to convert a StateValue to a potential instance of W that would
-    // have the desired effect. This allows e.g. storing sentinel elements of type W in
-    // data-structures (notably in MVHashMap). The kind of W will be Modification and not
-    // Creation, but o.w. if there are several instances of W that correspond to the
-    // provided maybe_state_value, an arbitrary one may be provided.
+    // `W: TransactionWrite` 经常会被转换为 `Option<StateValue>`，例如模拟写操作应用后的存储读取。
+    // 某些上下文也需要反向把 `StateValue` 转成能产生相同效果的 `W`，以便在数据结构中保存哨兵值
+    // （尤其是 MVHashMap）。返回的 `W` 类型会是 Modification 而不是 Creation；如果多个 `W`
+    // 都能对应给定 `maybe_state_value`，可任选其一。
     fn from_state_value(maybe_state_value: Option<StateValue>) -> Self;
 
     fn extract_raw_bytes(&self) -> Option<Bytes> {
@@ -435,8 +435,7 @@ impl TransactionWrite for WriteOp {
         self.as_state_value_opt().cloned()
     }
 
-    // Note that even if WriteOp is DeletionWithMetadata, the method returns None, as a later
-    // read would not read the metadata of the deletion op.
+    // 即使 `WriteOp` 是 `DeletionWithMetadata`，这里也返回 `None`，因为后续读取不会读到删除操作的 metadata。
     fn as_state_value_metadata(&self) -> Option<StateValueMetadata> {
         self.as_state_value_opt().map(StateValue::metadata).cloned()
     }
@@ -513,8 +512,8 @@ impl Default for ValueWriteSet {
     }
 }
 
-// TODO(HotState): revisit when the hot state is deterministic.
-/// Represents a hotness only change, not persisted for now.
+// TODO(HotState): hot state 具备确定性后重新审视该路径。
+/// 仅表示 hotness 变化的操作，当前不会持久化。
 #[derive(Clone, Eq, PartialEq)]
 pub struct HotStateOp(BaseStateOp);
 
@@ -545,11 +544,15 @@ impl Debug for HotStateOp {
     }
 }
 
+/// 一笔交易的状态写集。
+///
+/// `value` 是会序列化、哈希并进入 `TransactionInfo` 的状态变更；`hotness` 只表达区块尾声中
+/// 产生的热状态提升，当前不参与持久化写集和 `TransactionInfo` 哈希。
 #[derive(BCSCryptoHash, Clone, CryptoHasher, Debug, Default, Eq, PartialEq)]
 pub struct WriteSet {
     value: ValueWriteSet,
-    /// Hot state promotions, non-empty only in block epilogues.
-    /// TODO(HotState): not hashed into `TransactionInfo` for now.
+    /// 热状态提升，仅在 block epilogue 中非空。
+    /// TODO(HotState): 当前不哈希进 `TransactionInfo`。
     hotness: BTreeMap<StateKey, HotStateOp>,
 }
 
@@ -682,9 +685,8 @@ impl WriteSet {
                 |a, b| a.0.cmp(b.0),
             )
             .map(|entry| {
-                // It seems like it's possible to have a key that is both in `value` and `hotness`
-                // (possibly due to inaccurate read write summary). If this happens we discard the
-                // hotness change, since the recently written keys will be made hot anyway.
+                // 某个 key 可能同时出现在 `value` 和 `hotness` 中（例如读写摘要不够精确）。
+                // 发生这种情况时丢弃 hotness 变化，因为刚写入的 key 本身就会变热。
                 match entry {
                     EitherOrBoth::Left(e) | EitherOrBoth::Right(e) => e,
                     EitherOrBoth::Both(e, _) => e,
@@ -705,9 +707,10 @@ impl WriteSet {
     }
 }
 
-/// `WriteSet` contains all access paths that one transaction modifies. Each of them is a `WriteOp`
-/// where `Value(val)` means that serialized representation should be updated to `val`, and
-/// `Deletion` means that we are going to delete this access path.
+/// `WriteSet` 的 V0 表示。
+///
+/// 它包含一笔交易修改的所有 `StateKey`，每个 key 对应一个 `WriteOp`：写入值表示更新序列化状态，
+/// 删除表示移除该状态项。
 #[derive(
     BCSCryptoHash, Clone, CryptoHasher, Debug, Default, Eq, PartialEq, Serialize, Deserialize,
 )]
@@ -742,10 +745,9 @@ impl WriteSetV0 {
         value.transpose().map_err(anyhow::Error::msg).unwrap()
     }
 
-    // This is a temporary method to update the total supply in the write set.
-    // TODO: get rid of this func() and use WriteSetMut instead; for that we need to change
-    //       VM execution such that to 'TransactionOutput' is materialized after updating
-    //       total_supply.
+    // 临时方法：在写集中更新 total supply。
+    // TODO: 移除该函数并改用 `WriteSetMut`；这需要调整 VM 执行流程，使 `TransactionOutput`
+    //       在更新 total_supply 后再物化。
     fn update_total_supply(&mut self, value: u128) {
         assert!(self
             .0
@@ -758,12 +760,12 @@ impl WriteSetV0 {
     }
 }
 
-/// A mutable version of `WriteSet`.
+/// `WriteSet` 的可变构造形态。
 ///
-/// This is separate because it goes through validation before becoming an immutable `WriteSet`.
+/// 它与不可变 `WriteSet` 分离，因为冻结成不可变写集前需要经过验证。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WriteSetMut {
-    // TODO: Change to HashMap with a stable iterator for serialization.
+    // TODO: 改为带稳定序列化迭代顺序的 HashMap。
     write_set: BTreeMap<StateKey, WriteOp>,
 }
 
@@ -800,7 +802,7 @@ impl WriteSetMut {
     }
 
     pub fn freeze(self) -> Result<WriteSet> {
-        // TODO: add structural validation
+        // TODO: 增加结构化验证。
         Ok(WriteSet {
             value: ValueWriteSet::V0(WriteSetV0(self)),
             hotness: BTreeMap::new(),

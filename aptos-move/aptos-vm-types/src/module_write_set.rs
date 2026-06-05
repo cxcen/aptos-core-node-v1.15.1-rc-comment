@@ -14,7 +14,11 @@ use move_core_types::{
 use move_vm_runtime::ModuleStorage;
 use std::collections::BTreeMap;
 
-/// A write with a published module, also containing the information about its address and name.
+/// 单个已发布 module 的写入。
+///
+/// `StateKey` 决定 storage 写入位置，而 `ModuleId` 保留 Move loader/module storage 需要的
+/// address 和 module name。VM output 在转换为 storage `ChangeSet` 前单独保存 module writes，
+/// 以便执行 backward-compatibility checks、计算旧 module size 并在 reconfiguration 后处理缓存失效。
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ModuleWrite<V> {
     id: ModuleId,
@@ -22,12 +26,12 @@ pub struct ModuleWrite<V> {
 }
 
 impl<V: TransactionWrite> ModuleWrite<V> {
-    /// Creates a new module write.
+    /// 创建 module write，并把 `ModuleId` 与底层 write op 绑定在一起。
     pub fn new(id: ModuleId, write_op: V) -> Self {
         Self { id, write_op }
     }
 
-    /// Returns the address of the module written.
+    /// 返回被写入 module 的发布地址。
     pub fn module_address(&self) -> &AccountAddress {
         self.id.address()
     }
@@ -36,33 +40,36 @@ impl<V: TransactionWrite> ModuleWrite<V> {
         &self.id
     }
 
-    /// Returns the name of the module written.
+    /// 返回被写入 module 的名称。
     pub fn module_name(&self) -> &IdentStr {
         self.id.name()
     }
 
-    /// Returns the mutable reference to the write for the published module.
+    /// 返回 published module 对应 write 的可变引用，用于 storage pricing 填充 metadata。
     pub fn write_op_mut(&mut self) -> &mut V {
         &mut self.write_op
     }
 
-    /// Returns the reference to the write for the published module.
+    /// 返回 published module 对应 write 的只读引用。
     pub fn write_op(&self) -> &V {
         &self.write_op
     }
 
-    /// Returns the write for the published module.
+    /// 消费 `ModuleWrite` 并返回底层 write op。
     pub fn into_write_op(self) -> V {
         self.write_op
     }
 
-    /// Returns the module identifier with the corresponding operation.
+    /// 拆出 module identifier 和对应操作。
     pub fn unpack(self) -> (ModuleId, V) {
         (self.id, self.write_op)
     }
 }
 
-/// Represents a set of new modules published by a single transaction.
+/// 单笔交易发布或更新的 modules 集合。
+///
+/// 该集合与 resource writes 分开保存，直到 `VMChangeSet` 转换成 storage `ChangeSet` 时再合并。
+/// 这样 module publishing 的 read-before-write、loader 缓存和旧 module size 计费逻辑不会混入普通资源路径。
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ModuleWriteSet {
     writes: BTreeMap<StateKey, ModuleWrite<WriteOp>>,
@@ -102,13 +109,12 @@ impl ModuleWriteSet {
         module_storage: &'a impl ModuleStorage,
     ) -> impl Iterator<Item = PartialVMResult<WriteOpInfo<'a>>> {
         self.writes.iter_mut().map(move |(key, write)| {
-            // The unmetered access to module size is fine because:
+            // 这里可以不计量读取旧 module size，前提如下：
             //
             // INVARIANT:
-            //   If there is a write to the module at key K, it means the module at K has been read
-            //   (in order to perform backward-compatibility checks) if it existed.
-            //   If module at K previously did not exist, the read of previous size returns None.
-            //   Because module with key K has been read, it must have been loaded and metered.
+            //   若 key K 有 module write，则该 module 在存在时已经为了 backward-compatibility checks
+            //   被读取过；如果此前不存在，旧大小读取会返回 None。由于 key K 已经走过 loader/module
+            //   storage 的读取路径，对应读取成本已被计量，这里只是为 storage pricing 取历史大小。
             let prev_size = module_storage
                 .unmetered_get_module_size(write.module_address(), write.module_name())
                 .map_err(|e| e.to_partial())?

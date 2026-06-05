@@ -8,6 +8,10 @@ use crate::rand::rand_gen::{
 use aptos_infallible::RwLock;
 use std::collections::HashMap;
 
+/// 测试/内存版 rand 存储。
+///
+/// 只在进程内保存 key pair 和 augmented data，不提供 crash 恢复保证；生产恢复边界以
+/// `RandDb` 实现为准。
 pub struct InMemRandDb<D> {
     key_pair: RwLock<Option<(u64, Vec<u8>)>>,
     aug_data: RwLock<HashMap<AugDataId, AugData<D>>>,

@@ -14,7 +14,9 @@ use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// A Rust representation of ObjectGroup.
+/// 表示 ObjectGroup Move 资源的 Rust 映射。
+///
+/// group 内的值保留为 BCS 字节，并以 `StructTag` 作为 key，供资源组 API/indexer 原样解释。
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct ObjectGroupResource {
@@ -38,7 +40,7 @@ impl MoveStructType for ObjectGroupResource {
 
 impl MoveResource for ObjectGroupResource {}
 
-/// A Rust representation of ObjectCoreResource.
+/// 表示 ObjectCore Move 资源的 Rust 映射。
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct ObjectCoreResource {
@@ -75,6 +77,7 @@ impl MoveStructType for ObjectCoreResource {
 impl MoveResource for ObjectCoreResource {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 表示 Move `Object<T>` 的地址包装。
 pub struct Object {
     inner: AccountAddress,
 }

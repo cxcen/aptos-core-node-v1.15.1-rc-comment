@@ -6,9 +6,9 @@ use aptos_types::waypoint::Waypoint;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
-/// Public representation of the internal state of SafetyRules for monitoring / debugging purposes.
-/// This does not include sensitive data like private keys.
-/// @TODO add hash of ledger info (waypoint)
+/// SafetyRules 内部状态的公开视图，用于监控和调试。
+/// 这里刻意不包含私钥等敏感数据；持久化的 SafetyData 只暴露共识安全判断需要观测的字段。
+/// TODO：补充 LedgerInfo 哈希（waypoint）相关信息。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConsensusState {
     safety_data: SafetyData,
@@ -45,38 +45,38 @@ impl ConsensusState {
         }
     }
 
-    /// Returns the current epoch
+    /// 返回当前持久化的 epoch。
     pub fn epoch(&self) -> u64 {
         self.safety_data.epoch
     }
 
-    /// Returns the last round that was voted on
+    /// 返回本节点已经投过票的最后一个 round，用于保证投票 round 单调递增。
     pub fn last_voted_round(&self) -> Round {
         self.safety_data.last_voted_round
     }
 
-    /// A "preferred block" is the two-chain head with the highest block round. The expectation is
-    /// that a new proposal's parent is higher or equal to the preferred_round.
+    /// preferred block 是当前见过的最高 two-chain head。
+    /// 新提案的父块 round 需要不低于 preferred_round，避免为过旧分支投票。
     pub fn preferred_round(&self) -> Round {
         self.safety_data.preferred_round
     }
 
-    /// The round of the highest QuorumCert.
+    /// 返回最高 1-chain QuorumCert 对应的 round。
     pub fn one_chain_round(&self) -> Round {
         self.safety_data.one_chain_round
     }
 
-    /// Last known checkpoint this should map to a LedgerInfo that contains a new ValidatorSet
+    /// 返回最近一次已知 checkpoint；它应映射到包含新 ValidatorSet 的 LedgerInfo。
     pub fn waypoint(&self) -> Waypoint {
         self.waypoint
     }
 
-    /// Indicating whether the validator is validator set
+    /// 返回当前 author 是否能在已初始化的 validator set 中找到匹配签名密钥。
     pub fn in_validator_set(&self) -> bool {
         self.in_validator_set
     }
 
-    /// Return a copy of the safety data.
+    /// 返回 SafetyData 的副本，调用方不能通过该值直接修改持久化状态。
     pub fn safety_data(&mut self) -> SafetyData {
         self.safety_data.clone()
     }

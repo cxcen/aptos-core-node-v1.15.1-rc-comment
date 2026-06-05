@@ -1,8 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides `Pruner` which manages a thread pruning old data in the background and is
-//! meant to be triggered by other threads as they commit new data to the DB.
+//! state merkle pruner 的 manager。
+//!
+//! 本模块由 `AptosDB` 持有，在提交新版本后根据配置窗口推进状态 Merkle 树的裁剪目标。实际删除
+//! 由后台 `PrunerWorker` 执行；manager 负责维护最小可读版本和指标，并在 fast sync 完成时写入
+//! 初始 progress。
 
 use crate::{
     metrics::{PRUNER_BATCH_SIZE, PRUNER_VERSIONS, PRUNER_WINDOW},
@@ -24,22 +27,24 @@ use std::{
     sync::{atomic::Ordering, Arc},
 };
 
-/// The `Pruner` is meant to be part of a `AptosDB` instance and runs in the background to prune old
-/// data.
+/// `StateMerklePruner` 的 manager。
 ///
-/// If the state pruner is enabled, it creates a worker thread on construction and joins it on
-/// destruction. When destructed, it quits the worker thread eagerly without waiting for all
-/// pending work to be done.
+/// 启用时构造后台 worker，并在 drop 时关闭唤醒 channel 后 join 线程。关闭不会等待所有待裁剪
+/// 工作完成，因此重启后必须以数据库中的 progress metadata 为准继续清理。
 pub struct StateMerklePrunerManager<S: StaleNodeIndexSchemaTrait>
 where
     StaleNodeIndex: KeyCodec<S>,
 {
+    /// state merkle 数据库句柄，用于读取和写入 pruner progress。
     state_merkle_db: Arc<StateMerkleDb>,
-    /// DB version window, which dictates how many versions of state merkle data to keep.
+    /// state merkle 数据保留版本窗口。
     prune_window: Version,
-    /// It is None iff the pruner is not enabled.
+    /// 后台 worker；为 `None` 表示配置未启用该 pruner。
     pruner_worker: Option<PrunerWorker>,
-    /// The minimal readable version for the state merkle data.
+    /// state merkle 数据当前最小可读版本。
+    ///
+    /// 使用 `SeqCst` 让提交线程、读取路径和测试等待以统一顺序观察边界推进；真实裁剪可见性由
+    /// RocksDB batch 和持久化 progress 保证。
     min_readable_version: AtomicVersion,
 
     _phantom: PhantomData<S>,
@@ -63,7 +68,10 @@ where
         self.min_readable_version.load(Ordering::SeqCst)
     }
 
-    /// Sets pruner target version when necessary.
+    /// 根据最新提交版本决定是否唤醒 state merkle pruner。
+    ///
+    /// 当最新版本已经超过 `min_readable_version + prune_window` 时，manager 将最小可读版本推进到
+    /// `latest_version - prune_window`，并把该目标交给 worker。
     fn maybe_set_pruner_target_db_version(&self, latest_version: Version) {
         let min_readable_version = self.get_min_readable_version();
         if self.is_pruner_enabled() && latest_version >= min_readable_version + self.prune_window {
@@ -103,7 +111,9 @@ impl<S: StaleNodeIndexSchemaTrait> StateMerklePrunerManager<S>
 where
     StaleNodeIndex: KeyCodec<S>,
 {
-    /// Creates a worker thread that waits on a channel for pruning commands.
+    /// 创建等待裁剪命令的后台 worker。
+    ///
+    /// worker 通过容量为 1 的 channel 被唤醒；多次目标推进可以合并，worker 会读取最新目标版本。
     pub fn new(
         state_merkle_db: Arc<StateMerkleDb>,
         state_merkle_pruner_config: StateMerklePrunerConfig,

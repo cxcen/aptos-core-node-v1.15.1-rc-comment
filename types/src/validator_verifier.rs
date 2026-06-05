@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! validator 签名验证与 quorum 计算。
+//!
+//! `ValidatorVerifier` 是当前 epoch 的共识信任根：它只接受已知 author 的 BLS
+//! 签名，并按链上 voting power 计算 quorum。签名本身正确但 author 未知、或投票权
+//! 未达阈值，都不能被视为有效共识证明。
+
 #[cfg(any(test, feature = "fuzzing"))]
 use crate::validator_signer::ValidatorSigner;
 use crate::{
@@ -28,11 +34,11 @@ use std::{
 };
 use thiserror::Error;
 
-/// Errors possible during signature verification.
+/// 签名验证过程中可能出现的错误。
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum VerifyError {
     #[error("Author is unknown")]
-    /// The author for this signature is unknown by this validator.
+    /// 该签名的 author 不在当前 verifier 的 validator set 中。
     UnknownAuthor,
     #[error(
         "The voting power ({}) is less than expected voting power ({})",
@@ -44,13 +50,13 @@ pub enum VerifyError {
         expected_voting_power: u128,
     },
     #[error("Signature is empty")]
-    /// The signature is empty
+    /// 签名为空。
     EmptySignature,
     #[error("Multi signature is invalid")]
-    /// The multi signature is invalid
+    /// multi-signature 无效。
     InvalidMultiSignature,
     #[error("Aggregated signature is invalid")]
-    /// The multi signature is invalid
+    /// aggregate signature 无效。
     InvalidAggregatedSignature,
     #[error("Inconsistent Block Info")]
     InconsistentBlockInfo,
@@ -66,7 +72,7 @@ pub enum VerifyError {
     FailedToVerifyAggregatedSignature,
 }
 
-/// Helper struct to manage validator information for validation
+/// 验证共识签名所需的单个 validator 信息。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct ValidatorConsensusInfo {
@@ -89,7 +95,9 @@ impl ValidatorConsensusInfo {
     }
 }
 
-/// Reflection of `0x1::types::ValidatorConsensusInfo` in rust.
+/// `0x1::types::ValidatorConsensusInfo` 的 Rust 映射。
+///
+/// Move 侧以字节保存 BLS public key；转回 Rust 时必须完成公钥材料反序列化校验。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ValidatorConsensusInfoMoveStruct {
     pub addr: AccountAddress,
@@ -126,41 +134,41 @@ impl TryFrom<ValidatorConsensusInfoMoveStruct> for ValidatorConsensusInfo {
     }
 }
 
-/// Supports validation of signatures for known authors with individual voting powers. This struct
-/// can be used for all signature verification operations including block and network signature
-/// verification, respectively.
-// Note: The "Clone" trait has been removed intentionally for ValidatorVerifier to ensure that the same
-// view of ValidatorVerifier is used across the system. In case a ValidatorVerifier needs to be cloned,
-// please use Arc<ValidatorVerifier> instead.
+/// 已知 validator author 的签名验证器。
+///
+/// 该结构可用于 block、vote、batch info 等共识签名验证。它缓存 validator 顺序、
+/// public key 和 voting power，并用 `2f + 1` voting power 作为默认 quorum。
+// 注意：故意不为 ValidatorVerifier 实现 Clone，确保系统内共享同一 verifier 视图。
+// 如需共享，请使用 Arc<ValidatorVerifier>。
 #[derive(Debug, Derivative, Serialize)]
 #[derivative(PartialEq, Eq)]
 pub struct ValidatorVerifier {
-    /// A vector of each validator's on-chain account address to its pubkeys and voting power.
+    /// 按 validator index 排列的链上账户地址、公钥和 voting power。
     pub validator_infos: Vec<ValidatorConsensusInfo>,
-    /// The minimum voting power required to achieve a quorum
+    /// 达到 quorum 所需的最小 voting power。
     #[serde(skip)]
     quorum_voting_power: u128,
-    /// Total voting power of all validators (cached from address_to_validator_info)
+    /// 全部 validator 的 voting power 总和。
     #[serde(skip)]
     total_voting_power: u128,
-    /// In-memory index of account address to its index in the vector, does not go through serde.
+    /// 账户地址到 validator index 的内存索引，不参与 serde。
     #[serde(skip)]
     address_to_validator_index: HashMap<AccountAddress, usize>,
-    /// With optimistic signature verification, we aggregate all the votes on a message and verify at once.
-    /// We use this optimization for votes, order votes, commit votes, signed batch info. If the verification fails,
-    /// we verify each vote individually, which is a time consuming process. These are the list of voters that have
-    /// submitted bad votes that has resulted in having to verify each vote individually. Further votes by these validators
-    /// will be verified individually bypassing the optimization.
+    /// optimistic signature verification 的回退集合。
+    ///
+    /// 优化路径会把同一消息上的投票聚合后一次验证，适用于 vote、order vote、
+    /// commit vote 和 signed batch info。若聚合验证失败，会逐票验证并把提交坏票的
+    /// validator 放入该集合；后续这些 validator 的票会绕过乐观聚合，直接单独验证。
     #[serde(skip)]
     #[derivative(PartialEq = "ignore")]
     pessimistic_verify_set: DashSet<AccountAddress>,
-    /// This is the feature flag indicating whether the optimistic signature verification feature is enabled.
+    /// 是否启用 optimistic signature verification 的本地 feature flag。
     #[serde(skip)]
     #[derivative(PartialEq = "ignore")]
     optimistic_sig_verification: bool,
 }
 
-/// Reconstruct fields from the raw data upon deserialization.
+/// 反序列化时从原始 validator 列表重建缓存字段。
 impl<'de> Deserialize<'de> for ValidatorVerifier {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -180,7 +188,7 @@ impl<'de> Deserialize<'de> for ValidatorVerifier {
 }
 
 impl ValidatorVerifier {
-    /// Private constructor to calculate the in-memory index
+    /// 私有构造器，同时计算内存索引。
     fn build_index(
         validator_infos: Vec<ValidatorConsensusInfo>,
         quorum_voting_power: u128,
@@ -201,8 +209,9 @@ impl ValidatorVerifier {
         }
     }
 
-    /// Initialize with a map of account address to validator info and set quorum size to
-    /// default (`2f + 1`) or zero if `address_to_validator_info` is empty.
+    /// 使用 validator 信息初始化 verifier，并设置默认 quorum 为 `2f + 1`。
+    ///
+    /// 若 validator 集合为空，quorum 设为 0，仅供测试/空状态路径使用。
     pub fn new(validator_infos: Vec<ValidatorConsensusInfo>) -> Self {
         let total_voting_power = sum_voting_power(&validator_infos);
         let quorum_voting_power = if validator_infos.is_empty() {
@@ -213,7 +222,7 @@ impl ValidatorVerifier {
         Self::build_index(validator_infos, quorum_voting_power, total_voting_power)
     }
 
-    /// Initializes a validator verifier with a specified quorum voting power.
+    /// 使用指定 quorum voting power 初始化 verifier。
     pub fn new_with_quorum_voting_power(
         validator_infos: Vec<ValidatorConsensusInfo>,
         quorum_voting_power: u128,
@@ -245,13 +254,15 @@ impl ValidatorVerifier {
         &self.pessimistic_verify_set
     }
 
-    /// Helper method to initialize with a single author and public key with quorum voting power 1.
+    /// 使用单个 author 和 public key 初始化 verifier，quorum voting power 为 1。
     pub fn new_single(author: AccountAddress, public_key: PublicKey) -> Self {
         let validator_infos = vec![ValidatorConsensusInfo::new(author, public_key, 1)];
         Self::new(validator_infos)
     }
 
-    /// Verify the correctness of a signature of a message by a known author.
+    /// 验证已知 author 对消息的结构化签名。
+    ///
+    /// 该函数只验证单签名，不检查 quorum voting power。
     pub fn verify<T: Serialize + CryptoHash>(
         &self,
         author: AccountAddress,
@@ -293,7 +304,7 @@ impl ValidatorVerifier {
             .into_iter()
             .collect_vec()
             .into_par_iter()
-            .with_min_len(4) // At least 4 signatures are verified in each task
+            .with_min_len(4) // 每个 rayon task 至少验证 4 个签名。
             .filter_map(|(account_address, signature)| {
                 if signature.is_verified()
                     || self
@@ -310,9 +321,7 @@ impl ValidatorVerifier {
             .collect()
     }
 
-    // Generates a multi signature or aggregate signature
-    // from partial signatures as well as returns the aggregated pub key along with
-    // list of pub keys used in signature aggregation.
+    // 从 partial signatures 生成 multi/aggregate signature，并记录 bitvec signer 集合。
     pub fn aggregate_signatures<'a>(
         &self,
         signatures: impl Iterator<Item = (&'a AccountAddress, &'a bls12381::Signature)>,
@@ -327,7 +336,7 @@ impl ValidatorVerifier {
             masks.set(index as u16);
             sigs.push(sig.clone());
         }
-        // Perform an optimistic aggregation of the signatures without verification.
+        // 先执行不带逐签名验证的乐观聚合；调用方仍需后续验证聚合签名与 voting power。
         let aggregated_sig = bls12381::Signature::aggregate(sigs)
             .map_err(|_| VerifyError::FailedToAggregateSignature)?;
 
@@ -338,16 +347,16 @@ impl ValidatorVerifier {
         self.get_ordered_account_addresses_iter().collect_vec()
     }
 
-    /// This function will successfully return when at least quorum_size signatures of known authors
-    /// are successfully verified. It creates an aggregated public key using the voter bitmask passed
-    /// in the multi-signature and verifies the message passed in the multi-signature using the aggregated
-    /// public key.
+    /// 验证 multi-signature 是否由足够 voting power 的已知 author 产生。
+    ///
+    /// 函数会根据签名 bitvec 聚合 public key，先检查 signer 数量和 quorum voting power，
+    /// 再验证聚合签名本身。
     pub fn verify_multi_signatures<T: CryptoHash + Serialize>(
         &self,
         message: &T,
         multi_signature: &AggregateSignature,
     ) -> std::result::Result<(), VerifyError> {
-        // Verify the number of signature is not greater than expected.
+        // 验证 bitvec 没有超出 validator 集合范围。
         Self::check_num_of_voters(self.len() as u16, multi_signature.get_signers_bitvec())?;
         let mut pub_keys = vec![];
         let mut authors = vec![];
@@ -359,23 +368,22 @@ impl ValidatorVerifier {
             authors.push(validator.address);
             pub_keys.push(validator.public_key());
         }
-        // Verify the quorum voting power of the authors
+        // 验证 signer 集合达到 quorum voting power。
         self.check_voting_power(authors.iter(), true)?;
         #[cfg(any(test, feature = "fuzzing"))]
         {
             if self.quorum_voting_power == 0 {
-                // This should happen only in case of tests.
-                // TODO(skedia): Clean up the test behaviors to not rely on empty signature
-                // verification
+                // 只应发生在测试路径。
+                // TODO(skedia): 清理依赖空签名验证的测试行为。
                 return Ok(());
             }
         }
-        // Verify empty multi signature
+        // 拒绝空 multi-signature。
         let multi_sig = multi_signature
             .sig()
             .as_ref()
             .ok_or(VerifyError::EmptySignature)?;
-        // Verify the optimistically aggregated signature.
+        // 验证聚合签名。
         let aggregated_key =
             PublicKey::aggregate(pub_keys).map_err(|_| VerifyError::FailedToAggregatePubKey)?;
 
@@ -390,7 +398,7 @@ impl ValidatorVerifier {
         messages: &[&T],
         aggregated_signature: &AggregateSignature,
     ) -> std::result::Result<(), VerifyError> {
-        // Verify the number of signature is not greater than expected.
+        // 验证 bitvec 没有超出 validator 集合范围。
         Self::check_num_of_voters(self.len() as u16, aggregated_signature.get_signers_bitvec())?;
         let mut pub_keys = vec![];
         let mut authors = vec![];
@@ -402,9 +410,9 @@ impl ValidatorVerifier {
             authors.push(validator.address);
             pub_keys.push(validator.public_key());
         }
-        // Verify the quorum voting power of the authors
+        // 验证 signer 集合达到 quorum voting power。
         self.check_voting_power(authors.iter(), true)?;
-        // Verify empty aggregated signature
+        // 拒绝空 aggregate signature。
         let aggregated_sig = aggregated_signature
             .sig()
             .as_ref()
@@ -416,7 +424,7 @@ impl ValidatorVerifier {
         Ok(())
     }
 
-    /// Ensure there are not more than the maximum expected voters (all possible signatures).
+    /// 确认 bitvec 表示的 signer 数不超过 validator 集合大小。
     fn check_num_of_voters(
         num_validators: u16,
         bitvec: &BitVec,
@@ -432,7 +440,7 @@ impl ValidatorVerifier {
         Ok(())
     }
 
-    /// Sum voting power for valid accounts, exiting early for unknown authors
+    /// 对已知 author 的 voting power 求和；遇到未知 author 立即失败。
     pub fn sum_voting_power<'a>(
         &self,
         authors: impl Iterator<Item = &'a AccountAddress>,
@@ -447,9 +455,10 @@ impl ValidatorVerifier {
         Ok(aggregated_voting_power)
     }
 
-    /// Ensure there is at least quorum_voting_power in the provided signatures and there
-    /// are only known authors. According to the threshold verification policy,
-    /// invalid public keys are not allowed.
+    /// 确认 author 集合只包含已知 validator，且达到所需 voting power。
+    ///
+    /// `check_super_majority = true` 使用 quorum voting power；否则使用能阻止
+    /// super-majority 的最小 voting power。无效公钥不会进入 verifier。
     pub fn check_voting_power<'a>(
         &self,
         authors: impl Iterator<Item = &'a AccountAddress>,
@@ -492,41 +501,41 @@ impl ValidatorVerifier {
         authors
     }
 
-    /// Returns the public key for this address.
+    /// 返回指定 author 的共识公钥。
     pub fn get_public_key(&self, author: &AccountAddress) -> Option<PublicKey> {
         self.address_to_validator_index
             .get(author)
             .map(|index| self.validator_infos[*index].public_key().clone())
     }
 
-    /// Returns the voting power for this address.
+    /// 返回指定 author 的 voting power。
     pub fn get_voting_power(&self, author: &AccountAddress) -> Option<u64> {
         self.address_to_validator_index
             .get(author)
             .map(|index| self.validator_infos[*index].voting_power)
     }
 
-    /// Returns an ordered list of account addresses as an `Iterator`.
+    /// 按 validator index 顺序返回账户地址迭代器。
     pub fn get_ordered_account_addresses_iter(&self) -> impl Iterator<Item = AccountAddress> + '_ {
         self.validator_infos.iter().map(|info| info.address)
     }
 
-    /// Returns the number of authors to be validated.
+    /// 返回 verifier 覆盖的 author 数量。
     pub fn len(&self) -> usize {
         self.validator_infos.len()
     }
 
-    /// Is there at least one author?
+    /// 是否没有任何 author。
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Returns quorum voting power.
+    /// 返回 quorum voting power。
     pub fn quorum_voting_power(&self) -> u128 {
         self.quorum_voting_power
     }
 
-    /// Returns total voting power.
+    /// 返回总 voting power。
     pub fn total_voting_power(&self) -> u128 {
         self.total_voting_power
     }
@@ -536,7 +545,7 @@ impl ValidatorVerifier {
     }
 }
 
-/// Returns sum of voting power from Map of validator account addresses, validator consensus info
+/// 计算 validator consensus info 列表的总 voting power。
 fn sum_voting_power(address_to_validator_info: &[ValidatorConsensusInfo]) -> u128 {
     address_to_validator_info.iter().fold(0, |sum, x| {
         sum.checked_add(x.voting_power as u128)
@@ -559,7 +568,9 @@ impl fmt::Display for ValidatorVerifier {
     }
 }
 
-/// This does the conversion between move data to the rust data
+/// 将链上 `ValidatorSet` 转换成 Rust verifier。
+///
+/// 转换时按 `validator_index` 排序，确保 aggregate signature bitvec 与 validator 顺序一致。
 impl From<&ValidatorSet> for ValidatorVerifier {
     fn from(validator_set: &ValidatorSet) -> Self {
         let sorted_validator_infos: BTreeMap<u64, ValidatorConsensusInfo> = validator_set
@@ -606,7 +617,7 @@ impl From<&ValidatorVerifier> for ValidatorSet {
     }
 }
 
-/// Helper function to generate LedgerInfoWithSignature from a set of validator signers used for testing
+/// 测试辅助函数：从 validator signer 集合生成对应 verifier。
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn generate_validator_verifier(validators: &[ValidatorSigner]) -> ValidatorVerifier {
     let validator_consensus_info = validators
@@ -621,9 +632,10 @@ pub fn generate_validator_verifier(validators: &[ValidatorSigner]) -> ValidatorV
     .expect("Incorrect quorum size.")
 }
 
-/// Helper function to get random validator signers and a corresponding validator verifier for
-/// testing.  If custom_voting_power_quorum is not None, set a custom voting power quorum amount.
-/// With pseudo_random_account_address enabled, logs show `0 -> [0000]`, `1 -> [1000]`
+/// 测试辅助函数：生成随机 validator signer 及其 verifier。
+///
+/// 若 `custom_voting_power_quorum` 不为 `None`，使用自定义 quorum。启用
+/// `pseudo_random_account_address` 后，日志中地址形如 `0 -> [0000]`、`1 -> [1000]`。
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn random_validator_verifier(
     count: usize,
@@ -638,10 +650,11 @@ pub fn random_validator_verifier(
     )
 }
 
-/// Helper function to get random validator signers and a corresponding validator verifier for
-/// testing.  If custom_voting_power_quorum is not None, set a custom voting power quorum amount.
-/// With pseudo_random_account_address enabled, logs show `0 -> [0000]`, `1 -> [1000]`
-/// `voting_power` is optional in that if it's empty then a voting power of 1 is used.
+/// 测试辅助函数：生成随机 validator signer 及其 verifier，并可指定 voting power。
+///
+/// 若 `custom_voting_power_quorum` 不为 `None`，使用自定义 quorum。启用
+/// `pseudo_random_account_address` 后，日志中地址形如 `0 -> [0000]`、`1 -> [1000]`。
+/// `voting_power` 可为空；为空时每个 validator 使用 voting power 1。
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn random_validator_verifier_with_voting_power(
     count: usize,
@@ -842,13 +855,13 @@ mod tests {
     #[test]
     fn test_equal_vote_quorum_validators() {
         const NUM_SIGNERS: u8 = 7;
-        // Generate NUM_SIGNERS random signers.
+        // 生成 NUM_SIGNERS 个随机 signer。
         let validator_signers: Vec<ValidatorSigner> = (0..NUM_SIGNERS)
             .map(|i| ValidatorSigner::random([i; 32]))
             .collect();
         let dummy_struct = TestAptosCrypto("Hello, World".to_string());
 
-        // Create a map from authors to public keys with equal voting power.
+        // 构造 author 到 public key 的映射，并给每个 validator 相同 voting power。
         let mut validator_infos = vec![];
         for validator in validator_signers.iter() {
             validator_infos.push(ValidatorConsensusInfo::new(
@@ -858,15 +871,14 @@ mod tests {
             ));
         }
 
-        // Create a map from author to signatures.
+        // 构造 author 到 signature 的映射。
         let mut partial_signature = PartialSignatures::empty();
         for validator in validator_signers.iter() {
             partial_signature
                 .add_signature(validator.author(), validator.sign(&dummy_struct).unwrap());
         }
 
-        // Let's assume our verifier needs to satisfy at least 5 signatures from the original
-        // NUM_SIGNERS.
+        // 假设 verifier 需要从原始 NUM_SIGNERS 中至少收集 5 个签名。
         let validator_verifier =
             ValidatorVerifier::new_with_quorum_voting_power(validator_infos, 5)
                 .expect("Incorrect quorum size.");
@@ -955,14 +967,13 @@ mod tests {
     #[test]
     fn test_unequal_vote_quorum_validators() {
         const NUM_SIGNERS: u8 = 4;
-        // Generate NUM_SIGNERS random signers.
+        // 生成 NUM_SIGNERS 个随机 signer。
         let validator_signers: Vec<ValidatorSigner> = (0..NUM_SIGNERS)
             .map(|i| ValidatorSigner::random([i; 32]))
             .collect();
         let dummy_struct = TestAptosCrypto("Hello, World".to_string());
 
-        // Create a map from authors to public keys with increasing weights (0, 1, 2, 3) and
-        // a map of author to signature.
+        // 构造 author 到 public key 的映射，权重递增为 (0, 1, 2, 3)，并构造 author 到 signature 的映射。
         let mut validator_infos = vec![];
         let mut partial_signature = PartialSignatures::empty();
         for (i, validator_signer) in validator_signers.iter().enumerate() {

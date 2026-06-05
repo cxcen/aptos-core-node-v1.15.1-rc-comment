@@ -31,6 +31,7 @@ fn feature_flag_of_group_scalar_mul(
     group_opt: Option<Structure>,
     scalar_field_opt: Option<Structure>,
 ) -> Option<FeatureFlag> {
+    // 只允许同一曲线族的 group/Fr 标量组合；跨曲线或非群类型组合视为未实现。
     match (group_opt, scalar_field_opt) {
         (Some(Structure::BLS12381G1), Some(Structure::BLS12381Fr))
         | (Some(Structure::BLS12381G2), Some(Structure::BLS12381Fr))
@@ -56,11 +57,13 @@ macro_rules! abort_unless_group_scalar_mul_enabled {
 
 macro_rules! ark_scalar_mul_internal {
     ($context:expr, $args:ident, $group_typ:ty, $scalar_typ:ty, $op:ident, $gas:expr) => {{
+        // Move 实参顺序为 (element_handle, scalar_handle)；native 先弹 scalar。
         let scalar_handle = safely_pop_arg!($args, u64) as usize;
         let element_handle = safely_pop_arg!($args, u64) as usize;
         safe_borrow_element!($context, element_handle, $group_typ, element_ptr, element);
         safe_borrow_element!($context, scalar_handle, $scalar_typ, scalar_ptr, scalar);
         let scalar_bigint: ark_ff::BigInteger256 = (*scalar).into();
+        // handle/type 不匹配是 invariant violation；成功路径按具体群标量乘 gas 计费。
         $context.charge($gas)?;
         let new_element = element.$op(scalar_bigint);
         let new_handle = store_element!($context, new_element)?;
@@ -68,8 +71,10 @@ macro_rules! ark_scalar_mul_internal {
     }};
 }
 
-/// Returns the MSM window size for the given number of entries, or `None` if it cannot be computed
-/// (e.g. `num_entries == 0` so that `log2_ceil` is `None`).
+/// 返回给定项数的 MSM window size；无法计算时返回 `None`。
+///
+/// 例如 `num_entries == 0` 时 `log2_ceil` 为 `None`。调用方会把这映射成 Move abort，
+/// 因为空 MSM 不满足 native 的安全/计费前置条件。
 fn ark_msm_window_size(num_entries: usize) -> Option<usize> {
     if num_entries < 32 {
         Some(3)
@@ -78,7 +83,8 @@ fn ark_msm_window_size(num_entries: usize) -> Option<usize> {
     }
 }
 
-/// The approximate cost model of <https://github.com/arkworks-rs/algebra/blob/v0.4.0/ec/src/scalar_mul/variable_base/mod.rs#L89>.
+/// 对 <https://github.com/arkworks-rs/algebra/blob/v0.4.0/ec/src/scalar_mul/variable_base/mod.rs#L89>
+/// 中 variable-base MSM 的近似 gas 模型。
 macro_rules! ark_msm_bigint_wnaf_cost {
     ($cost_add:expr, $cost_double:expr, $num_entries:expr $(,)?) => {{
         let num_entries: usize = $num_entries;
@@ -91,6 +97,7 @@ macro_rules! ark_msm_bigint_wnaf_cost {
                 ))
             },
         };
+        // 以 255-bit scalar 估算窗口数和 bucket 数；该宏只计算 gas 表达式，不执行 MSM。
         let num_windows = 255_usize.div_ceil(window_size);
         let num_buckets = 1_usize << window_size;
         $cost_add * NumArgs::from(((num_entries + num_buckets + 1) * num_windows) as u64)
@@ -104,6 +111,7 @@ pub fn scalar_mul_internal(
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(2, ty_args.len());
+    // type 参数顺序为 <Group, ScalarField>；feature gate 未启用或组合不支持时返回 Move abort。
     let group_opt = structure_from_ty_arg!(context, &ty_args[0]);
     let scalar_field_opt = structure_from_ty_arg!(context, &ty_args[1]);
     abort_unless_group_scalar_mul_enabled!(context, group_opt, scalar_field_opt);
@@ -129,6 +137,7 @@ pub fn scalar_mul_internal(
             )
         },
         (Some(Structure::BLS12381Gt), Some(Structure::BLS12381Fr)) => {
+            // GT 标量乘在 Fq12 上实现为 r 阶子群元素的幂运算。
             let scalar_handle = safely_pop_arg!(args, u64) as usize;
             let element_handle = safely_pop_arg!(args, u64) as usize;
             safe_borrow_element!(
@@ -172,6 +181,7 @@ pub fn scalar_mul_internal(
             )
         },
         (Some(Structure::BN254Gt), Some(Structure::BN254Fr)) => {
+            // BN254 GT 同样通过 Fq12 pow 实现群标量乘。
             let scalar_handle = safely_pop_arg!(args, u64) as usize;
             let element_handle = safely_pop_arg!(args, u64) as usize;
             safe_borrow_element!(
@@ -202,16 +212,19 @@ macro_rules! ark_msm_internal {
         $element_typ:ty,
         $scalar_typ:ty
     ) => {{
+        // Move 实参顺序为 (element_handles, scalar_handles)；native 先弹 scalar_handles。
         let scalar_handles = safely_pop_arg!($args, Vec<u64>);
         let element_handles = safely_pop_arg!($args, Vec<u64>);
         let num_elements = element_handles.len();
         let num_scalars = scalar_handles.len();
         if num_elements != num_scalars {
+            // 长度不匹配是用户输入错误，返回 Move invalid_argument abort。
             return Err(SafeNativeError::abort(
                 MOVE_ABORT_CODE_INPUT_VECTOR_SIZES_NOT_MATCHING,
             ));
         }
         let mut bases = Vec::with_capacity(num_elements);
+        // 先按元素个数收取 projective-to-affine 转换 gas；handle/type 错误为 invariant violation。
         $context.charge($proj_to_affine_cost * NumArgs::from(num_elements as u64))?;
         for handle in element_handles {
             safe_borrow_element!(
@@ -228,6 +241,7 @@ macro_rules! ark_msm_internal {
             safe_borrow_element!($context, handle as usize, $scalar_typ, scalar_ptr, scalar);
             scalars.push(scalar.clone());
         }
+        // 再按 WNAF 近似模型收取 MSM 主计算 gas。空向量会在 window size 计算处 abort。
         $context.charge(ark_msm_bigint_wnaf_cost!(
             $proj_add_cost,
             $proj_double_cost,
@@ -237,6 +251,7 @@ macro_rules! ark_msm_internal {
             ark_ec::VariableBaseMSM::msm(bases.as_slice(), scalars.as_slice())
         })
         .map_err(|_e| {
+            // rayon 或 arkworks 计算失败映射为 Move internal abort code。
             SafeNativeError::abort_with_message(
                 E_SCALAR_MUL_MSM_COMPUTATION_FAILED,
                 "MSM computation failed",
@@ -253,6 +268,7 @@ pub fn multi_scalar_mul_internal(
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(2, ty_args.len());
+    // type 参数顺序为 <Group, ScalarField>；只支持 G1/G2 与同曲线 Fr 的 MSM。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     let scalar_opt = structure_from_ty_arg!(context, &ty_args[1]);
     abort_unless_group_scalar_mul_enabled!(context, structure_opt, scalar_opt);

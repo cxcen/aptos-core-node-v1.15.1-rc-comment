@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! keyless circuit 使用的 BN254/Circom 辅助类型。
+//!
+//! 这些类型把电路输入、JWK hash、IDC hash 和 Groth16 proof points 转成
+//! arkworks 可验证的域元素/曲线点。`new_unchecked` 只按坐标构造 projective 点；
+//! 安全的 subgroup/curve membership 检查发生在后续压缩反序列化路径。
+
 use super::circuit_constants::MAX_EXTRA_FIELD_BYTES;
 use crate::{
     jwks::rsa::RSA_JWK,
@@ -22,12 +28,12 @@ use quick_cache::sync::Cache;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_big_array::BigArray;
 
-// TODO(keyless): Some of this stuff, if not all, belongs to the aptos-crypto crate
+// TODO(keyless): 这里的部分或全部逻辑更适合下沉到 aptos-crypto crate。
 
 pub const G1_PROJECTIVE_COMPRESSED_NUM_BYTES: usize = 32;
 pub const G2_PROJECTIVE_COMPRESSED_NUM_BYTES: usize = 64;
 
-// When the extra_field is none, use this hash value which is equal to the hash of a single space string.
+// extra_field 为 none 时使用该 hash，它等于单个空格字符串的 hash。
 static EMPTY_EXTRA_FIELD_HASH: Lazy<Fr> = Lazy::new(|| {
     poseidon_bn254::keyless::pad_and_hash_string(" ", MAX_EXTRA_FIELD_BYTES as usize).unwrap()
 });
@@ -36,26 +42,26 @@ static EMPTY_OVERRIDE_AUD_FIELD_HASH: Lazy<Fr> = Lazy::new(|| {
     poseidon_bn254::keyless::pad_and_hash_string("", IdCommitment::MAX_AUD_VAL_BYTES).unwrap()
 });
 
-/// This will do the proper subgroup membership checks.
+/// 将十进制字符串坐标转成 G1 affine 点，并执行 subgroup membership 检查。
 pub fn g1_projective_str_to_affine(x: &str, y: &str) -> anyhow::Result<G1Affine> {
     let g1_affine = G1Bytes::new_unchecked(x, y)?.deserialize_into_affine()?;
     Ok(g1_affine)
 }
 
-/// This will do the proper subgroup membership checks.
+/// 将十进制字符串坐标转成 G2 affine 点，并执行 subgroup membership 检查。
 pub fn g2_projective_str_to_affine(x: [&str; 2], y: [&str; 2]) -> anyhow::Result<G2Affine> {
     let g2_affine = G2Bytes::new_unchecked(x, y)?.deserialize_into_affine()?;
     Ok(g2_affine)
 }
 
-/// Converts a decimal string to an Fq
+/// 将十进制字符串转换为 `Fq`。
 fn parse_fq_element(s: &str) -> Result<Fq, CryptoMaterialError> {
     s.parse::<Fq>()
         .map_err(|_e| CryptoMaterialError::DeserializationError)
 }
 
 #[allow(unused)]
-/// Converts a decimal string to an Fr
+/// 将十进制字符串转换为 `Fr`。
 pub fn parse_fr_element(s: &str) -> Result<Fr, CryptoMaterialError> {
     s.parse::<Fr>()
         .map_err(|_e| CryptoMaterialError::DeserializationError)
@@ -77,7 +83,7 @@ impl G1Bytes {
         Self::new_from_vec(bytes)
     }
 
-    /// Used internally or for testing.
+    /// 仅供内部或测试使用。
     pub fn new_from_vec(vec: Vec<u8>) -> anyhow::Result<Self> {
         if vec.len() == G1_PROJECTIVE_COMPRESSED_NUM_BYTES {
             let mut bytes = [0; G1_PROJECTIVE_COMPRESSED_NUM_BYTES];
@@ -106,9 +112,7 @@ impl<'de> Deserialize<'de> for G1Bytes {
             let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
             G1Bytes::new_from_vec(bytes).map_err(serde::de::Error::custom)
         } else {
-            // In order to preserve the Serde data model and help analysis tools,
-            // make sure to wrap our value in a container with the same name
-            // as the original type.
+            // 为保留 Serde 数据模型并帮助分析工具，将值包装在同名容器中。
             #[derive(::serde::Deserialize)]
             #[serde(rename = "G1Bytes")]
             struct Value([u8; G1_PROJECTIVE_COMPRESSED_NUM_BYTES]);
@@ -127,7 +131,7 @@ impl Serialize for G1Bytes {
         if serializer.is_human_readable() {
             hex::encode(self.0).serialize(serializer)
         } else {
-            // See comment in deserialize.
+            // 见 deserialize 中的说明。
             serializer.serialize_newtype_struct("G1Bytes", &self.0)
         }
     }
@@ -195,9 +199,7 @@ impl<'de> Deserialize<'de> for G2Bytes {
             let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
             G2Bytes::new_from_vec(bytes).map_err(serde::de::Error::custom)
         } else {
-            // In order to preserve the Serde data model and help analysis tools,
-            // make sure to wrap our value in a container with the same name
-            // as the original type.
+            // 为保留 Serde 数据模型并帮助分析工具，将值包装在同名容器中。
             #[derive(::serde::Deserialize)]
             #[serde(rename = "G2Bytes")]
             struct Value(#[serde(with = "BigArray")] [u8; G2_PROJECTIVE_COMPRESSED_NUM_BYTES]);
@@ -216,15 +218,15 @@ impl Serialize for G2Bytes {
         if serializer.is_human_readable() {
             hex::encode(self.0).serialize(serializer)
         } else {
-            // Doing this differently than G1Bytes in order to use serde(with = "BigArray"). This
-            // apparently is needed to correctly deserialize arrays with size greater than 32.
+            // 与 G1Bytes 不同，这里需要使用 `serde(with = "BigArray")`，
+            // 以正确处理长度大于 32 的数组。
             #[derive(::serde::Serialize)]
             #[serde(rename = "G2Bytes")]
             struct Value(#[serde(with = "BigArray")] [u8; G2_PROJECTIVE_COMPRESSED_NUM_BYTES]);
 
             let value = Value(self.0);
 
-            // See comment in deserialize.
+            // 见 deserialize 中的说明。
             value.serialize(serializer)
         }
     }
@@ -363,8 +365,7 @@ pub fn hash_public_inputs(
     frs.push(jwk_hash);
     frs.push(override_aud_val_hash);
     frs.push(use_override_aud);
-    // TODO(keyless): If we plan on avoiding verifying the same PIH twice, there should be no
-    //  need for caching here. If we do not, we should cache the result here too.
+    // TODO(keyless): 如果后续避免重复验证同一个 PIH，这里不需要缓存；否则这里也应缓存结果。
     poseidon_bn254::hash_scalars(frs)
 }
 

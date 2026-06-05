@@ -9,7 +9,7 @@ use inferno::flamegraph::{color::BasicPalette, Options, Palette, TextTruncateDir
 use move_core_types::gas_algebra::InternalGas;
 use regex::Captures;
 
-/// Creates default flamegraph options with the given title.
+/// 用给定标题创建默认 flamegraph 选项。
 fn flamegraph_options(title: String) -> Options<'static> {
     let mut options = Options::default();
     options.flame_chart = true;
@@ -20,7 +20,10 @@ fn flamegraph_options(title: String) -> Options<'static> {
     options
 }
 
-/// Generates a flamegraph SVG from folded stack lines, applying a regex replacement to the output.
+/// 根据 folded stack 行生成 flamegraph SVG，并对输出中的样本单位做正则替换。
+///
+/// `inferno` 使用 samples 展示权重；这里在生成后把 samples 文案替换成 gas units 或
+/// Octa，保持图形权重来自 profiler 日志，而不是重新采样执行过程。
 fn generate_flamegraph(
     lines: Vec<String>,
     title: String,
@@ -68,8 +71,9 @@ impl LineBuffer {
 }
 
 impl StorageFees {
-    /// Convert the storage fee log into folded stack lines, which can
-    /// then be used to generate a flamegraph.
+    /// 将 storage fee 日志转换为 folded stack 行，供 flamegraph 生成使用。
+    ///
+    /// storage fee 使用 `Fee`/Octa 维度，和 execution gas 的内部 gas 单位分开展示。
     fn to_folded_stack_lines(&self) -> Vec<String> {
         let mut lines = LineBuffer::new();
 
@@ -83,7 +87,7 @@ impl StorageFees {
         }
 
         for event in &self.events {
-            // TODO: Handle discounts.
+            // TODO: 处理 event storage discount 的展示。
             lines.push(
                 format!("events;{}", event.ty.to_canonical_string()),
                 event.cost,
@@ -93,8 +97,9 @@ impl StorageFees {
         lines.into_inner()
     }
 
-    /// Tries to generate a flamegraph from the storage fee log.
-    /// None will be returned if the log is empty.
+    /// 尝试从 storage fee 日志生成 flamegraph。
+    ///
+    /// 如果日志为空则返回 `None`。
     pub fn to_flamegraph(&self, title: String) -> anyhow::Result<Option<Vec<u8>>> {
         generate_flamegraph(self.to_folded_stack_lines(), title, |caps| {
             let count: u64 = caps[1]
@@ -107,8 +112,10 @@ impl StorageFees {
 }
 
 impl ExecutionAndIOCosts {
-    /// Convert the execution gas log into folded stack lines, which can
-    /// then be used to generate a flamegraph.
+    /// 将 execution/IO gas 日志转换为 folded stack 行，供 flamegraph 生成使用。
+    ///
+    /// 调用栈路径来自 profiler 记录的 `CallFrame` 栈；依赖、intrinsic、IO transient 和
+    /// ledger write 成本作为同一张图中的独立分支展示。
     fn to_folded_stack_lines(&self) -> Vec<String> {
         let mut lines = LineBuffer::new();
 
@@ -213,8 +220,10 @@ impl ExecutionAndIOCosts {
         lines.into_inner()
     }
 
-    /// Tries to generate a flamegraph from the execution log.
-    /// None will be returned if the log is empty.
+    /// 尝试从 execution/IO 日志生成 flamegraph。
+    ///
+    /// 内部 gas 会按 `gas_scaling_factor` 转换成用户可读的 gas units；日志为空时返回
+    /// `None`。
     pub fn to_flamegraph(&self, title: String) -> anyhow::Result<Option<Vec<u8>>> {
         let scaling_factor = u64::from(self.gas_scaling_factor) as f64;
         generate_flamegraph(self.to_folded_stack_lines(), title, |caps| {

@@ -50,9 +50,8 @@ fn get_resource_on_chain_at_addr<T: MoveStructType + for<'a> Deserialize<'a>>(
         ));
     }
 
-    // INVARIANT:
-    //   The struct should be defined at core (0x1) address, so we do not require metering for any
-    //   module loading.
+    // 不变量：这里读取的结构应定义在 core 地址，因此模块加载无需额外计量。
+    // 若该假设被破坏，上面已经以 invariant violation 返回。
     let module = module_storage
         .unmetered_get_existing_deserialized_module(&struct_tag.address, &struct_tag.module)
         .map_err(|e| e.into_vm_status())?;
@@ -101,14 +100,10 @@ fn get_federated_jwks_onchain(
     get_resource_on_chain_at_addr::<FederatedJWKs>(jwk_addr, resolver, module_storage)
 }
 
-// Fetches a JWK from the PatchedJWKs dictionary (which maps each `iss` to its set of JWKs)
+// 从 `PatchedJWKs` 字典读取 JWK；字典按 `iss` 映射到该 provider 的 JWK 集合。
 //
-// This could fail for several reasons:
-//  - alg field mismatch: JWT header vs JWK
-//  - bad JWT header
-//  - bad Any serialization (something is really wrong)
-//  - did not find the JWK for the kid
-//  - found the JWK for the kid but it is an UnsupportedJWK
+// 失败原因包括：JWT header 与 JWK 的 `alg` 不一致、JWT header 格式错误、`Any`
+// 序列化异常、找不到对应 `kid` 的 JWK，或找到的是当前不支持的 JWK 类型。
 fn get_jwk_for_authenticator(
     jwks: &AllProvidersJWKs,
     pk: &KeylessPublicKey,
@@ -149,7 +144,11 @@ fn get_jwk_for_authenticator(
     Ok(jwk)
 }
 
-/// Ensures that **all** keyless authenticators in the transaction are valid.
+/// 确保交易中的所有 keyless authenticator 都有效。
+///
+/// 该校验依赖链上配置、当前时间、JWK 集合、可选 Groth16 verifying key 和 feature gate。
+/// 它是交易进入 Move 执行前的安全前置条件：失败会返回签名/配置错误，成功也只表示认证器可用，
+/// 并不意味着交易已经执行或提交。
 pub(crate) fn validate_authenticators(
     pvk: Option<&PreparedVerifyingKey<Bn254>>,
     configuration: Option<&Configuration>,
@@ -160,7 +159,7 @@ pub(crate) fn validate_authenticators(
 ) -> Result<(), VMStatus> {
     let mut with_zk = false;
     for (pk, sig) in authenticators {
-        // Feature-gating for keyless TXNs (whether ZK or ZKless, whether passkey-based or not)
+        // keyless TXN 的所有变体都受 feature gate 保护，包括 ZK、ZKless、passkey 和 federated。
         if matches!(sig.cert, EphemeralCertificate::ZeroKnowledgeSig { .. }) {
             if !features.is_zk_keyless_enabled() {
                 return Err(VMStatus::error(StatusCode::FEATURE_UNDER_GATING, None));
@@ -185,13 +184,13 @@ pub(crate) fn validate_authenticators(
         }
     }
 
-    // If there are ZK authenticators, the Groth16 VK must have been set on-chain.
+    // 只要存在 ZK authenticator，链上就必须已经设置 Groth16 VK。
     if with_zk && pvk.is_none() {
         return Err(invalid_signature!("Groth16 VK has not been set on-chain"));
     }
 
     let config = configuration.ok_or_else(|| {
-        // Preserve error code for compatibility.
+        // 保持历史错误码，避免影响客户端兼容性。
         value_deserialization_error!(format!(
             "get_resource failed on {}::{}::{}",
             CORE_CODE_ADDRESS.to_hex_literal(),
@@ -205,9 +204,8 @@ pub(crate) fn validate_authenticators(
     }
 
     let onchain_timestamp_obj = get_current_time_onchain(resolver)?;
-    // Check the expiry timestamp on all authenticators first to fail fast
-    // This is a redundant check to quickly dismiss expired signatures early and save compute on more computationally costly checks.
-    // The actual check is performed in `verify_keyless_signature_without_ephemeral_signature_check`.
+    // 先检查所有 authenticator 的过期时间，尽早拒绝过期签名并避免昂贵的 ZK/RSA 校验。
+    // 真正的最终检查仍在 `verify_keyless_signature_without_ephemeral_signature_check` 中重复执行。
     for (_, sig) in authenticators {
         sig.verify_expiry(onchain_timestamp_obj.microseconds)
             .map_err(|_| {
@@ -221,8 +219,8 @@ pub(crate) fn validate_authenticators(
 
     let training_wheels_pk = match &config.training_wheels_pubkey {
         None => None,
-        // This takes ~4.4 microseconds, so we are not too concerned about speed here.
-        // (Run `cargo bench -- ed25519/pk_deserialize` in `crates/aptos-crypto`.)
+        // 反序列化约 4.4 微秒，因此这里不为性能引入额外缓存。
+        // 可在 `crates/aptos-crypto` 运行 `cargo bench -- ed25519/pk_deserialize` 复核。
         Some(bytes) => Some(EphemeralPublicKey::ed25519(
             Ed25519PublicKey::try_from(bytes.as_slice()).map_err(|_| {
                 // println!("[aptos-vm][groth16] On chain TW PK is invalid");
@@ -233,14 +231,14 @@ pub(crate) fn validate_authenticators(
     };
 
     for (pk, sig) in authenticators {
-        // Try looking up the jwk in 0x1.
+        // 先在 0x1 的全局 JWK 集合里查找。
         let jwk = match get_jwk_for_authenticator(&patched_jwks.jwks, pk.inner_keyless_pk(), sig) {
-            // 1: If found in 0x1, then we consider that the ground truth & we are done.
+            // 1. 若 0x1 中存在该 JWK，则以它作为可信事实来源。
             Ok(jwk) => jwk,
-            // 2: If not found in 0x1, we check the Keyless PK type.
+            // 2. 若 0x1 中不存在，则根据 Keyless PK 类型决定是否允许 federated fallback。
             Err(e) => {
                 match pk {
-                    // 2.a: If this is a federated keyless account; look in `jwk_addr` for JWKs
+                    // 2.a. federated keyless account 可在 `jwk_addr` 指向的资源中继续查找 JWK。
                     AnyKeylessPublicKey::Federated(fed_pk) => {
                         let federated_jwks =
                             get_federated_jwks_onchain(resolver, &fed_pk.jwk_addr, module_storage)
@@ -250,10 +248,10 @@ pub(crate) fn validate_authenticators(
                                         fed_pk.jwk_addr
                                     ))
                                 })?;
-                        // 2.a.i If not found in jwk_addr either, then we fail the validation.
+                        // 2.a.i. 若 `jwk_addr` 中也找不到，则认证器校验失败。
                         get_jwk_for_authenticator(&federated_jwks.jwks, pk.inner_keyless_pk(), sig)?
                     },
-                    // 2.b: If this is not a federated keyless account, then we fail the validation.
+                    // 2.b. 普通 keyless account 不允许使用 federated JWK fallback。
                     AnyKeylessPublicKey::Normal(_) => return Err(e),
                 }
             },
@@ -296,8 +294,7 @@ pub fn verify_keyless_signature_without_ephemeral_signature_check(
                     return Err(invalid_signature!("The expiration horizon is too long"));
                 }
 
-                // If an `aud` override was set for account recovery purposes, check that it is
-                // in the allow-list on-chain.
+                // 若因账户恢复设置了 `aud` override，必须确认它在链上 allow-list 中。
                 if let Some(override_aud_val) = &zksig.override_aud_val {
                     config.is_allowed_override_aud(override_aud_val)?;
                 }
@@ -319,7 +316,7 @@ pub fn verify_keyless_signature_without_ephemeral_signature_check(
                         let groth16_and_stmt =
                             Groth16ProofAndStatement::new(*groth16proof, public_inputs_hash);
 
-                        // The training wheels signature is only checked if a training wheels PK is set on chain
+                        // 只有链上设置了 training wheels PK 时，才要求并校验 training wheels signature。
                         if training_wheels_pk.is_some() {
                             match &zksig.training_wheels_signature {
                                 Some(training_wheels_sig) => {
@@ -377,17 +374,12 @@ pub fn verify_keyless_signature_without_ephemeral_signature_check(
                         )
                         .map_err(|_| invalid_signature!("OpenID claim verification failed"))?;
 
-                    // TODO(OpenIdSig): Implement batch verification for all RSA signatures in
-                    //  one TXN.
-                    // Note: Individual OpenID RSA signature verification will be fast when the
-                    // RSA public exponent is small (e.g., 65537). For the same TXN, batch
-                    // verification of all RSA signatures will be even faster even when the
-                    // exponent is the same. Across different TXNs, batch verification will be
-                    // (1) more difficult to implement and (2) not very beneficial since, when
-                    // it fails, bad signature identification will require re-verifying all
-                    // signatures assuming an adversarial batch.
+                    // TODO(OpenIdSig)：为同一交易里的所有 RSA signature 实现批量校验。
+                    // 单个 OpenID RSA signature 在公钥指数较小（例如 65537）时已经较快；
+                    // 同一交易内批量校验仍可进一步提速。跨交易批量校验实现更复杂，且失败时在对抗性
+                    // batch 假设下需要重新逐个校验来定位坏签名，收益有限。
                     //
-                    // We are now ready to verify the RSA signature
+                    // 到这里 JWT claims 已通过校验，可以校验 RSA signature。
                     openid_sig
                         .verify_jwt_signature(rsa_jwk, &signature.jwt_header_json)
                         .map_err(|_| {

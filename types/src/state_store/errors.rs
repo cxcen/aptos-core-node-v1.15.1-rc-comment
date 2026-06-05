@@ -4,10 +4,11 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+/// 读取 state view 时可能返回的错误。
 pub enum StateViewError {
     #[error("{0} not found.")]
     NotFound(String),
-    /// Other non-classified error.
+    /// 其他未分类错误。
     #[error("{0}")]
     Other(String),
     #[error(transparent)]

@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! validator transaction 公共类型。
+//!
+//! validator transaction 由 validator 在共识路径中注入，用于承载 DKG、JWK
+//! consensus、Chunky DKG 等系统材料。它们不是用户提交的交易，验证边界依赖当前
+//! epoch 的 `ValidatorVerifier`、对应配置开关和 payload 内部证明。
+
 #[cfg(any(test, feature = "fuzzing"))]
 use crate::dkg::DKGTranscriptMetadata;
 use crate::{
@@ -15,6 +21,7 @@ use move_core_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 
+/// 共识路径允许携带的 validator transaction。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 pub enum ValidatorTransaction {
     DKGResult(DKGTranscript),
@@ -55,13 +62,14 @@ impl ValidatorTransaction {
                 .context("DKGResult verification failed"),
             ValidatorTransaction::ObservedJWKUpdate(_) => Ok(()),
             ValidatorTransaction::ChunkyDKGResult(_) => {
-                // TODO: Implement verification for ChunkyDKGResult
+                // TODO: 为 ChunkyDKGResult 实现 verifier/quorum 绑定校验。
                 Ok(())
             },
         }
     }
 }
 
+/// validator transaction 的 topic，用于按 DKG/JWK/ChunkyDKG 路径分流。
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[allow(non_camel_case_types)]
 pub enum Topic {

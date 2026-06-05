@@ -38,7 +38,11 @@ use tokio::runtime::{Handle, Runtime};
 
 const VERSION: &str = include_str!("../doc/.version");
 
-/// Create a runtime and attach the Poem webserver to it.
+/// 创建 API runtime，并把 Poem webserver 挂到该 runtime 上。
+///
+/// `bootstrap` 只装配 REST 接入层：构造 `Context`、启动 HTTP 服务、按配置启动
+/// gas/view/simulate 统计后台任务。交易提交仍通过 `Context` 桥接到 mempool；
+/// 这里返回 runtime 是为了让持有者通过所有权维持后台任务存活。
 pub fn bootstrap(
     config: &NodeConfig,
     chain_id: ChainId,
@@ -99,13 +103,17 @@ pub fn bootstrap(
     Ok(runtime)
 }
 
-// TODOs regarding spec generation:
+// TODO: OpenAPI spec 生成相关的上游/兼容性问题：
 // TODO: https://github.com/aptos-labs/aptos-core/issues/2280
 // TODO: https://github.com/poem-web/poem/issues/321
 // TODO: https://github.com/poem-web/poem/issues/332
 // TODO: https://github.com/poem-web/poem/issues/333
 
-/// Generate the top level API service
+/// 生成顶层 OpenAPI service。
+///
+/// 所有 API category 共享同一个 `Context`，因此请求会看到同一套 node config、
+/// storage reader、mempool sender 和 indexer reader。service 只描述 REST 路由和
+/// schema，不改变底层执行语义。
 pub fn get_api_service(
     context: Arc<Context>,
 ) -> OpenApiService<
@@ -121,7 +129,7 @@ pub fn get_api_service(
     ),
     (),
 > {
-    // These APIs get merged.
+    // 这些 API category 会合并成同一个 OpenAPI service，共享 Context。
     let apis = (
         AccountsApi {
             context: context.clone(),
@@ -162,7 +170,11 @@ pub fn get_api_service(
         .external_document("https://github.com/aptos-labs/aptos-core")
 }
 
-/// Returns address it is running at.
+/// 将 Poem server 挂到已有 runtime，并返回实际监听地址。
+///
+/// 这里组装 TLS、CORS、请求体大小限制、panic 捕获、错误转换和访问日志等
+/// middleware。middleware 顺序影响请求生命周期：先限制接入和捕获 panic，再把
+/// framework error 统一转换成 `AptosError`，最后记录日志/指标。
 pub fn attach_poem_to_runtime(
     runtime_handle: &Handle,
     context: Context,
@@ -183,11 +195,11 @@ pub fn attach_poem_to_runtime(
     let mut address = config.api.address;
 
     if random_port {
-        // Let the OS assign an open port.
+        // 让操作系统分配可用端口，主要用于测试。
         address.set_port(0);
     }
 
-    // Build listener with or without TLS
+    // 根据配置构造 TLS 或明文 listener；证书读取失败会阻止 API 启动。
     let listener = match (&config.api.tls_cert_path, &config.api.tls_key_path) {
         (Some(tls_cert_path), Some(tls_key_path)) => {
             info!("Using TLS for API");
@@ -228,13 +240,12 @@ pub fn attach_poem_to_runtime(
 
     runtime_handle.spawn(async move {
         let cors = Cors::new()
-            // To allow browsers to use cookies (for cookie-based sticky
-            // routing in the LB) we must enable this:
+            // 允许浏览器携带 cookie，支持负载均衡器基于 cookie 的 sticky routing：
             // https://stackoverflow.com/a/24689738/3846032
             .allow_credentials(true)
             .allow_methods(vec![Method::GET, Method::POST]);
 
-        // Build routes for the API
+        // 组装根路径、/v1 OpenAPI 路由和手工挂载的辅助 endpoint。
         let route = Route::new()
             .at("/", poem::get(root_handler))
             .nest(
@@ -243,7 +254,7 @@ pub fn attach_poem_to_runtime(
                     .nest("/", api_service)
                     .at("/spec.json", poem::get(spec_json))
                     .at("/spec.yaml", poem::get(spec_yaml))
-                    // TODO: We add this manually outside of the OpenAPI spec for now.
+                    // TODO: 暂时在 OpenAPI spec 外手工添加该路由。
                     // https://github.com/poem-web/poem/issues/364
                     .at(
                         "/set_failpoint",
@@ -254,7 +265,8 @@ pub fn attach_poem_to_runtime(
             .with_if(config.api.compression_enabled, Compression::new())
             .with(PostSizeLimit::new(size_limit))
             .with(CatchPanic::new().with_handler(panic_handler))
-            // NOTE: Make sure to keep this after all the `with` middleware.
+            // 注意：保持在所有 `with` middleware 之后，确保前面产生的 framework
+            // error 也能被转换成 AptosError JSON。
             .catch_all_error(convert_error)
             .around(middleware_log);
         Server::new_with_acceptor(acceptor)
@@ -286,9 +298,10 @@ async fn root_handler() -> Html<&'static str> {
     Html(response)
 }
 
-/// Returns the maximum number of runtime workers to be given to the
-/// API runtime. Defaults to 2 * number of CPU cores if not specified
-/// via the given config.
+/// 返回 API runtime 使用的最大 worker 数。
+///
+/// 配置未指定时，默认使用 `num_cpus * runtime_worker_multiplier`。该值影响 REST
+/// 接入层和 blocking bridge 的并发能力，不改变交易验证或执行规则。
 fn get_max_runtime_workers(api_config: &ApiConfig) -> usize {
     api_config
         .max_runtime_workers
@@ -304,8 +317,7 @@ mod tests {
     use aptos_types::chain_id::ChainId;
     use std::time::Duration;
 
-    // TODO: Unignore this when I figure out why this only works when being
-    // run alone (it fails when run with other tests).
+    // TODO: 查明为什么该测试只在单独运行时通过，与其他测试一起运行会失败。
     // https://github.com/aptos-labs/aptos-core/issues/2977
     #[ignore]
     #[test]
@@ -317,35 +329,35 @@ mod tests {
 
     #[test]
     fn test_max_runtime_workers() {
-        // Specify the number of workers for the runtime
+        // 显式指定 runtime worker 数。
         let max_runtime_workers = 100;
         let api_config = ApiConfig {
             max_runtime_workers: Some(max_runtime_workers),
             ..Default::default()
         };
 
-        // Verify the correct number of workers is returned
+        // 验证返回显式配置值。
         assert_eq!(get_max_runtime_workers(&api_config), max_runtime_workers);
 
-        // Don't specify the number of workers for the runtime
+        // 不显式指定 runtime worker 数。
         let api_config = ApiConfig {
             max_runtime_workers: None,
             ..Default::default()
         };
 
-        // Verify the correct number of workers is returned
+        // 验证使用 CPU 数和 multiplier 计算默认值。
         assert_eq!(
             get_max_runtime_workers(&api_config),
             num_cpus::get() * api_config.runtime_worker_multiplier
         );
 
-        // Update the multiplier
+        // 修改 multiplier 后应影响默认 worker 数。
         let api_config = ApiConfig {
             runtime_worker_multiplier: 10,
             ..Default::default()
         };
 
-        // Verify the correct number of workers is returned
+        // 验证默认值随 multiplier 更新。
         assert_eq!(
             get_max_runtime_workers(&api_config),
             num_cpus::get() * api_config.runtime_worker_multiplier
@@ -373,7 +385,7 @@ mod tests {
     pub fn assert_web_server(port: u16) {
         let base_url = format!("http://localhost:{}/v1", port);
         let client = reqwest::blocking::Client::new();
-        // first call have retry to ensure the server is ready to serve
+        // 第一次请求带重试，避免服务刚启动但端口尚未可用导致测试抖动。
         let api_resp = with_retry(|| Ok(client.get(&base_url).send()?)).unwrap();
         assert_eq!(api_resp.status(), 200);
         let healthy_check_resp = client

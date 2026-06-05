@@ -10,6 +10,7 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// 表示 token v1 `Token` Move 资源的 Rust 映射。
 pub struct TokenResource {
     pub collection: Object,
     pub index: u64,

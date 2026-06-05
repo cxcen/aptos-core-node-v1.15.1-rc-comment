@@ -6,8 +6,10 @@ use move_core_types::{identifier::Identifier, language_storage::ModuleId, vm_sta
 use move_vm_types::{loaded_data::runtime_types::Type, values::Value};
 use smallvec::SmallVec;
 
-/// Wraps [PartialVMError] to ensure it cannot be constructed via public constructor when we create
-/// a [LimitExceededError].
+/// 包装 [PartialVMError]，避免外部通过 public constructor 随意构造 [LimitExceededError]。
+///
+/// limit exceeded 只能由 metering 路径产生，防止 native 把普通 invariant violation 或 user abort
+/// 伪装成 gas/资源限制错误。
 pub struct MeteringError(PartialVMError);
 
 impl MeteringError {
@@ -16,13 +18,16 @@ impl MeteringError {
     }
 }
 
-/// Specifies different ways of exceeding the limit.
+/// native 执行超过资源限制的分类。
 pub enum LimitExceededError {
-    /// Represents legacy out of gas status. Mapped to [StatusCode::OUT_OF_GAS]. Does not represent
-    /// anything else, e.g., reaching memory limits, loading too many dependencies.
+    /// legacy native context 下的 out-of-gas 状态，会映射为 [StatusCode::OUT_OF_GAS]。
+    ///
+    /// 该变体只表示余额耗尽，不表示 memory limit、dependency limit 等其他资源限制。
     LegacyOutOfGas,
-    /// Error due to metering. The inner value contains the VM error which can be later returned to
-    /// interpreter.
+    /// metering 产生的资源限制错误。
+    ///
+    /// 内部 VM error 会直接返回给 interpreter，例如 `EXECUTION_LIMIT_REACHED`、
+    /// `DEPENDENCY_LIMIT_REACHED` 或 `MEMORY_LIMIT_EXCEEDED`。
     LimitExceeded(MeteringError),
 }
 
@@ -37,50 +42,46 @@ impl LimitExceededError {
             | StatusCode::VM_MAX_VALUE_DEPTH_REACHED => SafeNativeError::LimitExceeded(
                 LimitExceededError::LimitExceeded(MeteringError(err)),
             ),
-            // Treat all other code as invariant violations and leave it for the VM to propagate
-            // these further. Note that we do not remap the errors. For example, if there is a
-            // speculative error returned (signaling Block-STM to stop executing this transaction),
-            // we better not remap it.
-            // TODO(Gas): Have a single method to convert partial VM error to safe native error.
+            // 其他状态码按 invariant violation 处理，由 VM 继续传播。这里不能重映射错误；例如
+            // speculative error 用于通知 Block-STM 停止执行当前 transaction，错误码必须原样保留。
+            // TODO(Gas): 提供单一方法把 partial VM error 转为 safe native error。
             _ => SafeNativeError::InvariantViolation(err),
         }
     }
 }
 
-/// Saner representation of a native function error.
+/// safe native function 使用的错误表示。
+///
+/// 该枚举把用户可触发的 Move abort、gas/资源 limit exceeded、VM invariant violation 和 native
+/// dynamic dispatch 分开，避免 native 错误被误读为 storage commit 失败。
 #[allow(unused)]
 pub enum SafeNativeError {
-    /// Indicating that the native function has aborted due to some (user) errors.
+    /// native 因用户输入或 Move 语义主动 abort。
     ///
-    /// Equivalent to aborting in a regular Move function, so the same error convention should
-    /// be followed.
+    /// 这等价于普通 Move function 中的 `abort`，应遵循相同 abort code/message 约定。
     Abort {
         abort_code: u64,
         abort_message: Option<String>,
     },
 
-    /// Indicating that the native function has exceeded execution limits.
+    /// native 执行超过 gas、memory 或 dependency 等限制。
     ///
-    /// If metering in native context is not enabled, this will cause the VM to deduct all the
-    /// remaining balance and abort the transaction, so use it carefully! Normally this should only
-    /// be triggered by `SafeNativeContext::charge()` and one should not return this variant
-    /// manually without a good reason.
+    /// 如果 native context 还不能直接访问 gas meter，该错误会让 VM 扣掉剩余余额并 abort transaction；
+    /// 通常只能由 `SafeNativeContext::charge()` 触发，不应由 native 手工返回。
     ///
-    /// If metering in native context is enabled, then simply returns the error code that specifies
-    /// the limit that was exceeded.
+    /// 如果 native context 已能直接访问 gas meter，则直接返回具体 limit exceeded 错误码。
     LimitExceeded(LimitExceededError),
 
-    /// Indicating that the native function ran into some internal errors that shall not normally
-    /// be triggerable by user inputs.
+    /// native 遇到用户输入通常无法触发的内部不变量错误。
     InvariantViolation(PartialVMError),
 
-    /// Indicating the native function will result in a switch in control flow.
+    /// 表示 native 将触发控制流切换到另一个 Move function。
     ///
-    /// Please refer to the implementation in aptos_framework::natives::dispatchable_fungible_asset::native_dispatch
-    /// for reference implementation and avoid having an alternative implementation.
+    /// 参考 `aptos_framework::natives::dispatchable_fungible_asset::native_dispatch` 的实现；
+    /// 不应另起一套不兼容的 dispatch 实现。
     ///
-    /// It is important to make sure the args are in the exact same order as passed in from the native argument input
-    /// as the MoveVM relies on this ordering to perform paranoid mode stack transition.
+    /// `args` 必须保持与 native 输入参数完全相同的顺序，因为 MoveVM paranoid mode 依赖该顺序做
+    /// stack transition 检查。
     FunctionDispatch {
         module_name: ModuleId,
         func_name: Identifier,
@@ -88,12 +89,12 @@ pub enum SafeNativeError {
         args: SmallVec<[Value; 1]>,
     },
 
-    /// Load up a module and charge the module accordingly.
+    /// 加载 module 并对该 module 的 dependency gas 做相应计费。
     ///
-    /// It is critical to invoke this function before calling FunctionDispatch to make sure the
-    /// module loading is charged properly, otherwise it would be a potential gas issue.
+    /// 调用 `FunctionDispatch` 前必须先触发该路径，确保 module loading 已被正确计费，否则会造成
+    /// dependency gas 漏收。
     ///
-    /// Note: not used once metering in native context is enabled.
+    /// 注意：native context 直接启用 metering 后不再使用该变体。
     LoadModule { module_name: ModuleId },
 }
 
@@ -113,14 +114,12 @@ impl SafeNativeError {
     }
 }
 
-// Allows us to keep using the `?` operator on function calls that return `PartialVMResult` inside safe natives.
+// 允许 safe native 内部对返回 `PartialVMResult` 的调用继续使用 `?`。
 //
-// TODO(Gas): This automatic conversion is VERY PROBLEMATIC as it makes it extremely easy to
-//            accidentally propagate a non-invariant violation, which is a violation of the
-//            contract.
+// TODO(Gas): 该自动转换风险很高，因为它很容易意外传播非 invariant violation，违反 safe native
+//            错误分类契约。
 //
-//            We are actively seeking to remove this implementation.
-//            Please help us stop the bleed by not using this conversion.
+//            后续目标是移除该实现；新增 native 不应依赖这个隐式转换。
 impl From<PartialVMError> for SafeNativeError {
     fn from(e: PartialVMError) -> Self {
         SafeNativeError::InvariantViolation(e)

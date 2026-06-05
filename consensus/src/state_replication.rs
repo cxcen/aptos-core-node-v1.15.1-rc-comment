@@ -18,27 +18,26 @@ use std::{sync::Arc, time::Duration};
 pub type StateComputerCommitCallBackType =
     Box<dyn FnOnce(&[Arc<PipelinedBlock>], LedgerInfoWithSignatures) + Send + Sync>;
 
-/// While Consensus is managing proposed blocks, `StateComputer` is managing the results of the
-/// (speculative) execution of their payload.
-/// StateComputer is using proposed block ids for identifying the transactions.
+/// Consensus 管理 proposed blocks，`StateComputer` 管理这些 payload 的推测执行结果。
+///
+/// `StateComputer` 使用 proposed block id 标识对应交易。
 #[async_trait::async_trait]
 pub trait StateComputer: Send + Sync {
-    /// Best effort state synchronization for the specified duration.
-    /// This function returns the latest synced ledger info after state syncing.
-    /// Note: it is possible that state sync may run longer than the specified
-    /// duration (e.g., if the node is very far behind).
+    /// 在指定时长内尽力执行 state synchronization。
+    ///
+    /// 返回 state sync 后最新同步到的 ledger info。节点严重落后时，实际运行时间可能超过传入时长。
     async fn sync_for_duration(
         &self,
         duration: Duration,
     ) -> Result<LedgerInfoWithSignatures, StateSyncError>;
 
-    /// Best effort state synchronization to the given target LedgerInfo.
-    /// In case of success (`Result::Ok`) the LI of storage is at the given target.
-    /// In case of failure (`Result::Error`) the LI of storage remains unchanged, and the validator
-    /// can assume there were no modifications to the storage made.
+    /// 尽力同步到给定目标 LedgerInfo。
+    ///
+    /// 成功时 storage 的 LI 已到达目标；失败时 storage 的 LI 保持不变，validator
+    /// 可以假定 storage 没有被修改。
     async fn sync_to_target(&self, target: LedgerInfoWithSignatures) -> Result<(), StateSyncError>;
 
-    // Reconfigure to execute transactions for a new epoch.
+    // reconfiguration 后进入新 epoch，开始执行该 epoch 的交易。
     fn new_epoch(
         &self,
         epoch_state: &EpochState,
@@ -56,6 +55,6 @@ pub trait StateComputer: Send + Sync {
         enable_v2_observer_messages: bool,
     );
 
-    // Reconfigure to clear epoch state at end of epoch.
+    // epoch 结束 reconfiguration 时清理 epoch 状态。
     fn end_epoch(&self);
 }

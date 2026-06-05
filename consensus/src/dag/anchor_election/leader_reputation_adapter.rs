@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 将 DAG commit history 适配到现有 leader reputation 逻辑。
+//!
+//! 该模块把 `CommitEvent` 转换成 leader reputation 使用的 `NewBlockEvent` 视图；转换只基于
+//! 已提交 anchor 的父节点和 failed authors，不从未提交 DAG 节点推断额外声誉信号。
+
 use crate::{
     dag::{
         anchor_election::{AnchorElection, CommitHistory},
@@ -22,6 +27,7 @@ use aptos_types::account_config::NewBlockEvent;
 use move_core_types::account_address::AccountAddress;
 use std::{collections::HashMap, sync::Arc};
 
+/// 为 leader reputation 提供最近 DAG commit event 的滑动窗口。
 pub struct MetadataBackendAdapter {
     epoch_to_validators: HashMap<u64, HashMap<Author, usize>>,
     window_size: usize,
@@ -47,7 +53,7 @@ impl MetadataBackendAdapter {
         self.sliding_window.lock().push_front(event);
     }
 
-    // TODO: we should change NewBlockEvent on LeaderReputation to take a trait
+    // TODO: LeaderReputation 的 NewBlockEvent 输入应改成 trait，避免这里构造占位字段。
     fn convert(&self, event: CommitEvent) -> NewBlockEvent {
         let validators = self
             .epoch_to_validators
@@ -97,7 +103,7 @@ impl MetadataBackend for MetadataBackendAdapter {
             .collect();
         (
             events,
-            // TODO: fill in the hash value
+            // TODO: 填充 hash 值。
             HashValue::zero(),
         )
     }
@@ -146,7 +152,7 @@ impl AnchorElection for LeaderReputationAdapter {
 impl CommitHistory for LeaderReputationAdapter {
     fn get_voting_power_participation_ratio(&self, round: Round) -> VotingPowerRatio {
         let mut voting_power_ratio = self.reputation.get_voting_power_participation_ratio(round);
-        // TODO: fix this once leader reputation is fixed
+        // TODO: leader reputation 修复后移除这里的兜底。
         if voting_power_ratio < 0.67 {
             voting_power_ratio = 1.0;
         }

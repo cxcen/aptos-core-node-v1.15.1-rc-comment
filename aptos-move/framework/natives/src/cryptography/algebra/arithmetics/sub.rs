@@ -26,6 +26,7 @@ pub fn sub_internal(
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(1, ty_args.len());
+    // type 参数决定减法所属结构。GT 的群减法等价于 Fq12 除法，因此走 `div` gas/运算。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {

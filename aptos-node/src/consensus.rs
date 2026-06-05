@@ -35,7 +35,11 @@ use futures::channel::mpsc::Sender;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
-/// Creates and starts the consensus runtime (if enabled)
+/// 在 validator 路径创建并启动 consensus runtime。
+///
+/// `consensus_network_interfaces` 为 `None` 时说明当前节点没有注册 consensus 网络应用，
+/// 通常是 fullnode 或禁用共识的配置，此时不启动 runtime。启动成功后会把 consensus DB
+/// 和 Quorum Store DB 注入 AdminService，便于管理接口读取共识内部状态。
 pub fn create_consensus_runtime(
     node_config: &NodeConfig,
     db_rw: DbReaderWriter,
@@ -64,7 +68,11 @@ pub fn create_consensus_runtime(
     })
 }
 
-/// Creates and starts the DKG runtime (if enabled)
+/// 创建 DKG runtime，并返回与 consensus 共享的 validator transaction pool。
+///
+/// DKG 只在拥有 validator network 接口时启动。它同时消费 reconfiguration 事件和 DKG
+/// start 事件，生成的 validator transaction 不直接提交，而是写入 `VTxnPoolState` 供
+/// consensus payload 路径拉取。
 pub fn create_dkg_runtime(
     node_config: &mut NodeConfig,
     dkg_subscriptions: Option<(
@@ -104,7 +112,10 @@ pub fn create_dkg_runtime(
     (vtxn_pool, dkg_runtime)
 }
 
-/// Creates and starts the JWK consensus runtime (if enabled)
+/// 创建 JWK consensus runtime。
+///
+/// JWK consensus 与 DKG 一样只在 validator 路径启动，监听 reconfiguration 和链上 JWK
+/// 更新事件，并把 keyless/JWK 相关 validator transaction 写入共享的 `VTxnPoolState`。
 pub fn create_jwk_consensus_runtime(
     node_config: &mut NodeConfig,
     jwk_consensus_subscriptions: Option<(
@@ -139,7 +150,11 @@ pub fn create_jwk_consensus_runtime(
     }
 }
 
-/// Creates and starts the consensus observer and publisher (if enabled)
+/// 按配置创建 consensus observer 和 publisher。
+///
+/// observer 用于 fullnode 跟随 validator consensus 数据，publisher 用于 validator 对外
+/// 发布 observer 所需消息。二者共享 consensus observer 网络应用，但分别由独立 runtime
+/// 或任务持有，关闭其中一个不应隐式代表另一个已启用。
 pub fn create_consensus_observer_and_publisher(
     node_config: &NodeConfig,
     consensus_observer_interfaces: Option<ApplicationNetworkInterfaces<ConsensusObserverMessage>>,
@@ -154,7 +169,7 @@ pub fn create_consensus_observer_and_publisher(
     Option<Runtime>,
     Option<Arc<ConsensusPublisher>>,
 ) {
-    // If none of the consensus observer or publisher are enabled, return early
+    // observer 和 publisher 都未启用时，不需要占用网络接口或 runtime。
     if !node_config
         .consensus_observer
         .is_observer_or_publisher_enabled()
@@ -162,13 +177,13 @@ pub fn create_consensus_observer_and_publisher(
         return (None, None, None);
     }
 
-    // Fetch the consensus observer network client and events
+    // 启用任一功能时必须已经由 network builder 注册 consensus observer 应用接口。
     let consensus_observer_interfaces = consensus_observer_interfaces
         .expect("Consensus observer is enabled, but the network interfaces are missing!");
     let consensus_observer_client = consensus_observer_interfaces.network_client;
     let consensus_observer_events = consensus_observer_interfaces.network_service_events;
 
-    // Create the consensus observer client and network handler
+    // network handler 负责把入站网络消息拆分成 observer 消费流和 publisher 消费流。
     let consensus_observer_client =
         Arc::new(ConsensusObserverClient::new(consensus_observer_client));
     let (
@@ -177,14 +192,15 @@ pub fn create_consensus_observer_and_publisher(
         consensus_publisher_message_receiver,
     ) = create_observer_network_handler(node_config, consensus_observer_events);
 
-    // Create the consensus publisher (if enabled)
+    // publisher 需要先创建，这样 observer 启动时可以拿到可选 publisher 句柄用于本地转发。
     let (consensus_publisher_runtime, consensus_publisher) = create_consensus_publisher(
         node_config,
         consensus_observer_client.clone(),
         consensus_publisher_message_receiver,
     );
 
-    // Create the consensus observer (if enabled)
+    // observer 依赖 state sync notifier、mempool sender 和 DB，用于把观察到的共识数据
+    // 转成执行/同步路径可以消费的通知。
     create_consensus_observer(
         node_config,
         &consensus_observer_runtime,
@@ -204,7 +220,10 @@ pub fn create_consensus_observer_and_publisher(
     )
 }
 
-/// Creates and starts the consensus observer (if enabled)
+/// 在 observer 模式下启动 consensus observer 任务。
+///
+/// observer 不参与 validator 投票安全性，它通过 observer 网络接收数据，并通过 state sync
+/// notifier 与 mempool sender 接入本地同步和交易池流程。
 fn create_consensus_observer(
     node_config: &NodeConfig,
     consensus_observer_runtime: &Runtime,
@@ -218,12 +237,13 @@ fn create_consensus_observer(
     db_rw: DbReaderWriter,
     observer_reconfig_subscription: Option<ReconfigNotificationListener<DbBackedOnChainConfig>>,
 ) {
-    // If the observer is not enabled, return early
+    // 只启用 publisher 时不应启动 observer 任务。
     if !node_config.consensus_observer.observer_enabled {
         return;
     }
 
-    // Create the consensus observer
+    // `start_consensus_observer` 在传入 runtime 上 spawn 后台任务；runtime 的生命周期由
+    // 外层 `AptosHandle` 持有。
     start_consensus_observer(
         node_config,
         consensus_observer_runtime,
@@ -237,7 +257,11 @@ fn create_consensus_observer(
     );
 }
 
-/// Creates and returns the consensus publisher and runtime (if enabled)
+/// 创建 consensus publisher 及其 runtime。
+///
+/// publisher 持有 outbound receiver 和网络客户端，把 validator consensus 产生的 observer
+/// 消息发布给订阅方。返回的 `Arc<ConsensusPublisher>` 可传给 consensus runtime 使用；
+/// 返回的 runtime 必须由外层持有以保持发布任务存活。
 fn create_consensus_publisher(
     node_config: &NodeConfig,
     consensus_observer_client: Arc<
@@ -245,31 +269,34 @@ fn create_consensus_publisher(
     >,
     publisher_message_receiver: Receiver<(), ConsensusPublisherNetworkMessage>,
 ) -> (Option<Runtime>, Option<Arc<ConsensusPublisher>>) {
-    // If the publisher is not enabled, return early
+    // 只启用 observer 时不需要 publisher runtime。
     if !node_config.consensus_observer.publisher_enabled {
         return (None, None);
     }
 
-    // Create the publisher runtime
+    // publisher 使用独立 runtime，避免发布路径阻塞 observer 网络 handler。
     let runtime = aptos_runtimes::spawn_named_runtime("publisher".into(), None);
 
-    // Create the consensus publisher
+    // publisher 内部返回 outbound receiver，供其异步任务消费待发送消息。
     let (consensus_publisher, outbound_message_receiver) =
         ConsensusPublisher::new(node_config.consensus_observer, consensus_observer_client);
 
-    // Start the consensus publisher
+    // 任务同时消费本地 outbound 消息和来自网络 handler 的 publisher 相关入站消息。
     runtime.spawn(
         consensus_publisher
             .clone()
             .start(outbound_message_receiver, publisher_message_receiver),
     );
 
-    // Return the runtime and publisher
+    // `Arc` 句柄交给 consensus runtime，runtime 交给 `AptosHandle` 保活。
     (Some(runtime), Some(Arc::new(consensus_publisher)))
 }
 
-/// Creates the consensus observer network handler, and returns the observer
-/// runtime, observer message receiver, and publisher message receiver.
+/// 创建 consensus observer 网络 handler。
+///
+/// handler 独占 `NetworkServiceEvents`，把原始网络事件转换为 observer 与 publisher 各自的
+/// 内部消息通道。返回的两个 receiver 分别交给 observer 和 publisher，runtime 则负责
+/// 驱动网络 handler 的事件循环。
 fn create_observer_network_handler(
     node_config: &NodeConfig,
     consensus_observer_events: NetworkServiceEvents<ConsensusObserverMessage>,
@@ -278,13 +305,13 @@ fn create_observer_network_handler(
     Receiver<(), ConsensusObserverNetworkMessage>,
     Receiver<(), ConsensusPublisherNetworkMessage>,
 ) {
-    // Create the consensus observer runtime
+    // observer 网络 handler 使用独立 runtime，隔离网络解码和内部消息分发。
     let consensus_observer_runtime = aptos_runtimes::spawn_named_runtime("observer".into(), None);
 
-    // Create the consensus observer network events
+    // 先把 framework 层的网络事件包装为 observer 子系统理解的事件类型。
     let consensus_observer_events = ConsensusObserverNetworkEvents::new(consensus_observer_events);
 
-    // Create the consensus observer network handler
+    // handler 构造时创建 observer/publisher 两条内部接收队列。
     let (
         consensus_observer_network_handler,
         consensus_observer_message_receiver,
@@ -294,7 +321,8 @@ fn create_observer_network_handler(
         consensus_observer_events,
     );
 
-    // Start the consensus observer network handler
+    // spawn 后任务由 runtime 保活；receiver 关闭会让下游组件停止消费，但不改变这里的
+    // 网络协议注册状态。
     consensus_observer_runtime.spawn(consensus_observer_network_handler.start());
 
     (

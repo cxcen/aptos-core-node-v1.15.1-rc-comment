@@ -13,6 +13,10 @@ use proptest::{arbitrary::Arbitrary, collection::vec, prelude::*};
 use rapidhash::rapidhash;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// `StateValueMetadata` 的持久化表示。
+///
+/// V0 只记录旧版 deposit；V1 区分 slot deposit 和 bytes deposit。反序列化后会转换为统一的
+/// 内存形态。
 #[derive(Deserialize, Serialize)]
 #[serde(rename = "StateValueMetadata")]
 pub enum PersistedStateValueMetadata {
@@ -50,6 +54,9 @@ struct StateValueMetadataInner {
     creation_time_usecs: u64,
 }
 
+/// 状态值 metadata。
+///
+/// `None` 表示旧版无 metadata 状态值；`Some` 表示已升级到包含 deposit 和创建时间的形态。
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct StateValueMetadata {
     inner: Option<StateValueMetadataInner>,
@@ -158,6 +165,10 @@ impl StateValueMetadata {
     }
 }
 
+/// `StateValue` 的持久化表示。
+///
+/// V0 保留旧版裸 bytes 编码；`WithMetadata` 同时持久化值字节和 metadata。内存中的 rapid hash
+/// 缓存不会持久化。
 #[derive(BCSCryptoHash, CryptoHasher, Deserialize, Serialize)]
 #[serde(rename = "StateValue")]
 enum PersistedStateValue {
@@ -179,6 +190,10 @@ impl PersistedStateValue {
     }
 }
 
+/// 状态存储中的值。
+///
+/// `data` 是 Move 资源、table item 或模块等上层对象的 BCS bytes；`metadata` 记录存储费用相关
+/// 信息；`maybe_rapid_hash` 只是较大值相等性比较的快速路径缓存，不参与序列化或共识哈希。
 #[derive(Clone, Debug, BCSCryptoHash, CryptoHasher)]
 pub struct StateValue {
     data: Bytes,
@@ -188,14 +203,14 @@ pub struct StateValue {
 
 impl PartialEq for StateValue {
     fn eq(&self, other: &Self) -> bool {
-        // Fast path: if both have rapid hashes and they differ, values can't be equal
+        // 快速路径：如果两边都有 rapid hash 且不同，则值不可能相等。
         if let (Some(hash1), Some(hash2)) = (&self.maybe_rapid_hash, &other.maybe_rapid_hash) {
             if hash1 != hash2 {
                 return false;
             }
         }
 
-        // Full comparison: data and metadata
+        // 完整比较仍以 data 和 metadata 为准。
         self.data == other.data && self.metadata == other.metadata
     }
 }
@@ -204,7 +219,7 @@ impl Eq for StateValue {}
 
 pub const ARB_STATE_VALUE_MAX_SIZE: usize = 100;
 
-/// Threshold for computing rapid hash on StateValue data to optimize equality checks
+/// 为优化相等性检查而计算 rapid hash 的状态值大小阈值。
 pub const RAPID_HASH_THRESHOLD: usize = 32;
 
 #[cfg(any(test, feature = "fuzzing"))]
@@ -238,7 +253,7 @@ impl Serialize for StateValue {
 }
 
 impl StateValue {
-    /// Computes rapid hash if data is large enough, otherwise returns None
+    /// 当数据足够大时计算 rapid hash，否则返回 `None`。
     fn compute_rapid_hash(data: &Bytes) -> Option<(u64, usize)> {
         (data.len() >= RAPID_HASH_THRESHOLD).then(|| (rapidhash(data), data.len()))
     }
@@ -256,10 +271,12 @@ impl StateValue {
         }
     }
 
+    /// 使用旧版无 metadata 形态构造状态值。
     pub fn new_legacy(bytes: Bytes) -> Self {
         Self::new_with_metadata(bytes, StateValueMetadata::none())
     }
 
+    /// 使用 bytes 和 metadata 构造状态值，并按需初始化 rapid hash 缓存。
     pub fn new_with_metadata(data: Bytes, metadata: StateValueMetadata) -> Self {
         let maybe_rapid_hash = Self::compute_rapid_hash(&data);
         Self {
@@ -269,16 +286,17 @@ impl StateValue {
         }
     }
 
+    /// 返回状态值 bytes 大小。
     pub fn size(&self) -> usize {
         self.bytes().len()
     }
 
+    /// 返回状态值原始 bytes。
     pub fn bytes(&self) -> &Bytes {
         &self.data
     }
 
-    /// Applies a bytes-to-bytes transformation on the state value contents,
-    /// leaving the state value metadata untouched.
+    /// 对状态值内容执行 bytes-to-bytes 转换，并保持 metadata 不变。
     pub fn map_bytes<F: FnOnce(Bytes) -> anyhow::Result<Bytes>>(
         mut self,
         f: F,
@@ -288,27 +306,33 @@ impl StateValue {
         Ok(self)
     }
 
+    /// 消耗状态值并返回原始 bytes。
     pub fn into_bytes(self) -> Bytes {
         self.data
     }
 
+    /// 替换状态值 bytes，并重新计算 rapid hash 缓存。
     pub fn set_bytes(&mut self, data: Bytes) {
         self.data = data;
         self.maybe_rapid_hash = Self::compute_rapid_hash(&self.data);
     }
 
+    /// 返回状态值 metadata。
     pub fn metadata(&self) -> &StateValueMetadata {
         &self.metadata
     }
 
+    /// 返回可变 metadata 引用。
     pub fn metadata_mut(&mut self) -> &mut StateValueMetadata {
         &mut self.metadata
     }
 
+    /// 消耗状态值并返回 metadata。
     pub fn into_metadata(self) -> StateValueMetadata {
         self.metadata
     }
 
+    /// 拆出 metadata 和原始 bytes。
     pub fn unpack(self) -> (StateValueMetadata, Bytes) {
         let Self {
             data,
@@ -334,27 +358,27 @@ impl From<Bytes> for StateValue {
     }
 }
 
-/// TODO(joshlind): add a proof implementation (e.g., verify()) and unit tests
-/// for these once we start supporting them.
+/// TODO(joshlind): 开始支持该结构后，为它添加证明实现（例如 `verify()`）和单元测试。
 ///
-/// A single chunk of all state values at a specific version.
-/// Note: this is similar to `StateSnapshotChunk` but all data is included
-/// in the struct itself and not behind pointers/handles to file locations.
+/// 某个版本下全量状态值的一段 chunk。
+///
+/// 它类似 `StateSnapshotChunk`，但所有数据都直接包含在结构体内，而不是通过指针或文件位置句柄引用。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(proptest_derive::Arbitrary))]
 pub struct StateValueChunkWithProof {
-    pub first_index: u64,     // The first hashed state index in chunk
-    pub last_index: u64,      // The last hashed state index in chunk
-    pub first_key: HashValue, // The first hashed state key in chunk
-    pub last_key: HashValue,  // The last hashed state key in chunk
-    pub raw_values: Vec<(StateKey, StateValue)>, // The hashed state key and and raw state value.
-    pub proof: SparseMerkleRangeProof, // The proof to ensure the chunk is in the hashed states
-    pub root_hash: HashValue, // The root hash of the sparse merkle tree for this chunk
+    pub first_index: u64,     // chunk 中第一个 hashed state index。
+    pub last_index: u64,      // chunk 中最后一个 hashed state index。
+    pub first_key: HashValue, // chunk 中第一个 hashed state key。
+    pub last_key: HashValue,  // chunk 中最后一个 hashed state key。
+    pub raw_values: Vec<(StateKey, StateValue)>, // hashed state key 及其原始状态值。
+    pub proof: SparseMerkleRangeProof, // 证明该 chunk 属于 hashed states 的范围证明。
+    pub root_hash: HashValue, // 该 chunk 对应 sparse merkle tree 的根哈希。
 }
 
 impl StateValueChunkWithProof {
-    /// Returns true iff this chunk is the last chunk (i.e., there are no
-    /// more state values to write to storage after this chunk).
+    /// 当且仅当该 chunk 是最后一个 chunk 时返回 true。
+    ///
+    /// 即该 chunk 之后没有更多状态值需要写入存储。
     pub fn is_last_chunk(&self) -> bool {
         let right_siblings = self.proof.right_siblings();
         right_siblings
@@ -363,28 +387,26 @@ impl StateValueChunkWithProof {
     }
 }
 
-/// Indicates a state value becomes stale since `stale_since_version`.
+/// 表示某个状态值自 `stale_since_version` 起变为 stale。
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(proptest_derive::Arbitrary))]
 pub struct StaleStateValueByKeyHashIndex {
-    /// The version since when the node is overwritten and becomes stale.
+    /// 节点被覆盖并变为 stale 的起始版本。
     pub stale_since_version: Version,
-    /// The version identifying the value associated with this record, or
-    /// [`Self::NO_PREV_VERSION`] if this is the first write to the key (no previous version to
-    /// prune).
+    /// 该记录关联值的版本；如果这是该 key 的首次写入且没有可裁剪的旧版本，则为
+    /// [`Self::NO_PREV_VERSION`]。
     pub version: Version,
-    /// The hash of `StateKey` identifying the value associated with this record.
+    /// 标识该记录关联值的 `StateKey` 哈希。
     pub state_key_hash: HashValue,
 }
 
 impl StaleStateValueByKeyHashIndex {
-    /// Sentinel value used as `version` for first-time key creations where no previous version
-    /// exists. This allows truncation to discover and clean up newly created keys. The pruner
-    /// skips the no-op delete by checking against this sentinel.
+    /// 首次创建 key 且不存在旧版本时用作 `version` 的哨兵值。
+    ///
+    /// 这允许截断流程发现并清理新建 key；pruner 会通过该哨兵跳过无效删除。
     pub const NO_PREV_VERSION: Version = Version::MAX;
 
-    /// Returns true if this index entry represents a first-time key creation (no previous value
-    /// to prune).
+    /// 若该索引项表示首次写入 key（没有可裁剪旧值），则返回 true。
     pub fn is_first_write(&self) -> bool {
         self.version == Self::NO_PREV_VERSION
     }

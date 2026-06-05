@@ -77,9 +77,12 @@ where
     }
 }
 
-/// A (not thread-safe) implementation of code storage on top of a state view. It is never built
-/// directly by clients - only via [AsAptosCodeStorage] trait. Can be used to resolve both modules
-/// and cached scripts.
+/// 基于 `StateView` 的非线程安全 code storage 实现。
+///
+/// 客户端不直接构造该类型，而是通过 `AsAptosCodeStorage` 获取。它把 Aptos storage 的
+/// key-value 读取适配成 Move VM loader 需要的 module bytes storage，并在同一对象内维护 script
+/// cache。该 adapter 适合单交易 simulation、debugger 和非长期存活执行环境；长期环境会使用全局
+/// cache 并在 reconfiguration 后按上层策略失效。
 #[derive(Delegate)]
 #[delegate(
     WithRuntimeEnvironment,
@@ -99,15 +102,19 @@ where
     S: StateView,
     E: WithRuntimeEnvironment,
 {
-    /// Returns the script cache.
+    /// 返回 script cache 视图。
+    ///
+    /// scripts 不写入 state，只按 hash 缓存反序列化/验证结果；module 解析仍走 `ModuleStorage`。
     fn as_script_cache(
         &self,
     ) -> &dyn ScriptCache<Key = [u8; 32], Deserialized = CompiledScript, Verified = Script> {
         &self.storage
     }
 
-    /// Drains cached verified modules from the code storage, transforming them into format used by
-    /// global caches.
+    /// 取出当前 code storage 中缓存的 verified modules，并转换为全局 cache 使用的格式。
+    ///
+    /// 这里会重新读取对应 state value，给 `AptosModuleExtension` 附上 storage metadata。若 module
+    /// 已经从 storage 消失，说明 loader cache 与 state view 不一致，属于 code invariant error。
     pub fn into_verified_module_code_iter(
         self,
     ) -> Result<
@@ -126,7 +133,8 @@ where
 
         Ok(verified_modules_iter
             .map(|(key, verified_code)| {
-                // We have cached the module previously, so we must be able to find it in storage.
+                // 该 module 已经进入本地 verified cache，因此此时必须仍能在 state view 中找到它；
+                // 找不到表示 loader cache 和 storage view 的所有权边界被破坏。
                 let extension = state_view
                     .get_state_value(&StateKey::module_id(&key))
                     .map_err(|err| {
@@ -186,9 +194,11 @@ impl<S: StateView, E: WithRuntimeEnvironment> BlockSynchronizationKillSwitch
     }
 }
 
-/// Allows to treat the state view as a code storage with scripts and modules. The main use case is
-/// when a transaction or a Move function has to be executed outside the long-living environment or
-/// block executor, e.g., for single transaction simulation, in Aptos debugger, etc.
+/// 允许把 `StateView` 临时视为同时支持 scripts 和 modules 的 code storage。
+///
+/// 主要用于不经过长期存活环境或 BlockExecutor 的执行场景，例如单交易 simulation、Aptos debugger
+/// 或直接执行 Move function。生成的 adapter 拥有自己的短生命周期 cache，不负责跨 reconfiguration
+/// 的 cache 复用或失效。
 pub trait AsAptosCodeStorage<'ctx, S, E> {
     fn as_aptos_code_storage(
         &'ctx self,

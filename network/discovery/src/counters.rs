@@ -7,7 +7,7 @@ use aptos_metrics_core::{
 };
 use once_cell::sync::Lazy;
 
-/// Histogram of busy time of spent in event processing loop
+/// discovery 事件处理循环忙碌时间的直方图。
 pub static EVENT_PROCESSING_LOOP_BUSY_DURATION_S: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(
         register_histogram!(

@@ -7,6 +7,10 @@ use aptos_logger::Schema;
 use aptos_storage_service_types::requests::StorageServiceRequest;
 use serde::Serialize;
 
+/// data client 统一日志 schema。
+///
+/// 字段保持可选是为了让请求、响应、peer 选择和延迟监控共享同一个结构；具体日志点只填充
+/// 当前事件需要的字段，不改变请求发送或 peer 评分逻辑。
 #[derive(Schema)]
 pub struct LogSchema<'a> {
     name: LogEntry,
@@ -39,6 +43,7 @@ impl LogSchema<'_> {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// data client 子组件的日志入口名。
 pub enum LogEntry {
     DataSummaryPoller,
     LatencyMonitor,
@@ -50,6 +55,7 @@ pub enum LogEntry {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// data client 日志事件类型。
 pub enum LogEvent {
     AggregateSummary,
     CaughtUpToLatest,

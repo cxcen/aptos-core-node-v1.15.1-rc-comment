@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! secret share 请求的 reliable broadcast 聚合状态。
+//!
+//! multicast RequestShare 后，每个响应都会再次检查 author、metadata 和 share 校验器；
+//! 返回 `Some(())` 只表示 store 已经进入聚合/决定状态，不直接代表解密 key 已发送到 block queue。
+
 use crate::{
     logging::{LogEvent, LogSchema},
     rand::secret_sharing::{
@@ -16,6 +21,7 @@ use aptos_reliable_broadcast::BroadcastStatus;
 use aptos_types::secret_sharing::{SecretShare, SecretShareMetadata};
 use std::sync::Arc;
 
+/// 针对单个 metadata 收集响应 share 的状态。
 pub struct SecretShareAggregateState {
     secret_share_metadata: SecretShareMetadata,
     secret_share_store: Arc<Mutex<SecretShareStore>>,

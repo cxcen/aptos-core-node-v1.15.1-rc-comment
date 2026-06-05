@@ -18,6 +18,7 @@ use futures::StreamExt;
 use tokio::sync::mpsc::Sender;
 
 pub(crate) struct NetworkListener {
+    /// 已由 round manager 验证基础消息格式后的 QS 网络事件入口；这里负责按消息类型分发到内部 worker。
     network_msg_rx: aptos_channel::Receiver<PeerId, (PeerId, VerifiedEvent)>,
     proof_coordinator_tx: Sender<ProofCoordinatorCommand>,
     remote_batch_coordinator_tx:
@@ -48,7 +49,7 @@ impl NetworkListener {
         while let Some((sender, msg)) = self.network_msg_rx.next().await {
             monitor!("qs_network_listener_main_loop", {
                 match msg {
-                    // TODO: does the assumption have to be that network listener is shutdown first?
+                    // TODO: 是否必须假设 network listener 总是最先关闭？
                     VerifiedEvent::Shutdown(ack_tx) => {
                         counters::QUORUM_STORE_MSG_COUNT
                             .with_label_values(&["NetworkListener::shutdown"])
@@ -63,6 +64,7 @@ impl NetworkListener {
                         counters::QUORUM_STORE_MSG_COUNT
                             .with_label_values(&["NetworkListener::signedbatchinfo"])
                             .inc();
+                        // 签名回到 proof coordinator 后才可能形成 ProofOfStore；此处仍只是单个 peer 的签收。
                         let cmd =
                             ProofCoordinatorCommand::AppendSignature(sender, *signed_batch_infos);
                         self.proof_coordinator_tx
@@ -74,12 +76,14 @@ impl NetworkListener {
                         counters::QUORUM_STORE_MSG_COUNT
                             .with_label_values(&["NetworkListener::batchmsg"])
                             .inc();
-                        // Batch msg verify function alreay ensures that the batch_msg is not empty.
+                        // batch 消息验证函数已经保证 batch_msg 非空。
+                        // 收到 batch 后先交给 batch coordinator 写入/校验本地 batch_store，
+                        // 后续 proof 或 payload request 才能引用该 digest。
                         let author = batch_msg.author().expect("Empty batch message");
                         let batches = batch_msg.take();
                         counters::RECEIVED_BATCH_MSG_COUNT.inc();
 
-                        // Round-robin assignment to batch coordinator.
+                        // 按 round-robin 分配给 batch coordinator。
                         let idx = next_batch_coordinator_idx;
                         next_batch_coordinator_idx = (next_batch_coordinator_idx + 1)
                             % self.remote_batch_coordinator_tx.len();
@@ -114,6 +118,8 @@ impl NetworkListener {
                         counters::QUORUM_STORE_MSG_COUNT
                             .with_label_values(&["NetworkListener::proofofstore"])
                             .inc();
+                        // ProofOfStore 进入 proof manager 后只影响 proposal 可用性候选，
+                        // 不会直接触发执行或提交。
                         let cmd = ProofManagerCommand::ReceiveProofs(*proofs);
                         self.proof_manager_tx
                             .send(cmd)

@@ -15,9 +15,10 @@ use move_core_types::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::str::FromStr;
 
-/// Wrapper around a value to provide human readable serialization/deserialization.
+/// 为状态键提供可读 JSON 表示的包装类型。
 ///
-/// Currently only used for `StateKey`s, but could be extended to other types.
+/// 当前只服务于 `StateKey`。它牺牲了部分通用性来方便 session delta 文件人工检查；
+/// 生产存储路径仍使用原始 BCS/key 编码。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HumanReadable<T>(pub T);
 
@@ -100,7 +101,7 @@ impl FromStr for HumanReadable<StateKey> {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let parts: Vec<&str> = s.split("::").collect();
 
-        // TODO: Consider using a real parser here.
+        // TODO: 这里按固定分隔符解析，未来如果要覆盖更多状态键格式，应改成真正的 parser。
 
         match parts.as_slice() {
             ["code", address, name] => {

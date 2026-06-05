@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! state storage usage 查询 native。
+//!
+//! 该 native 只暴露执行开始时 VM 持有的 base state view usage，用于 epoch 边界逻辑；
+//! 它不读取 speculative writes。resolver 失败映射为 `VM_EXTENSION_ERROR`，成功时通过
+//! `SmallVec` 返回包含 items/bytes 的 Move struct。
+
 use aptos_gas_schedule::gas_params::natives::aptos_framework::*;
 use aptos_native_interface::{
     RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeResult,
@@ -20,14 +26,13 @@ use move_vm_types::{
 use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
-/// Exposes the ability to query state storage utilization info to native functions.
+/// 持有 state storage usage 查询能力的 native context。
 #[derive(Tid)]
 pub struct NativeStateStorageContext<'a> {
     resolver: &'a dyn StateStorageView<Key = StateKey>,
 }
 
-// This extension only carries a reference to pre-block view, so all session-related APIs are
-// no-ops.
+// 该扩展只持有 pre-block view 引用，session 生命周期回调都是 no-op。
 impl<'a> SessionListener for NativeStateStorageContext<'a> {
     fn start(&mut self, _session_hash: &[u8; 32], _script_hash: &[u8], _session_counter: u8) {}
 
@@ -37,7 +42,7 @@ impl<'a> SessionListener for NativeStateStorageContext<'a> {
 }
 
 impl<'a> NativeRuntimeRefCheckModelsCompleted for NativeStateStorageContext<'a> {
-    // No native functions in this context return references, so no models to add.
+    // 不返回引用，不需要 ref-check model。
 }
 
 impl<'a> NativeStateStorageContext<'a> {
@@ -52,10 +57,8 @@ impl<'a> NativeStateStorageContext<'a> {
  *   gas cost: base_cost
  *
  **************************************************************************************************/
-/// Warning: the result returned is based on the base state view held by the
-/// VM for the entire block or chunk of transactions, it's only deterministic
-/// if called from the first transaction of the block because the execution layer
-/// guarantees a fresh state view then.
+/// 注意：返回值基于 VM 为整个 block/chunk 持有的 base state view。
+/// 只有在区块第一笔交易调用时才具备确定性，因为执行层只在该边界保证 fresh state view。
 fn native_get_usage(
     context: &mut SafeNativeContext,
     _ty_args: &[Type],

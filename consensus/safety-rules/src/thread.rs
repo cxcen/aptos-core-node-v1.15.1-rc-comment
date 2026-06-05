@@ -1,11 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This provides a execution separation between SafetyRules and Consensus without requiring the
-//! use of processes. Rust does not support fork and so the mechanics to actually construct a
-//! SafetyRules that would run together and be started by Consensus requires a separate binary and
-//! making a call to start that via a command. This is a lightweight means of accomplishing a goal
-//! in testing correctness of the communication layer between Consensus and SafetyRules.
+//! 在线程内提供 SafetyRules 与 Consensus 的执行分离，而不要求额外进程。
+//!
+//! Rust 没有直接支持 fork；如果要让 Consensus 启动独立 SafetyRules 进程，需要额外二进制和启动命令。
+//! 这里用本地线程加网络接口覆盖同样的 client/server 通信路径，主要用于测试通信层正确性。
 
 use crate::{
     persistent_safety_storage::PersistentSafetyStorage,
@@ -17,8 +16,8 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-/// ThreadClient is the actual owner of the thread but in the context of Consensus and SafetyRules
-/// is on the client side of the operations as it makes queries / requests to SafetyRules.
+/// ThreadService 持有后台线程句柄。
+/// 从 Consensus/SafetyRules 的交互视角看，它仍是 client 侧对象：负责创建请求并发给线程内的服务端。
 pub struct ThreadService {
     _child: JoinHandle<()>,
     server_addr: SocketAddr,

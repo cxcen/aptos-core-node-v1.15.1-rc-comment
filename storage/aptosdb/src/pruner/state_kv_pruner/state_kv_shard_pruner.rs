@@ -16,7 +16,8 @@ use aptos_storage_interface::Result;
 use aptos_types::transaction::Version;
 use std::sync::Arc;
 
-// Per-shard pruner for state KV data
+// state kv 的分片级 pruner。每个实例只删除一个 RocksDB shard 中的 stale index 和旧 value，
+// 并维护该 shard 自己的 progress；整体 progress 由父级 `StateKvPruner` 统一推进。
 pub(in crate::pruner) struct StateKvShardPruner {
     shard_id: usize,
     db_shard: Arc<DB>,

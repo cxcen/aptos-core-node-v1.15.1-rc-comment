@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Aptos framework 中 `features` Move 资源的 Rust 表示。
+//!
+//! `FeatureFlag` 会被 VM 校验、交易认证、native function、gas 计费和框架
+//! 兼容性检查读取。枚举 discriminant 必须和 Move 常量保持一致；治理启用后
+//! 已在主网生效且被标记为不可关闭的 flag 不能被当成普通实验开关处理。
+
 use crate::on_chain_config::OnChainConfig;
 use move_binary_format::{
     file_format_common,
@@ -13,7 +19,11 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 use strum_macros::{EnumString, FromRepr};
 
-/// The feature flags defined in the Move source. This must stay aligned with the constants there.
+/// Move 源码中定义的 feature flag。
+///
+/// 每个枚举值的整数编号都是链上序列化契约，必须与 Move 常量保持同步。
+/// VM 和共识会基于这些开关选择验证规则、交易格式、native 能力和执行输出
+/// 语义，因此改动编号或默认启用集都需要兼顾历史回放与新旧节点兼容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, FromRepr, EnumString)]
 #[allow(non_camel_case_types)]
 pub enum FeatureFlag {
@@ -34,7 +44,7 @@ pub enum FeatureFlag {
     STRUCT_CONSTRUCTORS = 15,
     PERIODICAL_REWARD_RATE_DECREASE = 16,
     PARTIAL_GOVERNANCE_VOTING = 17,
-    /// Enabled on mainnet and cannot be disabled
+    /// 已在 mainnet 启用且不能关闭。
     _SIGNATURE_CHECKER_V2 = 18,
     STORAGE_SLOT_METADATA = 19,
     CHARGE_INVARIANT_VIOLATION = 20,
@@ -65,7 +75,7 @@ pub enum FeatureFlag {
     _DEPRECATED_RECONFIGURE_WITH_DKG = 45,
     KEYLESS_ACCOUNTS = 46,
     KEYLESS_BUT_ZKLESS_ACCOUNTS = 47,
-    /// This feature was never used.
+    /// 该 feature 从未实际启用过，保留编号仅为兼容历史枚举布局。
     _DEPRECATED_REMOVE_DETAILED_ERROR_FROM_HASH = 48,
     JWK_CONSENSUS = 49,
     CONCURRENT_FUNGIBLE_ASSETS = 50,
@@ -76,104 +86,92 @@ pub enum FeatureFlag {
     MULTISIG_V2_ENHANCEMENT = 55,
     DELEGATION_POOL_ALLOWLISTING = 56,
     MODULE_EVENT_MIGRATION = 57,
-    /// Enabled on mainnet, can never be disabled.
+    /// 已在 mainnet 启用且不能回滚。
     _REJECT_UNSTABLE_BYTECODE = 58,
     TRANSACTION_CONTEXT_EXTENSION = 59,
     COIN_TO_FUNGIBLE_ASSET_MIGRATION = 60,
     PRIMARY_APT_FUNGIBLE_STORE_AT_USER_ADDRESS = 61,
-    // Feature rolled out, no longer can be disabled.
+    // 已完成 rollout，不能再关闭。
     _OBJECT_NATIVE_DERIVED_ADDRESS = 62,
     DISPATCHABLE_FUNGIBLE_ASSET = 63,
     NEW_ACCOUNTS_DEFAULT_TO_FA_APT_STORE = 64,
     OPERATIONS_DEFAULT_TO_FA_APT_STORE = 65,
-    // Feature rolled out, no longer can be disabled.
+    // 已完成 rollout，不能再关闭。
     _AGGREGATOR_V2_IS_AT_LEAST_API = 66,
     CONCURRENT_FUNGIBLE_BALANCE = 67,
     DEFAULT_TO_CONCURRENT_FUNGIBLE_BALANCE = 68,
-    /// Enabled on mainnet, cannot be disabled.
+    /// 已在 mainnet 启用且不能关闭。
     _LIMIT_VM_TYPE_SIZE = 69,
     ABORT_IF_MULTISIG_PAYLOAD_MISMATCH = 70,
-    /// Enabled on mainnet, cannot be disabled.
+    /// 已在 mainnet 启用且不能关闭。
     _DISALLOW_USER_NATIVES = 71,
     ALLOW_SERIALIZED_SCRIPT_ARGS = 72,
-    /// Enabled on mainnet, cannot be disabled.
+    /// 已在 mainnet 启用且不能关闭。
     _USE_COMPATIBILITY_CHECKER_V2 = 73,
     ENABLE_ENUM_TYPES = 74,
     ENABLE_RESOURCE_ACCESS_CONTROL = 75,
-    /// Enabled on mainnet, can never be disabled.
+    /// 已在 mainnet 启用且不能回滚。
     _REJECT_UNSTABLE_BYTECODE_FOR_SCRIPT = 76,
     FEDERATED_KEYLESS = 77,
     TRANSACTION_SIMULATION_ENHANCEMENT = 78,
     COLLECTION_OWNER = 79,
-    /// Enabled on mainnet, cannot be rolled back. Was gating `mem::swap` and `vector::move_range`
-    /// natives. For more details, see:
-    ///   AIP-105 (https://github.com/aptos-foundation/AIPs/blob/main/aips/aip-105.md)
+    /// 已在 mainnet 启用且不能回滚。该 flag 曾用于门控 `mem::swap` 和
+    /// `vector::move_range` native，详见 AIP-105。
     _NATIVE_MEMORY_OPERATIONS = 80,
-    /// The feature was used to gate the rollout of new loader used by Move VM. It was enabled on
-    /// mainnet and can no longer be disabled.
+    /// 曾用于门控 Move VM 新 loader 的 rollout；已在 mainnet 启用，不能再关闭。
     _ENABLE_LOADER_V2 = 81,
-    /// Prior to this feature flag, it was possible to attempt 'init_module' to publish modules
-    /// that results in a new package created but without any code. With this feature, it is no
-    /// longer possible and an explicit error is returned if publishing is attempted. The feature
-    /// was enabled on mainnet and will not be disabled.
+    /// 启用前，尝试通过 `init_module` 发布模块可能创建没有代码的新 package。
+    /// 启用后这类发布会显式报错。该 feature 已在 mainnet 启用，不能关闭。
     _DISALLOW_INIT_MODULE_TO_PUBLISH_MODULES = 82,
-    /// We keep the Call Tree cache and instruction (per-instruction)
-    /// cache together here.  Generally, we could allow Call Tree
-    /// cache and disallow instruction cache, however there's little
-    /// benefit of such approach: First, instruction cache requires
-    /// call-tree cache to be enabled, and provides relatively little
-    /// overhead in terms of memory footprint. On the other side,
-    /// providing separate choices could lead to code bloat, as the
-    /// dynamic config is converted into multiple different
-    /// implementations. If required in the future, we can add a flag
-    /// to explicitly disable the instruction cache.
+    /// 同时开启 Call Tree cache 与逐指令 cache。逐指令 cache 依赖 Call Tree
+    /// cache，额外内存开销较小；拆成两个动态开关会让 VM 生成更多实现分支。
+    /// 若未来确需单独关闭逐指令 cache，再新增独立 flag。
     ENABLE_CALL_TREE_AND_INSTRUCTION_VM_CACHE = 83,
     /// AIP-103 (https://github.com/aptos-foundation/AIPs/blob/main/aips/aip-103.md)
     PERMISSIONED_SIGNER = 84,
     ACCOUNT_ABSTRACTION = 85,
-    /// Enables bytecode version v8
+    /// 允许 VM 接受 bytecode version v8。
     VM_BINARY_FORMAT_V8 = 86,
     BULLETPROOFS_BATCH_NATIVES = 87,
     DERIVABLE_ACCOUNT_ABSTRACTION = 88,
-    /// Whether function values are enabled.
+    /// 是否启用 function value。
     ENABLE_FUNCTION_VALUES = 89,
     NEW_ACCOUNTS_DEFAULT_TO_FA_STORE = 90,
     DEFAULT_ACCOUNT_RESOURCE = 91,
     JWK_CONSENSUS_PER_KEY_MODE = 92,
     TRANSACTION_PAYLOAD_V2 = 93,
     ORDERLESS_TRANSACTIONS = 94,
-    /// With lazy loading, modules are loaded lazily (as opposed to loading the transitive closure
-    /// of dependencies). For more details, see:
-    ///   AIP-127 (https://github.com/aptos-foundation/AIPs/blob/main/aips/aip-127.md)
+    /// 启用 lazy loading 后，模块按需加载，而不是预先加载依赖传递闭包。
+    /// 该行为会影响 VM 代码缓存和依赖读取边界，详见 AIP-127。
     ENABLE_LAZY_LOADING = 95,
     CALCULATE_TRANSACTION_FEE_FOR_DISTRIBUTION = 96,
     DISTRIBUTE_TRANSACTION_FEE = 97,
     MONOTONICALLY_INCREASING_COUNTER = 98,
     _ENABLE_CAPTURE_OPTION = 99,
-    /// Whether to allow trusted code optimizations.
+    /// 是否允许 trusted code optimization。
     ENABLE_TRUSTED_CODE = 100,
     ENABLE_ENUM_OPTION = 101,
-    /// Enables bytecode version v9
+    /// 允许 VM 接受 bytecode version v9。
     VM_BINARY_FORMAT_V9 = 102,
     ENABLE_FRAMEWORK_FOR_OPTION = 103,
-    /// If enabled, new single session is used by the VM to avoid squashing write-sets and cache
-    /// reads between sessions (e.g., between transaction prologue, user session and epilogue).
+    /// 启用后 VM 使用新的单 session 流程，避免在 prologue、用户 session 和
+    /// epilogue 之间反复合并 write set 与 cache read。
     SESSION_CONTINUATION = 104,
-    /// Enables function value reflection in the stdlib
+    /// 在 stdlib 中启用 function value reflection。
     ENABLE_FUNCTION_REFLECTION = 105,
-    /// Enables bytecode version v10
+    /// 允许 VM 接受 bytecode version v10。
     VM_BINARY_FORMAT_V10 = 106,
-    /// Whether SLH-DSA-SHA2-128s signature scheme is enabled for transaction authentication.
+    /// 是否允许交易认证使用 `SLH-DSA-SHA2-128s` 签名方案。
     SLH_DSA_SHA2_128S_SIGNATURE = 107,
-    /// Whether EncryptedTransactions is enabled
+    /// 是否启用 `EncryptedTransactions`。
     ENCRYPTED_TRANSACTIONS = 108,
-    /// Enables public struct and enum types as transaction arguments.
+    /// 允许 public struct 和 enum 类型作为交易参数。
     PUBLIC_STRUCT_ENUM_ARGS = 109,
-    /// Whether multisig script payloads are enabled
+    /// 是否允许 multisig script payload。
     MULTISIG_SCRIPT = 110,
-    /// Enables higher transaction execution/IO limits backed by staking voting power.
+    /// 允许由 staking voting power 支持的更高交易执行/IO 限制。
     TRANSACTION_LIMITS = 111,
-    /// Whether versioned enum-based transaction validation is enabled.
+    /// 是否启用基于版本化 enum 的交易校验流程。
     VERSIONED_TRANSACTION_VALIDATION = 112,
 }
 
@@ -184,8 +182,8 @@ impl FeatureFlag {
             Self::TREAT_FRIEND_AS_PRIVATE,
             Self::SHA_512_AND_RIPEMD_160_NATIVES,
             Self::APTOS_STD_CHAIN_ID_NATIVES,
-            // Feature flag V6 is used to enable metadata v1 format and needs to stay on, even
-            // if we enable a higher version.
+            // V6 用于启用 metadata v1 格式；即使启用更高 bytecode version，
+            // 也必须保持打开以兼容既有模块元数据。
             Self::VM_BINARY_FORMAT_V6,
             Self::VM_BINARY_FORMAT_V7,
             Self::MULTI_ED25519_PK_VALIDATE_V2_NATIVES,
@@ -317,11 +315,12 @@ impl OnChainConfig for Features {
 }
 
 impl Features {
-    /// Returns default features for testing. This is the same as `default()` except features are
-    /// added or removed to ensure available runtime checks are enabled during tests.
+    /// 返回测试使用的默认 feature 集。
+    ///
+    /// 它基本等同于 `default()`，但会额外增删部分 feature，确保测试期间可用的运行时检查处于启用状态。
     pub fn default_for_tests() -> Self {
         let mut features = Self::default();
-        // Do not trust any code during testing, but verify it at runtime.
+        // 测试中不信任任何 code，统一在运行时验证。
         features.disable(FeatureFlag::ENABLE_TRUSTED_CODE);
         features
     }
@@ -391,22 +390,22 @@ impl Features {
     }
 
     pub fn is_emit_fee_statement_enabled(&self) -> bool {
-        // requires module events
+        // 依赖 module events。
         self.is_module_event_enabled() && self.is_enabled(FeatureFlag::EMIT_FEE_STATEMENT)
     }
 
     pub fn is_storage_deletion_refund_enabled(&self) -> bool {
-        // requires emit fee statement
+        // 依赖 emit fee statement。
         self.is_emit_fee_statement_enabled()
             && self.is_enabled(FeatureFlag::STORAGE_DELETION_REFUND)
     }
 
-    /// Whether the Aggregator V2 delayed fields feature is enabled.
-    /// Once enabled, Aggregator V2 functions become parallel.
+    /// Aggregator V2 delayed fields feature 是否启用。
+    ///
+    /// 启用后，Aggregator V2 function 可以并行执行。
     pub fn is_aggregator_v2_delayed_fields_enabled(&self) -> bool {
-        // This feature depends on resource groups being split inside VMChange set,
-        // which is gated by RESOURCE_GROUPS_SPLIT_IN_VM_CHANGE_SET feature, so
-        // require that feature to be enabled as well.
+        // 该 feature 依赖 VMChangeSet 内拆分 resource group；该能力由
+        // RESOURCE_GROUPS_SPLIT_IN_VM_CHANGE_SET feature gate 控制，因此也要求它开启。
         self.is_enabled(FeatureFlag::AGGREGATOR_V2_DELAYED_FIELDS)
             && self.is_resource_groups_split_in_vm_change_set_enabled()
     }
@@ -415,18 +414,18 @@ impl Features {
         self.is_enabled(FeatureFlag::RESOURCE_GROUPS_SPLIT_IN_VM_CHANGE_SET)
     }
 
-    /// Whether the keyless accounts feature is enabled, specifically the ZK path with ZKP-based signatures.
-    /// The ZK-less path is controlled via a different `FeatureFlag::KEYLESS_BUT_ZKLESS_ACCOUNTS` flag.
+    /// keyless accounts feature 是否启用，特指使用 ZKP-based signature 的 ZK 路径。
+    ///
+    /// ZK-less 路径由另一个 `FeatureFlag::KEYLESS_BUT_ZKLESS_ACCOUNTS` 控制。
     pub fn is_zk_keyless_enabled(&self) -> bool {
         self.is_enabled(FeatureFlag::KEYLESS_ACCOUNTS)
     }
 
-    /// If `FeatureFlag::KEYLESS_ACCOUNTS` is enabled, this feature additionally allows for a "ZK-less
-    /// path" where the blockchain can verify OpenID signatures directly. This ZK-less mode exists
-    /// for two reasons. First, it gives as a simpler way to test the feature. Second, it acts as a
-    /// safety precaution in case of emergency (e.g., if the ZK-based signatures must be temporarily
-    /// turned off due to a zeroday exploit, the ZK-less path will still allow users to transact,
-    /// but without privacy).
+    /// 在 `FeatureFlag::KEYLESS_ACCOUNTS` 启用时，额外允许 ZK-less 路径。
+    ///
+    /// ZK-less 模式允许链上直接验证 OpenID signature：一方面便于测试 keyless 功能，另一方面作为
+    /// 紧急安全兜底，例如 ZK-based signature 因 zero-day 风险需要临时关闭时，用户仍可交易，
+    /// 但不再获得 ZK 路径提供的隐私属性。
     pub fn is_zkless_keyless_enabled(&self) -> bool {
         self.is_enabled(FeatureFlag::KEYLESS_BUT_ZKLESS_ACCOUNTS)
     }

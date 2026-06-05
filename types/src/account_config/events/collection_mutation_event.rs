@@ -12,6 +12,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// collection 模块 `MutationEvent` legacy 事件的 Rust 表示。
 pub struct CollectionMutationEvent {
     mutated_field_name: String,
 }

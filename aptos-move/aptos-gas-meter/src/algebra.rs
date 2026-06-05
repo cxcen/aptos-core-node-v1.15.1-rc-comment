@@ -17,9 +17,10 @@ use move_core_types::{
 };
 use std::{fmt::Debug, ops::AddAssign};
 
-/// Base gas algebra implementation that tracks the gas usage using its internal counters.
+/// 标准 gas algebra 实现，使用内部计数器跟踪各类 gas 消耗。
 ///
-/// Abstract gas amounts are always evaluated to concrete values at the spot.
+/// 输入可以是带单位的抽象 gas expression，但进入这里时会立刻按当前 `feature_version` 和
+/// `VMGasParameters` 求值为具体 `InternalGas` 或 `Fee`。本结构只维护计费状态，不执行 VM 逻辑。
 pub struct StandardGasAlgebra<'a, T>
 where
     T: BlockSynchronizationKillSwitch,
@@ -38,22 +39,19 @@ where
     io_gas_used: InternalGas,
 
     max_storage_fee: Fee,
-    // The gas consumed by the storage operations.
+    // storage fee 折算后实际从 gas balance 中扣掉的 internal gas。
     storage_fee_in_internal_units: InternalGas,
-    // The storage fee consumed by the storage operations.
+    // storage operation 产生的长期存储费用，单位是 Octa。
     storage_fee_used: Fee,
 
     num_dependencies: NumModules,
     total_dependency_size: NumBytes,
 
-    // Block synchronization kill switch allows checking whether the ongoing execution should
-    // be interrupted, due to external (block execution related) conditions (such as block gas
-    // limit being reached). Interrupting is a performance optimization, and requires checking
-    // with proper granularity. Gas charging happens regularly but involves computation that
-    // can amortize the cost of the check. Hence, currently kill switch is integrated here.
+    // block synchronization kill switch 用于在 gas charge 边界检查当前执行是否应被外部 block
+    // 执行条件中断，例如 block gas limit 已达到。该中断是性能优化，不是 user abort，也不是
+    // storage 失败；触发后会返回 speculative execution abort，让 Block-STM 停止当前尝试。
     block_synchronization_kill_switch: &'a T,
-    // To control the performance overhead, kill switch is checked one out of (4) times in
-    // gas charging callback.
+    // 为控制开销，gas charging callback 中每 4 次才检查一次 kill switch。
     counter_for_kill_switch: usize,
 }
 
@@ -82,8 +80,7 @@ where
                 )
             },
             Some(TxnLimitsRequest::Staking(request)) => {
-                // Multipliers are expressed as percent of the base limit
-                // (100 = 1x).
+                // staking 请求中的 multiplier 以基础 limit 的百分比表达，100 表示 1x。
                 let m = request.multipliers();
                 let max_execution_gas = u64::from(vm_gas_params.txn.max_execution_gas)
                     .saturating_mul(m.execution_multiplier_percent())
@@ -95,11 +92,11 @@ where
                 (
                     InternalGas::new(max_execution_gas),
                     InternalGas::new(max_io_gas),
-                    // Storage limits are kept as is.
+                    // storage fee limit 不随 staking multiplier 放大。
                     vm_gas_params.txn.max_storage_fee,
                 )
             },
-            // Pre v1.13 governance scripts or no request: use standard limits.
+            // v1.13 前的 governance script 或无特殊请求时使用标准 limit。
             None | Some(TxnLimitsRequest::ApprovedGovernanceScript) => (
                 vm_gas_params.txn.max_execution_gas,
                 vm_gas_params.txn.max_io_gas,
@@ -213,6 +210,8 @@ where
                 self.execution_gas_used += amount;
             },
             None => {
+                // balance 不足时是 out-of-gas：余额归零并返回 `OUT_OF_GAS`。这与
+                // `EXECUTION_LIMIT_REACHED` 不同，后者表示分类计数超过上限但余额未必耗尽。
                 let old_balance = self.balance;
                 self.balance = 0.into();
                 if self.feature_version >= 12 {
@@ -241,6 +240,8 @@ where
                 self.io_gas_used += amount;
             },
             None => {
+                // IO gas 同样从总余额扣除；余额不足返回 `OUT_OF_GAS`，超过 IO 分类上限则返回
+                // `IO_LIMIT_REACHED`。
                 let old_balance = self.balance;
                 self.balance = 0.into();
                 if self.feature_version >= 12 {
@@ -266,11 +267,10 @@ where
 
         let txn_params = &self.vm_gas_params.txn;
 
-        // Because the storage fees are defined in terms of fixed APT costs, we need
-        // to convert them into gas units.
+        // storage fee 以固定 APT/Octa 成本定义，扣余额前必须按用户的 gas unit price 折算为
+        // gas unit。这里使用向上取整，确保 Octa 成本不会因为整数除法被少收。
         //
-        // u128 is used to protect against overflow and preserve as much precision as
-        // possible in the extreme cases.
+        // 使用 u128 是为了避免极端 schedule 或 price 下溢出，并尽量保留精度。
         fn div_ceil(n: u128, d: u128) -> u128 {
             if n.is_multiple_of(d) {
                 n / d
@@ -301,6 +301,8 @@ where
                 self.storage_fee_used += amount;
             },
             None => {
+                // storage fee 余额不足仍返回 `OUT_OF_GAS`；若 fee 本身超过 `max_storage_fee`，
+                // 则走下面的 `STORAGE_LIMIT_REACHED`，两者语义不同。
                 let old_balance = self.balance;
                 self.balance = 0.into();
                 if self.feature_version >= 12 {
@@ -320,6 +322,8 @@ where
 
     fn count_dependency(&mut self, size: NumBytes) -> PartialVMResult<()> {
         if self.feature_version >= 15 {
+            // dependency limit 独立于余额。每个非 special address module 先按 module/byte 扣
+            // execution gas，再在这里累计数量和总大小，超限返回 `DEPENDENCY_LIMIT_REACHED`。
             self.num_dependencies += 1.into();
             self.total_dependency_size += size;
 
@@ -349,7 +353,7 @@ where
         self.storage_fee_used
     }
 
-    // Reset the initial gas balance to reflect the new balance with the change carried over.
+    // 注入额外余额时同时调整 initial balance 和当前 balance，保持后续 consistency check 的总量关系成立。
     fn inject_balance(&mut self, extra_balance: impl Into<Gas>) -> PartialVMResult<()> {
         let extra_unit = extra_balance
             .into()

@@ -40,7 +40,11 @@ where
     }
 }
 
-/// See the [boxed](crate::transport::TransportExt::boxed) method for more information.
+/// 类型擦除后的 transport；更多背景见 [`boxed`](crate::transport::TransportExt::boxed)。
+///
+/// 该包装把 listener、inbound future 和 outbound future 都装箱，方便上层在运行时
+/// 保存不同具体 transport 的统一句柄。装箱只改变类型形态，不改变连接建立、
+/// `poll` 或 wake 的语义。
 pub struct BoxedTransport<O, E> {
     inner: Box<dyn AbstractBoxedTransport<O, E> + Send + 'static>,
 }

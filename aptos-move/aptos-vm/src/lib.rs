@@ -4,20 +4,22 @@
 #![forbid(unsafe_code)]
 #![deny(deprecated)]
 
-//! # The VM runtime
+//! # VM 运行时
 //!
-//! ## Transaction flow
+//! ## 交易流程
 //!
-//! This is the path taken to process a single transaction.
+//! 单笔交易在 VM 中会先校验签名、大小、gas 和 prologue，再验证脚本/模块，最后执行主体、
+//! epilogue 并生成写集。VM 只产出 `TransactionOutput`，不会直接提交存储；状态应用由
+//! executor 和 storage 层负责。
 //!
 //! ```text
 //!                   SignedTransaction
 //!                            +
 //!                            |
 //! +--------------------------|-------------------+
-//! | Validate  +--------------+--------------+    |
+//! |  校验     +--------------+--------------+    |
 //! |           |                             |    |
-//! |           |       check signature       |    |
+//! |           |         校验签名            |    |
 //! |           |                             |    |
 //! |           +--------------+--------------+    |
 //! |                          |                   |
@@ -25,15 +27,15 @@
 //! |                          v                   |
 //! |           +--------------+--------------+    |
 //! |           |                             |    |
-//! |           |      check size and gas     |    |
+//! |           |       校验大小和 gas        |    |
 //! |           |                             |    +---------------------------------+
-//! |           +--------------+--------------+    |         validation error        |
+//! |           +--------------+--------------+    |            校验错误             |
 //! |                          |                   |                                 |
 //! |                          |                   |                                 |
 //! |                          v                   |                                 |
 //! |           +--------------+--------------+    |                                 |
 //! |           |                             |    |                                 |
-//! |           |         run prologue        |    |                                 |
+//! |           |         运行 prologue       |    |                                 |
 //! |           |                             |    |                                 |
 //! |           +--------------+--------------+    |                                 |
 //! |                          |                   |                                 |
@@ -41,18 +43,17 @@
 //!                            |                                                     |
 //! +--------------------------|-------------------+                                 |
 //! |                          v                   |                                 |
-//! |  Verify   +--------------+--------------+    |                                 |
+//! |  验证     +--------------+--------------+    |                                 |
 //! |           |                             |    |                                 |
-//! |           |     deserialize script,     |    |                                 |
-//! |           |     verify arguments        |    |                                 |
+//! |           |   反序列化脚本并验证参数    |    |                                 |
 //! |           |                             |    |                                 |
 //! |           +--------------+--------------+    |                                 |
 //! |                          |                   |                                 |
 //! |                          |                   |                                 v
 //! |                          v                   |                    +----------------+------+
 //! |           +--------------+--------------+    |                    |                       |
-//! |           |                             |    +------------------->+ discard, no write set |
-//! |           |     deserialize modules     |    | verification error |                       |
+//! |           |                             |    +------------------->+ discard，无写集       |
+//! |           |         反序列化模块        |    |   验证错误         |                       |
 //! |           |                             |    |                    +----------------+------+
 //! |           +--------------+--------------+    |                                 ^
 //! |                          |                   |                                 |
@@ -60,7 +61,7 @@
 //! |                          v                   |                                 |
 //! |           +--------------+--------------+    |                                 |
 //! |           |                             |    |                                 |
-//! |           | verify scripts and modules  |    |                                 |
+//! |           |       验证脚本和模块        |    |                                 |
 //! |           |                             |    |                                 |
 //! |           +--------------+--------------+    |                                 |
 //! |                          |                   |                                 |
@@ -68,25 +69,25 @@
 //!                            |                                                     |
 //! +--------------------------|-------------------+                                 |
 //! |                          v                   |                                 |
-//! | Execute   +--------------+--------------+    |                                 |
+//! |  执行     +--------------+--------------+    |                                 |
 //! |           |                             |    |                                 |
-//! |           |        execute main         |    |                                 |
+//! |           |          执行主体           |    |                                 |
 //! |           |                             |    |                                 |
 //! |           +--------------+--------------+    |                                 |
 //! |                          |                   |                                 |
-//! |      success or failure  |                   |                                 |
+//! |          成功或失败      |                   |                                 |
 //! |                          v                   |                                 |
 //! |           +--------------+--------------+    |                                 |
 //! |           |                             |    +---------------------------------+
-//! |           |        run epilogue         |    | invariant violation (internal panic)
+//! |           |        运行 epilogue        |    | 不变量违例（内部 panic）
 //! |           |                             |    |
 //! |           +--------------+--------------+    |
 //! |                          |                   |
 //! |                          |                   |
 //! |                          v                   |
 //! |           +--------------+--------------+    |                    +-----------------------+
-//! |           |                             |    | execution failure  |                       |
-//! |           |       make write set        +------------------------>+ keep, only charge gas |
+//! |           |                             |    | 执行失败           |                       |
+//! |           |          生成写集           +------------------------>+ keep，只扣 gas        |
 //! |           |                             |    |                    |                       |
 //! |           +--------------+--------------+    |                    +-----------------------+
 //! |                          |                   |
@@ -95,8 +96,8 @@
 //!                            v
 //!             +--------------+--------------+
 //!             |                             |
-//!             |  keep, transaction executed |
-//!             |        + gas charged        |
+//!             |      keep，交易已执行       |
+//!             |          并扣除 gas         |
 //!             |                             |
 //!             +-----------------------------+
 //! ```
@@ -143,9 +144,16 @@ use move_vm_runtime::ModuleStorage;
 use std::{marker::Sync, sync::Arc};
 pub use verifier::view_function::determine_is_view;
 
-/// This trait describes the VM's validation interfaces.
+/// VM 的交易校验接口。
+///
+/// 该 trait 只运行 validation/prologue 相关逻辑，用于 mempool、API 模拟或提交前校验。它不会
+/// 生成可提交写集，也不会修改状态；调用方必须提供与交易版本匹配的 `StateView` 和
+/// `ModuleStorage`。
 pub trait VMValidator {
-    /// Executes the prologue of the Aptos Account and verifies that the transaction is valid.
+    /// 执行 Aptos Account prologue 并判断交易是否可进入后续执行。
+    ///
+    /// 返回值描述 VM 校验结果；即使校验通过，也只代表交易在当前状态视图下满足前置条件，
+    /// 不保证之后一定被共识排序或提交。
     fn validate_transaction(
         &self,
         transaction: SignedTransaction,
@@ -154,19 +162,25 @@ pub trait VMValidator {
     ) -> VMValidatorResult;
 }
 
-/// This trait describes the block executor interface which is responsible for executing a block of
-/// transactions. In general, block execution returns a vector of transaction outputs. This vector
-/// has the same length as the input vector of transactions. In case transactions are skipped or
-/// discarded, they are still included - but their output is empty. The outputs are not applied to
-/// the state directly. It is the responsibility of the caller to update the state accordingly.
+/// VM block executor 的公共接口。
+///
+/// 该 trait 负责把一批已签名校验的交易执行成输出向量。输出向量与输入交易保持位置关系；被
+/// skip 或 discard 的交易仍然占位，但输出为空或表示 retry/discard。VM 不直接应用这些输出到
+/// 状态树，也不提交数据库；调用方必须在 executor workflow 中继续计算 state checkpoint 和
+/// ledger update。
 pub trait VMBlockExecutor: Send + Sync {
-    /// Be careful if any state (such as caches) is kept in [VMBlockExecutor]. It is the
-    /// responsibility of the implementation to ensure the state is valid across multiple
-    /// executions. For example, the same executor may be used to run on a new state, and then on
-    /// an old one.
+    /// 创建新的 executor 实例。
+    ///
+    /// 如果实现内部保存 module cache、native cache 或其它状态，必须保证它们在多次执行之间仍
+    /// 对当前 `StateView` 有效。同一个 executor 可能先在较新的状态上执行，再被测试或重放路径
+    /// 用于较旧状态，因此缓存不能隐式假定版本单调增长。
     fn new() -> Self;
 
-    /// Executes a block of transactions and returns output for each one of them.
+    /// 执行一个交易块，并为每笔输入交易返回对应输出。
+    ///
+    /// `transaction_slice_metadata` 描述该切片在 block/chunk 中的位置，VM 可据此生成
+    /// block epilogue 或状态 checkpoint 相关输出。调用失败会返回 `VMStatus`，由上层决定是否
+    /// fallback、retry 或中止执行。
     fn execute_block(
         &self,
         txn_provider: &DefaultTxnProvider<SignatureVerifiedTransaction, AuxiliaryInfo>,
@@ -175,8 +189,10 @@ pub trait VMBlockExecutor: Send + Sync {
         transaction_slice_metadata: TransactionSliceMetadata,
     ) -> Result<BlockOutput<SignatureVerifiedTransaction, TransactionOutput>, VMStatus>;
 
-    /// Executes a block of transactions and returns output for each one of them, without applying
-    /// any block limit.
+    /// 在不应用 block limit 的情况下执行交易块。
+    ///
+    /// 该路径用于 state sync 重放等场景：历史交易已经被链上接受，本地执行只需要复核输出，
+    /// 不能因为当前 block gas limit 配置变化而拒绝旧交易。
     fn execute_block_no_limit(
         &self,
         txn_provider: &DefaultTxnProvider<SignatureVerifiedTransaction, AuxiliaryInfo>,
@@ -186,13 +202,16 @@ pub trait VMBlockExecutor: Send + Sync {
             txn_provider,
             state_view,
             BlockExecutorConfigFromOnchain::new_no_block_limit(),
-            // For all use cases, we run on an unknown state.
+            // 该 helper 没有 block/chunk 上下文，统一使用 unknown state 元数据。
             TransactionSliceMetadata::unknown(),
         )
         .map(BlockOutput::into_transaction_outputs_forced)
     }
 
-    /// Executes a block of transactions using a sharded block executor and returns the results.
+    /// 使用 sharded block executor 执行分片交易并返回结果。
+    ///
+    /// 默认实现表示当前 VM 不支持该路径；支持者必须保证分片间资源依赖、module cache 和
+    /// block epilogue 输出与未分片执行语义一致。
     fn execute_block_sharded<S: StateView + Sync + Send + 'static, E: ExecutorClient<S>>(
         _sharded_block_executor: &ShardedBlockExecutor<S, E>,
         _transactions: PartitionedTransactions,

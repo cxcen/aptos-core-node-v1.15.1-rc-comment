@@ -19,12 +19,15 @@ use std::{
     time::Instant,
 };
 
-/// A simple struct that holds a pending block with relevant metadata
+/// payload 尚未齐全的 pending block 及其元数据。
+///
+/// observer 在收到 ordered proof 但缺少 QS payload 时先缓存该结构。来源 peer 和接收
+/// 时间用于后续诊断、订阅健康判断和超时清理，不能作为信任证明。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingBlockWithMetadata {
-    peer_network_id: PeerNetworkId, // The peer network ID of the block sender
-    block_receipt_time: Instant,    // The time the block was received
-    observed_ordered_block: ObservedOrderedBlock, // The observed ordered block
+    peer_network_id: PeerNetworkId, // block 发送者的 peer network id。
+    block_receipt_time: Instant,    // block 被接收的时间。
+    observed_ordered_block: ObservedOrderedBlock, // observer 接收到的 ordered block。
 }
 
 impl PendingBlockWithMetadata {
@@ -41,8 +44,9 @@ impl PendingBlockWithMetadata {
         Arc::new(pending_block_with_metadata)
     }
 
-    /// Unpacks the block with metadata into its components.
-    /// Note: this will copy/clone all components.
+    /// 将 pending block 及元数据拆成各个组件。
+    ///
+    /// 注意：该方法会 clone/copy 所有组件，适合把数据交给异步处理路径。
     pub fn unpack(&self) -> (PeerNetworkId, Instant, ObservedOrderedBlock) {
         (
             self.peer_network_id,
@@ -51,24 +55,25 @@ impl PendingBlockWithMetadata {
         )
     }
 
-    /// Returns a reference to the ordered block
+    /// 返回内部 ordered block 的引用。
     pub fn ordered_block(&self) -> &OrderedBlock {
         self.observed_ordered_block.ordered_block()
     }
 }
 
-/// A simple struct to hold blocks that are waiting for payloads
+/// 等待 payload 的 ordered block 缓存。
+///
+/// pending store 同时按首个 block 的 epoch/round 和 hash 建索引。两套索引必须指向同
+/// 一批 `Arc<PendingBlockWithMetadata>`，否则 payload 到达后无法稳定找到待处理 block。
 pub struct PendingBlockStore {
-    // The configuration of the consensus observer
+    // observer 配置，用于限制 pending block 缓存大小。
     consensus_observer_config: ConsensusObserverConfig,
 
-    // A map of ordered blocks that are without payloads. The key is
-    // the (epoch, round) of the first block in the ordered block.
+    // 缺少 payload 的 ordered blocks，key 是 ordered block 中第一个 block 的 epoch/round。
     blocks_without_payloads: BTreeMap<(u64, Round), Arc<PendingBlockWithMetadata>>,
 
-    // A map of ordered blocks that are without payloads. The key is
-    // the hash of the first block in the ordered block.
-    // Note: this is the same as blocks_without_payloads, but with a different key.
+    // 缺少 payload 的 ordered blocks，key 是 ordered block 中第一个 block 的 hash。
+    // 注意：内容必须与 blocks_without_payloads 相同，只是 key 不同。
     blocks_without_payloads_by_hash: BTreeMap<HashValue, Arc<PendingBlockWithMetadata>>,
 }
 
@@ -81,24 +86,24 @@ impl PendingBlockStore {
         }
     }
 
-    /// Clears all missing blocks from the store
+    /// 清空所有等待 payload 的 blocks。
     pub fn clear_missing_blocks(&mut self) {
         self.blocks_without_payloads.clear();
         self.blocks_without_payloads_by_hash.clear();
     }
 
-    /// Returns true iff the store contains an entry for the given ordered block
+    /// 当 store 已包含指定 ordered block 时返回 true。
     pub fn existing_pending_block(&self, ordered_block: &OrderedBlock) -> bool {
-        // Get the epoch and round of the first block
+        // 用第一个 block 的 epoch/round 作为 pending key。
         let first_block = ordered_block.first_block();
         let first_block_epoch_round = (first_block.epoch(), first_block.round());
 
-        // Check if the block is already in the store by epoch and round
+        // 检查 epoch/round 索引中是否已有该 block。
         self.blocks_without_payloads
             .contains_key(&first_block_epoch_round)
     }
 
-    /// Returns the pending block with the given hash (if it exists)
+    /// 按首个 block hash 返回 pending block。
     pub fn get_pending_block_by_hash(
         &self,
         block_hash: HashValue,
@@ -108,16 +113,16 @@ impl PendingBlockStore {
             .cloned()
     }
 
-    /// Inserts a pending block (without payloads) into the store
+    /// 插入一个缺少 payload 的 pending block。
     pub fn insert_pending_block(&mut self, pending_block: Arc<PendingBlockWithMetadata>) {
-        // Get the first block in the ordered blocks
+        // pending 索引使用 ordered block 中的第一个 block。
         let first_block = pending_block.ordered_block().first_block();
 
-        // Insert the block into the store using the epoch round of the first block
+        // 按第一个 block 的 epoch/round 插入主索引。
         let first_block_epoch_round = (first_block.epoch(), first_block.round());
         match self.blocks_without_payloads.entry(first_block_epoch_round) {
             Entry::Occupied(_) => {
-                // The block is already in the store
+                // 主索引中已经存在该 pending block。
                 warn!(
                     LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                         "A pending block was already found for the given epoch and round: {:?}",
@@ -126,16 +131,16 @@ impl PendingBlockStore {
                 );
             },
             Entry::Vacant(entry) => {
-                // Insert the block into the store
+                // 插入主索引。
                 entry.insert(pending_block.clone());
             },
         }
 
-        // Insert the block into the hash store using the hash of the first block
+        // 按第一个 block 的 hash 插入辅助索引。
         let first_block_hash = first_block.id();
         match self.blocks_without_payloads_by_hash.entry(first_block_hash) {
             Entry::Occupied(_) => {
-                // The block is already in the hash store
+                // hash 索引中已经存在该 pending block。
                 warn!(
                     LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                         "A pending block was already found for the given block hash: {:?}",
@@ -144,20 +149,18 @@ impl PendingBlockStore {
                 );
             },
             Entry::Vacant(entry) => {
-                // Insert the block into the hash store
+                // 插入 hash 索引。
                 entry.insert(pending_block);
             },
         }
 
-        // Perform garbage collection if the store is too large
+        // 若缓存过大，执行 pending block GC。
         self.garbage_collect_pending_blocks();
     }
 
-    /// Garbage collects the pending blocks store by removing
-    /// the oldest blocks if the store is too large.
+    /// 在 pending store 超过上限时移除最旧 blocks。
     fn garbage_collect_pending_blocks(&mut self) {
-        // Verify that both stores have the same number of entries.
-        // If not, log an error as this should never happen.
+        // 两套索引必须保持条目数一致，否则说明 pending store 内部不变量被破坏。
         let num_pending_blocks = self.blocks_without_payloads.len() as u64;
         let num_pending_blocks_by_hash = self.blocks_without_payloads_by_hash.len() as u64;
         if num_pending_blocks != num_pending_blocks_by_hash {
@@ -169,16 +172,16 @@ impl PendingBlockStore {
             );
         }
 
-        // Calculate the number of blocks to remove
+        // 计算需要移除的最旧 block 数量。
         let max_pending_blocks = self.consensus_observer_config.max_num_pending_blocks;
         let num_blocks_to_remove = num_pending_blocks.saturating_sub(max_pending_blocks);
 
-        // Remove the oldest blocks if the store is too large
+        // 按 epoch/round 顺序移除最旧 blocks。
         for _ in 0..num_blocks_to_remove {
             if let Some((oldest_epoch_round, pending_block)) =
                 self.blocks_without_payloads.pop_first()
             {
-                // Log a warning message for the removed block
+                // 记录被 GC 移除的 pending block。
                 warn!(
                     LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                         "The pending block store is too large: {:?} blocks. Removing the block for the oldest epoch and round: {:?}",
@@ -186,7 +189,7 @@ impl PendingBlockStore {
                     ))
                 );
 
-                // Remove the block from the hash store
+                // 同步从 hash 索引移除。
                 let first_block = pending_block.ordered_block().first_block();
                 self.blocks_without_payloads_by_hash
                     .remove(&first_block.id());
@@ -194,32 +197,33 @@ impl PendingBlockStore {
         }
     }
 
-    /// Removes and returns the block from the store that is now ready
-    /// to be processed (after the new payload has been received).
-    // TODO: identify how this will work with execution pool blocks!
+    /// 在新 payload 到达后，移除并返回已经具备处理条件的 pending block。
+    ///
+    /// payload round 以前仍未齐全的 pending block 会被视为过期并丢弃；更高 round 的
+    /// pending block 会保留，等待后续 payload。
+    // TODO: 明确该流程如何与 execution pool blocks 配合。
     pub fn remove_ready_block(
         &mut self,
         received_payload_epoch: u64,
         received_payload_round: Round,
         block_payload_store: &mut BlockPayloadStore,
     ) -> Option<Arc<PendingBlockWithMetadata>> {
-        // Calculate the round at which to split the blocks
+        // 用 received payload round + 1 分割更高 round 的 pending blocks。
         let split_round = received_payload_round.saturating_add(1);
 
-        // Split the blocks at the epoch and round
+        // 暂时取出更高 round 的 blocks，低 round 部分用于寻找 ready block。
         let mut blocks_at_higher_rounds = self
             .blocks_without_payloads
             .split_off(&(received_payload_epoch, split_round));
 
-        // Check if the last block is ready (this should be the only ready block).
-        // Any earlier blocks are considered out-of-date and will be dropped.
+        // 只检查低 round 部分中最高的 pending block；更早的 block 已经过期，将被丢弃。
         let mut ready_block = None;
         if let Some((epoch_and_round, pending_block)) = self.blocks_without_payloads.pop_last() {
-            // If all payloads exist for the block, then the block is ready
+            // 所有 payload 都存在且已验证时，该 pending block 可以继续处理。
             if block_payload_store.all_payloads_exist(pending_block.ordered_block().blocks()) {
                 ready_block = Some(pending_block);
             } else {
-                // Otherwise, check if we're still waiting for higher payloads for the block
+                // 若该 pending block 仍依赖更高 round payload，则放回更高 round 集合。
                 let last_pending_block_round = pending_block.ordered_block().last_block().round();
                 if last_pending_block_round > received_payload_round {
                     blocks_at_higher_rounds.insert(epoch_and_round, pending_block);
@@ -227,7 +231,7 @@ impl PendingBlockStore {
             }
         }
 
-        // Check if any out-of-date blocks are going to be dropped
+        // 记录即将丢弃的过期 pending blocks。
         if !self.blocks_without_payloads.is_empty() {
             info!(
                 LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
@@ -238,12 +242,12 @@ impl PendingBlockStore {
             );
         }
 
-        // TODO: optimize this flow!
+        // TODO: 优化该流程。
 
-        // Clear all blocks from the pending block stores
+        // 清空两套索引，随后只重建仍需等待的更高 round blocks。
         self.clear_missing_blocks();
 
-        // Update the pending block stores to only include the blocks at higher rounds
+        // 只保留更高 round 的 pending blocks，并重建 hash 索引。
         self.blocks_without_payloads = blocks_at_higher_rounds;
         for pending_block in self.blocks_without_payloads.values() {
             let first_block = pending_block.ordered_block().first_block();
@@ -251,13 +255,13 @@ impl PendingBlockStore {
                 .insert(first_block.id(), pending_block.clone());
         }
 
-        // Return the ready block (if one exists)
+        // 返回已经 ready 的 pending block。
         ready_block
     }
 
-    /// Updates the metrics for the pending blocks
+    /// 更新 pending block store 指标。
     pub fn update_pending_blocks_metrics(&self) {
-        // Update the number of pending block entries
+        // 更新 epoch/round 索引条目数。
         let num_entries = self.blocks_without_payloads.len() as u64;
         metrics::set_gauge_with_label(
             &metrics::OBSERVER_NUM_PROCESSED_BLOCKS,
@@ -265,7 +269,7 @@ impl PendingBlockStore {
             num_entries,
         );
 
-        // Update the number of pending block by hash entries
+        // 更新 hash 索引条目数。
         let num_entries_by_hash = self.blocks_without_payloads_by_hash.len() as u64;
         metrics::set_gauge_with_label(
             &metrics::OBSERVER_NUM_PROCESSED_BLOCKS,
@@ -273,7 +277,7 @@ impl PendingBlockStore {
             num_entries_by_hash,
         );
 
-        // Update the total number of pending blocks
+        // 更新 pending ordered block 中实际 block 总数。
         let num_pending_blocks = self
             .blocks_without_payloads
             .values()
@@ -285,7 +289,7 @@ impl PendingBlockStore {
             num_pending_blocks,
         );
 
-        // Update the total number of pending blocks by hash
+        // 更新 hash 索引视角的 pending block 总数。
         let num_pending_blocks_by_hash = self
             .blocks_without_payloads_by_hash
             .values()
@@ -297,7 +301,7 @@ impl PendingBlockStore {
             num_pending_blocks_by_hash,
         );
 
-        // Update the highest round for the pending blocks
+        // 更新 pending store 中最高 round。
         let highest_pending_round = self
             .blocks_without_payloads
             .last_key_value()

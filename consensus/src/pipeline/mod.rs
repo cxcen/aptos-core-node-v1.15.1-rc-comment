@@ -20,6 +20,11 @@
  *  │ Computer ├─────────────┘
  *  └──────────┘
  */
+//! Decoupled execution pipeline 的模块入口。
+//!
+//! Ordered blocks 先进入 buffer manager，再依次驱动 execution schedule/wait、signing 和 persisting。
+//! commit vote 是执行结果签名，commit decision/proof 是 quorum 聚合结果；reset 会切断旧请求，避免 state
+//! sync 后的旧阶段响应继续推进新 epoch/root。
 #![allow(dead_code)]
 
 pub mod buffer;

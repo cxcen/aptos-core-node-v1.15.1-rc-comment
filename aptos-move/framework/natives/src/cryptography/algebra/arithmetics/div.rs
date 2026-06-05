@@ -20,14 +20,17 @@ use std::{collections::VecDeque, ops::Div, rc::Rc};
 
 macro_rules! ark_div_internal {
     ($context:expr, $args:ident, $ark_typ:ty, $ark_func:ident, $gas_eq:expr, $gas_div:expr) => {{
+        // Move 实参顺序为 (handle_1, handle_2)；native 先弹除数 handle_2。
         let handle_2 = safely_pop_arg!($args, u64) as usize;
         let handle_1 = safely_pop_arg!($args, u64) as usize;
         safe_borrow_element!($context, handle_1, $ark_typ, element_1_ptr, element_1);
         safe_borrow_element!($context, handle_2, $ark_typ, element_2_ptr, element_2);
+        // 先收取零值检查 gas；除数为零不是 abort，而是返回 (false, 0)。
         $context.charge($gas_eq)?;
         if element_2.is_zero() {
             return Ok(smallvec![Value::bool(false), Value::u64(0_u64)]);
         }
+        // 非零除数再收取实际除法 gas，并返回 (true, result_handle)。
         $context.charge($gas_div)?;
         let new_element = element_1.$ark_func(element_2);
         let new_handle = store_element!($context, new_element)?;
@@ -41,6 +44,7 @@ pub fn div_internal(
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(1, ty_args.len());
+    // 只支持域/Fq12 除法；不支持结构返回 Move not_implemented abort。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {

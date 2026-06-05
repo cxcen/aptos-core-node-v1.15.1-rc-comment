@@ -25,49 +25,47 @@ use std::{
     sync::Arc,
 };
 
-/// PersistentLivenessStorage is essential for maintaining liveness when a node crashes.  Specifically,
-/// upon a restart, a correct node will recover.  Even if all nodes crash, liveness is
-/// guaranteed.
-/// Blocks persisted are proposed but not yet committed.  The committed state is persisted
-/// via StateComputer.
+/// crash 后维持 liveness 所需的持久化接口。
+///
+/// 正确节点重启时会从这里恢复未提交的 proposed blocks、QC、最近 vote 和最高 TC。
+/// 已提交状态由 `StateComputer`/storage ledger 持久化；这里保存的是“已提出但尚未提交”
+/// 的 liveness 数据，用来保证即使所有节点同时崩溃，重启后也能恢复进度。
 pub trait PersistentLivenessStorage: Send + Sync {
-    /// Persist the blocks and quorum certs into storage atomically.
+    /// 原子持久化 blocks 和 quorum certs。
     fn save_tree(&self, blocks: Vec<Block>, quorum_certs: Vec<QuorumCert>) -> Result<()>;
 
-    /// Delete the corresponding blocks and quorum certs atomically.
+    /// 原子删除对应 blocks 和 quorum certs。
     fn prune_tree(&self, block_ids: Vec<HashValue>) -> Result<()>;
 
-    /// Persist consensus' state
+    /// 持久化本地最新 vote。
     fn save_vote(&self, vote: &Vote) -> Result<()>;
 
-    /// Construct data that can be recovered from ledger
+    /// 构造仅从 ledger info 即可恢复的数据。
     fn recover_from_ledger(&self) -> LedgerRecoveryData;
 
-    /// Construct necessary data to start consensus.
+    /// 构造启动 consensus 所需的数据。
     fn start(&self, order_vote_enabled: bool, window_size: Option<u64>) -> LivenessStorageData;
 
-    /// Persist the highest 2chain timeout certificate for improved liveness - proof for other replicas
-    /// to jump to this round
+    /// 持久化最高 2-chain TC，作为其他副本跳到该 round 的 liveness 证明。
     fn save_highest_2chain_timeout_cert(
         &self,
         highest_timeout_cert: &TwoChainTimeoutCertificate,
     ) -> Result<()>;
 
-    /// Retrieve a epoch change proof for SafetyRules so it can instantiate its
-    /// ValidatorVerifier.
+    /// 读取 epoch change proof，供 SafetyRules 初始化对应的 ValidatorVerifier。
     fn retrieve_epoch_change_proof(&self, version: u64) -> Result<EpochChangeProof>;
 
-    /// Returns a handle of the aptosdb.
+    /// 返回 aptosdb 句柄。
     fn aptos_db(&self) -> Arc<dyn DbReader>;
 
-    // Returns a handle of the consensus db
+    // 返回 consensus db 句柄。
     fn consensus_db(&self) -> Arc<ConsensusDB>;
 }
 
 #[derive(Clone)]
 pub struct RootInfo {
     pub commit_root_block: Box<Block>,
-    /// Genesis `window_root_block` will be None
+    /// genesis 对应的 `window_root_block` 为 None。
     pub window_root_block: Option<Box<Block>>,
     pub quorum_cert: QuorumCert,
     pub ordered_cert: WrappedLedgerInfo,
@@ -84,7 +82,7 @@ impl Debug for RootInfo {
     }
 }
 
-/// LedgerRecoveryData is a subset of RecoveryData that we can get solely from ledger info.
+/// 仅依赖 ledger info 即可构造的恢复数据子集。
 #[derive(Clone)]
 pub struct LedgerRecoveryData {
     storage_ledger: LedgerInfoWithSignatures,
@@ -106,8 +104,8 @@ impl LedgerRecoveryData {
         order_vote_enabled: bool,
         window_size: u64,
     ) -> Result<RootInfo> {
-        // We start from the block that storage's latest ledger info, if storage has end-epoch
-        // LedgerInfo, we generate the virtual genesis block
+        // 从 storage 最新 LI 对应 block 开始恢复；如果 storage 持有 end-epoch LI，
+        // 则生成虚拟 genesis block 作为新 epoch 的根。
         let (latest_commit_id, latest_ledger_info_sig) =
             if self.storage_ledger.ledger_info().ends_epoch() {
                 let genesis =
@@ -128,7 +126,7 @@ impl LedgerRecoveryData {
                 )
             };
 
-        // sort by (epoch, round) to guarantee the topological order of parent <- child
+        // 按 `(epoch, round)` 排序，保证 parent <- child 的拓扑顺序。
         blocks.sort_by_key(|b| (b.epoch(), b.round()));
 
         let latest_commit_idx = blocks
@@ -143,9 +141,8 @@ impl LedgerRecoveryData {
             .clone();
 
         let (root_ordered_cert, root_commit_cert) = if order_vote_enabled {
-            // We are setting ordered_root same as commit_root. As every committed block is also ordered, this is fine.
-            // As the block store inserts all the fetched blocks and quorum certs and execute the blocks, the block store
-            // updates highest_ordered_cert accordingly.
+            // 这里把 ordered root 设为 commit root。每个 committed block 都已经 ordered，
+            // 后续 BlockStore 插入拉取到的 blocks/QC 并执行时，会继续推进 highest ordered cert。
             let root_ordered_cert =
                 WrappedLedgerInfo::new(VoteData::dummy(), latest_ledger_info_sig.clone());
             (root_ordered_cert.clone(), root_ordered_cert)
@@ -206,8 +203,8 @@ impl LedgerRecoveryData {
         quorum_certs: &mut Vec<QuorumCert>,
         order_vote_enabled: bool,
     ) -> Result<RootInfo> {
-        // We start from the block that storage's latest ledger info, if storage has end-epoch
-        // LedgerInfo, we generate the virtual genesis block
+        // 从 storage 最新 LI 对应 block 开始恢复；如果 storage 持有 end-epoch LI，
+        // 则生成虚拟 genesis block 作为新 epoch 的根。
         let (root_id, latest_ledger_info_sig) = if self.storage_ledger.ledger_info().ends_epoch() {
             let genesis =
                 Block::make_genesis_block_from_ledger_info(self.storage_ledger.ledger_info());
@@ -227,7 +224,7 @@ impl LedgerRecoveryData {
             )
         };
 
-        // sort by (epoch, round) to guarantee the topological order of parent <- child
+        // 按 `(epoch, round)` 排序，保证 parent <- child 的拓扑顺序。
         blocks.sort_by_key(|b| (b.epoch(), b.round()));
 
         let root_idx = blocks
@@ -242,9 +239,8 @@ impl LedgerRecoveryData {
             .clone();
 
         let (root_ordered_cert, root_commit_cert) = if order_vote_enabled {
-            // We are setting ordered_root same as commit_root. As every committed block is also ordered, this is fine.
-            // As the block store inserts all the fetched blocks and quorum certs and execute the blocks, the block store
-            // updates highest_ordered_cert accordingly.
+            // 这里把 ordered root 设为 commit root。每个 committed block 都已经 ordered，
+            // 后续 BlockStore 插入拉取到的 blocks/QC 并执行时，会继续推进 highest ordered cert。
             let root_ordered_cert =
                 WrappedLedgerInfo::new(VoteData::dummy(), latest_ledger_info_sig.clone());
             (root_ordered_cert.clone(), root_ordered_cert)
@@ -271,10 +267,9 @@ impl LedgerRecoveryData {
         })
     }
 
-    /// Finds the root (last committed block) and returns the root block, the QC to the root block
-    /// and the ledger info for the root block, return an error if it can not be found.
+    /// 查找恢复根（最后提交的 block），并返回 root block、root QC 和 root ledger info。
     ///
-    /// We guarantee that the block corresponding to the storage's latest ledger info always exists.
+    /// storage 最新 ledger info 对应的 block 必须存在，否则恢复数据不一致并返回错误。
     pub fn find_root(
         &self,
         blocks: &mut Vec<Block>,
@@ -327,20 +322,21 @@ impl From<TransactionAccumulatorSummary> for RootMetadata {
     }
 }
 
-/// The recovery data constructed from raw consensusdb data, it'll find the root value and
-/// blocks that need cleanup or return error if the input data is inconsistent.
+/// 从 consensusdb 原始数据构造的恢复数据。
+///
+/// 构造过程会找出 root、待保留 blocks 和需要清理的 blocks；输入数据不一致时返回错误。
 pub struct RecoveryData {
-    // The last vote message sent by this validator.
+    // 本 validator 最近一次发送的 vote。
     last_vote: Option<Vote>,
     root: RootInfo,
     root_metadata: RootMetadata,
-    // 1. the blocks guarantee the topological ordering - parent <- child.
-    // 2. all blocks are children of the root.
+    // 1. blocks 保证 parent <- child 的拓扑顺序；
+    // 2. 所有 blocks 都是 root 的子孙。
     blocks: Vec<Block>,
     quorum_certs: Vec<QuorumCert>,
     blocks_to_prune: Option<Vec<HashValue>>,
 
-    // Liveness data
+    // liveness 恢复数据。
     highest_2chain_timeout_certificate: Option<TwoChainTimeoutCertificate>,
 }
 
@@ -363,7 +359,7 @@ impl RecoveryData {
                 window_size,
             )
             .with_context(|| {
-                // for better readability
+                // 排序后输出，便于阅读恢复失败原因。
                 blocks.sort_by_key(|block| block.round());
                 quorum_certs.sort_by_key(|qc| qc.certified_block().round());
                 format!(
@@ -382,7 +378,7 @@ impl RecoveryData {
                 )
             })?;
 
-        // If execution pool is enabled, use the window_root, else use the commit_root
+        // execution pool 开启时用 window root 作为树根，否则使用 commit root。
         let (root_id, epoch) = match &root.window_root_block {
             None => {
                 let commit_root_id = root.commit_root_block.id();
@@ -450,11 +446,11 @@ impl RecoveryData {
         blocks: &mut Vec<Block>,
         quorum_certs: &mut Vec<QuorumCert>,
     ) -> Vec<HashValue> {
-        // prune all the blocks that don't have root as ancestor
+        // 剪掉所有不以 root 为祖先的 blocks。
         let mut tree = HashSet::new();
         let mut to_remove = HashSet::new();
         tree.insert(root_id);
-        // assume blocks are sorted by round already
+        // 调用方已保证 blocks 按 round 排序。
         blocks.retain(|block| {
             if tree.contains(&block.parent_id()) {
                 tree.insert(block.id());
@@ -476,7 +472,7 @@ impl RecoveryData {
     }
 }
 
-/// The proxy we use to persist data in db storage service via grpc.
+/// 通过 DB storage service 持久化 liveness 数据的代理。
 pub struct StorageWriteProxy {
     db: Arc<ConsensusDB>,
     aptos_db: Arc<dyn DbReader>,
@@ -498,7 +494,7 @@ impl PersistentLivenessStorage for StorageWriteProxy {
 
     fn prune_tree(&self, block_ids: Vec<HashValue>) -> Result<()> {
         if !block_ids.is_empty() {
-            // quorum certs that certified the block_ids will get removed
+            // 认证这些 block_ids 的 quorum certs 会一起删除。
             self.db.delete_blocks_and_quorum_certificates(block_ids)?;
         }
         Ok(())
@@ -545,7 +541,7 @@ impl PersistentLivenessStorage for StorageWriteProxy {
             "The following quorum certs were restored from ConsensusDB: {}",
             qc_repr.concat()
         );
-        // find the block corresponding to storage latest ledger info
+        // 查找 storage 最新 ledger info 对应的 block。
         let latest_ledger_info = self
             .aptos_db
             .get_latest_ledger_info()

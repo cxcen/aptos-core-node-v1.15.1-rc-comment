@@ -12,12 +12,16 @@ use std::{
     sync::Arc,
 };
 
-/// [ This class is used when consensus.decoupled = true ]
-/// SigningPhase is a singleton that receives executed blocks from
-/// the buffer manager and sign them. After getting the signature from
-/// the safety rule, SigningPhase sends the signature and error (if any) back.
+/// `consensus.decoupled = true` 时使用的单例 phase。
+///
+/// `SigningPhase` 从 buffer manager 接收已执行 blocks，并通过 safety rules 签名。
+/// 从 safety rules 拿到签名后，它把签名和可能的错误回传给 buffer manager。
+///
+/// 签名对象是 commit ledger info，而不是 ordered proof 本身；签名结果形成 commit vote，
+/// 仍需 reliable broadcast/聚合为 commit decision 后才能持久化提交。
 
 pub struct SigningRequest {
+    /// ordered proof 用于 safety rules 判断该 commit vote 是否建立在正确的 ordering 证明上。
     pub ordered_ledger_info: LedgerInfoWithSignatures,
     pub commit_ledger_info: LedgerInfo,
     pub blocks: Vec<Arc<PipelinedBlock>>,
@@ -81,6 +85,8 @@ impl StatelessPipeline for SigningPhase {
             .expect("Blocks can't be empty")
             .pipeline_futs()
         {
+            // decoupled block 内部 pipeline 已经有 commit_vote_fut 时复用其签名，
+            // 避免同一个 block 在两条路径上重复调用 safety rules。
             fut.commit_vote_fut
                 .clone()
                 .await

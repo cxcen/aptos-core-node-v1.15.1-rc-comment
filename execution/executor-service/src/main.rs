@@ -28,6 +28,8 @@ fn main() {
     let args = Args::parse();
     aptos_logger::Logger::new().init();
 
+    // 主线程只负责进程生命周期：Ctrl-C handler 通过 channel 通知退出，
+    // `_exe_service` 持有远程执行服务，变量 drop 时触发 shutdown。
     let (tx, rx) = crossbeam_channel::unbounded();
     ctrlc::set_handler(move || {
         tx.send(()).unwrap();

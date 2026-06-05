@@ -3,15 +3,12 @@
 
 #![forbid(unsafe_code)]
 
-//! This library implements a schematized DB on top of [RocksDB](https://rocksdb.org/). It makes
-//! sure all data passed in and out are structured according to predefined schemas and prevents
-//! access to raw keys and values. This library also enforces a set of specific DB options,
-//! like custom comparators and schema-to-column-family mapping.
+//! 本库在 [RocksDB](https://rocksdb.org/) 之上提供 schema 化 DB。
 //!
-//! It requires that different kinds of key-value pairs be stored in separate column
-//! families.  To use this library to store a kind of key-value pairs, the user needs to use the
-//! [`define_schema!`] macro to define the schema name, the types of key and value, and name of the
-//! column family.
+//! `Schema` 把 column family、key 类型和值类型绑定在一起，所有公开读写接口都会先调用
+//! `KeyCodec`/`ValueCodec`，避免调用方直接传 raw bytes。不同数据种类必须放入不同 column
+//! family；新增 schema 时应使用 [`define_schema!`] 声明名称、key/value 类型和 column
+//! family 名称。key 的字节编码同时决定 RocksDB 的迭代顺序，因此编码实现是存储协议的一部分。
 
 mod metrics;
 #[macro_use]
@@ -33,7 +30,9 @@ use aptos_metrics_core::TimerHelper;
 use aptos_storage_interface::{AptosDbError, Result as DbResult};
 use batch::{IntoRawBatch, NativeBatch, WriteBatch};
 use iterator::{ScanDirection, SchemaIterator};
-/// Type alias to `rocksdb::ReadOptions`. See [`rocksdb doc`](https://github.com/pingcap/rust-rocksdb/blob/master/src/rocksdb_options.rs)
+/// RocksDB 类型重导出。
+///
+/// 这些类型用于配置 snapshot、cache、column family 等底层选项；schema 层不重新包装它们。
 pub use rocksdb::{
     statistics::Ticker, BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor,
     DBCompressionType, Env, Options, ReadOptions, SliceTransform, DEFAULT_COLUMN_FAMILY_NAME,
@@ -50,12 +49,11 @@ enum OpenMode<'a> {
     Secondary(&'a Path),
 }
 
-/// This DB is a schematized RocksDB wrapper where all data passed in and out are typed according to
-/// [`Schema`]s.
+/// 按 [`Schema`] 约束读写的 RocksDB wrapper。
 pub struct DB {
-    name: String, // for logging
+    name: String, // 日志和指标标签使用的 DB 名称。
     inner: rocksdb::DB,
-    opts: Options, // retained for statistics / ticker access
+    opts: Options, // 保留给 RocksDB statistics / ticker 读取使用。
 }
 
 impl fmt::Debug for DB {
@@ -92,9 +90,10 @@ impl DB {
         Self::open_cf_impl(db_opts, path, name, cfds, OpenMode::ReadWrite)
     }
 
-    /// Open db in readonly mode
-    /// Note that this still assumes there's only one process that opens the same DB.
-    /// See `open_as_secondary`
+    /// 以 readonly 模式打开 DB。
+    ///
+    /// 该模式仍假定同一 DB 只有一个主进程打开；需要跟随主库读取时使用
+    /// `open_cf_as_secondary`。
     pub fn open_cf_readonly(
         opts: Options,
         path: impl AsRef<Path>,
@@ -151,7 +150,7 @@ impl DB {
         cfds: Vec<ColumnFamilyDescriptor>,
         open_mode: OpenMode,
     ) -> DbResult<DB> {
-        // ignore error, since it'll fail to list cfs on the first open
+        // 首次打开 DB 时还没有 CF 列表，`list_cf` 失败可视为没有已存在 CF。
         let existing_cfs: HashSet<String> = rocksdb::DB::list_cf(&db_opts, path.de_unc())
             .unwrap_or_default()
             .into_iter()
@@ -219,7 +218,10 @@ impl DB {
         }
     }
 
-    /// Reads single record by key.
+    /// 按 schema key 读取单条记录。
+    ///
+    /// 返回 `None` 表示 RocksDB 中没有该 key；若 value 本身是 `Option<T>`，仍会通过
+    /// `ValueCodec` 解码出 schema 语义上的 `None`。
     pub fn get<S: Schema>(&self, schema_key: &S::Key) -> DbResult<Option<S::Value>> {
         let _timer = APTOS_SCHEMADB_GET_LATENCY_SECONDS.timer_with(&[S::COLUMN_FAMILY_NAME]);
 
@@ -242,17 +244,17 @@ impl DB {
         NativeBatch::new(self)
     }
 
-    /// Writes single record.
+    /// 写入单条记录。
     pub fn put<S: Schema>(&self, key: &S::Key, value: &S::Value) -> DbResult<()> {
-        // Not necessary to use a batch, but we'd like a central place to bump counters.
+        // 单条写入也走 batch，统一统计计数并复用提交路径。
         let mut batch = self.new_native_batch();
         batch.put::<S>(key, value)?;
         self.write_schemas(batch)
     }
 
-    /// Deletes a single record.
+    /// 删除单条记录。
     pub fn delete<S: Schema>(&self, key: &S::Key) -> DbResult<()> {
-        // Not necessary to use a batch, but we'd like a central place to bump counters.
+        // 单条删除也走 batch，统一统计计数并复用提交路径。
         let mut batch = self.new_native_batch();
         batch.delete::<S>(key)?;
         self.write_schemas(batch)
@@ -270,22 +272,22 @@ impl DB {
         ))
     }
 
-    /// Returns a forward [`SchemaIterator`] on a certain schema.
+    /// 返回某个 schema 上的正向 [`SchemaIterator`]。
     pub fn iter<S: Schema>(&self) -> DbResult<SchemaIterator<'_, S>> {
         self.iter_with_opts(ReadOptions::default())
     }
 
-    /// Returns a forward [`SchemaIterator`] on a certain schema, with non-default ReadOptions
+    /// 使用非默认 ReadOptions，返回某个 schema 上的正向 [`SchemaIterator`]。
     pub fn iter_with_opts<S: Schema>(&self, opts: ReadOptions) -> DbResult<SchemaIterator<'_, S>> {
         self.iter_with_direction::<S>(opts, ScanDirection::Forward)
     }
 
-    /// Returns a backward [`SchemaIterator`] on a certain schema.
+    /// 返回某个 schema 上的反向 [`SchemaIterator`]。
     pub fn rev_iter<S: Schema>(&self) -> DbResult<SchemaIterator<'_, S>> {
         self.rev_iter_with_opts(ReadOptions::default())
     }
 
-    /// Returns a backward [`SchemaIterator`] on a certain schema, with non-default ReadOptions
+    /// 使用非默认 ReadOptions，返回某个 schema 上的反向 [`SchemaIterator`]。
     pub fn rev_iter_with_opts<S: Schema>(
         &self,
         opts: ReadOptions,
@@ -310,16 +312,17 @@ impl DB {
         Ok(())
     }
 
-    /// Writes a group of records wrapped in a [`SchemaBatch`].
+    /// 写入一个 schema 批次中的多条记录。
+    ///
+    /// `IntoRawBatch` 在这里完成 RocksDB `WriteBatch` 转换；之后由 RocksDB 保证该批次
+    /// 内所有 column family 操作的原子提交。
     pub fn write_schemas(&self, batch: impl IntoRawBatch) -> DbResult<()> {
         self.write_schemas_inner(batch, &sync_write_option())
     }
 
-    /// Writes without sync flag in write option.
-    /// If this flag is false, and the machine crashes, some recent
-    /// writes may be lost.  Note that if it is just the process that
-    /// crashes (i.e., the machine does not reboot), no writes will be
-    /// lost even if sync==false.
+    /// 在 write option 中不设置 sync flag 进行写入。
+    /// 如果该 flag 为 false 且机器崩溃，最近的一些写入可能丢失。
+    /// 注意，如果只是进程崩溃（即机器没有重启），即使 sync==false 也不会丢失写入。
     pub fn write_schemas_relaxed(&self, batch: impl IntoRawBatch) -> DbResult<()> {
         self.write_schemas_inner(batch, &WriteOptions::default())
     }
@@ -336,8 +339,8 @@ impl DB {
             .map_err(Into::into)
     }
 
-    /// Flushes memtable data. This is only used for testing `get_approximate_sizes_cf` in unit
-    /// tests.
+    /// Flush memtable 数据。
+    /// 这只用于单元测试中测试 `get_approximate_sizes_cf`。
     pub fn flush_cf(&self, cf_name: &str) -> DbResult<()> {
         self.inner
             .flush_cf(self.get_cf_handle(cf_name)?)
@@ -359,7 +362,7 @@ impl DB {
             })
     }
 
-    /// Creates new physical DB checkpoint in directory specified by `path`.
+    /// 在 `path` 指定目录中创建新的物理 DB checkpoint。
     pub fn create_checkpoint<P: AsRef<Path>>(&self, path: P) -> DbResult<()> {
         rocksdb::checkpoint::Checkpoint::new(&self.inner)
             .into_db_res()?
@@ -368,14 +371,14 @@ impl DB {
         Ok(())
     }
 
-    /// Returns the name of this DB instance.
+    /// 返回该 DB 实例的名称。
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Returns the cumulative count for a RocksDB ticker. Requires statistics to be enabled
-    /// in the DB options (via `Options::enable_statistics`). Returns 0 if statistics are not
-    /// enabled.
+    /// 返回 RocksDB ticker 的累计计数。
+    /// 需要在 DB options 中启用 statistics（通过 `Options::enable_statistics`）。
+    /// 如果未启用 statistics，则返回 0。
     pub fn get_ticker_count(&self, ticker: Ticker) -> u64 {
         self.opts.get_ticker_count(ticker)
     }
@@ -387,9 +390,9 @@ impl Drop for DB {
     }
 }
 
-/// For now we always use synchronous writes. This makes sure that once the operation returns
-/// `Ok(())` the data is persisted even if the machine crashes. In the future we might consider
-/// selectively turning this off for some non-critical writes to improve performance.
+/// 目前始终使用同步写入。
+/// 这能保证操作一旦返回 `Ok(())`，即使机器崩溃，数据也已经持久化。
+/// 未来可以考虑对部分非关键写入有选择地关闭该选项以提升性能。
 fn sync_write_option() -> rocksdb::WriteOptions {
     let mut opts = rocksdb::WriteOptions::default();
     opts.set_sync(true);
@@ -398,7 +401,7 @@ fn sync_write_option() -> rocksdb::WriteOptions {
 
 trait DeUnc: AsRef<Path> {
     fn de_unc(&self) -> &Path {
-        // `dunce` is needed to "de-UNC" because rocksdb doesn't take Windows UNC paths like `\\?\C:\`
+        // `dunce` 用于 “de-UNC”，因为 rocksdb 不接受形如 `\\?\C:\` 的 Windows UNC 路径。
         dunce::simplified(self.as_ref())
     }
 }

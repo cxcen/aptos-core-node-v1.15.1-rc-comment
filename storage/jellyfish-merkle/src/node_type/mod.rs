@@ -1,13 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Node types of [`JellyfishMerkleTree`](crate::JellyfishMerkleTree)
+//! [`JellyfishMerkleTree`](crate::JellyfishMerkleTree) 的节点类型。
 //!
-//! This module defines two types of Jellyfish Merkle tree nodes: [`InternalNode`]
-//! and [`LeafNode`] as building blocks of a 256-bit
-//! [`JellyfishMerkleTree`](crate::JellyfishMerkleTree). [`InternalNode`] represents a 4-level
-//! binary tree to optimize for IOPS: it compresses a tree with 31 nodes into one node with 16
-//! children at the lowest level. [`LeafNode`] stores the full key and the value associated.
+//! 本模块定义 JMT 的两个基础节点：[`InternalNode`] 和 [`LeafNode`]。`InternalNode` 以一个
+//! 16-way 节点压缩四层二叉树，从而减少 I/O 和哈希层级；`LeafNode` 保存完整 key 以及
+//! value index。节点的磁盘地址由 [`NodeKey`] 决定，编码顺序会被 AptosDB schema 直接用于
+//! 版本和 shard 前缀扫描。
 
 #[cfg(test)]
 mod node_type_test;
@@ -43,18 +42,18 @@ use std::{
 };
 use thiserror::Error;
 
-/// The unique key of each node.
+/// 每个 JMT 节点的唯一存储 key。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct NodeKey {
-    // The version at which the node is created.
+    // 创建该节点的 ledger 版本。
     version: Version,
-    // The nibble path this node represents in the tree.
+    // 该节点在树中覆盖的 nibble path。
     nibble_path: NibblePath,
 }
 
 impl NodeKey {
-    /// Creates a new `NodeKey`.
+    /// 创建一个 `NodeKey`。
     pub fn new(version: Version, nibble_path: NibblePath) -> Self {
         Self {
             version,
@@ -62,29 +61,29 @@ impl NodeKey {
         }
     }
 
-    /// A shortcut to generate a node key consisting of a version and an empty nibble path.
+    /// 创建 root 节点 key：指定版本加空 nibble path。
     pub fn new_empty_path(version: Version) -> Self {
         Self::new(version, NibblePath::new_even(vec![]))
     }
 
-    /// Gets the version.
+    /// 返回节点创建版本。
     pub fn version(&self) -> Version {
         self.version
     }
 
-    /// Gets the nibble path.
+    /// 返回节点覆盖的 nibble path。
     pub fn nibble_path(&self) -> &NibblePath {
         &self.nibble_path
     }
 
-    /// Generates a child node key based on this node key.
+    /// 基于当前节点和 child nibble 生成子节点 key。
     pub fn gen_child_node_key(&self, version: Version, n: Nibble) -> Self {
         let mut node_nibble_path = self.nibble_path().clone();
         node_nibble_path.push(n);
         Self::new(version, node_nibble_path)
     }
 
-    /// Generates parent node key at the same version based on this node key.
+    /// 基于当前节点生成同版本父节点 key。
     pub fn gen_parent_node_key(&self) -> Self {
         let mut node_nibble_path = self.nibble_path().clone();
         assert!(
@@ -94,12 +93,15 @@ impl NodeKey {
         Self::new(self.version, node_nibble_path)
     }
 
-    /// Sets the version to the given version.
+    /// 把节点 key 的版本改为指定版本。
     pub fn set_version(&mut self, version: Version) {
         self.version = version;
     }
 
-    /// Serializes to bytes for physical storage enforcing the same order as that in memory.
+    /// 编码为物理存储 key，并保持与内存中 `Ord` 一致的排序。
+    ///
+    /// 布局为 big-endian `version`、nibble 数量和 nibble 字节。AptosDB 的
+    /// `JellyfishMerkleNodeSchema` 依赖这个布局进行 `(version, shard_id)` 前缀 seek。
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = vec![];
         out.write_u64::<BigEndian>(self.version())?;
@@ -108,7 +110,7 @@ impl NodeKey {
         Ok(out)
     }
 
-    /// Recovers from serialized bytes in physical storage.
+    /// 从物理存储 key 字节恢复 `NodeKey`，并校验 nibble 数量和 odd path padding。
     pub fn decode(val: &[u8]) -> Result<NodeKey> {
         let mut reader = Cursor::new(val);
         let version = reader.read_u64::<BigEndian>()?;
@@ -144,7 +146,7 @@ impl NodeKey {
         (self.version, self.nibble_path)
     }
 
-    // Returns the shard_id of the NodeKey, or None if it is root.
+    // 返回 `NodeKey` 所属 shard；root path 没有 shard id。
     pub fn get_shard_id(&self) -> Option<usize> {
         self.nibble_path().get_shard_id()
     }
@@ -154,8 +156,7 @@ impl NodeKey {
 pub enum NodeType {
     Leaf,
     Null,
-    /// A internal node that haven't been finished the leaf count migration, i.e. None or not all
-    /// of the children leaf counts are known.
+    /// internal node，并携带其子树 leaf 数量。
     Internal {
         leaf_count: usize,
     },
@@ -175,18 +176,17 @@ impl Arbitrary for NodeType {
     }
 }
 
-/// Each child of [`InternalNode`] encapsulates a nibble forking at this node.
+/// [`InternalNode`] 的一个 child 分支，对应当前 nibble path 下的一个 nibble 分叉。
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct Child {
-    /// The hash value of this child node.
+    /// child 节点哈希。
     pub hash: HashValue,
-    /// `version`, the `nibble_path` of the [`NodeKey`] of this [`InternalNode`] the child belongs
-    /// to and the child's index constitute the [`NodeKey`] to uniquely identify this child node
-    /// from the storage. Used by `[`NodeKey::gen_child_node_key`].
+    /// child 节点的创建版本。
+    ///
+    /// 父节点的 nibble path、该版本和 child index 共同构成 child 的 `NodeKey`。
     pub version: Version,
-    /// Indicates if the child is a leaf, or if it's an internal node, the total number of leaves
-    /// under it (though it can be unknown during migration).
+    /// child 是 leaf、null，还是 internal；internal 时同时记录其子树 leaf 数量。
     pub node_type: NodeType,
 }
 
@@ -255,23 +255,22 @@ impl Children {
     }
 }
 
-/// Represents a 4-level subtree with 16 children at the bottom level. Theoretically, this reduces
-/// IOPS to query a tree by 4x since we compress 4 levels in a standard Merkle tree into 1 node.
-/// Though we choose the same internal node structure as that of Patricia Merkle tree, the root hash
-/// computation logic is similar to a 4-level sparse Merkle tree except for some customizations. See
-/// the `CryptoHash` trait implementation below for details.
+/// 表示一个 4 层 subtree，最底层有 16 个 children。
+/// 理论上这会把树查询 IOPS 降低为原来的 1/4，因为标准 Merkle tree 的 4 层被压缩成 1 个节点。
+/// 虽然这里选择了和 Patricia Merkle tree 相同的 internal node 结构，root hash 计算逻辑仍类似
+/// 4 层 sparse Merkle tree，只做了少量定制。细节见下面的 `CryptoHash` trait 实现。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InternalNode {
-    /// Up to 16 children.
+    /// 最多 16 个 children。
     children: Children,
-    /// Total number of leaves under this internal node
+    /// 该 internal node 下的 leaf 总数。
     leaf_count: usize,
 }
 
-/// Computes the hash of internal node according to [`JellyfishMerkleTree`](crate::JellyfishMerkleTree)
-/// data structure in the logical view. `start` and `nibble_height` determine a subtree whose
-/// root hash we want to get. For an internal node with 16 children at the bottom level, we compute
-/// the root hash of it as if a full binary Merkle tree with 16 leaves as below:
+/// 按 [`JellyfishMerkleTree`](crate::JellyfishMerkleTree) 的逻辑视图计算 internal node hash。
+/// `start` 和 `nibble_height` 决定要计算 root hash 的 subtree。
+/// 对底层有 16 个 children 的 internal node，会像下面这样把它当作拥有 16 个叶子的完整二叉
+/// Merkle tree 来计算 root hash：
 ///
 /// ```text
 ///   4 ->              +------ root hash ------+
@@ -287,18 +286,17 @@ pub struct InternalNode {
 /// height
 /// ```
 ///
-/// As illustrated above, at nibble height 0, `0..F` in hex denote 16 children hashes.  Each `#`
-/// means the hash of its two direct children, which will be used to generate the hash of its
-/// parent with the hash of its sibling. Finally, we can get the hash of this internal node.
+/// 如上图所示，在 nibble height 0，十六进制 `0..F` 表示 16 个 children hashes。每个 `#`
+/// 表示它的两个直接 children 的 hash，该 hash 会和 sibling hash 一起生成父节点 hash。
+/// 最终得到这个 internal node 的 hash。
 ///
-/// However, if an internal node doesn't have all 16 children exist at height 0 but just a few of
-/// them, we have a modified hashing rule on top of what is stated above:
-/// 1. From top to bottom, a node will be replaced by a leaf child if the subtree rooted at this
-/// node has only one child at height 0 and it is a leaf child.
-/// 2. From top to bottom, a node will be replaced by the placeholder node if the subtree rooted at
-/// this node doesn't have any child at height 0. For example, if an internal node has 3 leaf
-/// children at index 0, 3, 8, respectively, and 1 internal node at index C, then the computation
-/// graph will be like:
+/// 不过，如果 internal node 在 height 0 并非 16 个 children 都存在，而只有少量 children，
+/// 则在上述规则上叠加以下修正规则：
+/// 1. 自顶向下，如果以某节点为 root 的 subtree 在 height 0 只有一个 child，且该 child 是 leaf，
+///    则该节点被这个 leaf child 替换。
+/// 2. 自顶向下，如果以某节点为 root 的 subtree 在 height 0 没有任何 child，则该节点被
+///    placeholder node 替换。例如，如果 internal node 分别在索引 0、3、8 有 3 个 leaf
+///    children，并且在索引 C 有 1 个 internal node，则计算图如下：
 ///
 /// ```text
 ///   4 ->              +------ root hash ------+
@@ -312,7 +310,7 @@ pub struct InternalNode {
 ///   0 ->                                       C   @
 ///   ^
 /// height
-/// Note: @ denotes placeholder hash.
+/// 注意：@ 表示 placeholder hash。
 /// ```
 #[cfg(any(test, feature = "fuzzing"))]
 impl Arbitrary for InternalNode {
@@ -327,7 +325,7 @@ impl Arbitrary for InternalNode {
 }
 
 impl InternalNode {
-    /// Creates a new Internal node.
+    /// 创建新的 Internal node。
     pub fn new(children: Children) -> Self {
         Self::new_impl(children).expect("Input children are logical.")
     }
@@ -439,14 +437,14 @@ impl InternalNode {
         Self::new_impl(Children::from_sorted(children))
     }
 
-    /// Gets the `n`-th child.
+    /// 获取第 `n` 个 child。
     pub fn child(&self, n: Nibble) -> Option<&Child> {
         self.children.get(&n)
     }
 
-    /// Generates `existence_bitmap` and `leaf_bitmap` as a pair of `u16`s: child at index `i`
-    /// exists if `existence_bitmap[i]` is set; child at index `i` is leaf node if
-    /// `leaf_bitmap[i]` is set.
+    /// 生成一对 `u16` 形式的 `existence_bitmap` 和 `leaf_bitmap`：
+    /// 如果 `existence_bitmap[i]` 被置位，表示索引 `i` 的 child 存在；
+    /// 如果 `leaf_bitmap[i]` 被置位，表示索引 `i` 的 child 是 leaf node。
     pub fn generate_bitmaps(&self) -> (u16, u16) {
         let mut existence_bitmap = 0;
         let mut leaf_bitmap = 0;
@@ -462,12 +460,12 @@ impl InternalNode {
         (existence_bitmap, leaf_bitmap)
     }
 
-    /// Given a range [start, start + width), returns the sub-bitmap of that range.
+    /// 给定范围 [start, start + width)，返回该范围对应的 sub-bitmap。
     fn range_bitmaps(start: u8, width: u8, bitmaps: (u16, u16)) -> (u16, u16) {
         assert!(start < 16 && width.count_ones() == 1 && start.is_multiple_of(width));
         assert!(width <= 16 && (start + width) <= 16);
-        // A range with `start == 8` and `width == 4` will generate a mask 0b0000111100000000.
-        // use as converting to smaller integer types when 'width == 16'
+        // `start == 8` 且 `width == 4` 的范围会生成 mask 0b0000111100000000。
+        // `width == 16` 时，使用 as 转成更小整数类型。
         let mask = (((1u32 << width) - 1) << start) as u16;
         (bitmaps.0 & mask, bitmaps.1 & mask)
     }
@@ -478,15 +476,15 @@ impl InternalNode {
         width: u8,
         (existence_bitmap, leaf_bitmap): (u16, u16),
     ) -> HashValue {
-        // Given a bit [start, 1 << nibble_height], return the value of that range.
+        // 给定位范围 [start, 1 << nibble_height]，返回该范围的值。
         let (range_existence_bitmap, range_leaf_bitmap) =
             Self::range_bitmaps(start, width, (existence_bitmap, leaf_bitmap));
         if range_existence_bitmap == 0 {
-            // No child under this subtree
+            // 该 subtree 下没有 child。
             *SPARSE_MERKLE_PLACEHOLDER_HASH
         } else if width == 1 || (range_existence_bitmap.count_ones() == 1 && range_leaf_bitmap != 0)
         {
-            // Only 1 leaf child under this subtree or reach the lowest level
+            // 该 subtree 下只有 1 个 leaf child，或已经到达最低层。
             let only_child_index = Nibble::from(range_existence_bitmap.trailing_zeros() as u8);
             self.child(only_child_index)
                 .with_context(|| {
@@ -520,15 +518,15 @@ impl InternalNode {
         (existence_bitmap, leaf_bitmap): (u16, u16),
         (tree_reader, node_key): (&R, &NodeKey),
     ) -> Result<NodeInProof> {
-        // Given a bit [start, 1 << nibble_height], return the value of that range.
+        // 给定位范围 [start, 1 << nibble_height]，返回该范围的值。
         let (range_existence_bitmap, range_leaf_bitmap) =
             Self::range_bitmaps(start, width, (existence_bitmap, leaf_bitmap));
         Ok(if range_existence_bitmap == 0 {
-            // No child under this subtree
+            // 该 subtree 下没有 child。
             NodeInProof::Other(*SPARSE_MERKLE_PLACEHOLDER_HASH)
         } else if width == 1 || (range_existence_bitmap.count_ones() == 1 && range_leaf_bitmap != 0)
         {
-            // Only 1 leaf child under this subtree or reach the lowest level
+            // 该 subtree 下只有 1 个 leaf child，或已经到达最低层。
             let only_child_index = Nibble::from(range_existence_bitmap.trailing_zeros() as u8);
             let only_child = self
                 .child(only_child_index)
@@ -570,11 +568,10 @@ impl InternalNode {
         })
     }
 
-    /// Gets the child and its corresponding siblings that are necessary to generate the proof for
-    /// the `n`-th child. If it is an existence proof, the returned child must be the `n`-th
-    /// child; otherwise, the returned child may be another child. See inline explanation for
-    /// details. When calling this function with n = 11 (node `b` in the following graph), the
-    /// range at each level is illustrated as a pair of square brackets:
+    /// 获取为第 `n` 个 child 生成 proof 所需的 child 及其对应 siblings。
+    /// 如果是 existence proof，返回的 child 必须是第 `n` 个 child；否则返回的 child 可能是
+    /// 另一个 child。细节见内联说明。用 n = 11（下图中的节点 `b`）调用该函数时，
+    /// 每层的范围用一对方括号表示：
     ///
     /// ```text
     ///     4      [f   e   d   c   b   a   9   8   7   6   5   4   3   2   1   0] -> root level
@@ -603,13 +600,12 @@ impl InternalNode {
 
         let (existence_bitmap, leaf_bitmap) = self.generate_bitmaps();
 
-        // Nibble height from 3 to 0.
+        // Nibble height 从 3 到 0。
         for h in (0..4).rev() {
-            // Get the number of children of the internal node that each subtree at this height
-            // covers.
+            // 获取该高度下每个 subtree 覆盖的 internal node children 数量。
             let width = 1 << h;
             let (child_half_start, sibling_half_start) = get_child_and_sibling_half_start(n, h);
-            // Compute the root hash of the subtree rooted at the sibling of `r`.
+            // 计算以 `r` 的 sibling 为 root 的 subtree root hash。
             let depth = root_depth + 3 - h as usize;
             if depth >= target_depth {
                 if let Some(reader) = reader {
@@ -634,19 +630,18 @@ impl InternalNode {
                 Self::range_bitmaps(child_half_start, width, (existence_bitmap, leaf_bitmap));
 
             if range_existence_bitmap == 0 {
-                // No child in this range.
+                // 该范围内没有 child。
                 return Ok(None);
             } else if width == 1
                 || (range_existence_bitmap.count_ones() == 1 && range_leaf_bitmap != 0)
             {
-                // Return the only 1 leaf child under this subtree or reach the lowest level
-                // Even this leaf child is not the n-th child, it should be returned instead of
-                // `None` because it's existence indirectly proves the n-th child doesn't exist.
-                // Please read proof format for details.
+                // 返回该 subtree 下唯一的 leaf child，或在到达最低层时返回。
+                // 即使该 leaf child 不是第 n 个 child，也应返回它而不是 `None`，
+                // 因为它的存在能间接证明第 n 个 child 不存在。细节请阅读 proof format。
                 let only_child_index = Nibble::from(range_existence_bitmap.trailing_zeros() as u8);
                 let only_child_version = self
                     .child(only_child_index)
-                    // Should be guaranteed by the self invariants, but these are not easy to express at the moment
+                    // self invariants 应保证这一点，但目前不易把这些 invariant 表达出来。
                     .with_context(|| {
                         format!(
                             "Corrupted internal node: child_bitmap indicates \
@@ -677,29 +672,27 @@ impl InternalNode {
     }
 }
 
-/// Given a nibble, computes the start position of its `child_half_start` and `sibling_half_start`
-/// at `height` level.
+/// 给定 nibble，计算它在 `height` 层的 `child_half_start` 和 `sibling_half_start` 起始位置。
 pub(crate) fn get_child_and_sibling_half_start(n: Nibble, height: u8) -> (u8, u8) {
-    // Get the index of the first child belonging to the same subtree whose root, let's say `r` is
-    // at `height` that the n-th child belongs to.
-    // Note: `child_half_start` will be always equal to `n` at height 0.
+    // 获取第 n 个 child 所属 subtree 的第一个 child 索引；该 subtree 的 root 记为 `r`，
+    // 位于 `height` 层。
+    // 注意：height 0 时，`child_half_start` 总是等于 `n`。
     let child_half_start = (0xFF << height) & u8::from(n);
 
-    // Get the index of the first child belonging to the subtree whose root is the sibling of `r`
-    // at `height`.
+    // 获取 root 为 `r` 在 `height` 层 sibling 的 subtree 的第一个 child 索引。
     let sibling_half_start = child_half_start ^ (1 << height);
 
     (child_half_start, sibling_half_start)
 }
 
-/// Represents an account.
+/// 表示一个账户。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LeafNode<K> {
-    // The hashed key associated with this leaf node.
+    // 与该 leaf node 关联的 hashed key。
     account_key: HashValue,
-    // The hash of the value.
+    // value 的 hash。
     value_hash: HashValue,
-    // The key and version that points to the value
+    // 指向 value 的 key 和 version。
     value_index: (K, Version),
 }
 
@@ -707,7 +700,7 @@ impl<K> LeafNode<K>
 where
     K: crate::Key,
 {
-    /// Creates a new leaf node.
+    /// 创建新的 leaf node。
     pub fn new(account_key: HashValue, value_hash: HashValue, value_index: (K, Version)) -> Self {
         Self {
             account_key,
@@ -716,17 +709,17 @@ where
         }
     }
 
-    /// Gets the account key, the hashed account address.
+    /// 获取 account key，即 hashed account address。
     pub fn account_key(&self) -> &HashValue {
         &self.account_key
     }
 
-    /// Gets the associated value hash.
+    /// 获取关联的 value hash。
     pub fn value_hash(&self) -> HashValue {
         self.value_hash
     }
 
-    /// Get the index key to locate the value.
+    /// 获取用于定位 value 的 index key。
     pub fn value_index(&self) -> &(K, Version) {
         &self.value_index
     }
@@ -750,14 +743,14 @@ enum NodeTag {
     Null = 3,
 }
 
-/// The concrete node type of [`JellyfishMerkleTree`](crate::JellyfishMerkleTree).
+/// [`JellyfishMerkleTree`](crate::JellyfishMerkleTree) 的具体节点类型。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Node<K> {
-    /// A wrapper of [`InternalNode`].
+    /// [`InternalNode`] 的包装。
     Internal(InternalNode),
-    /// A wrapper of [`LeafNode`].
+    /// [`LeafNode`] 的包装。
     Leaf(LeafNode<K>),
-    /// Represents empty tree only
+    /// 仅表示空树。
     Null,
 }
 
@@ -783,13 +776,13 @@ impl<K> Node<K>
 where
     K: crate::Key,
 {
-    /// Creates the [`Internal`](Node::Internal) variant.
+    /// 创建 [`Internal`](Node::Internal) variant。
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn new_internal(children: Children) -> Self {
         Node::Internal(InternalNode::new(children))
     }
 
-    /// Creates the [`Leaf`](Node::Leaf) variant.
+    /// 创建 [`Leaf`](Node::Leaf) variant。
     pub fn new_leaf(
         account_key: HashValue,
         value_hash: HashValue,
@@ -798,23 +791,23 @@ where
         Node::Leaf(LeafNode::new(account_key, value_hash, value_index))
     }
 
-    /// Returns `true` if the node is a leaf node.
+    /// 如果节点是 leaf node，则返回 `true`。
     pub fn is_leaf(&self) -> bool {
         matches!(self, Node::Leaf(_))
     }
 
-    /// Returns `NodeType`
+    /// 返回 `NodeType`。
     pub fn node_type(&self) -> NodeType {
         match self {
-            // The returning value will be used to construct a `Child` of a internal node, while an
-            // internal node will never have a child of Node::Null.
+            // 返回值会用于构造 internal node 的 `Child`，而 internal node 永远不会有
+            // Node::Null 作为 child。
             Self::Leaf(_) => NodeType::Leaf,
             Self::Internal(n) => n.node_type(),
             Self::Null => NodeType::Null,
         }
     }
 
-    /// Returns leaf count if known
+    /// 如果已知，则返回 leaf count。
     pub fn leaf_count(&self) -> usize {
         match self {
             Node::Leaf(_) => 1,
@@ -823,7 +816,7 @@ where
         }
     }
 
-    /// Serializes to bytes for physical storage.
+    /// 序列化为用于物理存储的 bytes。
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = vec![];
 
@@ -845,7 +838,7 @@ where
         Ok(out)
     }
 
-    /// Computes the hash of nodes.
+    /// 计算 nodes 的 hash。
     pub fn hash(&self) -> HashValue {
         match self {
             Node::Internal(internal_node) => internal_node.hash(),
@@ -870,23 +863,22 @@ where
     }
 }
 
-/// Error thrown when a [`Node`] fails to be deserialized out of a byte sequence stored in physical
-/// storage, via [`Node::decode`].
+/// 通过 [`Node::decode`] 从物理存储的 byte 序列反序列化 [`Node`] 失败时抛出的错误。
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum NodeDecodeError {
-    /// Input is empty.
+    /// 输入为空。
     #[error("Missing tag due to empty input")]
     EmptyInput,
 
-    /// The first byte of the input is not a known tag representing one of the variants.
+    /// 输入的第一个 byte 不是表示任一 variant 的已知 tag。
     #[error("lead tag byte is unknown: {}", unknown_tag)]
     UnknownTag { unknown_tag: u8 },
 
-    /// No children found in internal node
+    /// internal node 中未发现 children。
     #[error("No children found in internal node")]
     NoChildren,
 
-    /// Extra leaf bits set
+    /// 设置了多余的 leaf bits。
     #[error(
         "Non-existent leaf bits set, existing: {}, leaves: {}",
         existing,
@@ -895,8 +887,8 @@ pub enum NodeDecodeError {
     ExtraLeaves { existing: u16, leaves: u16 },
 }
 
-/// Helper function to serialize version in a more efficient encoding.
-/// We use a super simple encoding - the high bit is set if more bytes follow.
+/// 用更高效的编码序列化 version 的 helper 函数。
+/// 这里使用非常简单的编码：如果后续还有更多 bytes，则设置高位。
 fn serialize_u64_varint(mut num: u64, binary: &mut Vec<u8>) {
     for _ in 0..8 {
         let low_bits = num as u8 & 0x7F;
@@ -910,13 +902,13 @@ fn serialize_u64_varint(mut num: u64, binary: &mut Vec<u8>) {
             return;
         }
     }
-    // Last byte is encoded raw; this means there are no bad encodings.
+    // 最后一个 byte 按原始值编码；这意味着不会出现非法编码。
     assert_ne!(num, 0);
     assert!(num <= 0xFF);
     binary.push(num as u8);
 }
 
-/// Helper function to deserialize versions from above encoding.
+/// 从上述编码反序列化 versions 的 helper 函数。
 fn deserialize_u64_varint<T>(reader: &mut T) -> Result<u64>
 where
     T: Read,

@@ -13,9 +13,13 @@ use std::{
     sync::Arc,
 };
 
-/// [ This class is used when consensus.decoupled = true ]
-/// ExecutionSchedulePhase is a singleton that receives ordered blocks from
-/// the buffer manager and send them to the ExecutionPipeline.
+/// `consensus.decoupled = true` 时使用的单例 phase。
+///
+/// `ExecutionSchedulePhase` 从 buffer manager 接收 ordered blocks，并把它们发送给
+/// `ExecutionPipeline`。
+///
+/// schedule 阶段只把 ordered blocks 的依赖信号接通，并返回等待执行结果的 future；
+/// 真正等待发生在 `ExecutionWaitPhase`，这样 buffer manager 可以把调度和等待拆开统计/取消。
 
 pub struct ExecutionRequest {
     pub ordered_blocks: Vec<Arc<PipelinedBlock>>,
@@ -63,6 +67,8 @@ impl StatelessPipeline for ExecutionSchedulePhase {
 
         for b in &ordered_blocks {
             if let Some(tx) = b.pipeline_tx().lock().as_mut() {
+                // 将 randomness / secret shared key 送入 block 内部 pipeline。
+                // sender 只能使用一次，take 后后续 reset/drop 不会重复唤醒同一个阶段。
                 tx.rand_tx.take().map(|tx| tx.send(b.randomness().cloned()));
                 tx.secret_shared_key_tx
                     .take()
@@ -72,6 +78,7 @@ impl StatelessPipeline for ExecutionSchedulePhase {
 
         let fut = async move {
             for b in ordered_blocks.iter_mut() {
+                // 等待 execute -> ledger update/pre-commit 前置结果写回 PipelinedBlock。
                 let (compute_result, execution_time) = b.wait_for_compute_result().await?;
                 b.set_compute_result(compute_result, execution_time);
             }

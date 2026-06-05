@@ -13,6 +13,9 @@ use std::{
 };
 use thiserror::Error;
 
+/// 物理存储编码中的首字节 tag。
+///
+/// tag 决定后续字节如何解释：access path、table item 或测试/兼容用 raw key。
 #[repr(u8)]
 #[derive(Clone, Debug, FromPrimitive, ToPrimitive)]
 pub enum StateKeyTag {
@@ -21,18 +24,18 @@ pub enum StateKeyTag {
     Raw = 255,
 }
 
-/// Error thrown when a [`StateKey`] fails to be deserialized out of a byte sequence stored in physical
-/// storage, via [`StateKey::decode`].
+/// [`StateKey::decode`] 从物理存储字节反序列化失败时返回的错误。
 #[derive(Debug, Error)]
 pub enum StateKeyDecodeErr {
-    /// Input is empty.
+    /// 输入为空，无法读取 tag。
     #[error("Missing tag due to empty input")]
     EmptyInput,
 
-    /// The first byte of the input is not a known tag representing one of the variants.
+    /// 输入首字节不是已知 `StateKeyTag`。
     #[error("lead tag byte is unknown: {}", unknown_tag)]
     UnknownTag { unknown_tag: u8 },
 
+    /// tag 已知，但后续字节不足以解析对应变体。
     #[error("Not enough bytes: tag: {}, num bytes: {}", tag, num_bytes)]
     NotEnoughBytes { tag: u8, num_bytes: usize },
 
@@ -43,6 +46,10 @@ pub enum StateKeyDecodeErr {
     AnyHow(#[from] anyhow::Error),
 }
 
+/// `StateKey` 的逻辑内部表示。
+///
+/// 该 enum 是 serde 视角下的结构化键；真正写入物理存储前，还会由 `encode` 加上
+/// `StateKeyTag` 并按变体编码。
 #[derive(Clone, CryptoHasher, Eq, PartialEq, Serialize, Deserialize, Ord, PartialOrd, Hash)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(proptest_derive::Arbitrary))]
 #[serde(rename = "StateKey")]
@@ -53,13 +60,15 @@ pub enum StateKeyInner {
         #[serde(with = "serde_bytes")]
         key: Vec<u8>,
     },
-    // Only used for testing
+    // 仅用于测试、fuzzing 或兼容无法解析的输入。
     #[serde(with = "serde_bytes")]
     Raw(Vec<u8>),
 }
 
 impl StateKeyInner {
-    /// Serializes to bytes for physical storage.
+    /// 序列化为物理存储使用的字节。
+    ///
+    /// 输出首字节是 `StateKeyTag`，后续字节为对应变体的 BCS 或原始 key 字节。
     pub(crate) fn encode(&self) -> anyhow::Result<Bytes> {
         let mut writer = BytesMut::new().writer();
 

@@ -1,8 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines the miscellaneous gas parameters, currently only including the
-//! ones related to definition of abstract value size.
+//! 本模块定义 VM 杂项 gas 参数，目前主要是 abstract value size。
+//!
+//! abstract value size 是 Move 值结构的计费维度，供 copy/read/equality/native memory 等路径使用。
+//! 它不是精确堆字节数；不同 feature version 会影响 packed vector 是否计入 vector header 等细节。
 
 use crate::{
     gas_schedule::VMGasParameters,
@@ -29,7 +31,8 @@ crate::gas_schedule::macros::define_gas_parameters!(
     "misc.abs_val",
     VMGasParameters => .misc.abs_val,
     [
-        // abstract value size
+        // abstract value size 的基础单位和 packed 单位。基础单位描述 VM 值节点，packed 单位描述
+        // 原生整数/地址在 packed vector 或序列化近似中的元素成本。
         [u8: AbstractValueSize, "u8", 40],
         [u16: AbstractValueSize, { 5.. => "u16" }, 40],
         [u32: AbstractValueSize, { 5.. => "u32" }, 40],
@@ -126,7 +129,7 @@ where
         [visit_i256, &I256],
         [visit_bool, bool],
         [visit_address, &AccountAddress],
-        // TODO(##17840): add supports for `visit_vec_u16`, `visit_vec_u32`, `visit_vec_u256`
+        // TODO(##17840): 补齐 `visit_vec_u16`、`visit_vec_u32`、`visit_vec_u256` 支持。
         [visit_vec_u8, &[u8]],
         [visit_vec_u64, &[u64]],
         [visit_vec_u128, &[u128]],
@@ -163,8 +166,10 @@ where
     }
 }
 
-/// Checks that the provided depth is not too deep. Used to bound recursion, preventing stack from
-/// overflowing.
+/// 检查 VM value 嵌套深度是否超过上限。
+///
+/// 深度超过上限时返回 `VM_MAX_VALUE_DEPTH_REACHED`，这是 VM 值结构 limit exceeded，而不是
+/// user abort 或 storage commit 失败。
 macro_rules! check_depth_impl {
     () => {
         #[inline(always)]
@@ -467,7 +472,10 @@ impl ValueVisitor for AbstractValueSizeVisitor<'_> {
 }
 
 impl AbstractValueSizeGasParameters {
-    /// Calculates the abstract size of the given value.
+    /// 计算给定值的完整 abstract value size。
+    ///
+    /// visitor 会递归进入 struct、vector、closure 等复合值，并按当前 feature version 处理 packed
+    /// vector 的历史兼容差异。
     pub fn abstract_value_size(
         &self,
         val: impl ValueView,
@@ -478,8 +486,10 @@ impl AbstractValueSizeGasParameters {
         Ok(visitor.finish())
     }
 
-    /// Calculates the abstract size of the given value.
-    /// If the value is a reference, then the size of the value behind it will be returned.
+    /// 计算给定值解引用后的 abstract value size。
+    ///
+    /// 如果输入是 reference，则返回被引用值的大小；这用于 `read_ref`、`eq` 等操作，避免只按
+    /// reference 节点本身计费。
     pub fn abstract_value_size_dereferenced(
         &self,
         val: impl ValueView,
@@ -642,8 +652,7 @@ impl AbstractValueSizeGasParameters {
                 Ok(false)
             }
 
-            // TODO(Gas): The following function impls are necessary due to a bug upstream.
-            //            Remove them once the bug is fixed.
+            // TODO(Gas): 以下实现是为了绕过上游 bug；修复后可移除。
             #[inline]
             fn visit_vec_u8(&mut self, depth: u64, vals: &[u8]) -> PartialVMResult<()> {
                 if self.feature_version < 3 {
@@ -869,15 +878,13 @@ impl AbstractValueSizeGasParameters {
 
             #[inline]
             fn visit_ref(&mut self, depth: u64, _is_global: bool) -> PartialVMResult<bool> {
-                // TODO(Gas): This should be unreachable...
-                //            See if we can handle this in a more graceful way.
+                // TODO(Gas): 这里理论上不可达；后续可考虑更温和的处理方式。
                 self.check_depth(depth)?;
                 self.res = Some(self.params.reference);
                 Ok(false)
             }
 
-            // TODO(Gas): The following function impls are necessary due to a bug upstream.
-            //            Remove them once the bug is fixed.
+            // TODO(Gas): 以下实现是为了绕过上游 bug；修复后可移除。
             #[inline]
             fn visit_vec_u8(&mut self, depth: u64, vals: &[u8]) -> PartialVMResult<()> {
                 self.visit_vec(depth, vals.len())?;
@@ -965,9 +972,10 @@ impl AbstractValueSizeGasParameters {
     }
 }
 
-/// Miscellaneous gas parameters.
+/// VM 杂项 gas 参数集合。
 #[derive(Debug, Clone)]
 pub struct MiscGasParameters {
+    /// abstract value size 参数，用于 instruction/native 的值大小计费。
     pub abs_val: AbstractValueSizeGasParameters,
 }
 

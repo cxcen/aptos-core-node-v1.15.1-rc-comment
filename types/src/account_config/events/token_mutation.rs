@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// token 模块 `Mutation` 事件的 Rust 表示。
 pub struct TokenMutation {
     token_address: AccountAddress,
     mutated_field_name: String,

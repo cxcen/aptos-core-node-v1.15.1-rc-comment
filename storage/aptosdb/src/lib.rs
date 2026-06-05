@@ -3,15 +3,14 @@
 
 #![forbid(unsafe_code)]
 
-//! This crate provides [`AptosDB`] which represents physical storage of the core Aptos data
-//! structures.
+//! 本 crate 提供 [`AptosDB`]，它是 Aptos 核心账本数据、状态数据和索引的物理存储入口。
 //!
-//! It relays read/write operations on the physical storage via `schemadb` to the underlying
-//! Key-Value storage system, and implements aptos data structures on top of it.
+//! AptosDB 通过 `schemadb` 把 reader/writer 请求转发到底层 Key-Value 存储，并在其上维护
+//! 交易累加器、event accumulator、state KV、JMT root hash 以及恢复/裁剪所需的元数据。
 
 pub use crate::db::AptosDB;
 
-// Used in this and other crates for testing.
+// 供本 crate 以及其他 crate 的测试代码构造临时数据库。
 
 pub mod backup;
 pub mod common;

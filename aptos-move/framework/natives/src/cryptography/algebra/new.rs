@@ -19,6 +19,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 macro_rules! from_u64_internal {
     ($context:expr, $args:ident, $typ:ty, $gas:expr) => {{
+        // 单参数 native：弹出 u64，按目标结构的固定成本计费，再转换并存入 handle 表。
         let value = safely_pop_arg!($args, u64);
         $context.charge($gas)?;
         let element = <$typ>::from(value as u64);
@@ -33,6 +34,7 @@ pub fn from_u64_internal(
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(1, ty_args.len());
+    // 只支持字段/Fq12 从 u64 构造；群和 GT 没有从整数直接构造的安全语义。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {

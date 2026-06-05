@@ -8,54 +8,53 @@ use std::{
     ops::{Add, Mul},
 };
 
-/// Enum representing the dynamic form of an expression. Originally, it is in static
-/// form, which is hard to work with. The reason why the dynamic form isn't used as
-/// the default is because of performance issues especially since the Abstract Gas
-/// Algebra is used in the validator code as well. Dynamic Expressions let us work
-/// with expressions when it is not performance critical.
+/// gas expression 的动态 AST 形式。
+///
+/// 普通 gas expression 通过 Rust 类型静态编码，便于内联和维度检查；但这种形式不适合记录、
+/// 调试或交给外部分析工具。`DynamicExpression` 在性能不敏感的场景中保留表达式树，
+/// 例如 gas calibration hook 可以观察 native gas 公式，而验证者热路径仍使用静态形式求值。
 #[derive(Debug, Clone)]
 pub enum DynamicExpression {
-    //// Represent GasAdd
+    //// 表示 `GasAdd` 节点。
     Add {
         left: Box<DynamicExpression>,
         right: Box<DynamicExpression>,
     },
-    //// Represent GasMul
+    //// 表示 `GasMul` 节点。
     Mul {
         left: Box<DynamicExpression>,
         right: Box<DynamicExpression>,
     },
-    //// Represent GasParam
+    //// 表示按类型命名的 gas parameter 节点。
     GasParam {
         name: String,
     },
-    //// Represent GasValue
+    //// 表示已经具体化的 gas quantity 节点。
     GasValue {
         value: u64,
     },
 }
 
 /***************************************************************************************************
- * Gas Expression & Visitor
+ * Gas Expression 与 Visitor
  *
  **************************************************************************************************/
-/// Trait representing an abstract expression that can be used to calculate some gas amount.
+/// 可在给定 environment 下求值的抽象 gas 表达式。
 ///
-/// It carries a type parameter `E`, indicating an environment in which the expression can be
-/// evaluated/materialized.
+/// `Env` 通常是 `VMGasParameters` 或 `NativeGasParameters`。表达式的 `Unit` 在类型层面保留
+/// 维度，只有 `evaluate` 时才结合 `feature_version` 和 environment 变成具体 `GasQuantity`。
 pub trait GasExpression<Env> {
     type Unit;
 
-    /// Evaluates the expression within the given environment to a concrete number.
+    /// 在指定 feature version 和参数 environment 中，把表达式求值成具体数量。
     fn evaluate(&self, feature_version: u64, env: &Env) -> GasQuantity<Self::Unit>;
 
-    /// Traverse the expression in post-order using the given visitor.
-    /// See [`GasExpressionVisitor`] for details.
+    /// 用后序顺序遍历表达式；遍历顺序见 [`GasExpressionVisitor`]。
     fn visit(&self, visitor: &mut impl GasExpressionVisitor);
 
-    /// Divides the original unit of the expression by another unit.
+    /// 将表达式原本的单位除以另一个单位。
     ///
-    /// This is sometimes required if you want to multiply this expression by a certain count.
+    /// 这用于把“每 byte gas”“每 arg gas”等单价表达成 `UnitDiv`，之后再乘以计数恢复到目标单位。
     fn per<U>(self) -> GasPerUnit<Self, U>
     where
         Self: Sized,
@@ -68,7 +67,7 @@ pub trait GasExpression<Env> {
 
     fn to_dynamic(&self) -> DynamicExpression {
         pub struct DynamicExpressionBuilder {
-            //// Holds the AST
+            //// 用栈保存后序遍历构造出来的 AST。
             pub node: Vec<DynamicExpression>,
         }
 
@@ -116,12 +115,12 @@ pub trait GasExpression<Env> {
     }
 }
 
-/// An interface for performing post-order traversal of the tree structure of a gas expression.
+/// 对 gas expression 树做后序遍历的 visitor 接口。
 ///
-/// Alternatively, one could think that the callbacks are invoked following the Reverse Polish
-/// notation of the expression.
+/// 也可以把回调顺序理解为表达式的 Reverse Polish notation。这样 visitor 不需要知道完整泛型类型，
+/// 仍能恢复表达式结构或做符号分析。
 ///
-/// Here are a few examples:
+/// 例子：
 /// - `1 + 2`
 ///   - `quantity(1)`
 ///   - `quantity(2)`
@@ -145,25 +144,24 @@ pub trait GasExpressionVisitor {
 }
 
 /***************************************************************************************************
- * Built-in Gas Expressions
+ * 内建 gas expression
  *
  **************************************************************************************************/
-/// Representing the addition of two gas expressions.
+/// 两个同单位 gas expression 相加。
 #[derive(Debug, Clone)]
 pub struct GasAdd<L, R> {
     pub left: L,
     pub right: R,
 }
 
-/// Representing the multiplication of two gas expressions.
+/// 两个 gas expression 相乘，输出单位由两侧单位相乘得到。
 #[derive(Debug, Clone)]
 pub struct GasMul<L, R> {
     pub left: L,
     pub right: R,
 }
 
-/// Representing a gas expression divided by a particular unit.
-/// This is sometimes required for further multiplications.
+/// 将 gas expression 标记为“每某单位”的表达式，便于后续乘以数量。
 #[derive(Debug, Clone)]
 pub struct GasPerUnit<T, U> {
     pub inner: T,
@@ -171,11 +169,11 @@ pub struct GasPerUnit<T, U> {
 }
 
 /***************************************************************************************************
- * Gas Expression Impl
+ * gas expression 类型推导规则
  *
  **************************************************************************************************/
-// Notation:
-//   E | T: U means T is a valid gas expression with unit U under environment E.
+// 记号：
+//   E | T: U 表示在 environment E 下，T 是单位为 U 的合法 gas expression。
 
 // E | T: U
 // ---------

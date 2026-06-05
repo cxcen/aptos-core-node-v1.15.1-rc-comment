@@ -1,25 +1,19 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines all kinds of structures in the Sparse Merkle Tree maintained in scratch pad.
-//! There are four kinds of nodes:
-//! - A `SubTree::Empty` represents an empty subtree with zero leaf. Its root hash is assumed to be
-//! the default hash.
+//! 本模块定义 scratchpad 维护的 sparse Merkle tree 节点结构。
 //!
-//! - A `SubTree::NonEmpty` represents a subtree with one or more leaves, it carries its root hash.
+//! `SubTree::Empty` 表示空子树，hash 等于 sparse Merkle 默认占位 hash。
+//! `SubTree::NonEmpty` 表示至少含一个 leaf 的子树，始终携带 root hash；其 root handle 可能
+//! 是强引用，也可能是 weak/unknown。
 //!
-//! From a `SubTree::NonEmpty` one may or may not get an reference to its root node, depending on
-//! how this subtree structure was created and if the root node has been dropped (when its persisted
-//! to DB and given up by any possible cache). A non empty subtree can refer to one of two types of
-//! nodes as its root:
+//! 对于非空子树，能否拿到 root node 取决于该节点是否仍在内存中。已经持久化并被 prune 的
+//! 子树会只留下 hash 和 weak handle；查询命中这种 unknown subtree 时需要回到底层 storage
+//! 读取 proof 或节点。
 //!
-//! - An `InternalNode` is a node that has two children. It is same as the internal node in a
-//! standard Merkle tree.
+//! root node 只有两种：`InternalNode` 表示二叉分支，`LeafNode` 表示一个 state key hash 和
+//! value hash。leaf 可以来自真实更新，也可以来自 non-inclusion proof。
 //!
-//! - A `LeafNode` represents a single account. Similar to what is in storage, a leaf node has a
-//! key which is the hash of the account address as well as a value hash which is the hash of the
-//! corresponding account content. The difference is that a `LeafNode` does not always have the
-//! value, in the case when the leaf was loaded into memory as part of a non-inclusion proof.
 
 use aptos_crypto::{
     hash::{CryptoHash, SPARSE_MERKLE_PLACEHOLDER_HASH},
@@ -93,7 +87,9 @@ impl Node {
 
 #[derive(Debug)]
 pub enum Ref<R> {
+    /// 强引用：节点仍由当前 scratchpad generation 或缓存保活。
     Shared(Arc<R>),
+    /// 弱引用：节点可能已经持久化并释放，升级失败时只能依赖保存的 subtree hash。
     Weak(Weak<R>),
 }
 
@@ -107,6 +103,7 @@ impl<R> Ref<R> {
     }
 
     pub fn weak(&self) -> Self {
+        // 把强引用降级为 weak，用于冻结或 prune 后只保留 hash 边界。
         Self::Weak(match self {
             Self::Shared(arc) => Arc::downgrade(arc),
             Self::Weak(weak) => weak.clone(),
@@ -114,6 +111,7 @@ impl<R> Ref<R> {
     }
 
     pub fn get_if_in_mem(&self) -> Option<Arc<R>> {
+        // 只在节点仍被强引用保活时返回；否则调用方必须从 storage/proof 重建。
         match self {
             Self::Shared(arc) => Some(arc.clone()),
             Self::Weak(weak) => weak.upgrade(),
@@ -134,7 +132,9 @@ pub(crate) type NodeHandle = Ref<Node>;
 
 #[derive(Clone, Debug)]
 pub(crate) enum SubTree {
+    /// 空子树，hash 固定为 sparse Merkle placeholder。
     Empty,
+    /// 非空子树，hash 总是可用，root handle 可能已经降级为 weak。
     NonEmpty { hash: HashValue, root: NodeHandle },
 }
 
@@ -144,6 +144,7 @@ impl SubTree {
     }
 
     pub fn new_unknown(hash: HashValue) -> Self {
+        // 已知 hash 但 root node 不在内存中，通常代表已持久化的基础状态子树。
         Self::NonEmpty {
             hash,
             root: NodeHandle::new_unknown(),
@@ -177,6 +178,7 @@ impl SubTree {
     }
 
     pub fn weak(&self) -> Self {
+        // 保留 subtree hash，同时把 root handle 降级，允许旧 generation 节点被释放。
         match self {
             Self::Empty => Self::Empty,
             Self::NonEmpty { hash, root } => Self::NonEmpty {
@@ -187,6 +189,7 @@ impl SubTree {
     }
 
     pub fn get_node_if_in_mem(&self, min_generation: u64) -> Option<Arc<Node>> {
+        // 只返回仍在内存且 generation 足够新的节点，避免把已持久化的旧基础节点误当新增节点。
         match self {
             Self::Empty => None,
             Self::NonEmpty { root, .. } => root.get_if_in_mem().and_then(|n| {

@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! delayed field change set 的合并模型。
+//!
+//! 这里的类型描述 VM native 执行后尚未物化的 delayed field 输出。`Create` 表示
+//! 本交易直接产生确定值；`Apply` 表示要在 Block-STM 最终化或 delayed value exchange
+//! 阶段基于另一个值应用 delta/公式。合并函数必须保留交易顺序，否则 try_add/try_sub
+//! 的 overflow、underflow 和 Derived string 结果会和顺序执行不一致。
+
 use crate::{
     delta_change_set::{DeltaOp, DeltaWithMax},
     types::{DelayedFieldValue, DelayedFieldsSpeculativeError},
@@ -12,39 +19,44 @@ use aptos_types::{
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DelayedApplyChange<I: Clone> {
+    /// 对交易开始前的 aggregator 值应用一个 delta。
     AggregatorDelta {
+        /// 需要应用到开始基值上的 delta。
         delta: DeltaWithMax,
     },
-    /// Value is:
-    /// (value of base_aggregator at the BEGINNING of the transaction + delta)
+    /// 值为：交易开始时 `base_aggregator` 的值加上 `delta`。
+    /// Snapshot 捕获的是开始边界，而不是当前交易结束边界。
     SnapshotDelta {
+        /// 被 snapshot 捕获的 base aggregator id。
         base_aggregator: I,
+        /// 应用于 base aggregator 开始值的 delta。
         delta: DeltaWithMax,
     },
-    /// Value is:
-    /// formula(value of base_snapshot at the END of the transaction)
+    /// 值为：`formula(交易结束时 base_snapshot 的值)`。
+    /// Derived string 必须看到 snapshot 的最终值，因此依赖 `ApplyBase::Current`。
     SnapshotDerived {
+        /// 派生字符串读取的 base snapshot id。
         base_snapshot: I,
+        /// 把 snapshot 最终值转为字符串的公式。
         formula: SnapshotToStringFormula,
     },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DelayedChange<I: Clone> {
+    /// 当前交易内直接创建的确定值。
     Create(DelayedFieldValue),
+    /// 基于已有 delayed field 或 storage 值延迟应用的变更。
     Apply(DelayedApplyChange<I>),
 }
 
-// Contains information on top of which value should AggregatorApplyChange be applied.
+// 指明 `DelayedApplyChange` 应该应用在交易开始前的值，还是当前交易已经应用后的值上。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ApplyBase<I: Clone> {
-    // Apply on top of the value end the end of the previous transaction
-    // (basically value at the start of the transaction.
-    // all changes in this transaction are captured in the Apply itself)
+    // 应用到上一笔交易结束时的值，也就是当前交易开始时的值。
+    // 当前交易产生的变化已经编码在 Apply 自身的 delta 中。
     Previous(I),
-    // Apply on top of the value at the end of the current transaction
-    // I.e. if this transaction changes the aggregator under wrapped ID,
-    // that apply needs to be applied first, before the current one is applied.
+    // 应用到当前交易结束时的值；若该 id 在本交易中也有变化，必须先应用它。
     Current(I),
 }
 
@@ -87,21 +99,21 @@ impl<I: Copy + Clone> DelayedApplyChange<I> {
 }
 
 impl<I: Copy + Clone> DelayedChange<I> {
-    // When squashing a new change on top of the old one, sometimes we need to know the change
-    // from a different AggregatorID to be able to merge them together.
-    // In particular SnapshotDelta represents a change from the aggregator at the beginning of the transaction,
-    // and squashing changes where the aggregator will be at the beginning of the transaction.
-    // For example, let’s say we have two change sets that we need to squash:
+    // 把新的 change 压到旧 change 上时，有些场景需要查看另一个 AggregatorID 的旧变化。
+    // `SnapshotDelta` 捕获交易开始时的 base aggregator；若压缩多个 change set，需要先把
+    // base aggregator 在更早 change set 中的 delta 合进去。
+    //
+    // 例子：
     // change1: agg1 -> Delta(+3)
     // change2: agg1 -> Delta(+6), snap1 -> (base=agg1, Delta(+2))
-    // the correct squashing of snapshot depends on the change for the base aggregator. I.e. the correct output would be:
+    // 正确合并为：
     // agg1 -> Delta(+9), snap(base=agg1, Delta(+5))
     pub fn get_merge_dependent_id(&self) -> Option<I> {
         use DelayedApplyChange::*;
         use DelayedChange::*;
 
         match self {
-            // Only SnapshotDelta merging logic depends on current aggregator change
+            // 只有 SnapshotDelta 的合并需要依赖 base aggregator 的旧变化。
             Apply(SnapshotDelta {
                 base_aggregator, ..
             }) => Some(*base_aggregator),
@@ -109,11 +121,12 @@ impl<I: Copy + Clone> DelayedChange<I> {
         }
     }
 
-    /// Applies next AggregatorChange on top of the previous state.
-    /// If get_merge_dependent_id() returns some add, prev_change passed in should be
-    /// for that particular AggregatorID.
-    /// If get_merge_dependent_id() returns None, prev_change is required to be for the
-    /// same AggregatorID as next_change.
+    /// 将 `next_change` 按顺序应用到 `prev_change` 之后。
+    ///
+    /// 若 `get_merge_dependent_id()` 返回某个 id，`prev_change` 必须是该依赖 id 的
+    /// 旧变化；否则 `prev_change` 必须和 `next_change` 属于同一个 delayed field。
+    /// 合并失败返回 `DelayedFieldsSpeculativeError` 或 invariant error，供执行器决定
+    /// 重试、回退或终止。
     pub fn merge_two_changes(
         prev_change: Option<&DelayedChange<I>>,
         next_change: &DelayedChange<I>,
@@ -122,17 +135,17 @@ impl<I: Copy + Clone> DelayedChange<I> {
         use DelayedChange::*;
         use DelayedFieldValue::*;
 
-        // There are only few valid cases for merging:
-        // - next_change being AggregatorDelta, and prev_change being Aggregator Create or Delta
-        // - next_change being SnapshotDelta, and prev_dependent_change being Aggregator Create or Delta
-        // everything else is invalid for various reasons
+        // 合法合并只有少数情况：
+        // - `next_change` 是 AggregatorDelta，旧变化是 aggregator 创建值或 delta。
+        // - `next_change` 是 SnapshotDelta，依赖的旧变化是 aggregator 创建值或 delta。
+        // Snapshot/Derived 本身不可变，其它组合说明 VM 输出顺序或依赖关系不合法。
         match (&prev_change, next_change) {
             (None, v) => Ok(v.clone()),
             (_, Create(_)) => Err(PanicOr::from(code_invariant_error(
                 "Trying to merge Create with an older change. Create should always be the first change.",
             ))),
 
-            // Aggregators:
+            // Aggregator：确定值加 delta 可直接物化，delta 加 delta 则保留为 delta。
             (Some(Create(Aggregator(prev_value))), Apply(AggregatorDelta { delta: next_delta })) => {
                 let new_data = next_delta.apply_to(*prev_value)?;
                 Ok(Create(Aggregator(new_data)))
@@ -142,7 +155,7 @@ impl<I: Copy + Clone> DelayedChange<I> {
                 Ok(Apply(AggregatorDelta { delta: new_delta }))
             },
 
-            // Snapshots:
+            // Snapshot/Derived：一旦创建就是不可变值，不能再被旧 snapshot 变化覆盖。
             (Some(Create(Snapshot(_) | Derived(_)) | Apply(SnapshotDelta {..} | SnapshotDerived { .. })), _) => Err(PanicOr::from(code_invariant_error(
                 "Snapshots are immutable, previous change cannot be any of the snapshots type",
             ))),
@@ -186,23 +199,29 @@ impl<I: Copy + Clone> DelayedChange<I> {
     }
 }
 
-// TODO[agg_v2](cleanup): See if we need these separate/duplicate classes or not
+// TODO[agg_v2](cleanup): 评估是否仍需要这组和 `DelayedChange` 分离的输出类型。
+// `DelayedEntry` 去掉额外 history，适合写入最终 delayed change set；此时 Block-STM
+// 已经完成必要的 delta merge，后续只需要在 exchange 阶段应用到确定基值。
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DelayedApplyEntry<I: Clone> {
+    /// 对交易开始前的 aggregator 值应用一个 delta。
     AggregatorDelta {
+        /// 无额外 history 的 delta op。
         delta: DeltaOp,
     },
-    /// Value is:
-    /// (value of base_aggregator at the BEGINNING of the transaction + delta)
+    /// 值为：交易开始时 `base_aggregator` 的值加上 `delta`。
     SnapshotDelta {
+        /// 被 snapshot 捕获的 base aggregator id。
         base_aggregator: I,
+        /// 无额外 history 的 delta op。
         delta: DeltaOp,
     },
-    /// Value is:
-    /// formula(value of base_snapshot at the END of the transaction)
+    /// 值为：`formula(交易结束时 base_snapshot 的值)`。
     SnapshotDerived {
+        /// 派生字符串读取的 base snapshot id。
         base_snapshot: I,
+        /// 把 snapshot 最终值转为字符串的公式。
         formula: SnapshotToStringFormula,
     },
 }

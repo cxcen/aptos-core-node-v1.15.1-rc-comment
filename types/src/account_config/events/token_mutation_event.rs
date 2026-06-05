@@ -12,6 +12,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// token 模块 `MutationEvent` legacy 事件的 Rust 表示。
 pub struct TokenMutationEvent {
     mutated_field_name: String,
     old_value: String,

@@ -11,17 +11,16 @@ use aptos_types::{
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
-/// This struct is similar to QuorumCert, except that the verify function doesn't verify vote_data.
-/// This struct is introduced to ensure backward compatibility when upgrading the consensus to use
-/// order votes to execute blocks faster. When order votes are enabled, then vote_data and
-/// consensus_data_hash inside signed_ledger_info are not used anywhere in the code and can be set
-/// to dummy values.
+/// `WrappedLedgerInfo` 是与 `QuorumCert` 形状相近的兼容包装。
+/// 不同点是 `verify()` 只校验 `LedgerInfoWithSignatures` 的签名集合，不校验 `vote_data`。
+/// 引入它是为了在共识升级到 order vote 快速执行路径时保持序列化兼容；
+/// 启用 order vote 后，`vote_data` 和 `signed_ledger_info.consensus_data_hash`
+/// 不再参与排序/提交判断，可以是占位值。
 #[derive(Deserialize, Serialize, Clone, Debug, Eq, PartialEq)]
 pub struct WrappedLedgerInfo {
-    /// The VoteData here is placeholder for backwards compatibility purpose and should not be used
-    /// when order votes are enabled.
+    /// 兼容旧格式的占位 `VoteData`；启用 order vote 时不得依赖该字段。
     vote_data: VoteData,
-    /// The signed LedgerInfo of a committed block that carries the data about the certified block.
+    /// 带聚合签名的 `LedgerInfo`，在 order vote 路径中用于传递已签名的排序/提交边界。
     signed_ledger_info: LedgerInfoWithSignatures,
 }
 
@@ -82,18 +81,17 @@ impl WrappedLedgerInfo {
         self.ledger_info().ledger_info().commit_info()
     }
 
-    /// If the QC commits reconfiguration and starts a new epoch
+    /// 判断包装的 `LedgerInfo` 是否提交 reconfiguration 并开启新 epoch。
     pub fn ends_epoch(&self) -> bool {
         self.signed_ledger_info.ledger_info().ends_epoch()
     }
 
     pub fn verify(&self, validator: &ValidatorVerifier) -> anyhow::Result<()> {
-        // Genesis's QC is implicitly agreed upon, it doesn't have real signatures.
-        // If someone sends us a QC on a fake genesis, it'll fail to insert into BlockStore
-        // because of the round constraint.
+        // Genesis QC 是隐式认可的，不携带真实签名。
+        // 若远端伪造 genesis QC，后续插入 BlockStore 时还会被 round 约束拦截。
 
-        // TODO: Earlier, we were comparing self.certified_block().round() to 0. Now, we are
-        // comparing self.ledger_info().ledger_info().round() to 0. Is this okay?
+        // TODO: 旧逻辑比较 `self.certified_block().round()` 是否为 0；
+        // 当前改为比较 `self.ledger_info().ledger_info().round()`，需要确认语义完全等价。
         if self.ledger_info().ledger_info().round() == 0 {
             ensure!(
                 self.ledger_info().get_num_voters() == 0,

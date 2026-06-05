@@ -88,7 +88,7 @@ impl<P: OnChainConfigProvider> ValidatorSetStream<P> {
             self.node_type,
             &self.base_config,
         );
-        // Ensure that the public key matches what's onchain for this peer
+        // 确认本地网络公钥与链上配置中该 peer 的公钥一致。
         self.find_key_mismatches(
             peer_set
                 .get(&self.network_context.peer_id())
@@ -119,7 +119,11 @@ impl<P: OnChainConfigProvider> Stream for ValidatorSetStream<P> {
     }
 }
 
-/// Extracts a set of ConnectivityRequests from a ValidatorSet which are appropriate for a network with type role.
+/// 从 `ValidatorSet` 中提取适合当前网络角色的 `PeerSet`。
+///
+/// validator 网络使用 validator 地址；VFN/PFN 默认使用 fullnode 地址。若 PFN 启用
+/// validator-PFN 直连，则优先使用 validator 地址并改写为默认 public 端口，同时保留
+/// fullnode 地址作为 fallback。该函数只转换发现结果，不直接创建连接。
 pub(crate) fn extract_validator_set_updates(
     network_context: NetworkContext,
     node_set: ValidatorSet,
@@ -130,7 +134,7 @@ pub(crate) fn extract_validator_set_updates(
     let is_pfn_with_validator_connections =
         node_type.is_public_fullnode() && base_config.enable_validator_pfn_connections;
 
-    // Decode addresses while ignoring bad addresses
+    // 解码地址；无法解析的地址会被记录并忽略。
     node_set
         .into_iter()
         .map(|info| {
@@ -138,7 +142,7 @@ pub(crate) fn extract_validator_set_updates(
             let config = info.into_config();
 
             let (addrs, peer_role) = if is_validator {
-                // Validators should connect to advertised validator addresses
+                // validator 网络连接链上声明的 validator 地址。
                 let addrs = extract_addresses(
                     config.validator_network_addresses(),
                     network_context,
@@ -146,7 +150,7 @@ pub(crate) fn extract_validator_set_updates(
                 );
                 (addrs, PeerRole::Validator)
             } else if !is_pfn_with_validator_connections {
-                // VFNs and PFNs should connect to advertised fullnode addresses
+                // VFN 和普通 PFN 连接链上声明的 fullnode 地址。
                 let addrs = extract_addresses(
                     config.fullnode_network_addresses(),
                     network_context,
@@ -154,10 +158,8 @@ pub(crate) fn extract_validator_set_updates(
                 );
                 (addrs, PeerRole::ValidatorFullNode)
             } else {
-                // Otherwise, PFNs with validator connections enabled should connect
-                // to validator addresses directly (on the default public port).
-                // However, as a fallback, if the validator connection fails, they
-                // can try to connect to the fullnode addresses.
+                // 启用 validator 连接的 PFN 会优先直连 validator 地址，但端口改为默认
+                // public 网络端口。若该路径失败，还可以回退到 fullnode 地址。
                 let modified_validator_addresses: Vec<NetworkAddress> = extract_addresses(
                     config.validator_network_addresses(),
                     network_context,
@@ -167,7 +169,7 @@ pub(crate) fn extract_validator_set_updates(
                 .filter_map(set_port_to_public_network)
                 .collect();
 
-                // Extract the fullnode addresses as a fallback
+                // 提取 fullnode 地址作为 fallback。
                 let fullnode_network_addresses = extract_addresses(
                     config.fullnode_network_addresses(),
                     network_context,
@@ -186,8 +188,7 @@ pub(crate) fn extract_validator_set_updates(
         .collect()
 }
 
-/// Parses a list of network addresses, logging and counting any
-/// failures, and returning an empty list if parsing fails.
+/// 解析一组网络地址；失败时记录日志和指标，并返回空列表。
 fn extract_addresses<E: std::error::Error + Send + Sync + 'static>(
     result: Result<Vec<NetworkAddress>, E>,
     network_context: NetworkContext,
@@ -207,7 +208,7 @@ fn extract_addresses<E: std::error::Error + Send + Sync + 'static>(
         .unwrap_or_default()
 }
 
-/// Set the port in the given network address to the default public network port
+/// 将给定网络地址中的 TCP 端口改为默认 public 网络端口。
 fn set_port_to_public_network(addr: NetworkAddress) -> Option<NetworkAddress> {
     let protocols: Vec<Protocol> = addr
         .as_slice()
@@ -258,7 +259,7 @@ mod tests {
         let different_pubkey = test_pubkey([1u8; 32]);
         let peer_id = aptos_types::account_address::from_identity_public_key(pubkey);
 
-        // Build up the Reconfig Listener
+        // 构造 reconfig listener。
         let (conn_mgr_reqs_tx, _rx) = aptos_channels::new_test(1);
         let (mut reconfig_sender, reconfig_events) = aptos_channel::new(QueueStyle::LIFO, 1, None);
         let reconfig_listener = ReconfigNotificationListener {
@@ -274,7 +275,7 @@ mod tests {
             BaseConfig::default(),
         );
 
-        // Build up and send an update with a different pubkey
+        // 构造并发送一个带有不同公钥的更新。
         send_pubkey_update(
             peer_id,
             consensus_pubkey,
@@ -283,7 +284,7 @@ mod tests {
         );
 
         let listener_future = async move {
-            // Run the test, ensuring we actually stop after a couple seconds in case it fails to fail
+            // 运行测试，并设置超时，避免失败路径未触发时一直等待。
             timeout_at(
                 tokio::time::Instant::from(Instant::now() + Duration::from_secs(1)),
                 Box::pin(listener).run(),
@@ -292,7 +293,7 @@ mod tests {
             .expect_err("Expect timeout");
         };
 
-        // Ensure the metric is updated
+        // 确认指标已更新。
         check_network_key_mismatch_metric(0, &network_context);
         block_on(runtime.spawn(listener_future)).unwrap();
         check_network_key_mismatch_metric(1, &network_context);
@@ -300,13 +301,13 @@ mod tests {
 
     #[test]
     fn test_extract_validator_set_updates_pfn_connections() {
-        // Build a test validator set
+        // 构造测试 validator set。
         let validator_port = 1000;
         let fullnode_port = 2000;
         let (validator_peer_id, validator_set) =
             build_test_validator_set([0u8; 32], validator_port, fullnode_port);
 
-        // Extract validator set updates with validator-PFN connections on a PFN
+        // 在 PFN 上启用 validator-PFN 连接并提取 validator set 更新。
         let pfn_context =
             NetworkContext::new(RoleType::FullNode, NetworkId::Public, validator_peer_id);
         let base_config = BaseConfig {
@@ -320,11 +321,11 @@ mod tests {
             &base_config,
         );
 
-        // Verify that the peer is classified as a validator
+        // 确认 peer 被归类为 validator。
         let validator_peer = peer_set.get(&validator_peer_id).unwrap();
         assert_eq!(validator_peer.role, PeerRole::Validator);
 
-        // Verify that the primary validator address uses the default public network port
+        // 确认主 validator 地址使用默认 public 网络端口。
         let primary = &validator_peer.addresses[0];
         let has_public_network_port = primary
             .as_slice()
@@ -335,13 +336,13 @@ mod tests {
             "Primary address should use the default public network port!"
         );
 
-        // Fallback (fullnode) address should also be present
+        // fallback 的 fullnode 地址也应存在。
         assert!(
             validator_peer.addresses.len() >= 2,
             "Should have both primary and fallback addresses!"
         );
 
-        // Extract validator set updates with validator-PFN connections disabled on a PFN
+        // 在 PFN 上禁用 validator-PFN 连接并提取 validator set 更新。
         let peer_set = extract_validator_set_updates(
             pfn_context,
             validator_set.clone(),
@@ -349,11 +350,11 @@ mod tests {
             &BaseConfig::default(),
         );
 
-        // Verify that the peer is classified as a VFN
+        // 确认 peer 被归类为 VFN。
         let vfn_peer = peer_set.get(&validator_peer_id).unwrap();
         assert_eq!(vfn_peer.role, PeerRole::ValidatorFullNode);
 
-        // Verify that the primary address uses fullnode addresses
+        // 确认主地址使用 fullnode 地址。
         let primary = &vfn_peer.addresses[0];
         let has_fullnode_addr = primary
             .as_slice()
@@ -364,13 +365,13 @@ mod tests {
 
     #[test]
     fn test_extract_validator_set_updates_validator() {
-        // Build a test validator set
+        // 构造测试 validator set。
         let validator_port = 3000;
         let fullnode_port = 1234;
         let (validator_peer_id, validator_set) =
             build_test_validator_set([0u8; 32], validator_port, fullnode_port);
 
-        // Extract validator set updates for a validator network
+        // 为 validator 网络提取 validator set 更新。
         let validator_context =
             NetworkContext::new(RoleType::Validator, NetworkId::Validator, validator_peer_id);
         let peer_set = extract_validator_set_updates(
@@ -380,18 +381,18 @@ mod tests {
             &BaseConfig::default(),
         );
 
-        // Verify that the peer is classified as a validator
+        // 确认 peer 被归类为 validator。
         let validator_peer = peer_set.get(&validator_peer_id).unwrap();
         assert_eq!(validator_peer.role, PeerRole::Validator);
 
-        // Verify that the primary address uses the validator port
+        // 确认主地址使用 validator 端口。
         let has_validator_port = validator_peer.addresses[0]
             .as_slice()
             .iter()
             .any(|p| p == &Protocol::Tcp(validator_port));
         assert!(has_validator_port);
 
-        // Extract validator set updates for a validator network (with validator-PFN connections enabled)
+        // 为 validator 网络提取更新，即使启用了 validator-PFN 连接。
         let base_config = BaseConfig {
             enable_validator_pfn_connections: true,
             ..BaseConfig::default()
@@ -403,11 +404,11 @@ mod tests {
             &base_config,
         );
 
-        // Verify that the peer is still classified as a validator
+        // 确认 peer 仍被归类为 validator。
         let peer = peer_set.get(&validator_peer_id).unwrap();
         assert_eq!(peer.role, PeerRole::Validator);
 
-        // Verify that the primary address still uses the validator port
+        // 确认主地址仍使用 validator 端口。
         let has_validator_port = peer.addresses[0]
             .as_slice()
             .iter()
@@ -417,15 +418,15 @@ mod tests {
 
     #[test]
     fn test_extract_validator_set_updates_vfn() {
-        // Build a test validator set
+        // 构造测试 validator set。
         let validator_port = 9000;
         let fullnode_port = 5432;
         let (validator_peer_id, validator_set) =
             build_test_validator_set([0u8; 32], validator_port, fullnode_port);
 
-        // Test both with validator-PFN connections enabled and disabled
+        // 分别覆盖启用和禁用 validator-PFN 连接两种配置。
         for enable_validator_pfn_connections in [false, true] {
-            // Extract validator set updates for a VFN network
+            // 为 VFN 网络提取 validator set 更新。
             let vfn_context =
                 NetworkContext::new(RoleType::FullNode, NetworkId::Public, validator_peer_id);
             let base_config = BaseConfig {
@@ -439,11 +440,11 @@ mod tests {
                 &base_config,
             );
 
-            // Verify that the peer is classified as a VFN
+            // 确认 peer 被归类为 VFN。
             let peer = peer_set.get(&validator_peer_id).unwrap();
             assert_eq!(peer.role, PeerRole::ValidatorFullNode);
 
-            // Verify that the primary address uses the fullnode port regardless of validator-PFN connections
+            // 确认无论 validator-PFN 连接是否启用，主地址都使用 fullnode 端口。
             let has_fullnode_port = peer.addresses[0]
                 .as_slice()
                 .iter()
@@ -452,18 +453,18 @@ mod tests {
         }
     }
 
-    /// Builds a test validator set (containing a single validator and VFN pair)
+    /// 构造测试 validator set，其中包含一个 validator 与 VFN 配对。
     fn build_test_validator_set(
         pubkey_seed: [u8; 32],
         validator_port: u16,
         fullnode_port: u16,
     ) -> (PeerId, ValidatorSet) {
-        // Create a validator peer ID
+        // 创建 validator peer ID。
         let consensus_private_key = bls12381::PrivateKey::generate_for_testing();
         let pubkey = test_pubkey(pubkey_seed);
         let validator_peer_id = account_address::from_identity_public_key(pubkey);
 
-        // Create network addresses for the validator and VFN
+        // 创建 validator 和 VFN 的网络地址。
         let validator_addr =
             NetworkAddress::from_str(&format!("/ip4/1.2.3.4/tcp/{}", validator_port))
                 .unwrap()
@@ -473,7 +474,7 @@ mod tests {
                 .unwrap()
                 .append_prod_protos(pubkey, HANDSHAKE_VERSION);
 
-        // Create the validator set containing the single validator/VFN pair
+        // 创建包含单个 validator/VFN 配对的 validator set。
         let validator_info = ValidatorInfo::new(
             validator_peer_id,
             0,

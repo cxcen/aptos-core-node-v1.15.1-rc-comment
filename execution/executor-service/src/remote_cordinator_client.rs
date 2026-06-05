@@ -16,9 +16,17 @@ use crossbeam_channel::{Receiver, Sender};
 use rayon::prelude::*;
 use std::{net::SocketAddr, sync::Arc};
 
+/// 执行 shard 侧连接 coordinator 的客户端。
+///
+/// 它从 coordinator 接收 `ExecuteBlockCommand`，初始化远程 state view
+/// 预取，然后把命令转换成 `ShardedExecutorService` 能消费的内部命令；
+/// 执行完成后再把结果序列化回 coordinator。
 pub struct RemoteCoordinatorClient {
+    /// 执行 shard 侧访问 coordinator state view 的客户端。
     state_view_client: Arc<RemoteStateViewClient>,
+    /// coordinator 发来的执行命令接收端。
     command_rx: Receiver<Message>,
+    /// 执行结果返回 coordinator 的发送端。
     result_tx: Sender<Message>,
     shard_id: ShardId,
 }
@@ -46,9 +54,8 @@ impl RemoteCoordinatorClient {
         }
     }
 
-    // Extract all the state keys from the execute block command. It is possible that there are duplicate state keys.
-    // We are not de-duplicating them here to avoid the overhead of deduplication. The state view server will deduplicate
-    // the state keys.
+    // 从执行命令中抽取 read/write hint 里的 StateKey。这里可能有重复 key；
+    // 为了避免在执行 shard 上额外去重，重复项交给 state view server 处理。
     fn extract_state_keys(command: &ExecuteBlockCommand) -> Vec<StateKey> {
         command
             .sub_blocks
@@ -80,6 +87,7 @@ impl CoordinatorClient<RemoteStateViewClient> for RemoteCoordinatorClient {
     fn receive_execute_command(&self) -> ExecutorShardCommand<RemoteStateViewClient> {
         match self.command_rx.recv() {
             Ok(message) => {
+                // 收到命令后先反序列化，再为本 block 初始化远程 state view 预取。
                 let _rx_timer = REMOTE_EXECUTOR_TIMER
                     .with_label_values(&[&self.shard_id.to_string(), "cmd_rx"])
                     .start_timer();
@@ -95,6 +103,7 @@ impl CoordinatorClient<RemoteStateViewClient> for RemoteCoordinatorClient {
                             .with_label_values(&[&self.shard_id.to_string(), "init_prefetch"])
                             .start_timer();
                         let state_keys = Self::extract_state_keys(&command);
+                        // 预取只填充本次 block 的缓存，实际执行期间缺失 key 仍会同步请求。
                         self.state_view_client.init_for_block(state_keys);
                         drop(init_prefetch_timer);
 
@@ -113,6 +122,7 @@ impl CoordinatorClient<RemoteStateViewClient> for RemoteCoordinatorClient {
     }
 
     fn send_execution_result(&self, result: Result<Vec<Vec<TransactionOutput>>, VMStatus>) {
+        // 结果按协议原样封装；VMStatus 错误不在服务层改写。
         let remote_execution_result = RemoteExecutionResult::new(result);
         let output_message = bcs::to_bytes(&remote_execution_result).unwrap();
         self.result_tx.send(Message::new(output_message)).unwrap();

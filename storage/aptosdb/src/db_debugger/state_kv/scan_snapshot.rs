@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 扫描本地 state snapshot 并打印慢查询样本。
+//!
+//! 该命令从 state Merkle leaf 顺序遍历 key，再到 state KV shard 读取 value，用于诊断
+//! snapshot 读取性能或缺失数据。它会并发读取大量本地数据，不是线上读路径，也不修复 DB。
+
 use crate::{
     db_debugger::common::DbDir, schema::state_value_by_key_hash::StateValueByKeyHashSchema,
 };
@@ -53,6 +58,7 @@ impl Cmd {
         let (range_tx, range_rx) = crossbeam_channel::bounded::<(usize, usize)>(1024);
         let (result_tx, result_rx) = mpsc::channel();
 
+        // worker 只读取 Merkle leaf 和 KV value，并把耗时样本发给 printer 线程。
         let workers: Vec<_> = (0..self.concurrency)
             .map(|_| {
                 let range_rx = range_rx.clone();
@@ -76,7 +82,8 @@ impl Cmd {
                             let t = Instant::now();
 
                             let mut read_opts = ReadOptions::default();
-                            // We want `None` if the state_key changes in iteration.
+                            // 如果迭代过程中 state_key 发生变化，我们希望得到 `None`，
+                            // 这样可以避免跨 prefix 误读其他 key 的历史版本。
                             read_opts.set_prefix_same_as_start(true);
 
                             let (value_version, value) = {
@@ -159,10 +166,10 @@ impl Cmd {
             }
         }
 
-        // signal workers to quit
+        // 关闭 range channel，通知 workers 退出。
         drop(range_tx);
 
-        // wait for work to drain
+        // 等待打印线程和所有 worker 消费完已有扫描结果。
         printer.join().unwrap();
         for worker in workers {
             worker.join().unwrap();

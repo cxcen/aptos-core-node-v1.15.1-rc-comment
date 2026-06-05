@@ -1,8 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file defines event store APIs that are related to the event accumulator and events
-//! themselves.
+//! 本文件定义 event store API，负责维护 event 本体、event accumulator 以及按 key/version 的索引。
+//!
+//! reader 通过这里在 ledger version 边界内查询 event；writer/pruner 则使用相同 schema 删除
+//! accumulator 和索引数据，保持事件 proof 与交易版本一致。
 #![allow(unused)]
 
 use super::AptosDB;
@@ -72,8 +74,7 @@ impl EventStore {
         ))
     }
 
-    /// Get the latest sequence number on `event_key` considering all transactions with versions
-    /// no greater than `ledger_version`.
+    /// 在 `ledger_version` 及以前的交易范围内，查询 `event_key` 对应的最新 sequence number。
     pub fn get_latest_sequence_number(
         &self,
         ledger_version: Version,
@@ -87,8 +88,7 @@ impl EventStore {
         ))
     }
 
-    /// Get the next sequence number for specified event key.
-    /// Returns 0 if there's no events already in the event stream.
+    /// 查询指定 event key 的下一个 sequence number；如果该 event stream 还没有事件则返回 0。
     pub fn get_next_sequence_number(
         &self,
         ledger_version: Version,
@@ -101,9 +101,10 @@ impl EventStore {
             })
     }
 
-    /// Given `event_key` and `start_seq_num`, returns events identified by transaction version and
-    /// index among all events emitted by the same transaction. Result won't contain records with a
-    /// transaction version > `ledger_version` and is in ascending order.
+    /// 从 `event_key` 和 `start_seq_num` 开始返回事件索引。
+    ///
+    /// 每个结果用交易版本以及该交易内的 event index 标识；结果不会包含 `ledger_version` 之后的
+    /// 交易，并按 sequence number 升序返回。
     pub fn lookup_events_by_key(
         &self,
         event_key: &EventKey,
@@ -238,8 +239,9 @@ impl EventStore {
         }
     }
 
-    /// Finds the first event sequence number in a specified stream on which `comp` returns false.
-    /// (assuming the whole stream is partitioned by `comp`)
+    /// 在指定 event stream 中查找第一个让 `comp` 返回 false 的 sequence number。
+    ///
+    /// 调用方必须保证整个 stream 可被 `comp` 分成前 true 后 false 的两段。
     fn search_for_event_lower_bound<C>(
         &self,
         event_key: &EventKey,
@@ -257,7 +259,7 @@ impl EventStore {
             None => return Ok(None),
         };
 
-        // overflow not possible
+        // `end` 来自最新 sequence number + 1，且 `begin <= end`，这里不会下溢。
         #[allow(clippy::arithmetic_side_effects)]
         {
             let mut count = end - begin;
@@ -281,9 +283,10 @@ impl EventStore {
         }
     }
 
-    /// Gets the version of the last transaction committed before timestamp,
-    /// a commited block at or after the required timestamp must exist (otherwise it's possible
-    /// the next block committed as a timestamp smaller than the one in the request).
+    /// 获取指定 timestamp 之前最后一笔已提交交易的版本。
+    ///
+    /// 必须存在一个 committed block 的时间戳大于等于请求值；否则下一次提交的 block 仍可能带有更小
+    /// timestamp，无法确定当前返回值是最终边界。
     pub(crate) fn get_last_version_before_timestamp(
         &self,
         timestamp: u64,
@@ -316,7 +319,7 @@ impl EventStore {
         })
     }
 
-    /// Prunes events by accumulator store for a range of version in [begin, end)
+    /// 裁剪 `[begin, end)` 版本范围内的 event accumulator 节点。
     pub(crate) fn prune_event_accumulator(
         &self,
         begin: Version,
@@ -361,7 +364,7 @@ impl HashReader for EventHashReader<'_> {
 
 pub(crate) struct EmptyReader;
 
-// Asserts `get()` is never called.
+// 断言 `get()` 永远不会被调用；用于空 accumulator 场景的占位 reader。
 impl HashReader for EmptyReader {
     fn get(&self, _position: Position) -> Result<HashValue, anyhow::Error> {
         unreachable!()

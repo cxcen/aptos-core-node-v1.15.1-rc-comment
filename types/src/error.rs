@@ -6,9 +6,10 @@ use move_core_types::vm_status::StatusCode;
 use std::fmt::Display;
 use tracing::error;
 
-/// Wrapping other errors, to add a variant that represents something that should never
-/// happen - i.e. a code invariant error, which we would generally just panic, but since
-/// we are inside of the VM, we cannot do that.
+/// 包装其他错误，并额外表示“理论上不应发生”的分支。
+///
+/// 这类错误代表代码不变量被破坏；在普通代码中通常可以直接 panic，但这里处于 VM 内部，
+/// 因此必须转成 VM error map 能携带的错误状态。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanicError {
     CodeInvariantError(String),
@@ -20,7 +21,7 @@ pub enum PanicOr<T: std::fmt::Debug> {
     Or(T),
 }
 
-// code_invariant_error is also redefined in third-party/move-vm (for delayed fields errors).
+// code_invariant_error 也在 third-party/move-vm 中为 delayed fields 错误重新定义。
 pub fn code_invariant_error<M: std::fmt::Debug>(message: M) -> PanicError {
     let msg = format!(
         "Code invariant broken (there is a bug in the code), {:?}",
@@ -109,54 +110,54 @@ impl<T: std::fmt::Debug + NonPanic> From<T> for PanicOr<T> {
 }
 
 ///
-/// Error codes that follow the Move error convention of the Aptos Framework.
+/// 遵循 Aptos Framework 的 Move error 约定的错误码。
 ///
 
-/// Caller specified an invalid argument (http: 400)
+/// 调用方指定了无效参数 (http: 400)。
 pub const INVALID_ARGUMENT: u64 = 0x1;
 
-/// An input or result of a computation is out of range (http: 400)
+/// 计算的输入或结果越界 (http: 400)。
 pub const OUT_OF_RANGE: u64 = 0x2;
 
-/// The system is not in a state where the operation can be performed (http: 400)
+/// 系统当前状态不允许执行该操作 (http: 400)。
 pub const INVALID_STATE: u64 = 0x3;
 
-/// Request not authenticated due to missing, invalid, or expired auth token (http: 401)
+/// 请求因认证令牌缺失、无效或过期而未通过认证 (http: 401)。
 pub const UNAUTHENTICATED: u64 = 0x4;
 
-/// client does not have sufficient permission (http: 403)
+/// 客户端权限不足 (http: 403)。
 pub const PERMISSION_DENIED: u64 = 0x5;
 
-/// A specified resource is not found (http: 404)
+/// 指定资源不存在 (http: 404)。
 pub const NOT_FOUND: u64 = 0x6;
 
-/// Concurrency conflict, such as read-modify-write conflict (http: 409)
+/// 并发冲突，例如读改写冲突 (http: 409)。
 pub const ABORTED: u64 = 0x7;
 
-/// The resource that a client tried to create already exists (http: 409)
+/// 客户端尝试创建的资源已存在 (http: 409)。
 pub const ALREADY_EXISTS: u64 = 0x8;
 
-/// Out of gas or other forms of quota (http: 429)
+/// gas 或其他配额耗尽 (http: 429)。
 pub const RESOURCE_EXHAUSTED: u64 = 0x9;
 
-/// Request cancelled by the client (http: 499)
+/// 请求被客户端取消 (http: 499)。
 pub const CANCELLED: u64 = 0xA;
 
-/// Internal error (http: 500)
+/// 内部错误 (http: 500)。
 pub const INTERNAL: u64 = 0xB;
 
-/// Feature not implemented (http: 501)
+/// 功能尚未实现 (http: 501)。
 pub const NOT_IMPLEMENTED: u64 = 0xC;
 
-/// The service is currently unavailable. Indicates that a retry could solve the issue (http: 503)
+/// 服务当前不可用，通常表示重试可能解决问题 (http: 503)。
 pub const UNAVAILABLE: u64 = 0xD;
 
-/// Construct a canonical error code from a category and a reason.
+/// 由 category 和 reason 构造规范错误码。
 pub fn canonical(category: u64, reason: u64) -> u64 {
     (category << 16) + reason
 }
 
-/// Functions to construct a canonical error code of the given category.
+/// 为给定 category 构造规范错误码的便捷函数。
 pub fn invalid_argument(r: u64) -> u64 {
     canonical(INVALID_ARGUMENT, r)
 }

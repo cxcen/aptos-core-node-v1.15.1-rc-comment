@@ -7,8 +7,10 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// A struct that represents a globally unique id for an Event stream that a user can listen to.
-/// By design, the lower part of EventKey is the same as account address.
+/// 表示用户可监听的 Event stream 的全局唯一 ID。
+///
+/// 按设计，`EventKey` 的低位部分与账户地址相同。它只适用于 V1 event stream；
+/// V2 module event 没有 `EventKey`。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct EventKey {
     creation_number: u64,
@@ -23,23 +25,23 @@ impl EventKey {
         }
     }
 
-    /// Convert event key into a byte array.
+    /// 将 event key 转换为字节数组。
     pub fn to_bytes(&self) -> Vec<u8> {
         bcs::to_bytes(&self).unwrap()
     }
 
-    /// Get the account address part in this event key
+    /// 获取该 event key 中的账户地址部分。
     pub fn get_creator_address(&self) -> AccountAddress {
         self.account_address
     }
 
-    /// If this is the `ith` EventKey` created by `get_creator_address()`, return `i`
+    /// 如果这是 `get_creator_address()` 创建的第 `i` 个 `EventKey`，返回 `i`。
     pub fn get_creation_number(&self) -> u64 {
         self.creation_number
     }
 
     #[cfg(any(test, feature = "fuzzing"))]
-    /// Create a random event key for testing
+    /// 创建用于测试的随机 event key。
     pub fn random() -> Self {
         let mut rng = OsRng;
         let salt = rng.next_u64();
@@ -72,6 +74,7 @@ impl fmt::Display for EventKey {
 }
 
 #[derive(Clone, Copy, Debug)]
+/// EventKey 字节解析失败。
 pub struct EventKeyParseError;
 
 impl fmt::Display for EventKeyParseError {
@@ -82,33 +85,35 @@ impl fmt::Display for EventKeyParseError {
 
 impl std::error::Error for EventKeyParseError {}
 
-/// A Rust representation of an Event Handle Resource.
+/// Event Handle 资源的 Rust 表示。
+///
+/// 该资源保存 V1 event stream 的计数器和 key；module event V2 不依赖该资源。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventHandle {
-    /// Number of events in the event stream.
+    /// event stream 中的事件数量。
     count: u64,
-    /// The associated globally unique key that is used as the key to the EventStore.
+    /// 关联的全局唯一 key，用作 EventStore 的键。
     key: EventKey,
 }
 
 impl EventHandle {
-    /// Constructs a new Event Handle
+    /// 构造新的 Event Handle。
     pub fn new(key: EventKey, count: u64) -> Self {
         EventHandle { count, key }
     }
 
-    /// Return the key to where this event is stored in EventStore.
+    /// 返回该事件在 EventStore 中的存储 key。
     pub fn key(&self) -> &EventKey {
         &self.key
     }
 
-    /// Return the counter for the handle
+    /// 返回该 handle 的计数器。
     pub fn count(&self) -> u64 {
         self.count
     }
 
     #[cfg(any(test, feature = "fuzzing"))]
-    /// Create a random event key for testing
+    /// 创建用于测试的随机 Event Handle。
     pub fn random(count: u64) -> Self {
         Self {
             key: EventKey::random(),

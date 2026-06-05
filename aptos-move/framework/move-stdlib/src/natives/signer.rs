@@ -5,6 +5,11 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! signer native。
+//!
+//! `borrow_address` 无类型参数，从尾部弹出 `SignerRef`，扣基础 gas 后通过 `SmallVec`
+//! 返回 signer address。底层 signer 引用不合法时由 VM value 层返回错误。
+
 use aptos_gas_schedule::gas_params::natives::move_stdlib::*;
 use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeResult,

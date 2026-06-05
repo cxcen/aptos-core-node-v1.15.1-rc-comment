@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Aggregator V2 Move struct 字段访问辅助函数。
+//!
+//! delayed optimization 开启时，Aggregator/Snapshot/Derived 的 value 字段可能保存
+//! `DelayedFieldID`；关闭时则保存实际整数或字符串结构。helper 负责按泛型 `Type`
+//! 读取正确字段、验证 delayed id 是否属于当前 resolver，并把字段写回 eager fallback。
+
 use crate::aggregator_natives::aggregator_v2::{
     EUNSUPPORTED_AGGREGATOR_SNAPSHOT_TYPE, EUNSUPPORTED_AGGREGATOR_TYPE,
 };
@@ -13,14 +19,14 @@ use move_vm_types::{
     values::{Reference, Struct, StructRef, Value},
 };
 
-// Field indices for aggregator Move struct.
+// Aggregator Move struct 字段下标。
 const AGGREGATOR_VALUE_FIELD_INDEX: usize = 0;
 const AGGREGATOR_MAX_VALUE_FIELD_INDEX: usize = 1;
 
-// Field indices for aggregator snapshot Move struct.
+// AggregatorSnapshot Move struct 字段下标。
 const AGGREGATOR_SNAPSHOT_VALUE_FIELD_INDEX: usize = 0;
 
-// Field indices for derived string snapshot Move struct.
+// DerivedStringSnapshot Move struct 字段下标。
 const DERIVED_STRING_SNAPSHOT_VALUE_FIELD_INDEX: usize = 0;
 const _DERIVED_STRING_SNAPSHOT_PADDING_FIELD_INDEX: usize = 1;
 
@@ -68,8 +74,7 @@ macro_rules! get_value_as_id_impl {
                 _ => return Err(SafeNativeError::abort($e)),
             };
 
-            // Make sure we validate generated id is correct, i.e. it lies within the
-            // right bounds, etc. to catch bugs early.
+            // 验证 delayed id 属于当前执行上下文的合法范围，尽早发现 VM 扩展 bug。
             resolver
                 .validate_delayed_field_id(&id)
                 .map_err(|e| SafeNativeError::InvariantViolation(PartialVMError::from(e)))?;

@@ -5,12 +5,11 @@ use crate::liveness::proposer_election::ProposerElection;
 use aptos_consensus_types::common::{Author, Round};
 use std::collections::HashMap;
 
-/// The round proposer maps a round to author
+/// 使用显式表将 round 映射到 proposer。
 pub struct RoundProposer {
-    // A pre-defined map specifying proposers per round
+    // 预定义的 per-round proposer 表。
     proposers: HashMap<Round, Author>,
-    // Default proposer to use if proposer for a round is unspecified.
-    // We hardcode this to the first proposer
+    // 某个 round 未配置 proposer 时使用的默认 proposer；测试中通常固定为第一个 proposer。
     default_proposer: Author,
 }
 

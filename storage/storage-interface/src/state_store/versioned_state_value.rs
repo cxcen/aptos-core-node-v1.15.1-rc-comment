@@ -13,13 +13,15 @@ use aptos_types::{
 
 #[derive(Clone, Debug)]
 pub struct StateUpdateRef<'kv> {
-    /// The version where the key got updated (incl. deletion).
+    /// key 被更新的版本；删除也算一次更新。
     pub version: Version,
     pub state_op: &'kv BaseStateOp,
 }
 
 impl StateUpdateRef<'_> {
-    /// NOTE: the lru_info in the result is not initialized yet.
+    /// 把状态更新转换成 hot LRU 可插入的结果 slot。
+    ///
+    /// 注意：返回值中的 `lru_info` 尚未初始化，调用方必须在插入 LRU 链时补齐 prev/next。
     pub fn to_result_slot(&self, state_key: StateKey) -> Option<StateSlot> {
         match self.state_op.clone() {
             BaseStateOp::Creation(value) | BaseStateOp::Modification(value) => {

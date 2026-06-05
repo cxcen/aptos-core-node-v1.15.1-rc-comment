@@ -11,11 +11,16 @@ use std::{
     sync::Arc,
 };
 
-/// [ This class is used when consensus.decoupled = true ]
-/// ExecutionWaitPhase is a singleton that receives scheduled execution futures
-/// from ExecutionSchedulePhase and waits for the results from the ExecutionPipeline.
+/// `consensus.decoupled = true` 时使用的单例 phase。
+///
+/// `ExecutionWaitPhase` 从 `ExecutionSchedulePhase` 接收已调度的 execution futures，
+/// 并等待 `ExecutionPipeline` 返回执行结果。
+///
+/// reset 时 phase 外层会丢弃/取消尚未完成的请求；如果 future 返回旧 block id，buffer manager
+/// 还会再次按 cursor 检查，避免旧结果污染新 pipeline。
 
 pub struct ExecutionWaitRequest {
+    /// 用于把异步执行结果匹配回 BufferItem 的最后一个 block id。
     pub block_id: HashValue,
     pub fut: ExecutionFut,
 }

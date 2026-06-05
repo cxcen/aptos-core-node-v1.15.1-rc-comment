@@ -39,8 +39,8 @@ use std::{collections::BTreeMap, mem, sync::Arc};
 pub(crate) struct NodeBroadcastHandler {
     dag: Arc<DagStore>,
     order_rule: Arc<dyn TOrderRule>,
-    /// Note: The mutex around BTreeMap is to work around Rust Sync semantics.
-    /// Fine grained concurrency is implemented by the DashSet below.
+    /// `BTreeMap` 外层 Mutex 用于满足 Rust Sync 语义；实际同一 `(round, author)` 的并发
+    /// 互斥由下面的 `DashSet` 完成，避免同一节点重复签名/持久化 vote。
     votes_by_round_peer: Mutex<BTreeMap<Round, BTreeMap<Author, Vote>>>,
     votes_fine_grained_lock: DashSet<(Round, Author)>,
     signer: Arc<ValidatorSigner>,
@@ -161,19 +161,17 @@ impl NodeBroadcastHandler {
             NodeBroadcastHandleError::StaleRound(current_round)
         );
 
-        // check which parents are missing in the DAG
+        // 找出本地 DAG 中缺失的父节点。
         let missing_parents: Vec<NodeCertificate> = node
             .parents()
             .iter()
             .filter(|parent| !dag_reader.exists(parent.metadata()))
             .cloned()
             .collect();
-        drop(dag_reader); // Drop the DAG store early as it is no longer required
+        drop(dag_reader); // 尽早释放 DAG 读锁，后续签名校验和 fetch 请求不需要持锁。
 
         if !missing_parents.is_empty() {
-            // For each missing parent, verify their signatures and voting power.
-            // Otherwise, a malicious node can send bad nodes with fake parents
-            // and cause this peer to issue unnecessary fetch requests.
+            // 对每个缺失父 certificate 先验证签名和投票权，防止恶意节点伪造父节点诱导本地发起 fetch。
             ensure!(
                 missing_parents
                     .iter()
@@ -181,8 +179,7 @@ impl NodeBroadcastHandler {
                 NodeBroadcastHandleError::InvalidParent
             );
 
-            // Don't issue fetch requests for parents of the lowest round in the DAG
-            // because they are already GC'ed
+            // 不为 DAG 最低 round 的父节点发起 fetch：这些父节点按窗口语义已经被 GC。
             if current_round > lowest_round {
                 if let Err(err) = self.fetch_requester.request_for_node(node) {
                     error!("request to fetch failed: {}", err);

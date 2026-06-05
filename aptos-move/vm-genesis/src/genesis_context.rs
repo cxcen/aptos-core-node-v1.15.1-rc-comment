@@ -19,7 +19,8 @@ use std::collections::{BTreeMap, HashMap};
 
 type Result<T, E = StateViewError> = std::result::Result<T, E>;
 
-// `StateView` has no data given we are creating the genesis
+// genesis 构造从空状态开始，只把即将发布的模块临时放进这个 `StateView`。
+// 这里不会读取真实数据库，也不会经过普通执行提交路径。
 pub(crate) struct GenesisStateView {
     state_data: HashMap<StateKey, Vec<u8>>,
 }

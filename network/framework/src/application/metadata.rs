@@ -7,17 +7,18 @@ use crate::{
 };
 use aptos_peer_monitoring_service_types::PeerMonitoringMetadata;
 use serde::{Deserialize, Serialize};
-
-/// The current connection state of a peer
-/// TODO: Allow nodes that are unhealthy to stay connected
+/// TODO: 后续允许不健康但仍需观察的节点保持连接。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum ConnectionState {
     Connected,
     Disconnecting,
-    Disconnected, // Currently unused (TODO: fix this!)
+    Disconnected, // 当前未使用；后续需要补齐显式断连状态的写入路径。
 }
 
-/// A container holding all relevant metadata for the peer.
+/// 保存某个 peer 的连接元数据、连接状态和 peer monitoring 观测信息。
+///
+/// 该结构是 `PeersAndMetadata` 缓存中对外暴露的值类型；更新路径会克隆并替换整份
+/// metadata，因此读者拿到的快照不会随底层写锁更新而原地变化。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PeerMetadata {
     pub(crate) connection_state: ConnectionState,
@@ -26,6 +27,7 @@ pub struct PeerMetadata {
 }
 
 impl PeerMetadata {
+    /// 使用已升级连接的 metadata 创建 peer metadata，初始状态为 connected。
     pub fn new(connection_metadata: ConnectionMetadata) -> Self {
         PeerMetadata {
             connection_state: ConnectionState::Connected,
@@ -34,7 +36,7 @@ impl PeerMetadata {
         }
     }
 
-    /// Creates and returns a new peer metadata for test environments
+    /// 为测试或 fuzzing 构造带指定 monitoring metadata 的 peer metadata。
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn new_for_test(
         connection_metadata: ConnectionMetadata,
@@ -47,20 +49,19 @@ impl PeerMetadata {
         }
     }
 
-    /// Returns true iff the peer is still connected
+    /// 当 peer 当前状态仍为 connected 时返回 true。
     pub fn is_connected(&self) -> bool {
         self.connection_state == ConnectionState::Connected
     }
 
-    /// Returns true iff the peer has advertised support for the given protocol
+    /// 当该 peer 在握手中声明支持给定协议时返回 true。
     pub fn supports_protocol(&self, protocol_id: ProtocolId) -> bool {
         self.connection_metadata
             .application_protocols
             .contains(protocol_id)
     }
 
-    /// Returns true iff the peer has advertised support for at least
-    /// one of the given protocols.
+    /// 当该 peer 支持给定协议列表中的至少一个协议时返回 true。
     pub fn supports_any_protocol(&self, protocol_ids: &[ProtocolId]) -> bool {
         let protocol_id_set = ProtocolIdSet::from_iter(protocol_ids);
         !self
@@ -70,22 +71,22 @@ impl PeerMetadata {
             .is_empty()
     }
 
-    /// Returns the set of supported protocols for the peer
+    /// 返回该 peer 在握手中声明的协议集合副本。
     pub fn get_supported_protocols(&self) -> ProtocolIdSet {
         self.connection_metadata.application_protocols.clone()
     }
 
-    /// Returns the connection state
+    /// 返回当前连接状态快照。
     pub fn get_connection_state(&self) -> ConnectionState {
         self.connection_state
     }
 
-    /// Returns a copy of the connection metadata
+    /// 返回连接 metadata 副本；其中包含连接方向、network id、地址和协商协议。
     pub fn get_connection_metadata(&self) -> ConnectionMetadata {
         self.connection_metadata.clone()
     }
 
-    /// Returns a reference to the peer monitoring metadata
+    /// 返回 peer monitoring metadata 引用，供延迟排序和健康状态读取。
     pub fn get_peer_monitoring_metadata(&self) -> &PeerMonitoringMetadata {
         &self.peer_monitoring_metadata
     }

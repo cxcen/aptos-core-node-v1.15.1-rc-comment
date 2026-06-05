@@ -63,7 +63,7 @@ use std::{
 const OBJECT_MODULE: &IdentStr = ident_str!("object");
 const OBJECT_STRUCT: &IdentStr = ident_str!("Object");
 
-/// Recursively substitute generic type parameters in a MoveType with actual type arguments.
+/// 在 `MoveType` 中递归地用实际 type arguments 替换泛型类型参数。
 fn substitute_type_in_move_type(
     move_type: &crate::move_types::MoveType,
     type_args: &[crate::move_types::MoveType],
@@ -89,7 +89,7 @@ fn substitute_type_in_move_type(
             items: Box::new(substitute_type_in_move_type(items, type_args)?),
         }),
         MoveType::Struct(struct_tag) => {
-            // Recursively substitute in struct generic_type_params
+            // 递归替换 struct 的 generic_type_params。
             if struct_tag.generic_type_params.is_empty() {
                 Ok(move_type.clone())
             } else {
@@ -102,15 +102,15 @@ fn substitute_type_in_move_type(
                 Ok(MoveType::Struct(new_struct_tag))
             }
         },
-        // For non-generic types, return as is
+        // 非泛型类型保持原样返回。
         _ => Ok(move_type.clone()),
     }
 }
 
-/// The Move converter for converting Move types to JSON
+/// 将 Move 类型和值转换为 REST JSON 的转换器。
 ///
-/// This reads the underlying BCS types and ABIs to convert them into
-/// JSON outputs
+/// 它读取底层 BCS 数据和 ABI，并按当前转换器可见的 Move layout 生成 JSON 输出。该输出是 API
+/// 表示，不等同于内部执行类型；对历史交易和资源而言，注释处标明的版本边界尤其重要。
 pub struct MoveConverter<'a, S> {
     inner: AptosValueAnnotator<'a, S>,
     db: Arc<dyn DbReader>,
@@ -307,7 +307,8 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
             success: info.status().is_success(),
             vm_status: self.explain_vm_status(info.status(), txn_aux_data),
             accumulator_root_hash: accumulator_root_hash.into(),
-            // TODO: the resource value is interpreted by the type definition at the version of the converter, not the version of the tx: must be fixed before we allow module updates
+            // TODO: resource value 当前按转换器所在版本的类型定义解释，而不是按交易版本解释；
+            // 允许 module update 前必须修正这个版本边界。
             changes: write_set
                 .into_write_op_iter()
                 .filter_map(|(sk, wo)| self.try_into_write_set_changes(sk, wo).ok())
@@ -472,7 +473,7 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
                     }
                 }
             },
-            // Deprecated.
+            // 已弃用。
             ModuleBundle(_) => bail!("Module bundle payload has been removed"),
             EncryptedPayload(encrypted) => {
                 use aptos_types::transaction::encrypted_payload::EncryptedPayload as EP;
@@ -582,7 +583,8 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
                     .collect::<Result<Vec<Vec<_>>>>()?;
                 WriteSetPayload {
                     write_set: WriteSet::DirectWriteSet(DirectWriteSet {
-                        // TODO: the resource value is interpreted by the type definition at the version of the converter, not the version of the tx: must be fixed before we allow module updates
+                        // TODO: resource value 当前按转换器所在版本的类型定义解释，而不是按交易版本解释；
+                        // 允许 module update 前必须修正这个版本边界。
                         changes: nested_writeset_changes
                             .into_iter()
                             .flatten()
@@ -811,9 +813,9 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
         } = user_transaction_request;
         Ok(RawTransaction::new(
             sender.into(),
-            // The `sequence_number` field is not used for processing orderless transactions.
-            // However, the `SignedTransaction` strucut has a mandatory sequence_number field.
-            // So, for orderless transactions, we chose to set the sequence_number to u64::MAX.
+            // 处理 orderless transaction 时不会使用 `sequence_number` 字段。
+            // 但 `SignedTransaction` 结构体要求必须存在 sequence_number，因此 orderless
+            // transaction 在这里统一设置为 u64::MAX。
             if replay_protection_nonce.is_none() {
                 sequence_number.into()
             } else {
@@ -862,7 +864,7 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
                     type_arguments.len()
                 );
 
-                // For generic entry functions, substitute type parameters before parsing arguments.
+                // 泛型 entry function 在解析参数前需要先替换 type parameters。
                 let args = if !type_arguments.is_empty() {
                     let instantiated_func =
                         self.instantiate_function_params(&func, &type_arguments)?;
@@ -925,7 +927,8 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
                 None => Err(anyhow::anyhow!("invalid transaction script bytecode")),
             }
         };
-        // TODO[Orderless]: After the new TransactionPayload format is fully deployed, output the TransactionPayload in V2 format here.
+        // TODO[Orderless]: 新 TransactionPayload 格式完全部署后，这里应输出 V2 格式的
+        // TransactionPayload。
         let ret = match payload {
             TransactionPayload::EntryFunctionPayload(entry_func_payload) => {
                 if let Some(nonce) = nonce {
@@ -1013,7 +1016,7 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
                 }
             },
             TransactionPayload::EncryptedTransactionPayload(encrypted) => {
-                // Only the Encrypted variant can be submitted; VerifyInput enforces this.
+                // 只有 Encrypted 变体可提交；VerifyInput 会强制执行该约束。
                 let (payload_hash, ciphertext_bytes, encryption_epoch, claimed_entry_fun) =
                     match encrypted {
                         EncryptedTransactionPayload::Encrypted(p) => (
@@ -1040,7 +1043,7 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
                     },
                 ))
             },
-            // Deprecated.
+            // 已弃用。
             TransactionPayload::ModuleBundlePayload(_) => {
                 bail!("Module bundle payload has been removed")
             },
@@ -1048,23 +1051,22 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
         Ok(ret)
     }
 
-    /// Substitute generic type parameters in function parameters with actual type arguments.
-    /// This is necessary when parsing arguments for generic entry functions.
+    /// 用实际 type arguments 替换函数参数中的泛型类型参数。
+    /// 解析泛型 entry function 参数时需要这一步。
     fn instantiate_function_params(
         &self,
         func: &MoveFunction,
         type_args: &[MoveType],
     ) -> Result<MoveFunction> {
-        // Substitute in all parameters
+        // 替换所有参数中的泛型类型。
         let new_params = func
             .params
             .iter()
             .map(|param| substitute_type_in_move_type(param, type_args))
             .collect::<Result<Vec<_>>>()?;
 
-        // Create new function with substituted parameters
-        // After instantiation with concrete type arguments, the function is no longer generic,
-        // so generic_type_params should be empty
+        // 使用替换后的参数创建新函数。
+        // 具体 type arguments 实例化后，函数不再是泛型函数，因此 generic_type_params 应为空。
         Ok(MoveFunction {
             name: func.name.clone(),
             visibility: func.visibility.clone(),
@@ -1116,10 +1118,9 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
             .collect::<Result<_>>()
     }
 
-    // Converts JSON object to `MoveValue`, which can be bcs serialized into the same
-    // representation in the DB.
-    // Notice that structs are of the `MoveStruct::Runtime` flavor, matching the representation in
-    // DB.
+    // 将 JSON object 转成 `MoveValue`，以便 BCS 序列化为与 DB 中相同的表示。
+    // 注意 struct 使用 `MoveStruct::Runtime` 形态，与 DB 表示匹配；这里同样受转换器可见版本的
+    // layout 约束。
     pub fn try_into_vm_value(
         &self,
         type_tag: &TypeTag,
@@ -1127,15 +1128,15 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
     ) -> Result<move_core_types::value::MoveValue> {
         let layout = match type_tag {
             TypeTag::Struct(boxed_struct) => {
-                // The current framework can't handle generics, so we handle this here
+                // 当前 framework 不能处理泛型，因此在这里特殊处理。
                 if boxed_struct.address == AccountAddress::ONE
                     && boxed_struct.module.as_ident_str() == OBJECT_MODULE
                     && boxed_struct.name.as_ident_str() == OBJECT_STRUCT
                 {
-                    // Objects are just laid out as an address
+                    // Object 在 layout 中只按 address 表示。
                     MoveTypeLayout::Address
                 } else {
-                    // For all other structs, use their set layout
+                    // 其它 struct 使用其既定 layout。
                     self.inner.view_fully_decorated_ty_layout(type_tag)?
                 }
             },
@@ -1173,14 +1174,12 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
                 self.try_into_vm_value_struct(struct_layout.as_ref(), val)?
             },
             MoveTypeLayout::Function => {
-                // TODO(#15664): do we actually need this? It appears the code here is dead and
-                //   nowhere used
+                // TODO(#15664): 这里是否仍然需要？这段代码看起来是 dead code，且没有使用点。
                 bail!("unexpected move type {:?} for value {:?}", layout, val)
             },
 
-            // Some values, e.g., signer or ones with custom serialization
-            // (native), are not stored to storage and so we do not expect
-            // to see them here.
+            // 部分值，例如 signer 或具有自定义序列化的 native 值，不会存入 storage，
+            // 因此这里不应看到它们。
             MoveTypeLayout::Signer | MoveTypeLayout::Native(..) => {
                 bail!("unexpected move type {:?} for value {:?}", layout, val)
             },
@@ -1211,9 +1210,9 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
         layout: &MoveStructLayout,
         val: Value,
     ) -> Result<move_core_types::value::MoveValue> {
-        // Handle enums with variants
+        // 处理带 variants 的 enum。
         if let MoveStructLayout::WithVariants { variants, .. } = layout {
-            // Expecting JSON format: { "variant_name": { "field1": value1, ... } }
+            // 期望的 JSON 格式为：{ "variant_name": { "field1": value1, ... } }。
             let obj = if let Value::Object(obj_fields) = val {
                 obj_fields
             } else {
@@ -1229,14 +1228,14 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
                 .next()
                 .ok_or_else(|| format_err!("Empty enum value."))?;
 
-            // Find the matching variant
+            // 查找匹配的 variant。
             let (variant_index, variant_layout) = variants
                 .iter()
                 .enumerate()
                 .find(|(_, v)| v.name.as_str() == variant_name)
                 .ok_or_else(|| format_err!("Variant {} not found.", variant_name))?;
 
-            // Validate that variant index fits in u16
+            // 校验 variant index 能放入 u16。
             if variant_index > u16::MAX as usize {
                 bail!(
                     "Variant index {} exceeds maximum value {}",
@@ -1245,7 +1244,7 @@ impl<'a, S: StateView> MoveConverter<'a, S> {
                 );
             }
 
-            // Parse variant fields
+            // 解析 variant 字段。
             let mut field_values = if let Value::Object(variant_fields) = variant_value {
                 variant_fields
             } else {

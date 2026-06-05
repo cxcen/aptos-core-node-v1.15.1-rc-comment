@@ -50,9 +50,10 @@ impl BlockPreparer {
             thread::sleep(Duration::from_millis(10));
             Err(ExecutorError::CouldNotGetData)
         });
-        //TODO(ibalajiarun): measure latency
+        // TODO(ibalajiarun): 这里后续应补充从 payload 物化到 QC 可用的分段延迟指标。
         let (txns, max_txns_from_block_to_execute, block_gas_limit) = tokio::select! {
-                // Poll the block qc future until a QC is received. Ignore None outcomes.
+                // 持续轮询 block QC future，直到收到真正的 QC；None 只表示当前没有可用 QC，
+                // 不能阻塞从 payload manager 直接取交易的路径。
                 Some(qc) = block_qc_fut => {
                     let block_voters = Some(qc.ledger_info().get_voters_bitvec().clone());
                     self.payload_manager.get_transactions(block, block_voters).await
@@ -86,7 +87,8 @@ impl BlockPreparer {
         let block_epoch = block.epoch();
         let block_timestamp_usecs = block.timestamp_usecs();
 
-        // Transaction filtering, deduplication and shuffling are CPU intensive tasks, so we run them in a blocking task.
+        // 交易过滤、去重和重排都可能消耗较多 CPU；放到 blocking task 中，避免占用
+        // consensus 主循环所在的 async executor。
         let result = tokio::task::spawn_blocking(move || {
             let filtered_txns = filter_block_transactions(
                 txn_filter_config,
@@ -119,7 +121,7 @@ impl BlockPreparer {
     }
 }
 
-/// Filters transactions in a block based on the filter configuration
+/// 按区块级过滤配置筛掉不允许进入执行的交易。
 fn filter_block_transactions(
     txn_filter_config: Arc<BlockTransactionFilterConfig>,
     block_id: HashValue,
@@ -128,12 +130,12 @@ fn filter_block_transactions(
     block_timestamp_usecs: u64,
     txns: Vec<SignedTransaction>,
 ) -> Vec<SignedTransaction> {
-    // If the transaction filter is disabled, return early
+    // 过滤器关闭时保持原交易顺序和内容，后续 dedup/shuffle 仍会按配置运行。
     if !txn_filter_config.is_enabled() {
         return txns;
     }
 
-    // Otherwise, filter the transactions
+    // 过滤器需要区块上下文，便于根据 proposer、epoch 或时间戳执行准入策略。
     txn_filter_config
         .block_transaction_filter()
         .filter_block_transactions(

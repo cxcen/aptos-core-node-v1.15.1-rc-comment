@@ -22,13 +22,13 @@ pub enum AggregationResult {
         randomness: Randomness,
         round: Round,
     },
-    /// The pipeline determined this block has no randomness transactions.
+    /// pipeline 已判定该 block 不含随机数交易，可跳过随机数聚合。
     Skip { round: Round },
 }
 
-/// A cloneable future that resolves to whether a block needs randomness.
-/// Resolves to `true` if the block needs randomness, `false` to skip.
-/// `Shared` allows the aggregation path to await the result.
+/// 可 clone 的 future，用于判断 block 是否需要随机数。
+///
+/// `true` 表示需要聚合随机数，`false` 表示跳过；`Shared` 允许多个聚合路径等待同一判定结果。
 pub type RandCheckFuture = Shared<BoxFuture<'static, bool>>;
 
 pub struct ShareAggregator<S> {
@@ -52,18 +52,15 @@ impl<S: TShare> ShareAggregator<S> {
         }
     }
 
-    /// Attempt to aggregate shares if threshold is met.
+    /// 在累计权重达到阈值时尝试聚合 share。
     ///
-    /// NOTE: This method is called while holding the `Mutex<RandStore>` lock.
-    /// `pre_aggregate_verify` below takes ~7ms on mainnet (150 validators), which blocks
-    /// all other share additions for any round during that time. A future improvement is to
-    /// move `pre_aggregate_verify` outside the lock into an async task with a failure recovery
-    /// path (e.g., an `Aggregating` state that retries on verification failure).
+    /// 注意：调用方持有 `Mutex<RandStore>` 时会进入本方法。下面的 `pre_aggregate_verify`
+    /// 在 mainnet 规模下可能耗时数毫秒，并阻塞所有 round 的 share 写入；后续可把预校验移到
+    /// 异步任务并增加失败恢复状态。
     ///
-    /// If `rand_check_rx` is provided, the spawned task will await it before aggregating.
-    /// If the future resolves to `false`, aggregation is skipped silently (the shared future
-    /// in rand_manager sends `Skip`).
-    /// If `None`, the task proceeds directly to aggregation.
+    /// 如果传入 `rand_check_rx`，后台任务会先等待 block 是否需要随机数；若结果为 `false`，
+    /// 聚合任务静默退出，真正的 `Skip` 由 `rand_manager` 中的 shared future 发送。
+    /// `None` 表示无需等待判定，直接聚合。
     pub fn try_aggregate(
         mut self,
         rand_config: &RandConfig,
@@ -80,7 +77,7 @@ impl<S: TShare> ShareAggregator<S> {
             BlockStage::RAND_ADD_ENOUGH_SHARE_SLOW,
         );
 
-        // Pre-verify shares before spawning to ensure aggregation will succeed.
+        // 生成聚合任务前先剔除可识别的坏 share，降低后台聚合失败概率。
         let _verify_timer = counters::RAND_PRE_AGGREGATE_VERIFY_DURATION.start_timer();
         let bad_authors =
             S::pre_aggregate_verify(self.shares.values(), rand_config, &rand_metadata.metadata);
@@ -97,13 +94,13 @@ impl<S: TShare> ShareAggregator<S> {
         }
 
         let rand_config = rand_config.clone();
+        // RandManager 在加入 metadata 前会先生成并保存 self share；因此进入 Decided 状态时必须能
+        // 返回 self share，供后续 RequestShare 或节点恢复重建响应。远端 share 单独达到阈值不应触发这里。
         let self_share = self
             .get_self_share()
             .expect("Aggregated item should have self share");
         tokio::spawn(async move {
-            // Await the rand_check result if provided.
-            // If the block has no randomness transactions, skip aggregation.
-            // Skip sending is handled by the shared future in rand_manager.
+            // 如有 rand_check，则先等待执行流水线确认该 block 需要随机数；Skip 发送由 manager 负责。
             if let Some(rx) = rand_check_rx {
                 if !rx.await {
                     return;
@@ -228,6 +225,8 @@ impl<S: TShare> RandItem<S> {
                     share_aggregator,
                     rand_check_future,
                 },
+                // Decided 只表示本 round 已启动或完成随机数聚合，并保留 self share 以便响应请求；
+                // 真正的 randomness 决定仍通过后台任务返回的 AggregationResult 驱动。
                 Either::Right(self_share) => RandItem::Decided { self_share },
             },
             item @ (RandItem::Decided { .. } | RandItem::PendingMetadata(_)) => item,
@@ -279,6 +278,11 @@ impl<S: TShare> RandItem<S> {
     }
 }
 
+/// 每个 epoch 的随机数 share 聚合状态机。
+///
+/// metadata 和 share 可以任意先后到达：share 先到时进入 `PendingMetadata`，block metadata 到达后
+/// 转为 `PendingDecision` 并按 metadata 过滤旧 share。达到阈值后保存 self share 进入 `Decided`，
+/// 以便后续 RequestShare 能恢复响应。
 pub struct RandStore<S> {
     epoch: u64,
     author: Author,
@@ -311,8 +315,7 @@ impl<S: TShare> RandStore<S> {
 
     pub fn reset(&mut self, round: u64) {
         self.update_highest_known_round(round);
-        // remove future rounds items in case they're already decided
-        // otherwise if the block re-enters the queue, it'll be stuck
+        // 删除目标 round 及之后的条目；这些条目若已 Decided，block 重新入队时会因旧状态卡住。
         let _ = self.rand_map.split_off(&round);
     }
 
@@ -356,8 +359,10 @@ impl<S: TShare> RandStore<S> {
         Ok(rand_item.has_decision())
     }
 
-    /// This should only be called after the block is added, returns None if already decided
-    /// Otherwise returns existing shares' authors
+    /// 仅在 block metadata 已加入后调用。
+    ///
+    /// 返回 `None` 表示已经决定或尚无可请求状态；否则返回当前已收到 share 的 authors，
+    /// 供 manager 只向缺失 author 请求 share。
     pub fn get_all_shares_authors(&self, round: Round) -> Option<HashSet<Author>> {
         self.rand_map
             .get(&round)
@@ -409,7 +414,7 @@ mod tests {
     use rand::thread_rng;
     use std::str::FromStr;
 
-    /// Captures important data items across the whole DKG-WVUF flow.
+    /// 捕获整个 DKG-WVUF 流程中的关键数据项。
     struct TestContext {
         authors: Vec<Author>,
         dealer_epoch: u64,

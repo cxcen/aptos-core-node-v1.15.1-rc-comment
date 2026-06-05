@@ -1,9 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Parallel data aggregation uses a `Delta` op. Every delta is is a state key
-//! (for accessing the storage) and an operation: a partial function with a
-//! postcondition.
+//! 并行 aggregator 输出使用 `Delta` op 表达。
+//!
+//! 每个 delta 都是带后置条件的偏函数：它必须应用到某个 storage 或 delayed field
+//! 基值上，并保证结果仍在 `[0, max_value]`。VM native 执行阶段可以只返回
+//! delayed id/布尔值并记录 delta；Block-STM 最终化时再把多个 delta 按交易顺序
+//! merge，并在基值不满足历史边界时返回 speculative error 或 Move abort。
 
 use crate::{
     bounded_math::{BoundedMath, SignedU128},
@@ -14,25 +17,27 @@ use aptos_types::error::{code_invariant_error, PanicOr};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct DeltaWithMax {
-    /// Delta which is the result of the execution.
+    /// 本次执行累计出的 delta。
     pub update: SignedU128,
-    /// The maximum value the aggregator can reach.
+    /// aggregator 允许达到的最大值。
     pub max_value: u128,
 }
 
 impl DeltaWithMax {
-    /// Creates a new delta op.
+    /// 创建不带额外历史的 delta。
     pub fn new(update: SignedU128, max_value: u128) -> Self {
         Self { max_value, update }
     }
 
-    /// Returns the kind of update for the delta op.
+    /// 返回 delta 的正负方向和绝对值。
     pub fn get_update(&self) -> SignedU128 {
         self.update
     }
 
-    /// Returns the result of delta application to `base` or error if
-    /// postcondition is not satisfied.
+    /// 将 delta 应用到 `base`。
+    ///
+    /// 若结果越过 `[0, max_value]`，返回 `DelayedFieldsSpeculativeError`；调用方
+    /// 决定这是 try_add/try_sub 的 `false`、V1 的 Move abort，还是并行执行重试。
     pub fn apply_to(&self, base: u128) -> Result<u128, DelayedFieldsSpeculativeError> {
         let math = BoundedMath::new(self.max_value);
         match self.update {
@@ -83,19 +88,23 @@ impl DeltaWithMax {
     }
 }
 
-/// Represents an update from aggregator's operation.
+/// 带执行历史的 aggregator delta。
+///
+/// `update` 是最终净变化，`history` 记录执行过程中成功和失败的边界。最终化时
+/// 不能只看净变化，因为 `+100 -100` 的净变化为 0，但中间的 `+100` 可能曾经
+/// overflow；历史用于保持和顺序执行一致的 abort/返回值语义。
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct DeltaOp {
-    /// History computed during the transaction execution.
+    /// 交易执行期记录的成功/失败边界。
     history: DeltaHistory,
-    /// The maximum value the aggregator can reach.
+    /// aggregator 允许达到的最大值。
     max_value: u128,
-    /// Delta which is the result of the execution.
+    /// 本次执行累计出的净 delta。
     update: SignedU128,
 }
 
 impl DeltaOp {
-    /// Creates a new delta op.
+    /// 创建带历史的 delta op。
     pub fn new(update: SignedU128, max_value: u128, history: DeltaHistory) -> Self {
         Self {
             history,
@@ -104,13 +113,15 @@ impl DeltaOp {
         }
     }
 
-    /// Returns the kind of update for the delta op.
+    /// 返回 delta 的正负方向和绝对值。
     pub fn get_update(&self) -> SignedU128 {
         self.update
     }
 
-    /// Returns the result of delta application to `base` or error if
-    /// postcondition is not satisfied.
+    /// 将带历史 delta 应用到 `base`。
+    ///
+    /// 先校验历史中的成功/失败边界，再应用净 delta。历史不匹配表示 speculative
+    /// 基值变化后顺序语义不同，必须向上层传播。
     pub fn apply_to(&self, base: u128) -> Result<u128, PanicOr<DelayedFieldsSpeculativeError>> {
         merge_data_and_delta(base, &self.update, &self.history, self.max_value)
     }
@@ -136,9 +147,9 @@ impl DeltaOp {
         Ok(DeltaOp::new(new_update, next_delta.max_value, new_history))
     }
 
-    /// Applies self on top of previous delta, merging them together. Note
-    /// that the strict ordering here is crucial for catching overflows
-    /// correctly.
+    /// 将当前 delta 应用到 `previous_delta` 之后并合并。
+    ///
+    /// 顺序不能交换；overflow/underflow 的历史边界依赖交易执行顺序。
     pub fn merge_with_previous_delta(
         &mut self,
         previous_delta: DeltaOp,
@@ -147,8 +158,8 @@ impl DeltaOp {
         Ok(())
     }
 
-    /// Applies next delta on top of self, merging two deltas together. This is a reverse
-    /// of `merge_with_previous_delta`.
+    /// 将 `next_delta` 应用到当前 delta 之后并合并。
+    /// 这是 `merge_with_previous_delta` 的反向调用形式。
     pub fn merge_with_next_delta(
         &mut self,
         next_delta: DeltaOp,
@@ -183,7 +194,7 @@ impl std::fmt::Debug for DeltaOp {
     }
 }
 
-/// Serializes value after delta application.
+/// 序列化最终物化出的 aggregator 值，供 V1 write op 写回 storage。
 pub fn serialize(value: &u128) -> Vec<u8> {
     bcs::to_bytes(value).expect("unexpected serialization error in aggregator")
 }

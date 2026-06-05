@@ -145,8 +145,8 @@ impl AptosDB {
                 hot_state_config,
             )?;
 
-        // Seed pruner progress after `delete_on_restart` wipes the hot_state_kv_db, before
-        // initializing the pruner, so the pruner doesn't catch up from 0 over an empty DB.
+        // `delete_on_restart` 会先清空 hot_state_kv_db；在初始化 pruner 之前把进度播种到当前
+        // synced version，避免 pruner 对一个空 DB 从 0 开始追赶。
         if !readonly
             && hot_state_config.delete_on_restart
             && let Some(db) = hot_state_kv_db.as_ref()
@@ -171,6 +171,8 @@ impl AptosDB {
 
         if !readonly {
             if let Some(version) = myself.get_synced_version()? {
+                // 启动时用已经确认的 synced version 唤醒 ledger/state KV pruner。state KV 直接跟随
+                // 交易写入进度；它的安全窗口由 stale value index 和 pruner progress 约束。
                 myself
                     .ledger_pruner
                     .maybe_set_pruner_target_db_version(version);
@@ -184,6 +186,8 @@ impl AptosDB {
                 }
             }
             if let Some(version) = myself.get_latest_state_checkpoint_version()? {
+                // state merkle pruner 只能以最新已持久化 checkpoint 为目标。交易可以先 pre-commit
+                // 到 ledger/state KV，但 JMT stale node 只有在对应 snapshot root 落盘后才有可证明边界。
                 myself
                     .state_store
                     .state_pruner
@@ -226,11 +230,11 @@ impl AptosDB {
         .expect("Unable to open AptosDB")
     }
 
-    /// Truncates the DB at `db_dir` to `target_version`.
+    /// 把 `db_dir` 下的 DB 截断到 `target_version`。
     ///
-    /// Opens the raw sub-databases, sets the overall commit progress to
-    /// `target_version`, truncates all sub-databases to be consistent, and
-    /// catches up the state merkle DB by replaying write sets if needed.
+    /// 该工具直接打开各子库，先把 overall commit progress 设为目标版本，再截断 ledger/state
+    /// 相关子库使其版本一致；如果 state merkle DB 因历史提交/分片状态落后，则通过 replay write set
+    /// 追平到目标版本，保证后续 root hash 查询与 ledger metadata 对齐。
     #[cfg(any(test, feature = "db-debugger"))]
     pub(crate) fn truncate_to_version(
         db_dir: &StorageDirPaths,
@@ -258,6 +262,8 @@ impl AptosDB {
         let hot_state_kv_db = hot_state_kv_db.map(Arc::new);
         let state_kv_db = Arc::new(state_kv_db);
 
+        // 先把最终确认进度降到目标版本，再让 state store 按各子库 progress 清理多写数据。
+        // 如果在后续截断中崩溃，下次启动仍会把 `OverallCommitProgress` 视为目标真相继续收敛。
         let mut batch = SchemaBatch::new();
         batch.put::<DbMetadataSchema>(
             &DbMetadataKey::OverallCommitProgress,
@@ -387,8 +393,8 @@ impl AptosDB {
         block_height: u64,
         block_info: BlockInfo,
     ) -> Result<(Version, Version, NewBlockEvent)> {
-        // N.b. Must use committed_version because if synced version is used, we won't be able
-        // to tell the end of the latest block.
+        // 注意：这里必须使用 committed version。synced version 可能落在最新 block 中间，无法判断
+        // 最新 block 的结束版本。
         let committed_version = self.get_latest_ledger_info_version()?;
         ensure!(
             block_info.first_version() <= committed_version,
@@ -396,7 +402,7 @@ impl AptosDB {
             block_info.first_version(),
         );
 
-        // TODO(grao): Consider return BlockInfo instead of NewBlockEvent.
+        // TODO(grao): 考虑直接返回 BlockInfo，而不是通过 NewBlockEvent 还原 API 视图。
         let new_block_event = self
             .ledger_db
             .event_db()
@@ -474,7 +480,7 @@ where
     }
 }
 
-// Convert requested range and order to a range in ascending order.
+// 将请求的范围和顺序转换成升序范围，便于测试复用 reader 的分页逻辑。
 #[cfg(test)]
 pub(super) fn get_first_seq_num_and_limit(
     order: Order,

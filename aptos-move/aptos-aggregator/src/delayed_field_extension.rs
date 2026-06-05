@@ -1,6 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Aggregator V2 / Snapshot / Derived delayed field 的交易内状态。
+//!
+//! native 通过 resolver 生成 `DelayedFieldID`，并在这里记录 `Create` 或 `Apply`
+//! 变更。`AggregatorDelta` 可以和旧 delta 合并；`SnapshotDelta` 捕获交易开始时
+//! base aggregator 加 delta 的值；`SnapshotDerived` 则依赖交易结束时 snapshot 的值。
+//! Block-STM 在最终化边界把这些 delayed change 交换进资源写集，VM native 本身只
+//! 返回 `SmallVec` 中的 id 或普通值，不直接提交 storage。
+
 use crate::{
     bounded_math::{BoundedMath, SignedU128},
     delayed_change::{ApplyBase, DelayedApplyChange, DelayedChange},
@@ -26,15 +34,23 @@ fn get_delayed_field_value_from_storage(
     resolver.get_delayed_field_value(id)
 }
 
-/// Stores all information about aggregators (how many have been created or
-/// removed), what are their states, etc. per single transaction).
+/// 单笔交易内所有 delayed field 的扩展状态。
+///
+/// key 是 `DelayedFieldID`，value 记录新建值或延迟应用公式。这里保存的是 VM
+/// 执行输出的中间形态；真正写回资源或资源组发生在执行器的 delayed field
+/// exchange/finalization 阶段。
 #[derive(Default)]
 pub struct DelayedFieldData {
-    // All aggregator instances that exist in the current transaction.
+    // 当前交易创建或修改过的 delayed field。
     delayed_fields: BTreeMap<DelayedFieldID, DelayedChange<DelayedFieldID>>,
 }
 
 impl DelayedFieldData {
+    /// 尝试把 `input` delta 应用到指定 aggregator delayed field，并在成功时记录变更。
+    ///
+    /// 若返回 `Ok(false)`，表示 Move native 的 try_add/try_sub 语义应返回失败值，
+    /// 而不是 VM abort；resolver 返回的 `DelayedFieldsSpeculativeError` 则表示
+    /// 并行推测读写边界不一致，需要由 VM/Block-STM 处理。
     pub fn try_add_delta(
         &mut self,
         id: DelayedFieldID,
@@ -45,6 +61,11 @@ impl DelayedFieldData {
         self.try_add_or_check_delta(id, max_value, input, resolver, true)
     }
 
+    /// 检查或应用一次 aggregator delta。
+    ///
+    /// `apply_delta == false` 时只查询结果，不写入 `delayed_fields`，用于 native
+    /// 先判断 try_add/try_sub 返回布尔值；`true` 时把 delta merge 进交易内输出。
+    /// delta 绝对值超过 `max_value` 直接返回 `false`，因为该操作按 Move 语义不可成功。
     pub fn try_add_or_check_delta(
         &mut self,
         id: DelayedFieldID,
@@ -53,7 +74,7 @@ impl DelayedFieldData {
         resolver: &dyn DelayedFieldResolver,
         apply_delta: bool,
     ) -> PartialVMResult<bool> {
-        // No need to record or check or try, if input value exceeds the bound.
+        // 输入本身已超过边界时，不需要触发 resolver，也不能记录为写入。
         if input.abs() > max_value {
             return Ok(false);
         }
@@ -90,6 +111,8 @@ impl DelayedFieldData {
                     DelayedChange::Apply(DelayedApplyChange::AggregatorDelta {
                         delta: previous_delta,
                     }) => {
+                        // 已有 delta 时先让 resolver 判断“旧累计 delta + 新 delta”
+                        // 是否仍与当前推测基值兼容，成功后再合并输出 delta。
                         let result = resolver.delayed_field_try_add_delta_outcome(
                             &id,
                             &previous_delta.update,
@@ -113,15 +136,20 @@ impl DelayedFieldData {
         }
     }
 
-    /// Creates and a new Aggregator with a given `id` and a `max_value`. The value
-    /// of a new aggregator is always known, therefore it is created in a data
-    /// state, with a zero-initialized value.
+    /// 在当前交易内创建新的 Aggregator delayed field。
+    ///
+    /// 新建 aggregator 的值固定为 0，直接记录为 `Create(Aggregator(0))`，不需要
+    /// storage 基值或 delta history。
     pub fn create_new_aggregator(&mut self, id: DelayedFieldID) {
         let aggregator = DelayedChange::Create(DelayedFieldValue::Aggregator(0));
         self.delayed_fields.insert(id, aggregator);
     }
 
-    /// Implements logic for doing a read on DelayedField.
+    /// 按指定位置读取 delayed field 值。
+    ///
+    /// `BeforeCurrentTxn` 用于 SnapshotDelta，它必须基于交易开始时的 aggregator；
+    /// `AfterCurrentTxn` 用于普通 read 和 Derived，读取当前交易所有 delayed change
+    /// 应用后的值。若 id 不在交易内表中，则委托 resolver 读取推测 storage 视图。
     fn read_value(
         &self,
         id: DelayedFieldID,
@@ -137,7 +165,7 @@ impl DelayedFieldData {
                         ).into())
                     },
                     ReadPosition::AfterCurrentTxn => {
-                        // If aggregator knows the value, return it.
+                        // 新建值已经确定，直接复制返回。
                         Ok(value.clone())
                     },
                 }
@@ -183,11 +211,12 @@ impl DelayedFieldData {
         let aggregator = self.delayed_fields.get(&aggregator_id);
 
         let change = match aggregator {
-            // If aggregator is in Create state, we don't need to depend on it, and can just take the value.
+            // 新建 aggregator 的值已知，snapshot 可直接成为确定值。
             Some(DelayedChange::Create(DelayedFieldValue::Aggregator(value))) => {
                 DelayedChange::Create(DelayedFieldValue::Snapshot(*value))
             },
             Some(DelayedChange::Apply(DelayedApplyChange::AggregatorDelta { delta, .. })) => {
+                // 已存在 delta 时，snapshot 依赖交易开始时的 base aggregator 加当前 delta。
                 if max_value != delta.max_value {
                     return Err(code_invariant_error(
                         "Tried to snapshot an aggregator with a different max value",
@@ -200,6 +229,8 @@ impl DelayedFieldData {
                 })
             },
             None => DelayedChange::Apply(DelayedApplyChange::SnapshotDelta {
+                // 未在本交易触达过的 aggregator 仍可创建 snapshot；用 +0 delta 表示
+                // snapshot 依赖交易开始时的 storage 值。
                 base_aggregator: aggregator_id,
                 delta: DeltaWithMax {
                     update: SignedU128::Positive(0),
@@ -237,7 +268,7 @@ impl DelayedFieldData {
         value: Vec<u8>,
         resolver: &dyn DelayedFieldResolver,
     ) -> PartialVMResult<DelayedFieldID> {
-        // cast shouldn't fail because we assert on low limit for value before this call.
+        // 调用方已限制字符串长度；若宽度仍超过 u32，是 VM 扩展内部不变量错误。
         let width =
             u32::try_from(calculate_width_for_constant_string(value.len())).map_err(|_| {
                 code_invariant_error("Calculated DerivedStringSnapshot width exceeds u32")
@@ -277,7 +308,7 @@ impl DelayedFieldData {
         resolver: &dyn DelayedFieldResolver,
     ) -> PartialVMResult<DelayedFieldID> {
         let snapshot = self.delayed_fields.get(&snapshot_id);
-        // cast shouldn't fail because we assert on low limit for prefix and suffix before this call.
+        // 调用方已限制 prefix/suffix 长度；宽度溢出表示扩展内部不变量错误。
         let width = u32::try_from(calculate_width_for_integer_embedded_string(
             prefix.len() + suffix.len(),
             snapshot_id,
@@ -286,11 +317,12 @@ impl DelayedFieldData {
         let formula = SnapshotToStringFormula::Concat { prefix, suffix };
 
         let change = match snapshot {
-            // If snapshot is in Create state, we don't need to depend on it, and can just take the value.
+            // Snapshot 已有确定值时，可立即派生字符串，避免在最终化阶段重复计算。
             Some(DelayedChange::Create(DelayedFieldValue::Snapshot(value))) => {
                 DelayedChange::Create(DelayedFieldValue::Derived(formula.apply_to(*value)))
             },
             Some(DelayedChange::Apply(DelayedApplyChange::SnapshotDelta { .. })) | None => {
+                // Snapshot 仍是 delayed 形式时，Derived 必须依赖交易结束时的 snapshot 值。
                 DelayedChange::Apply(DelayedApplyChange::SnapshotDerived {
                     base_snapshot: snapshot_id,
                     formula,
@@ -309,7 +341,7 @@ impl DelayedFieldData {
         Ok(new_id)
     }
 
-    /// Unpacks aggregator data.
+    /// 拆出交易内 delayed field change set，交给 VM 输出和 Block-STM 最终化阶段。
     pub fn into(self) -> BTreeMap<DelayedFieldID, DelayedChange<DelayedFieldID>> {
         self.delayed_fields
     }

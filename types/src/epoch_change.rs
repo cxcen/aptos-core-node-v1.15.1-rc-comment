@@ -10,31 +10,29 @@ use proptest::{collection::vec, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 
-/// The verification of the epoch change proof starts with verifier that is trusted by the
-/// client: could be either a waypoint (upon startup) or a known epoch info.
+/// epoch change proof 的验证从客户端信任的 verifier 开始：它可以是启动时使用的 waypoint，
+/// 也可以是已知的 epoch 信息。
 pub trait Verifier: Debug + Send + Sync {
-    /// Verify if the ledger_info is trust worthy.
+    /// 验证 ledger_info 是否可信。
     fn verify(&self, ledger_info: &LedgerInfoWithSignatures) -> Result<()>;
 
-    /// Returns true in case the given epoch is larger than the existing verifier can support.
-    /// In this case the EpochChangeProof should be verified and the verifier updated.
+    /// 当给定 epoch 超出现有 verifier 可支持范围时返回 true。
+    /// 此时需要验证 `EpochChangeProof` 并更新 verifier。
     fn epoch_change_verification_required(&self, epoch: u64) -> bool;
 
-    /// Returns true if the given [`LedgerInfo`] is stale and probably in our
-    /// trusted prefix.
+    /// 如果给定 [`LedgerInfo`] 已经过期且很可能位于本地受信前缀中，则返回 true。
     ///
-    /// For example, if we have a waypoint with version 5, an epoch change ledger
-    /// info with version 3 < 5 is already in our trusted prefix and so we can
-    /// ignore it.
+    /// 例如，如果本地 waypoint 的 version 为 5，那么 version 3 < 5 的 epoch change ledger info
+    /// 已经位于本地受信前缀中，可以忽略。
     ///
-    /// Likewise, if we're in epoch 10 with the corresponding validator set, an
-    /// epoch change ledger info with epoch 6 can be safely ignored.
+    /// 同理，如果本地已经处于 epoch 10 并拥有相应验证者集合，那么 epoch 6 的 epoch change
+    /// ledger info 可以安全忽略。
     fn is_ledger_info_stale(&self, ledger_info: &LedgerInfo) -> bool;
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-/// A vector of LedgerInfo with contiguous increasing epoch numbers to prove a sequence of
-/// epoch changes from the first LedgerInfo's epoch.
+/// epoch 编号连续递增的 `LedgerInfo` 向量，用于证明从首个 `LedgerInfo` 的 epoch 开始的一系列
+/// epoch 变更。
 pub struct EpochChangeProof {
     pub ledger_info_with_sigs: Vec<LedgerInfoWithSignatures>,
     pub more: bool,
@@ -47,7 +45,7 @@ impl EpochChangeProof {
         }
     }
 
-    /// The first/lowest epoch of the proof to indicate which epoch this proof is helping with
+    /// proof 中第一个也是最低的 epoch，用于表示该 proof 正在辅助验证哪个 epoch。
     pub fn epoch(&self) -> Result<u64> {
         self.ledger_info_with_sigs
             .first()
@@ -55,14 +53,13 @@ impl EpochChangeProof {
             .ok_or_else(|| format_err!("Empty EpochChangeProof"))
     }
 
-    /// Verify the proof is correctly chained with known epoch and validator
-    /// verifier and return the [`LedgerInfoWithSignatures`] to start target epoch.
+    /// 验证该 proof 是否能与已知 epoch 和验证者 verifier 正确串联，并返回用于进入目标 epoch 的
+    /// [`LedgerInfoWithSignatures`]。
     ///
-    /// In case a waypoint is present, it's going to be used for verifying the
-    /// very first epoch change (it's the responsibility of the caller to not
-    /// pass a waypoint in case it's not needed).
+    /// 如果传入的是 waypoint，它会用于验证第一个 epoch change。调用方需要确保只在必要时传入
+    /// waypoint。
     ///
-    /// We will also skip any stale ledger info's in the [`EpochChangeProof`].
+    /// 验证过程中也会跳过 [`EpochChangeProof`] 中已经过期的 ledger info。
     pub fn verify(&self, verifier: &dyn Verifier) -> Result<&LedgerInfoWithSignatures> {
         ensure!(
             !self.ledger_info_with_sigs.is_empty(),
@@ -79,35 +76,28 @@ impl EpochChangeProof {
         for ledger_info_with_sigs in self
             .ledger_info_with_sigs
             .iter()
-            // Skip any stale ledger infos in the proof prefix. Note that with
-            // the assertion above, we are guaranteed there is at least one
-            // non-stale ledger info in the proof.
+            // 跳过 proof 前缀中已经过期的 ledger info。注意，上面的断言保证 proof 中至少有一个
+            // 未过期 ledger info。
             //
-            // It's useful to skip these stale ledger infos to better allow for
-            // concurrent client requests.
+            // 跳过这些过期 ledger info 有助于支持并发客户端请求。
             //
-            // For example, suppose the following:
+            // 例如，假设：
             //
-            // 1. My current trusted state is at epoch 5.
-            // 2. I make two concurrent requests to two validators A and B, who
-            //    live at epochs 9 and 11 respectively.
+            // 1. 当前受信状态位于 epoch 5。
+            // 2. 同时向验证者 A 和 B 发出请求，二者分别位于 epoch 9 和 epoch 11。
             //
-            // If A's response returns first, I will ratchet my trusted state
-            // to epoch 9. When B's response returns, I will still be able to
-            // ratchet forward to 11 even though B's EpochChangeProof
-            // includes a bunch of stale ledger infos (for epochs 5, 6, 7, 8).
+            // 如果 A 的响应先返回，本地受信状态会推进到 epoch 9。当 B 的响应返回时，即使 B 的
+            // EpochChangeProof 包含一批已经过期的 ledger info（epoch 5、6、7、8），本地仍然可以
+            // 继续推进到 epoch 11。
             //
-            // Of course, if B's response returns first, we will reject A's
-            // response as it's completely stale.
+            // 如果 B 的响应先返回，则之后会拒绝 A 的响应，因为它已经完全过期。
             .skip_while(|&ledger_info_with_sigs| {
                 verifier.is_ledger_info_stale(ledger_info_with_sigs.ledger_info())
             })
         {
-            // Try to verify each (epoch -> epoch + 1) jump in the EpochChangeProof.
+            // 尝试验证 EpochChangeProof 中每一次 (epoch -> epoch + 1) 跳转。
             verifier_ref.verify(ledger_info_with_sigs)?;
-            // While the original verification could've been via waypoints,
-            // all the next epoch changes are verified using the (already
-            // trusted) validator sets.
+            // 初始验证可能通过 waypoint 完成，但后续 epoch change 都使用已经受信的验证者集合验证。
             verifier_ref = ledger_info_with_sigs
                 .ledger_info()
                 .next_epoch_state()
@@ -150,8 +140,8 @@ mod tests {
         let mut valid_ledger_info = vec![];
         let mut validator_verifier = vec![];
 
-        // We generate end-epoch ledger info for epoch 1 to 10, each signed by the current
-        // validator set and carrying the next epoch info.
+        // 生成 epoch 1 到 10 的 end-epoch ledger info；每个都由当前验证者集合签名，并携带下一
+        // epoch 信息。
         let (mut current_signers, current_verifier) = random_validator_verifier(1, None, true);
         let mut current_verifier = Arc::new(current_verifier);
         let mut current_version = 123;
@@ -196,7 +186,7 @@ mod tests {
             current_version += 1;
         }
 
-        // Test well-formed proof will succeed
+        // 格式正确的 proof 会验证成功。
         let proof_1 = EpochChangeProof::new(valid_ledger_info.clone(), /* more = */ false);
         assert!(proof_1
             .verify(&EpochState {
@@ -214,7 +204,7 @@ mod tests {
             })
             .is_ok());
 
-        // Test proof with stale prefix will verify
+        // 带过期前缀的 proof 仍会验证成功。
         assert!(proof_1
             .verify(&EpochState {
                 epoch: all_epoch[4],
@@ -222,7 +212,7 @@ mod tests {
             })
             .is_ok());
 
-        // Test empty proof will fail verification
+        // 空 proof 会验证失败。
         let proof_3 = EpochChangeProof::new(vec![], /* more = */ false);
         assert!(proof_3
             .verify(&EpochState {
@@ -231,7 +221,7 @@ mod tests {
             })
             .is_err());
 
-        // Test non contiguous proof will fail
+        // 非连续 proof 会验证失败。
         let mut list = valid_ledger_info[3..5].to_vec();
         list.extend_from_slice(&valid_ledger_info[8..9]);
         let proof_4 = EpochChangeProof::new(list, /* more = */ false);
@@ -242,7 +232,7 @@ mod tests {
             })
             .is_err());
 
-        // Test non increasing proof will fail
+        // 非递增 proof 会验证失败。
         let mut list = valid_ledger_info.clone();
         list.reverse();
         let proof_5 = EpochChangeProof::new(list, /* more = */ false);
@@ -253,7 +243,7 @@ mod tests {
             })
             .is_err());
 
-        // Test proof with invalid signatures will fail
+        // 带无效签名的 proof 会验证失败。
         let proof_6 = EpochChangeProof::new(
             vec![LedgerInfoWithSignatures::new(
                 valid_ledger_info[0].ledger_info().clone(),
@@ -268,24 +258,24 @@ mod tests {
             })
             .is_err());
 
-        // Test proof with waypoint corresponding to the first epoch change succeeds.
+        // 与第一个 epoch change 对应的 waypoint 会验证成功。
         let waypoint_for_1_to_2 =
             Waypoint::new_epoch_boundary(valid_ledger_info[0].ledger_info()).unwrap();
         assert!(proof_1.verify(&waypoint_for_1_to_2).is_ok());
 
-        // Test proof with stale prefix will verify with a Waypoint
+        // 带过期前缀的 proof 也可以通过 Waypoint 验证。
         let waypoint_for_5_to_6 =
             Waypoint::new_epoch_boundary(valid_ledger_info[4].ledger_info()).unwrap();
         assert!(proof_1.verify(&waypoint_for_5_to_6).is_ok());
 
-        // Waypoint before proof range will fail to verify
+        // proof 范围之前的 Waypoint 会验证失败。
         let waypoint_for_3_to_4 =
             Waypoint::new_epoch_boundary(valid_ledger_info[2].ledger_info()).unwrap();
         let proof_7 =
             EpochChangeProof::new(valid_ledger_info[4..8].to_vec(), /* more */ false);
         assert!(proof_7.verify(&waypoint_for_3_to_4).is_err());
 
-        // Waypoint after proof range will fail to verify
+        // proof 范围之后的 Waypoint 会验证失败。
         let proof_8 = EpochChangeProof::new(valid_ledger_info[..1].to_vec(), /* more */ false);
         assert!(proof_8.verify(&waypoint_for_3_to_4).is_err());
     }

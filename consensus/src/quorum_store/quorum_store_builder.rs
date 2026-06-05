@@ -47,7 +47,9 @@ use futures_channel::mpsc::{Receiver, Sender};
 use std::{sync::Arc, time::Duration};
 
 pub enum QuorumStoreBuilder {
+    /// 兼容路径：proposal payload 直接从 mempool 拉取，不产生 ProofOfStore。
     DirectMempool(DirectMempoolInnerBuilder),
+    /// 完整 QS 路径：batch 先本地持久化、广播、收集签名，再以 ProofOfStore/inline/opt batch 进入 proposal。
     QuorumStore(InnerBuilder),
 }
 
@@ -121,7 +123,7 @@ impl DirectMempoolInnerBuilder {
     }
 }
 
-// TODO: push most things to config
+// TODO: 将大部分参数下沉到 config。
 pub struct InnerBuilder {
     epoch: u64,
     author: Author,
@@ -241,6 +243,8 @@ impl InnerBuilder {
     fn create_batch_store(&mut self) -> Arc<BatchReaderImpl<NetworkSender>> {
         let signer = ValidatorSigner::new(self.author, self.consensus_key.clone());
 
+        // BatchStore 初始化需要最近 committed timestamp 来清理过期 batch。
+        // 对新 epoch，持久化的 batch id 用于恢复本地 batch 序号，避免重启后复用同一 batch id。
         let latest_ledger_info_with_sigs = self
             .aptos_db
             .get_latest_ledger_info()
@@ -258,6 +262,9 @@ impl InnerBuilder {
             self.network_sender.clone(),
             self.verifier.clone(),
         );
+        // BatchStore 是 DB 恢复语义的核心：batch 先写入 DB，再广播给 peers。
+        // 节点重启后可从 DB 找回已广播的本地 batch；如果 peer 请求时本地没有 payload，
+        // batch_serve 会返回 NotFound/LI，调用方再根据 expiration 判断是否停止重试。
         let batch_store = BatchStore::new(
             self.epoch,
             is_new_epoch,
@@ -283,7 +290,7 @@ impl InnerBuilder {
         Sender<CoordinatorCommand>,
         aptos_channel::Sender<AccountAddress, IncomingBatchRetrievalRequest>,
     ) {
-        // TODO: parameter? bring back back-off?
+        // TODO: 是否需要参数化，或恢复 back-off？
         let interval = tokio::time::interval(Duration::from_millis(
             self.config.batch_generation_poll_interval_ms as u64,
         ));
@@ -323,6 +330,8 @@ impl InnerBuilder {
             )
         );
 
+        // 远端 batch coordinator 校验并落盘收到的 batch；只有落盘成功后才会进一步签收，
+        // 避免为本地不可恢复的 payload 贡献 ProofOfStore。
         for (i, remote_batch_coordinator_cmd_rx) in
             self.remote_batch_coordinator_cmd_rx.into_iter().enumerate()
         {
@@ -349,6 +358,8 @@ impl InnerBuilder {
         }
 
         let proof_coordinator_cmd_rx = self.proof_coordinator_cmd_rx.take().unwrap();
+        // proof coordinator 收集对本地 batch 的签名并形成 ProofOfStore。
+        // 是否广播 proof 由配置控制；无论是否广播，ProofOfStore 都只表达 payload 可用性。
         let proof_coordinator = ProofCoordinator::new(
             self.config.proof_timeout_ms,
             self.author,
@@ -368,6 +379,8 @@ impl InnerBuilder {
         );
 
         let proof_manager_cmd_rx = self.proof_manager_cmd_rx.take().unwrap();
+        // proof manager 接收 ProofOfStore 和 consensus payload request，维护 back pressure
+        // 以及 proof/inline/opt batch 的拉取边界。
         let proof_manager = ProofManager::new(
             self.author,
             self.config.back_pressure.backlog_txn_limit_count,
@@ -410,6 +423,8 @@ impl InnerBuilder {
             info!(epoch = epoch, "Batch retrieval task starts");
             while let Some(rpc_request) = batch_retrieval_rx.next().await {
                 counters::RECEIVED_BATCH_REQUEST_COUNT.inc();
+                // batch retrieval 只按 digest 返回本地已持久化 payload。
+                // 找不到时返回最新 LI，让请求方用链上时间和 batch expiration 决定是否继续重试。
                 let response = if let Ok(value) =
                     batch_store.get_batch_from_local(&rpc_request.req.digest())
                 {
@@ -461,7 +476,7 @@ impl InnerBuilder {
         (
             Arc::from(QuorumStorePayloadManager::new(
                 batch_reader,
-                // TODO: remove after splitting out clean requests
+                // TODO: 拆分出 clean requests 后移除。
                 Box::new(QuorumStoreCommitNotifier::new(self.coordinator_tx.clone())),
                 consensus_publisher,
                 self.verifier.get_ordered_account_addresses(),

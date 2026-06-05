@@ -48,7 +48,9 @@ pub static SHARDED_BLOCK_EXECUTION_BY_ROUNDS_SECONDS: Lazy<HistogramVec> = Lazy:
     .unwrap()
 });
 
-/// Count of the committed transactions since last restart.
+/// 统计最近一次重启以来 sharded executor 按 shard/round 观测到的交易数。
+///
+/// 该指标记录的是执行输出聚合前的分片维度，不表示交易已经提交到存储。
 pub static SHARDED_BLOCK_EXECUTOR_TXN_COUNT: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "sharded_block_executor_txn_count",
@@ -60,9 +62,9 @@ pub static SHARDED_BLOCK_EXECUTOR_TXN_COUNT: Lazy<HistogramVec> = Lazy::new(|| {
 
 pub static SHARDED_EXECUTOR_SERVICE_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
-        // metric name
+        // 指标名：记录每个 shard 执行区块的耗时。
         "sharded_executor_execute_block_seconds",
-        // metric description
+        // 指标说明：包含状态拉取、跨 shard 通信以及结果发送给 coordinator 的时间。
         "Time spent in seconds on executing a block on a shard including: \
          1. execute_block: fetching state values and cross-shard communications; \
          2. result_tx: TX of results to coordinator.",

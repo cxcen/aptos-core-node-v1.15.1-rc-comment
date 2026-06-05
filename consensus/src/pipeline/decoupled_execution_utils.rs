@@ -24,7 +24,10 @@ use std::sync::{
     Arc,
 };
 
-/// build channels and return phases and buffer manager
+/// 构建 channel，并返回各个 phase 与 buffer manager。
+///
+/// 这里把 execution schedule/wait、signing、persisting 四个 phase 串到同一个 buffer manager。
+/// `reset_flag` 由所有 phase 共享，reset 时用于让 in-flight 请求尽快停止向旧 epoch 回写。
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_phases_and_buffer_manager(
     author: Author,
@@ -51,7 +54,7 @@ pub fn prepare_phases_and_buffer_manager(
     let reset_flag = Arc::new(AtomicBool::new(false));
     let ongoing_tasks = Arc::new(AtomicU64::new(0));
 
-    // Execution Phase
+    // Execution schedule phase：只启动/接通 block 内部执行 future，不等待结果。
     let (execution_schedule_phase_request_tx, execution_schedule_phase_request_rx) =
         create_channel::<CountedRequest<ExecutionRequest>>();
     let (execution_schedule_phase_response_tx, execution_schedule_phase_response_rx) =
@@ -76,7 +79,7 @@ pub fn prepare_phases_and_buffer_manager(
         reset_flag.clone(),
     );
 
-    // Signing Phase
+    // Signing phase：对 execution result 生成 commit vote，本阶段不负责聚合 quorum。
     let (signing_phase_request_tx, signing_phase_request_rx) =
         create_channel::<CountedRequest<SigningRequest>>();
     let (signing_phase_response_tx, signing_phase_response_rx) =
@@ -90,7 +93,7 @@ pub fn prepare_phases_and_buffer_manager(
         reset_flag.clone(),
     );
 
-    // Persisting Phase
+    // Persisting phase：只接收已聚合 commit decision/proof 的 block。
     let (persisting_phase_request_tx, persisting_phase_request_rx) =
         create_channel::<CountedRequest<PersistingRequest>>();
     let (persisting_phase_response_tx, persisting_phase_response_rx) = create_channel();

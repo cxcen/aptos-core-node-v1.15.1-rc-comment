@@ -12,6 +12,10 @@ use aptos_storage_interface::Result;
 use aptos_types::transaction::Version;
 use std::sync::Arc;
 
+/// 清理 write set 的 ledger 子 pruner。
+///
+/// write set 是重放、恢复和历史查询的重要输入。裁剪后，低于进度的历史交易仍可能有
+/// ledger 元数据，但不再能取回完整写集；调用方必须把 pruner 进度视为历史读取下界。
 #[derive(Debug)]
 pub struct WriteSetPruner {
     ledger_db: Arc<LedgerDb>,
@@ -24,6 +28,7 @@ impl DBSubPruner for WriteSetPruner {
 
     fn prune(&self, current_progress: Version, target_version: Version) -> Result<()> {
         let mut batch = SchemaBatch::new();
+        // write set 删除和 `WriteSetPrunerProgress` 同批提交，避免重启后进度领先于数据删除。
         WriteSetDb::prune(current_progress, target_version, &mut batch)?;
         batch.put::<DbMetadataSchema>(
             &DbMetadataKey::WriteSetPrunerProgress,
@@ -34,6 +39,7 @@ impl DBSubPruner for WriteSetPruner {
 }
 
 impl WriteSetPruner {
+    /// 创建 write set 子 pruner，并追平全局 ledger pruning 进度。
     pub(in crate::pruner) fn new(
         ledger_db: Arc<LedgerDb>,
         metadata_progress: Version,

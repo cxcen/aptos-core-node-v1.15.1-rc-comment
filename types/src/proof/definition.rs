@@ -1,7 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module has definition of various proofs.
+//! 各类 Merkle/accumulator 证明的数据结构和验证逻辑。
+//!
+//! 这些 proof 对象只携带哈希路径材料；验证时的信任根来自调用方提供且已信任的 root hash、
+//! `LedgerInfo` 或本地 accumulator summary。
 
 use super::{
     accumulator::InMemoryAccumulator, position::Position, verify_transaction_info,
@@ -27,21 +30,22 @@ use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
 use std::{any::type_name, marker::PhantomData};
 
-/// A proof that can be used authenticate an element in an accumulator given trusted root hash. For
-/// example, both `LedgerInfoToTransactionInfoProof` and `TransactionInfoToEventProof` can be
-/// constructed on top of this structure.
+/// 在给定可信 accumulator root hash 的前提下认证单个元素的证明。
+///
+/// 例如 `LedgerInfoToTransactionInfoProof` 和 `TransactionInfoToEventProof` 都可基于该结构构造。
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AccumulatorProof<H> {
-    /// All siblings in this proof, including the default ones. Siblings are ordered from the bottom
-    /// level to the root level.
+    /// 证明中的所有 sibling，包括默认 sibling。
+    ///
+    /// 顺序为从底层到根。
     siblings: Vec<HashValue>,
 
     phantom: PhantomData<H>,
 }
 
-/// Because leaves can only take half the space in the tree, any numbering of the tree leaves must
-/// not take the full width of the total space.  Thus, for a 64-bit ordering, our maximumm proof
-/// depth is limited to 63.
+/// 叶子只能占用树中一半编号空间，因此叶子编号不能占满整个整数宽度。
+///
+/// 对 64-bit 编号，最大证明深度限制为 63。
 pub type LeafCount = u64;
 pub const MAX_ACCUMULATOR_PROOF_DEPTH: usize = 63;
 pub const MAX_ACCUMULATOR_LEAVES: LeafCount = 1 << MAX_ACCUMULATOR_PROOF_DEPTH;
@@ -50,7 +54,7 @@ impl<H> AccumulatorProof<H>
 where
     H: CryptoHasher,
 {
-    /// Constructs a new `AccumulatorProof` using a list of siblings.
+    /// 使用 sibling 列表构造 `AccumulatorProof`。
     pub fn new(siblings: Vec<HashValue>) -> Self {
         AccumulatorProof {
             siblings,
@@ -58,13 +62,14 @@ where
         }
     }
 
-    /// Returns the list of siblings in this proof.
+    /// 返回该证明中的 sibling 列表。
     pub fn siblings(&self) -> &[HashValue] {
         &self.siblings
     }
 
-    /// Verifies an element whose hash is `element_hash` and version is `element_version` exists in
-    /// the accumulator whose root hash is `expected_root_hash` using the provided proof.
+    /// 验证哈希为 `element_hash`、索引为 `element_index` 的元素是否存在于指定 accumulator 中。
+    ///
+    /// `expected_root_hash` 必须来自调用方已信任的根。
     pub fn verify(
         &self,
         expected_root_hash: HashValue,
@@ -83,17 +88,17 @@ where
             .iter()
             .fold(
                 (element_hash, element_index),
-                // `index` denotes the index of the ancestor of the element at the current level.
+                // `index` 表示元素祖先在当前层的索引。
                 |(hash, index), sibling_hash| {
                     (
                         if index % 2 == 0 {
-                            // the current node is a left child.
+                            // 当前节点是左子节点。
                             MerkleTreeInternalNode::<H>::new(hash, *sibling_hash).hash()
                         } else {
-                            // the current node is a right child.
+                            // 当前节点是右子节点。
                             MerkleTreeInternalNode::<H>::new(*sibling_hash, hash).hash()
                         },
-                        // The index of the parent at its level.
+                        // 父节点在其所在层的索引。
                         index / 2,
                     )
                 },
@@ -130,23 +135,24 @@ pub type EventAccumulatorProof = AccumulatorProof<EventAccumulatorHasher>;
 #[cfg(any(test, feature = "fuzzing"))]
 pub type TestAccumulatorProof = AccumulatorProof<TestOnlyHasher>;
 
-/// A proof that can be used to authenticate an element in a Sparse Merkle Tree given trusted root
-/// hash. For example, `TransactionInfoToAccountProof` can be constructed on top of this structure.
+/// 在给定可信 Sparse Merkle Tree root hash 的前提下认证元素存在或不存在的证明。
+///
+/// 例如 `TransactionInfoToAccountProof` 可基于该结构构造。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SparseMerkleProof {
-    /// This proof can be used to authenticate whether a given leaf exists in the tree or not.
-    ///     - If this is `Some(leaf_node)`
-    ///         - If `leaf_node.key` equals requested key, this is an inclusion proof and
-    ///           `leaf_node.value_hash` equals the hash of the corresponding account blob.
-    ///         - Otherwise this is a non-inclusion proof. `leaf_node.key` is the only key
-    ///           that exists in the subtree and `leaf_node.value_hash` equals the hash of the
-    ///           corresponding account blob.
-    ///     - If this is `None`, this is also a non-inclusion proof which indicates the subtree is
-    ///       empty.
+    /// 用于认证给定 leaf 是否存在。
+    ///
+    /// - 若为 `Some(leaf_node)`：
+    ///   - 如果 `leaf_node.key` 等于请求 key，则这是 inclusion proof，且 `leaf_node.value_hash`
+    ///     等于对应状态值的哈希。
+    ///   - 否则这是 non-inclusion proof，`leaf_node.key` 是该子树中唯一存在的 key，
+    ///     `leaf_node.value_hash` 是对应状态值哈希。
+    /// - 若为 `None`，也是 non-inclusion proof，表示该子树为空。
     leaf: Option<SparseMerkleLeafNode>,
 
-    /// All siblings in this proof, including the default ones. Siblings are ordered from the root
-    /// level to the bottom level.
+    /// 证明中的所有 sibling，包括默认 sibling。
+    ///
+    /// 顺序为从根到底层。
     siblings: Vec<HashValue>,
 }
 
@@ -177,20 +183,20 @@ impl NodeInProof {
     }
 }
 
-/// A more detailed version of `SparseMerkleProof` with the only difference that all the leaf
-/// siblings are explicitly set as `SparseMerkleLeafNode` instead of its hash value.
+/// `SparseMerkleProof` 的扩展形态。
+///
+/// 与基础证明的区别是 leaf sibling 会显式携带 `SparseMerkleLeafNode`，而不是只携带哈希。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SparseMerkleProofExt {
     leaf: Option<SparseMerkleLeafNode>,
-    /// All siblings in this proof, including the default ones. Siblings are ordered from the root
-    /// level to the bottom level.
+    /// 证明中的所有 sibling，包括默认 sibling；顺序为从根到底层。
     siblings: Vec<NodeInProof>,
-    /// Depth of the subtree root. When this is non-zero, it's a partial proof
+    /// 子树根深度；非 0 时表示 partial proof。
     root_depth: usize,
 }
 
 impl SparseMerkleProofExt {
-    /// Constructs a new `SparseMerkleProofExt` using leaf and a list of sibling nodes.
+    /// 使用 leaf 和 sibling 节点列表构造 `SparseMerkleProofExt`。
     pub fn new(leaf: Option<SparseMerkleLeafNode>, siblings: Vec<NodeInProof>) -> Self {
         Self {
             leaf,
@@ -215,7 +221,7 @@ impl SparseMerkleProofExt {
         }
     }
 
-    /// Returns the leaf node in this proof.
+    /// 返回该证明中的 leaf 节点。
     pub fn leaf(&self) -> Option<SparseMerkleLeafNode> {
         self.leaf
     }
@@ -231,13 +237,14 @@ impl SparseMerkleProofExt {
         Ok(&self.siblings[depth - self.root_depth() - 1])
     }
 
-    /// Returns the depth of the leaf (or the None-leaf that proves there's no such leaf).
+    /// 返回 leaf 深度；若 leaf 为 `None`，则返回证明该 leaf 不存在的位置深度。
     pub fn bottom_depth(&self) -> usize {
         self.root_depth + self.siblings.len()
     }
 
-    /// Assuming a possible partial proof, returns the depth of the root of the subtree this
-    /// proof proves, i.e. this holds: `self.root_depth() + self.siblings.len() == self.bottom_depth()`
+    /// 返回该证明覆盖的子树根深度。
+    ///
+    /// 对 partial proof，有 `self.root_depth() + self.siblings.len() == self.bottom_depth()`。
     pub fn root_depth(&self) -> usize {
         self.root_depth
     }
@@ -284,17 +291,17 @@ impl From<SparseMerkleProofExt> for SparseMerkleProof {
 }
 
 impl SparseMerkleProof {
-    /// Constructs a new `SparseMerkleProof` using leaf and a list of siblings.
+    /// 使用 leaf 和 sibling 列表构造 `SparseMerkleProof`。
     pub fn new(leaf: Option<SparseMerkleLeafNode>, siblings: Vec<HashValue>) -> Self {
         SparseMerkleProof { leaf, siblings }
     }
 
-    /// Returns the leaf node in this proof.
+    /// 返回该证明中的 leaf 节点。
     pub fn leaf(&self) -> Option<SparseMerkleLeafNode> {
         self.leaf
     }
 
-    /// Returns the list of siblings in this proof.
+    /// 返回该证明中的 sibling 列表。
     pub fn siblings(&self) -> &[HashValue] {
         &self.siblings
     }
@@ -312,10 +319,10 @@ impl SparseMerkleProof {
         )
     }
 
-    /// If `element_hash` is present, verifies an element whose key is `element_key` and value is
-    /// authenticated by `element_hash` exists in the Sparse Merkle Tree using the provided proof.
-    /// Otherwise verifies the proof is a valid non-inclusion proof that shows this key doesn't
-    /// exist in the tree.
+    /// 根据 `element_hash` 验证 inclusion 或 non-inclusion。
+    ///
+    /// 若 `element_hash` 存在，则验证 key 为 `element_key`、值哈希为 `element_hash` 的元素存在；
+    /// 否则验证该证明是合法的 non-inclusion proof，说明该 key 不在树中。
     pub fn verify_by_hash(
         &self,
         expected_root_hash: HashValue,
@@ -342,9 +349,8 @@ impl SparseMerkleProof {
 
         match (element_hash, self.leaf) {
             (Some(hash), Some(leaf)) => {
-                // This is an inclusion proof, so the key and value hash provided in the proof
-                // should match element_key and element_value_hash. `siblings` should prove the
-                // route from the leaf node to the root.
+                // inclusion proof：证明中的 key 和 value hash 必须匹配输入，
+                // `siblings` 负责证明从 leaf 到 root 的路径。
                 ensure!(
                     element_key == leaf.key,
                     "Keys do not match. Key in proof: {:x}. Expected key: {:x}. \
@@ -370,10 +376,8 @@ impl SparseMerkleProof {
                 )
             },
             (None, Some(leaf)) => {
-                // This is a non-inclusion proof. The proof intends to show that if a leaf node
-                // representing `element_key` is inserted, it will break a currently existing leaf
-                // node represented by `proof_key` into a branch. `siblings` should prove the
-                // route from that leaf node to the root.
+                // non-inclusion proof：如果插入 `element_key`，它会把证明中现有 leaf
+                // 分裂成分支；`siblings` 证明该现有 leaf 到 root 的路径。
                 ensure!(
                     element_key != leaf.key,
                     "Expected non-inclusion proof, but key exists in proof. \
@@ -392,9 +396,8 @@ impl SparseMerkleProof {
                 );
             },
             (None, None) => {
-                // This is a non-inclusion proof. The proof intends to show that if a leaf node
-                // representing `element_key` is inserted, it will show up at a currently empty
-                // position. `sibling` should prove the route from this empty position to the root.
+                // non-inclusion proof：如果插入 `element_key`，它会落到当前空位置；
+                // `siblings` 证明该空位置到 root 的路径。
             },
         }
 
@@ -430,14 +433,11 @@ impl SparseMerkleProof {
     }
 }
 
-/// An in-memory accumulator for storing a summary of the core transaction info
-/// accumulator. It is a summary in the sense that it only stores maximally
-/// frozen subtree nodes rather than storing all leaves and internal nodes.
+/// 核心 `TransactionInfo` accumulator 的内存摘要。
 ///
-/// Light clients and light nodes use this type to store their currently verified
-/// view of the transaction accumulator. When verifying state proofs, these clients
-/// attempt to extend their accumulator summary with an [`AccumulatorConsistencyProof`]
-/// to verifiably ratchet their trusted view of the accumulator to a newer state.
+/// 它只保存最大 frozen subtree 根，而不是保存所有 leaf 和内部节点。轻客户端/轻节点用该类型保存
+/// 当前已验证的交易 accumulator 视图；验证状态证明时，客户端可用
+/// [`AccumulatorConsistencyProof`] 将可信视图推进到更新状态。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TransactionAccumulatorSummary(pub InMemoryTransactionAccumulator);
 
@@ -458,9 +458,9 @@ impl TransactionAccumulatorSummary {
         self.0.root_hash()
     }
 
-    /// Verify that this accumulator summary is "consistent" with the given
-    /// [`LedgerInfo`], i.e., they both have the same version and accumulator
-    /// root hash.
+    /// 验证该 accumulator summary 与给定 [`LedgerInfo`] 一致。
+    ///
+    /// 一致意味着二者版本相同，且交易 accumulator root hash 相同。
     pub fn verify_consistency(&self, ledger_info: &LedgerInfo) -> Result<()> {
         ensure!(
             ledger_info.version() == self.version(),
@@ -479,8 +479,7 @@ impl TransactionAccumulatorSummary {
         Ok(())
     }
 
-    /// Try to build an accumulator summary using a consistency proof starting
-    /// from pre-genesis.
+    /// 尝试使用从 pre-genesis 开始的一致性证明构造 accumulator summary。
     pub fn try_from_genesis_proof(
         genesis_proof: AccumulatorConsistencyProof,
         target_version: Version,
@@ -492,9 +491,9 @@ impl TransactionAccumulatorSummary {
         )?))
     }
 
-    /// Try to extend an existing accumulator summary with a consistency proof
-    /// starting from our current version. Then validate that the resulting
-    /// accumulator summary is consistent with the given target [`LedgerInfo`].
+    /// 尝试用从当前版本开始的一致性证明扩展现有 accumulator summary。
+    ///
+    /// 扩展后会验证新 summary 是否与目标 [`LedgerInfo`] 一致。
     pub fn try_extend_with_proof(
         &self,
         consistency_proof: &AccumulatorConsistencyProof,
@@ -519,23 +518,22 @@ impl TransactionAccumulatorSummary {
     }
 }
 
-/// A proof that can be used to show that two Merkle accumulators are consistent -- the big one can
-/// be obtained by appending certain leaves to the small one. For example, at some point in time a
-/// client knows that the root hash of the ledger at version 10 is `old_root` (it could be a
-/// waypoint). If a server wants to prove that the new ledger at version `N` is derived from the
-/// old ledger the client knows, it can show the subtrees that represent all the new leaves. If
-/// the client can verify that it can indeed obtain the new root hash by appending these new
-/// leaves, it can be convinced that the two accumulators are consistent.
+/// 用于证明两个 Merkle accumulator 一致的证明。
 ///
-/// See [`crate::proof::accumulator::InMemoryAccumulator::append_subtrees`] for more details.
+/// “一致”表示较大的 accumulator 可由较小的 accumulator 追加若干 leaf 得到。例如客户端已知版本
+/// 10 的账本根 `old_root`（可能来自 waypoint），服务端要证明版本 `N` 的新账本由旧账本演化而来，
+/// 可以提供代表新增 leaf 的子树。客户端若能通过追加这些子树得到新根，就能确认两个 accumulator
+/// 在哈希结构上连续。
+///
+/// 详见 [`crate::proof::accumulator::InMemoryAccumulator::append_subtrees`]。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AccumulatorConsistencyProof {
-    /// The subtrees representing the newly appended leaves.
+    /// 表示新增 leaf 的子树根。
     subtrees: Vec<HashValue>,
 }
 
 impl AccumulatorConsistencyProof {
-    /// Constructs a new `AccumulatorConsistencyProof` using given `subtrees`.
+    /// 使用给定子树根构造 `AccumulatorConsistencyProof`。
     pub fn new(subtrees: Vec<HashValue>) -> Self {
         Self { subtrees }
     }
@@ -544,7 +542,7 @@ impl AccumulatorConsistencyProof {
         self.subtrees.is_empty()
     }
 
-    /// Returns the subtrees.
+    /// 返回新增 leaf 对应的子树根。
     pub fn subtrees(&self) -> &[HashValue] {
         &self.subtrees
     }
@@ -554,8 +552,9 @@ impl AccumulatorConsistencyProof {
     }
 }
 
-/// A proof that is similar to `AccumulatorProof`, but can be used to authenticate a range of
-/// leaves. For example, given the following accumulator:
+/// 用于认证一段连续 leaf 的 accumulator 范围证明。
+///
+/// 它类似 `AccumulatorProof`，但认证的是范围。如下 accumulator：
 ///
 /// ```text
 ///                 root
@@ -570,16 +569,13 @@ impl AccumulatorConsistencyProof {
 ///     o   o   a   b   c   Z   o   o
 /// ```
 ///
-/// if the proof wants to show that `[a, b, c]` exists in the accumulator, it would need `X` on the
-/// left and `Y` and `Z` on the right.
+/// 若要证明 `[a, b, c]` 存在于 accumulator 中，证明需要左侧的 `X` 以及右侧的 `Y`、`Z`。
 #[derive(Clone, Deserialize, Serialize)]
 pub struct AccumulatorRangeProof<H> {
-    /// The siblings on the left of the path from the first leaf to the root. Siblings are ordered
-    /// from the bottom level to the root level.
+    /// 从第一个 leaf 到 root 路径左侧的 sibling；顺序为从底层到根。
     left_siblings: Vec<HashValue>,
 
-    /// The sliblings on the right of the path from the last leaf to the root. Siblings are ordered
-    /// from the bottom level to the root level.
+    /// 从最后一个 leaf 到 root 路径右侧的 sibling；顺序为从底层到根。
     right_siblings: Vec<HashValue>,
 
     phantom: PhantomData<H>,
@@ -589,7 +585,7 @@ impl<H> AccumulatorRangeProof<H>
 where
     H: CryptoHasher,
 {
-    /// Constructs a new `AccumulatorRangeProof` using `left_siblings` and `right_siblings`.
+    /// 使用左右 sibling 列表构造 `AccumulatorRangeProof`。
     pub fn new(left_siblings: Vec<HashValue>, right_siblings: Vec<HashValue>) -> Self {
         Self {
             left_siblings,
@@ -598,23 +594,24 @@ where
         }
     }
 
-    /// Constructs a new `AccumulatorRangeProof` for an empty list of leaves.
+    /// 构造用于空 leaf 列表的 `AccumulatorRangeProof`。
     pub fn new_empty() -> Self {
         Self::new(vec![], vec![])
     }
 
-    /// Get all the left siblngs.
+    /// 返回所有左侧 sibling。
     pub fn left_siblings(&self) -> &Vec<HashValue> {
         &self.left_siblings
     }
 
-    /// Get all the right siblngs.
+    /// 返回所有右侧 sibling。
     pub fn right_siblings(&self) -> &Vec<HashValue> {
         &self.right_siblings
     }
 
-    /// Verifies the proof is correct. The verifier needs to have `expected_root_hash`, the index
-    /// of the first leaf and all of the leaves in possession.
+    /// 验证范围证明是否正确。
+    ///
+    /// 验证方需要持有可信的 `expected_root_hash`、第一个 leaf 的索引以及范围内所有 leaf 哈希。
     pub fn verify(
         &self,
         expected_root_hash: HashValue,
@@ -659,16 +656,14 @@ where
         let mut current_hashes = leaf_hashes.to_vec();
         let mut parent_hashes = vec![];
 
-        // Keep reducing the list of hashes by combining all the children pairs, until there is
-        // only one hash left.
+        // 不断把子节点成对合并为父节点，直到只剩一个哈希。
         while current_hashes.len() > 1
             || left_sibling_iter.peek().is_some()
             || right_sibling_iter.peek().is_some()
         {
             let mut children_iter = current_hashes.iter();
 
-            // If the first position on the current level is a right child, it needs to be combined
-            // with a sibling on the left.
+            // 如果当前层的第一个位置是右子节点，需要与左侧 sibling 合并。
             if first_pos.is_right_child() {
                 let left_hash = *left_sibling_iter.next().ok_or_else(|| {
                     format_err!("First child is a right child, but missing sibling on the left.")
@@ -677,7 +672,7 @@ where
                 parent_hashes.push(MerkleTreeInternalNode::<H>::new(left_hash, right_hash).hash());
             }
 
-            // Next we take two children at a time and compute their parents.
+            // 接着每次取两个子节点并计算父节点。
             let mut children_iter = children_iter.as_slice().chunks_exact(2);
             for chunk in children_iter.by_ref() {
                 let left_hash = chunk[0];
@@ -685,8 +680,7 @@ where
                 parent_hashes.push(MerkleTreeInternalNode::<H>::new(left_hash, right_hash).hash());
             }
 
-            // Similarly, if the last position is a left child, it needs to be combined with a
-            // sibling on the right.
+            // 类似地，如果最后一个位置是左子节点，需要与右侧 sibling 合并。
             let remainder = children_iter.remainder();
             assert!(remainder.len() <= 1);
             if !remainder.is_empty() {
@@ -736,12 +730,10 @@ pub type TransactionAccumulatorRangeProof = AccumulatorRangeProof<TransactionAcc
 #[cfg(any(test, feature = "fuzzing"))]
 pub type TestAccumulatorRangeProof = AccumulatorRangeProof<TestOnlyHasher>;
 
-/// Note: this is not a range proof in the sense that a range of nodes is verified!
-/// Instead, it verifies the entire left part of the tree up to a known rightmost node.
-/// See the description below.
+/// 注意：这不是“验证任意节点范围”的 range proof。
 ///
-/// A proof that can be used to authenticate a range of consecutive leaves, from the leftmost leaf to
-/// the rightmost known one, in a sparse Merkle tree. For example, given the following sparse Merkle tree:
+/// 它验证的是 Sparse Merkle Tree 中从最左 leaf 到某个已知最右 leaf 的整个左侧部分。
+/// 例如给定如下 sparse Merkle tree：
 ///
 /// ```text
 ///                   root
@@ -757,28 +749,27 @@ pub type TestAccumulatorRangeProof = AccumulatorRangeProof<TestOnlyHasher>;
 ///             b   c       f   g
 /// ```
 ///
-/// if the proof wants show that `[a, b, c, d, e]` exists in the tree, it would need the siblings
-/// `X` and `h` on the right.
+/// 若要证明 `[a, b, c, d, e]` 存在于树中，需要右侧 sibling `X` 和 `h`。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SparseMerkleRangeProof {
-    /// The vector of siblings on the right of the path from root to last leaf. The ones near the
-    /// bottom are at the beginning of the vector. In the above example, it's `[X, h]`.
+    /// 从 root 到最后一个 leaf 路径右侧的 sibling。
+    ///
+    /// 越接近底层的 sibling 越靠前；在上面的例子中是 `[X, h]`。
     right_siblings: Vec<HashValue>,
 }
 
 impl SparseMerkleRangeProof {
-    /// Constructs a new `SparseMerkleRangeProof`.
+    /// 构造 `SparseMerkleRangeProof`。
     pub fn new(right_siblings: Vec<HashValue>) -> Self {
         Self { right_siblings }
     }
 
-    /// Returns the right siblings.
+    /// 返回右侧 sibling。
     pub fn right_siblings(&self) -> &[HashValue] {
         &self.right_siblings
     }
 
-    /// Verifies that the rightmost known leaf exists in the tree and that the resulting
-    /// root hash matches the expected root hash.
+    /// 验证最右侧已知 leaf 存在于树中，且计算出的 root hash 匹配期望根。
     pub fn verify(
         &self,
         expected_root_hash: HashValue,
@@ -826,21 +817,19 @@ impl SparseMerkleRangeProof {
     }
 }
 
-/// `TransactionInfo` and a `TransactionAccumulatorProof` connecting it to the ledger root.
+/// `TransactionInfo` 及其连接到账本根的 `TransactionAccumulatorProof`。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct TransactionInfoWithProof {
-    /// The accumulator proof from ledger info root to leaf that authenticates the hash of the
-    /// `TransactionInfo` object.
+    /// 从 ledger info root 到 leaf 的 accumulator proof，用于认证 `TransactionInfo` 哈希。
     pub ledger_info_to_transaction_info_proof: TransactionAccumulatorProof,
 
-    /// The `TransactionInfo` object at the leaf of the accumulator.
+    /// accumulator leaf 上的 `TransactionInfo` 对象。
     pub transaction_info: TransactionInfo,
 }
 
 impl TransactionInfoWithProof {
-    /// Constructs a new `TransactionWithProof` object using given
-    /// `ledger_info_to_transaction_info_proof`.
+    /// 使用给定 proof 和 `TransactionInfo` 构造 `TransactionInfoWithProof`。
     pub fn new(
         ledger_info_to_transaction_info_proof: TransactionAccumulatorProof,
         transaction_info: TransactionInfo,
@@ -851,18 +840,17 @@ impl TransactionInfoWithProof {
         }
     }
 
-    /// Returns the `ledger_info_to_transaction_info_proof` object in this proof.
+    /// 返回该证明中的 `ledger_info_to_transaction_info_proof`。
     pub fn ledger_info_to_transaction_info_proof(&self) -> &TransactionAccumulatorProof {
         &self.ledger_info_to_transaction_info_proof
     }
 
-    /// Returns the `transaction_info` object in this proof.
+    /// 返回该证明中的 `transaction_info`。
     pub fn transaction_info(&self) -> &TransactionInfo {
         &self.transaction_info
     }
 
-    /// Verifies that the `TransactionInfo` exists in the ledger represented by the `LedgerInfo`
-    /// at specified version.
+    /// 验证该 `TransactionInfo` 是否存在于给定 `LedgerInfo` 表示的账本指定版本。
     pub fn verify(&self, ledger_info: &LedgerInfo, transaction_version: Version) -> Result<()> {
         verify_transaction_info(
             ledger_info,
@@ -874,7 +862,7 @@ impl TransactionInfoWithProof {
     }
 }
 
-/// The proof used to authenticate a list of consecutive transaction infos.
+/// 用于认证连续 `TransactionInfo` 列表的证明。
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct TransactionInfoListWithProof {
@@ -893,7 +881,7 @@ impl TransactionInfoListWithProof {
         }
     }
 
-    /// Constructs a proof for an empty list of transaction infos. Mostly used for tests.
+    /// 构造空 `TransactionInfo` 列表证明，主要用于测试。
     pub fn new_empty() -> Self {
         Self::new(AccumulatorRangeProof::new_empty(), vec![])
     }
@@ -905,8 +893,9 @@ impl TransactionInfoListWithProof {
             .collect()
     }
 
-    /// Verifies the list of transaction infos are correct using the proof. The verifier
-    /// needs to have the ledger info and the version of the first transaction in possession.
+    /// 使用 proof 验证 `TransactionInfo` 列表是否正确。
+    ///
+    /// 验证方需要持有可信 `LedgerInfo` 和首个交易版本。
     pub fn verify(
         &self,
         ledger_info: &LedgerInfo,
@@ -939,14 +928,12 @@ impl TransactionInfoListWithProof {
             );
             let num_overlap_txns = (num_txns_in_ledger - first_version) as usize;
             if num_overlap_txns > self.transaction_infos.len() {
-                // Entire chunk is in the past, hard to verify if there's a fork.
-                // A fork will need to be detected later.
+                // 整个 chunk 都在过去，难以在这里判断是否存在分叉；分叉需要稍后检测。
                 return Ok(self.transaction_infos.len());
             }
             let overlap_txn_infos = &self.transaction_infos[..num_overlap_txns];
 
-            // Left side of the proof happens to be the frozen subtree roots of the accumulator
-            // right before the list of txns are applied.
+            // proof 左侧刚好是应用该交易列表之前 accumulator 的 frozen subtree roots。
             let frozen_subtree_roots_from_proof = self
                 .ledger_info_to_transaction_infos_proof
                 .left_siblings()
@@ -964,29 +951,31 @@ impl TransactionInfoListWithProof {
                     .map(CryptoHash::hash)
                     .collect::<Vec<_>>()[..],
             );
-            // The two accumulator root hashes should be identical.
+            // 两个 accumulator root hash 应完全相同。
             ensure!(
                 accu_from_proof.root_hash() == root_hash,
                 "Fork happens because the current synced_trees doesn't match the txn list provided."
             );
             Ok(num_overlap_txns)
         } else {
-            // Assuming input is empty
+            // 输入应为空。
             ensure!(self.transaction_infos.is_empty());
             Ok(0)
         }
     }
 }
 
-/// A proof that first verifies that establishes correct computation of the root and then
-/// returns the new tree to acquire a new root and version.
+/// 扩展 accumulator 的证明。
+///
+/// 它先验证原始 frozen subtree roots 能计算出给定旧根，再追加新 leaf 并返回新树，
+/// 供调用方取得新 root 和版本。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AccumulatorExtensionProof<H> {
-    /// Represents the roots of all the full subtrees from left to right in the original accumulator.
+    /// 原始 accumulator 中所有 full subtree root，从左到右排列。
     frozen_subtree_roots: Vec<HashValue>,
-    /// The total number of leaves in original accumulator.
+    /// 原始 accumulator 的 leaf 总数。
     num_leaves: LeafCount,
-    /// The values representing the newly appended leaves.
+    /// 新追加 leaf 的哈希值。
     leaves: Vec<HashValue>,
 
     hasher: PhantomData<H>,

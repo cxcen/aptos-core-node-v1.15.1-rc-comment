@@ -15,54 +15,46 @@ use std::{
 };
 
 /**
-============================== Transaction Status Lifecycle ==============================
+============================== 交易状态生命周期 ==============================
 
-Each transaction status contains an incarnation number (starting with 0) and progresses
-through a well-defined lifecycle:
+每笔交易状态都包含一个 incarnation 编号（从 0 开始），并按明确生命周期推进：
 
-1. Initial State:
-   - A transaction begins in the `PendingScheduling` status, meaning it's ready to be picked up
-     by the BlockSTMv2 scheduler.
-   - When the scheduler selects a transaction, it transitions the status to `Executing` via
-     the [ExecutionStatuses::start_executing] method.
+1. 初始状态：
+   - 交易从 `PendingScheduling` 开始，表示它已经可以被 BlockSTMv2 scheduler 选中。
+   - scheduler 选择该交易后，会通过 [ExecutionStatuses::start_executing] 把状态转为
+     `Executing`。
 
-2. Abort Process:
-   - A transaction incarnation may be aborted if it reads data that is later modified in a way
-     that would cause the transaction to read different values if it executed again. This
-     signals the need for re-execution with an incremented incarnation number.
-   - In BlockSTMv2, a transaction can be aborted while executing or after execution finishes.
-   - Abort happens in two distinct phases:
+2. Abort 流程：
+   - 如果某个交易 incarnation 读取的数据后来被修改，导致它重新执行时会读到不同值，该
+     incarnation 可能被 abort。这表示需要用递增后的 incarnation 重新执行。
+   - 在 BlockSTMv2 中，交易可以在执行中被 abort，也可以在执行完成后被 abort。
+   - Abort 分为两个阶段：
 
-   a) Start Abort Phase:
-      - [ExecutionStatuses::start_abort] is called with an incarnation number and succeeds if
-        the incarnation has started executing and has not already been aborted.
-      - This serves as an efficient test-and-set filter for multiple abort attempts (which
-        can occur when a transaction makes multiple reads that may each be invalidated by
-        different transactions).
-      - Early detection allows the ongoing execution to stop immediately rather than continue
-        work that will ultimately be discarded.
+   a) Start Abort 阶段：
+      - [ExecutionStatuses::start_abort] 带 incarnation 编号调用；只有该 incarnation 已开始执行
+        且尚未被 abort 时才成功。
+      - 它作为多个 abort 尝试的高效 test-and-set 过滤器；一笔交易的多个读取可能分别被不同交易
+        invalidated，因此会产生多个 abort 尝试。
+      - 早发现可让正在执行的任务立即停止，而不是继续做最终会被丢弃的工作。
 
-   b) Finish Abort Phase:
-      - A successful [ExecutionStatuses::start_abort] must be followed by a
-        [ExecutionStatuses::finish_abort] call on the status.
-        • If the status was 'Executed', it transitions to 'PendingScheduling' for the
-          next incarnation, unless start_next_incarnation is true. In this case, the status
-          goes directly to 'Executing' without going through 'PendingScheduling'.
-        • If the status was 'Executing', it transitions to 'Aborted'. In this case,
-          start_next_incarnation must be false.
-      - When transaction T1 successfully aborts transaction T2 (where T2 > T1):
-        • T2 stops executing as soon as possible,
-        • Subsequent scheduling of T2 may wait until T1 finishes, since T1 has higher
-          priority (lower index),
-        • After T1 completes, the worker can process all related aborts in batch. e.g. calling
-          [ExecutionStatuses::finish_abort], tracking dependencies, and propagating stalls.
+   b) Finish Abort 阶段：
+      - 成功的 [ExecutionStatuses::start_abort] 必须跟随一次
+        [ExecutionStatuses::finish_abort]。
+        * 如果状态是 `Executed`，会转为下一 incarnation 的 `PendingScheduling`；当
+          start_next_incarnation 为 true 时，会跳过 `PendingScheduling` 直接进入 `Executing`。
+        * 如果状态是 `Executing`，会转为 `Aborted`；此时 start_next_incarnation 必须为 false。
+      - 当交易 T1 成功 abort 交易 T2（T2 > T1）时：
+        * T2 会尽快停止执行；
+        * T2 的后续调度可以等到 T1 完成，因为 T1 索引更低、优先级更高；
+        * T1 完成后，worker 可以批量处理相关 abort，例如调用
+          [ExecutionStatuses::finish_abort]、跟踪依赖并传播 stalls。
 
-3. Execution Completion:
-   - When execution finishes, [ExecutionStatuses::finish_execution] is called on the status.
-   - If the status was `Aborted`, it transitions to `PendingScheduling` for the next incarnation.
-   - If the status was `Executing`, it transitions to `Executed`.
+3. 执行完成：
+   - 执行结束时，对状态调用 [ExecutionStatuses::finish_execution]。
+   - 如果原状态是 `Aborted`，会转为下一 incarnation 的 `PendingScheduling`。
+   - 如果原状态是 `Executing`，会转为 `Executed`。
 
-Status Transition Diagram:
+状态转换图：
 
 PendingScheduling(i)
     |
@@ -76,73 +68,64 @@ Executing(i) ------------------------------> Executed(i)
     ↓                    finish_execution       ↓
 Aborted(i) ------------------------------> PendingScheduling(i+1)
 
-Notes:
-*  [ExecutionStatuses::start_abort] doesn't change the status directly but marks the
-   transaction for abort. The actual status change occurs during
-   [ExecutionStatuses::finish_abort]. Both steps are required to complete the abort process.
-*  [ExecutionStatuses::finish_abort] can be called with start_next_incarnation = true,
-   in which case the status must be Executed and it is updated to Executing directly, i.e.
-   can be viewed as [ExecutionStatuses::finish_abort] immediately (atomically) followed by
-   [ExecutionStatuses::start_executing].
+说明：
+* [ExecutionStatuses::start_abort] 不直接改变状态，只标记交易需要 abort。真正的状态变化发生在
+  [ExecutionStatuses::finish_abort]。两个步骤都完成后，abort 流程才结束。
+* [ExecutionStatuses::finish_abort] 可以带 start_next_incarnation = true 调用；此时状态必须为
+  Executed，并会直接更新为 Executing，可视作原子地完成 finish_abort 后立即 start_executing。
 
-============================== Transaction Stall Mechanism ==============================
+============================== 交易 Stall 机制 ==============================
 
-In the BlockSTMv2 scheduler, a transaction status can be "stalled," meaning there have been
-more [ExecutionStatuses::add_stall] than [ExecutionStatuses::remove_stall] calls on its status.
-Each successful [ExecutionStatuses::add_stall] call requires a guarantee that the
-corresponding [ExecutionStatuses::remove_stall] will eventually be performed.
+在 BlockSTMv2 scheduler 中，交易状态可以处于 stalled：这表示对该状态调用
+[ExecutionStatuses::add_stall] 的次数多于 [ExecutionStatuses::remove_stall]。每次成功的
+add_stall 都要求最终有一次对应的 remove_stall，且 remove_stall 要在 add_stall 完成之后开始。
 
-The stall mechanism can be conceptualized as balanced parentheses - `add_stall` represents
-an opening bracket '(' and `remove_stall` represents a closing bracket ')'. A status becomes
-"unstalled" when the brackets are balanced (equal number of calls).
+stall 机制可以理解为配对括号：`add_stall` 是左括号，`remove_stall` 是右括号。当括号重新平衡
+（调用次数相等）时，状态变为 unstalled。
 
-Key aspects of the stall mechanism:
+关键点：
 
-1. Purpose:
-   - Records that a transaction has dependencies that are more likely to cause re-execution
-   - Can be used to:
-     a) Avoid scheduling transactions for re-execution until stalls are removed
-     b) Guide handling when another transaction observes a dependency during execution
-   - Helps constrain optimistic concurrency by limiting cascading aborts
+1. 目的：
+   - 记录交易存在更可能导致重新执行的依赖；
+   - 可用于：
+     a) 在 stall 移除前避免调度交易重新执行；
+     b) 当其他交易执行时观察到依赖，指导后续处理；
+   - 通过限制级联 abort，约束乐观并发。
 
-2. Behavior:
-   - Best-effort approach that allows flexibility in concurrency scenarios, but such that
-     high-priority transactions may still be re-executed even in stalled state
+2. 行为：
+   - 这是 best-effort 机制，允许并发场景保持灵活性；高优先级交易即使 stalled，也仍可能被重新
+     执行。
 
-============================== Notes on Method Call Concurrency ==============================
+============================== 方法并发调用说明 ==============================
 
-In general, most methods in this module can be called concurrently with the following exceptions:
+一般来说，本模块大多数方法可以并发调用，但有以下例外：
 
-1. Each successful [ExecutionStatuses::add_stall] call must be balanced by a
-   corresponding [ExecutionStatuses::remove_stall] call that starts after the add_stall
-   call completes. Multiple concurrent add_stall and remove_stall calls on the same
-   transaction status are supported as long as this balancing property is maintained.
+1. 每次成功的 [ExecutionStatuses::add_stall] 都必须由一次对应的
+   [ExecutionStatuses::remove_stall] 平衡，且后者必须在 add_stall 完成后开始。只要保持该平衡
+   性，同一交易状态上可以并发执行多个 add_stall/remove_stall。
 
-2. While multiple [ExecutionStatuses::start_executing] calls may be attempted
-   concurrently, at most one can succeed for a given incarnation. A successful call
-   must be followed by exactly one corresponding [ExecutionStatuses::finish_execution]
-   call, which can execute concurrently with [ExecutionStatuses::start_abort] calls.
-   Only one of these calls can succeed, leading to a single [ExecutionStatuses::finish_abort]
-   call being performed for a given incarnation. There may be multiple concurrent
-   calls for outdated incarnations
+2. 多个 [ExecutionStatuses::start_executing] 可被并发尝试，但对同一 incarnation 最多一个会
+   成功。成功调用必须对应且仅对应一次 [ExecutionStatuses::finish_execution]；该调用可与
+   [ExecutionStatuses::start_abort] 并发。finish_execution 和 start_abort 中只有一个能成功，
+   并导致该 incarnation 最终执行一次 [ExecutionStatuses::finish_abort]。过期 incarnation 可能
+   仍有多个并发调用。
 **/
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SchedulingStatus {
     PendingScheduling,
-    /// The BTreeSet within Executing variant tracks the module IDs that must be validated
-    /// after txn execution finishes. It is possible for requirements from multiple concurrent
-    /// txns that publish modules to be deferred during the same incarnation's execution.
-    /// In this case all requirements are merged into a single BTreeSet.
+    /// `Executing` 变体里的 BTreeSet 跟踪交易执行完成后必须校验的 module IDs。多个并发发布
+    /// 模块的交易可能在同一个 incarnation 执行期间推迟 validation requirement；这些 requirement
+    /// 会合并到同一个 BTreeSet。
     Executing(BTreeSet<ModuleId>),
     Aborted,
     Executed,
 }
 
-/// Represents the internal execution status of a transaction at a specific incarnation.
-/// Tracks both the current state (via StatusEnum) and the incarnation number.
-/// Incarnation number, starting at 0 and incremented after each abort, represents a
-/// distinct execution attempt of the transaction.
+/// 表示某笔交易在特定 incarnation 上的内部执行状态。
+///
+/// 它同时跟踪当前状态和 incarnation 编号。incarnation 从 0 开始，每次 abort 后递增，代表该
+/// 交易一次独立执行尝试。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct StatusWithIncarnation {
     status: SchedulingStatus,
@@ -197,20 +180,18 @@ impl StatusWithIncarnation {
     }
 
     fn ever_executed(&self) -> bool {
-        // Aborted w. incarnation 0 is not considered as ever executed, because aborted
-        // is set on start_abort, and incarnation 0 is prioritized in the scheduler to
-        // actually finish execution / not early abort (to produce a speculative write-set).
+        // incarnation 0 的 Aborted 不视为曾经执行过，因为 Aborted 在 start_abort 时设置，而
+        // scheduler 会优先让 incarnation 0 真正完成执行/不被过早 abort，以产生推测写集。
         self.incarnation > 0 || self.status == SchedulingStatus::Executed
     }
 }
 
-/// Flag values for dependency resolution stored in an `AtomicU8` to allow lock-free reads.
-/// These values represent the state of a transaction that other transactions depend on.
-/// The status flags are updated while holding the status lock but provide a fast way to
-/// evaluate a predicate associated with the status that enables the scheduler to make
-/// decisions about stall propagation, transaction scheduling, and dependency resolution.
+/// 存在 `AtomicU8` 中的依赖解析 flag，允许无锁读取。
 ///
-/// DependencyStatus Transition Diagram:
+/// 这些值表示被其他交易依赖的交易状态。status flag 会在持有状态锁时更新，但读取端可以快速
+/// 判断与状态相关的谓词，从而让 scheduler 决定 stall 传播、交易调度和依赖解析。
+///
+/// DependencyStatus 转换图：
 ///   +----------------+   ------------------>   +-------------------+
 ///   |                |     start_executing     |                   |
 ///   |  ShouldDefer   |                         |  WaitForExecution |
@@ -237,35 +218,29 @@ impl StatusWithIncarnation {
 ///                         remove_stall
 ///                  (1→0 stalls on Executed status)
 ///
-/// Self-transitions (not shown in diagram): ShouldDefer → ShouldDefer:
-/// - add_stall when already stalled (stall count > 0)
-/// - remove_stall when stalls remain (stall count > 1)
+/// 自循环（图中未展示）：ShouldDefer -> ShouldDefer：
+/// - 已经 stalled 时继续 add_stall（stall count > 0）
+/// - remove_stall 后仍有剩余 stalls（stall count > 1）
 ///
-/// Key transitions:
-/// 1. When a transaction starts executing, its flag changes from ShouldDefer to WaitForExecution
-/// 2. When execution finishes successfully and the transaction is not stalled, the flag changes
-///    to IsSafe
-/// 3. When execution finishes but the transaction is stalled, or when finish_abort is called,
-///    the flag changes to ShouldDefer
-/// 4. Adding a stall to an executed transaction with flag IsSafe changes it to ShouldDefer
-/// 5. Removing the last stall from an executed transaction changes its flag from ShouldDefer to IsSafe
+/// 关键转换：
+/// 1. 交易开始执行时，flag 从 ShouldDefer 变为 WaitForExecution。
+/// 2. 执行成功完成且交易未 stalled 时，flag 变为 IsSafe。
+/// 3. 执行完成但交易仍 stalled，或调用 finish_abort 时，flag 变为 ShouldDefer。
+/// 4. 对 flag 为 IsSafe 的已执行交易添加 stall，会把它改为 ShouldDefer。
+/// 5. 从已执行交易移除最后一个 stall，会把 flag 从 ShouldDefer 改回 IsSafe。
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq)]
 enum DependencyStatus {
-    /// The transaction has successfully executed and is not stalled.
-    /// Reading values written by this dependency is safe.
+    /// 交易已成功执行且未 stalled。读取该依赖写出的值是安全的。
     IsSafe = 0,
-    /// The transaction is currently executing.
+    /// 交易当前正在执行。
     ///
-    /// In this case, it may be beneficial to wait for the execution to finish
-    /// to obtain up-to-date values rather than proceeding with potentially
-    /// stale data. This is especially relevant for pipelining high-priority
-    /// transaction execution to avoid aborts from reading outdated values.
+    /// 此时等待执行完成可能更有利，因为可获得更新值，而不是继续使用潜在陈旧数据。这对高优先级
+    /// 交易流水线尤其重要，可避免因读取过期值而 abort。
     WaitForExecution = 1,
-    /// This occurs when:
-    /// 1. The transaction is in Aborted or PendingScheduling state (not yet re-scheduled)
-    /// 2. The transaction is Executed but stalled (has an active dependency chain
-    ///    that previously triggered an abort and may do so again)
+    /// 以下情况使用该状态：
+    /// 1. 交易处于 Aborted 或 PendingScheduling（尚未重新调度）。
+    /// 2. 交易已 Executed 但仍 stalled，表示存在活跃依赖链，之前触发过 abort，之后可能再次触发。
     ShouldDefer = 2,
 }
 
@@ -283,50 +258,50 @@ impl DependencyStatus {
     }
 }
 
-/// The primary structure for tracking and managing transaction execution status.
+/// 跟踪并管理交易执行状态的核心结构。
 ///
-/// ExecutionStatus coordinates the lifecycle of transaction execution, handles
-/// aborts and re-executions, manages dependencies between transactions, and
-/// implements the stall mechanism to reduce cascading aborts.
+/// ExecutionStatus 协调交易执行生命周期，处理 abort 与重新执行，管理交易间依赖，并实现
+/// stall 机制以减少级联 abort。
 ///
-/// Each transaction in the system has its own ExecutionStatus instance, which
-/// persists across multiple execution attempts (incarnations) of that transaction.
+/// 系统中每笔交易都有自己的 ExecutionStatus 实例，该实例会跨该交易的多次执行尝试
+///（incarnations）持续存在。
 pub(crate) struct ExecutionStatus {
-    /// Protects access to the incarnation and inner status.
+    /// 保护 incarnation 和内部状态的访问。
     ///
-    /// This mutex synchronizes writes to incarnation and status changes, as well
-    /// as modifications that affect the dependency shortcut (e.g., when stall count
-    /// changes between 0 and non-zero).
+    /// 该 mutex 同步 incarnation 写入、状态变化，以及影响 dependency shortcut 的修改，例如
+    /// stall count 在 0 和非 0 之间转换时的更新。
     status_with_incarnation: CachePadded<Mutex<StatusWithIncarnation>>,
 
-    /// Counter to track and filter abort attempts.
+    /// 用于跟踪并过滤 abort 尝试的计数器。
     ///
-    /// This counter is monotonically increasing and updated in a successful start_abort.
-    /// It allows filtering fanned-out abort attempts when multiple workers executing
-    /// different transactions invalidate different reads of the same transaction.
-    /// Only one of these workers will successfully abort the transaction and perform
-    /// the required processing.
+    /// 该计数器单调递增，并在成功 start_abort 时更新。当多个 worker 执行不同交易并分别
+    /// invalidate 同一交易的不同读取时，会扇出多个 abort 尝试；该计数器让其中只有一个 worker
+    /// 能成功 abort 交易并执行必要处理。
+    ///
+    /// `Relaxed` 足够：它只是单调的 abort 过滤门闩，不发布交易输出或内部状态内容；真正的状态转移
+    /// 仍由 `status_with_incarnation` 的互斥锁校验。
     next_incarnation_to_abort: CachePadded<AtomicU32>,
 
-    /// Part of inner status state summarized as a single flag that can be read lock-free.
-    /// The allowed values are defined in DependencyStatus shortcut.
+    /// 将内部状态的一部分摘要成单个可无锁读取的 flag。允许值由 DependencyStatus 定义。
+    ///
+    /// 该 flag 使用 `Relaxed` 读写，因为它只提供调度启发式 shortcut；若需要修改事实状态，仍必须持有
+    /// `status_with_incarnation` 锁。
     dependency_shortcut: CachePadded<AtomicU8>,
 
-    /// Tracks the number of active stalls on this transaction.
+    /// 跟踪该交易上的活跃 stalls 数。
     ///
-    /// A transaction is considered "stalled" when this count is greater than 0.
-    /// Each add_stall increments this counter, and each remove_stall decrements it.
-    /// The status is "unstalled" when the counter returns to 0.
+    /// 计数大于 0 时交易视为 stalled。每次 add_stall 递增，每次 remove_stall 递减；当计数回到
+    /// 0 时状态变为 unstalled。
+    /// add/remove 使用 `SeqCst`，让并发传播路径以单一顺序观察 0 与非 0 的边界；普通查询使用
+    /// `Relaxed`，因为它只是读取当前调度状态，不发布数据。
     num_stalls: CachePadded<AtomicU32>,
 }
 
 pub(crate) struct ExecutionStatuses {
     statuses: Vec<CachePadded<ExecutionStatus>>,
-    /// Interface to manage the transaction execution queue.
+    /// 管理交易执行队列的接口。
     ///
-    /// Allows adding or removing transactions from the execution queue based on
-    /// their status changes. Used when stalls are added/removed or when
-    /// a new incarnation is created.
+    /// 根据状态变化把交易加入或移出执行队列。添加/移除 stall 或创建新 incarnation 时会使用它。
     execution_queue_manager: CachePadded<ExecutionQueueManager>,
 }
 
@@ -344,26 +319,26 @@ impl ExecutionStatuses {
         &self.execution_queue_manager
     }
 
-    /// Adds a stall to the transaction, indicating it has dependencies that might cause re-execution.
-    /// This may be called for txn i, that has previously been aborted by txn j, after txn j has been
-    /// aborted. The reasoning is that txn j may again abort txn i, so it makes sense to be pessimistic
-    /// and hold on re-executing txn i until txn j has finished.
+    /// 给交易添加一个 stall，表示它存在可能导致重新执行的依赖。
     ///
-    /// When a transaction is stalled, it is removed from the execution queue if in PendingScheduling
-    /// state, or its dependency shortcut is updated from SAFE to DEFER if in Executed state.
+    /// 例如 txn i 先前曾被 txn j abort；当 txn j 再次被 abort 后，可对 txn i 调用该方法。原因是
+    /// txn j 可能再次 abort txn i，因此更保守的做法是等 txn j 完成后再重新执行 txn i。
     ///
-    /// # Returns
-    /// - `Ok(true)` if this call changed the state from unstalled to stalled (num_stalls 0→1)
-    /// - `Ok(false)` if the transaction was already stalled or a race condition occurred
-    /// - `Err(PanicError)` if there was an invalid or inconsistent state.
+    /// 交易 stalled 后，如果它处于 PendingScheduling，会被移出执行队列；如果处于 Executed，
+    /// dependency shortcut 会从 SAFE 更新为 DEFER。
     ///
-    /// # Note
-    /// Each successful add_stall must be balanced by a corresponding remove_stall call that starts
-    /// after add_stall finishes.
+    /// # 返回
+    /// - `Ok(true)`：本次调用把状态从 unstalled 改为 stalled（num_stalls 0 -> 1）。
+    /// - `Ok(false)`：交易原本已 stalled，或发生并发竞争导致本次不是首次 stall。
+    /// - `Err(PanicError)`：状态非法或不一致。
+    ///
+    /// # 注意
+    /// 每个成功的 add_stall 都必须由一个对应的 remove_stall 平衡，且 remove_stall 要在 add_stall
+    /// 完成后开始。
     pub(crate) fn add_stall(&self, txn_idx: TxnIndex) -> Result<bool, PanicError> {
         let status = &self.statuses[txn_idx as usize];
         if status.num_stalls.fetch_add(1, Ordering::SeqCst) == 0 {
-            // Acquire write lock for (non-monitor) shortcut modifications.
+            // 为非监控类 shortcut 修改获取写锁。
             let status_guard = status.status_with_incarnation.lock();
 
             let dependency_status =
@@ -371,14 +346,13 @@ impl ExecutionStatuses {
 
             match (status_guard.pending_scheduling(), dependency_status) {
                 (Some(0), DependencyStatus::ShouldDefer) => {
-                    // Adding a stall requires being recorded in aborted dependencies in scheduler_v2,
-                    // which in turn only happens in the scheduler after a successful abort (that must
-                    // increment the incarnation of the status).
+                    // 添加 stall 要求 scheduler_v2 已把它记录到 aborted dependencies 中；这只会在
+                    // 成功 abort 后发生，而成功 abort 必须递增该状态的 incarnation。
                     return Err(code_invariant_error("0-th incarnation in add_stall"));
                 },
                 (Some(_), DependencyStatus::ShouldDefer) => {
                     self.execution_queue_manager.remove_from_schedule(txn_idx);
-                    // Shortcut not affected.
+                    // shortcut 不受影响。
                 },
                 (Some(_), DependencyStatus::IsSafe | DependencyStatus::WaitForExecution) => {
                     return Err(code_invariant_error(
@@ -386,16 +360,15 @@ impl ExecutionStatuses {
                     ));
                 },
                 (None, DependencyStatus::IsSafe) => {
-                    // May not update IsSafe dependency status at an incorrect time in the future
-                    // (i.e. ABA), as observing num_stalls = 0 under status is required to set
-                    // IsSafe status, but impossible until the corresponding remove_stall (that
-                    // starts only after add_stall finishes).
+                    // 不会在未来错误时间更新 IsSafe dependency status（即 ABA 问题）：设置 IsSafe
+                    // 必须在 status 锁下观察到 num_stalls = 0；而对应 remove_stall 开始前不可能
+                    // 观察到这一点，remove_stall 又必须在 add_stall 完成后开始。
                     status
                         .dependency_shortcut
                         .store(DependencyStatus::ShouldDefer as u8, Ordering::Relaxed);
                 },
                 (None, DependencyStatus::WaitForExecution | DependencyStatus::ShouldDefer) => {
-                    // Executing or aborted: shortcut not affected.
+                    // Executing 或 aborted：shortcut 不受影响。
                 },
             }
 
@@ -404,16 +377,15 @@ impl ExecutionStatuses {
         Ok(false)
     }
 
-    /// Removes a stall from the transaction, potentially allowing its re-execution.
+    /// 从交易上移除一个 stall，可能允许它重新执行。
     ///
-    /// This is the counterpart to add_stall. When the number of stalls drops to zero,
-    /// the transaction becomes "unstalled" and may be rescheduled for execution if
-    /// it's in the PendingScheduling state.
+    /// 这是 add_stall 的配对操作。当 stall 数降为 0 时，交易变为 unstalled；如果它处于
+    /// PendingScheduling，则可以重新调度执行。
     ///
-    /// # Returns
-    /// - `Ok(true)` if this call changed the state from stalled to unstalled (num_stalls 1→0)
-    /// - `Ok(false)` if the transaction remains stalled after this call
-    /// - `Err` if there was an error removing the stall (e.g., no matching add_stall)
+    /// # 返回
+    /// - `Ok(true)`：本次调用把状态从 stalled 改为 unstalled（num_stalls 1 -> 0）。
+    /// - `Ok(false)`：本次调用后交易仍然 stalled。
+    /// - `Err`：移除 stall 出错，例如没有匹配的 add_stall。
     pub(crate) fn remove_stall(&self, txn_idx: TxnIndex) -> Result<bool, PanicError> {
         let status = &self.statuses[txn_idx as usize];
         let prev_num_stalls = status.num_stalls.fetch_sub(1, Ordering::SeqCst);
@@ -425,29 +397,28 @@ impl ExecutionStatuses {
         }
 
         if prev_num_stalls == 1 {
-            // Acquire write lock for (non-monitor) shortcut modifications.
+            // 为非监控类 shortcut 修改获取写锁。
             let status_guard = status.status_with_incarnation.lock();
 
-            // num_stalls updates are not under the lock, so need to re-check (otherwise
-            // a different add_stall might have already incremented the count).
+            // num_stalls 更新不在该锁保护下，因此需要重新检查；否则另一个 add_stall 可能已经递增
+            // 计数。
             if status.is_stalled() {
                 return Ok(false);
             }
 
             if let Some(incarnation) = status_guard.pending_scheduling() {
                 if incarnation == 0 {
-                    // Invariant due to scheduler logic: for a successful remove_stall there
-                    // must have been an add_stall for incarnation 0, which is impossible.
+                    // scheduler 逻辑保证的不变量：成功 remove_stall 必须对应一次 add_stall；而
+                    // incarnation 0 不可能被 add_stall。
                     return Err(code_invariant_error("0-th incarnation in remove_stall"));
                 }
                 self.execution_queue_manager
                     .add_to_schedule(incarnation == 1, txn_idx);
             } else if status_guard.is_executed() {
-                // TODO(BlockSMTv2): Here, when waiting is supported, if inner status is executed,
-                // would need to notify waiting workers.
+                // TODO(BlockSMTv2): 支持等待后，如果内部状态为 executed，需要通知等待中的 worker。
 
-                // Status is Executed so the dependency status may not be WaitForExecution
-                // (finish_execution sets ShouldDefer or IsSafe dependency status).
+                // 状态是 Executed，因此 dependency status 不能是 WaitForExecution；finish_execution
+                // 只会设置 ShouldDefer 或 IsSafe。
                 status.swap_dependency_status_any(
                     &[DependencyStatus::ShouldDefer, DependencyStatus::IsSafe],
                     DependencyStatus::IsSafe,
@@ -475,7 +446,7 @@ impl ExecutionStatuses {
                 ));
             },
             SchedulingStatus::Aborted | SchedulingStatus::Executed => {
-                // Start abort is idempotent for the same incarnation.
+                // 对同一个 incarnation，start_abort 是幂等的。
                 self.start_abort(block_epilogue_idx, incarnation)?;
                 self.to_pending_scheduling(
                     block_epilogue_idx,
@@ -496,15 +467,14 @@ impl ExecutionStatuses {
             })
     }
 
-    /// Attempts to transition a transaction from PendingScheduling to Executing state.
+    /// 尝试把交易从 PendingScheduling 转换到 Executing。
     ///
-    /// This method is called by the scheduler when it selects a transaction for execution.
-    /// It only succeeds if the transaction is currently in PendingScheduling state.
+    /// scheduler 选择某笔交易执行时调用该方法。只有当前状态确实是 PendingScheduling 时才会成功。
     ///
-    /// # Returns
-    /// - `Ok(Some(incarnation))` if the transition was successful, returning the incarnation number
-    /// - `Ok(None)` if the transaction is not in PendingScheduling state
-    /// - `Err(PanicError)` if there was an error during dependency status update
+    /// # 返回
+    /// - `Ok(Some(incarnation))`：转换成功，并返回 incarnation 编号。
+    /// - `Ok(None)`：交易不处于 PendingScheduling。
+    /// - `Err(PanicError)`：dependency status 更新期间发生错误。
     pub(crate) fn start_executing(
         &self,
         txn_idx: TxnIndex,
@@ -515,31 +485,32 @@ impl ExecutionStatuses {
         self.to_executing(txn_idx, status_guard)
     }
 
-    /// Attempts to mark a transaction incarnation for abort.
+    /// 尝试把某个交易 incarnation 标记为需要 abort。
     ///
-    /// This is the first step of the two-step abort process. It serves as an efficient
-    /// test-and-set filter for abort attempts, ensuring only one worker successfully
-    /// initiates the abort of a specific incarnation.
+    /// 这是两阶段 abort 的第一步。它作为 abort 尝试的高效 test-and-set 过滤器，保证某个
+    /// incarnation 只有一个 worker 能成功发起 abort。
     ///
-    /// # Parameters
-    /// - `incarnation`: The incarnation number to abort
+    /// # 参数
+    /// - `incarnation`：要 abort 的 incarnation 编号。
     ///
-    /// # Returns
-    /// - `Ok(true)` if this call successfully marked the incarnation for abort
-    /// - `Ok(false)` if the incarnation was already marked for abort
-    /// - `Err` if the provided incarnation is invalid (greater than the current value)
+    /// # 返回
+    /// - `Ok(true)`：本次调用成功把 incarnation 标记为 abort。
+    /// - `Ok(false)`：该 incarnation 已经被标记为 abort。
+    /// - `Err`：提供的 incarnation 非法，例如大于当前值。
     pub(crate) fn start_abort(
         &self,
         txn_idx: TxnIndex,
         incarnation: Incarnation,
     ) -> Result<bool, PanicError> {
+        // `Relaxed` 的 RMW 只负责为同一 incarnation 选出唯一成功 abort 的 worker；
+        // 后续 `finish_abort()` 会在状态锁下验证并执行真正状态转移。
         let prev_value = self.statuses[txn_idx as usize]
             .next_incarnation_to_abort
             .fetch_max(incarnation + 1, Ordering::Relaxed);
         match incarnation.cmp(&prev_value) {
             cmp::Ordering::Less => Ok(false),
             cmp::Ordering::Equal => {
-                // Increment the counter and clear speculative logs (from the aborted execution).
+                // 递增 abort 计数器，并清理被 abort 执行产生的推测日志。
                 counters::SPECULATIVE_ABORT_COUNT.inc();
                 clear_speculative_txn_logs(txn_idx as usize);
 
@@ -552,35 +523,33 @@ impl ExecutionStatuses {
         }
     }
 
-    /// Marks a transaction's execution as completed.
+    /// 标记交易执行已完成。
     ///
-    /// Called when a transaction finishes executing, whether successfully or after being aborted.
-    /// Updates the transaction's status based on its current state:
-    /// - If Executing → Executed (successful execution)
-    /// - If Aborted → PendingScheduling with incremented incarnation (ready for re-execution)
+    /// 交易执行结束时调用，无论执行成功还是执行期间已被 abort。它根据当前状态更新交易：
+    /// - Executing -> Executed（执行成功）。
+    /// - Aborted -> incarnation 递增后的 PendingScheduling（准备重新执行）。
     ///
-    /// # Parameters
-    /// - `finished_incarnation`: The incarnation that has finished execution
+    /// # 参数
+    /// - `finished_incarnation`：刚完成执行的 incarnation。
     ///
-    /// # Returns
-    /// - 'Ok(Some(deferred module validation requirements))' if the execution is still valid at
-    ///   the time finish was recorded (empty vec if no requirements), in particular:
-    ///     - `Ok(Some(vec of requirements))` if transitioned from Executing to Executed
-    ///     - `Ok(None)` if transitioned from Aborted to PendingScheduling.
-    /// - `Err` if the current state doesn't allow finishing execution.
+    /// # 返回
+    /// - `Ok(Some(deferred module validation requirements))`：记录 finish 时执行仍有效；没有
+    ///   requirement 时集合为空。具体来说：
+    ///   - 从 Executing 转到 Executed 时返回 `Ok(Some(requirements))`。
+    ///   - 从 Aborted 转到 PendingScheduling 时返回 `Ok(None)`。
+    /// - `Err`：当前状态不允许 finish execution。
     pub(crate) fn finish_execution(
         &self,
         txn_idx: TxnIndex,
         finished_incarnation: Incarnation,
     ) -> Result<Option<BTreeSet<ModuleId>>, PanicError> {
-        // TODO(BlockSMTv2): Handle waiting workers when supported (defer waking up).
+        // TODO(BlockSMTv2): 支持等待 worker 后，在这里处理唤醒延迟。
 
         let status = &self.statuses[txn_idx as usize];
         let status_guard = &mut *status.status_with_incarnation.lock();
 
-        // An incarnation of a transaction can only increase when both finish_execution and
-        // start_abort take effect for the prior incarnation. However, finish_execution is
-        // invoked once per incarnation, and thus incarnations must always match.
+        // 交易 incarnation 只能在前一 incarnation 同时完成 finish_execution 和 start_abort 后递增。
+        // 但 finish_execution 每个 incarnation 只会调用一次，因此这里的 incarnation 必须匹配。
         if status_guard.incarnation() != finished_incarnation {
             return Err(code_invariant_error(format!(
                 "Finish execution of incarnation {}, but inner status {:?}",
@@ -624,26 +593,24 @@ impl ExecutionStatuses {
         }
     }
 
-    /// Completes the abort of a transaction incarnation. It is the second step of
-    /// the two-step abort process. It must be called after a successful
-    /// [ExecutionStatuses::start_abort] and updates the transaction's status.
-    /// - If Executing → Aborted
-    /// - If Executed → PendingScheduling with incremented incarnation when
-    /// start_next_incarnation is false, and Executed → Executing when it is true.
-    /// This implies the caller wants to start the next incarnation immediately,
-    /// without going through neither the intermediate PendingScheduling status nor
-    /// ExecutionQueueManager. Useful for re-executions while committing the txn,
-    /// as o.w. e.g. removing a stall might assign re-execution to a different worker.
+    /// 完成某个交易 incarnation 的 abort，是两阶段 abort 的第二步。
     ///
-    /// # Parameters
-    /// - `aborted_incarnation`: The incarnation being aborted
-    /// - `start_next_incarnation`: If true, the status is expected to be Executed (o.w.
-    /// an invariant violation / PanicError is returned). In this case, the next
-    /// incarnation already starts executing, while the status lock is held.
+    /// 它必须在成功 [ExecutionStatuses::start_abort] 后调用，并更新交易状态：
+    /// - Executing -> Aborted。
+    /// - Executed -> 当 start_next_incarnation 为 false 时，进入 incarnation 递增后的
+    ///   PendingScheduling；为 true 时，直接 Executed -> Executing。
+    /// start_next_incarnation 为 true 表示调用方想立即开始下一 incarnation，不经过中间的
+    /// PendingScheduling，也不经过 ExecutionQueueManager。这对提交交易时的重执行很有用，否则
+    /// remove_stall 等路径可能把重执行分配给另一个 worker。
     ///
-    /// # Returns
-    /// - `Ok(())` if abort was completed successfully
-    /// - `Err` if the abort can't be completed (e.g., wrong incarnation or status)
+    /// # 参数
+    /// - `aborted_incarnation`：正在 abort 的 incarnation。
+    /// - `start_next_incarnation`：为 true 时，状态必须是 Executed，否则返回不变量错误 /
+    ///   PanicError。此时会在持有状态锁期间直接开始下一 incarnation。
+    ///
+    /// # 返回
+    /// - `Ok(())`：abort 成功完成。
+    /// - `Err`：abort 无法完成，例如 incarnation 或状态不匹配。
     pub(crate) fn finish_abort(
         &self,
         txn_idx: TxnIndex,
@@ -652,9 +619,10 @@ impl ExecutionStatuses {
     ) -> Result<(), PanicError> {
         let status = &self.statuses[txn_idx as usize];
         let new_incarnation = aborted_incarnation + 1;
+        // 这里只确认调用方已经通过 `start_abort()` 的单调门闩；不依赖该原子发布其它数据。
+        // 随后的状态检查和修改在 `status_with_incarnation` 锁内完成。
         if status.next_incarnation_to_abort.load(Ordering::Relaxed) != new_incarnation {
-            // The caller must have already successfully performed a start_abort, while
-            // higher incarnation may not have started until the abort finished (here).
+            // 调用方必须已经成功执行 start_abort；在这里完成 abort 前，更高 incarnation 不能开始。
             return Err(code_invariant_error(format!(
                 "Finish abort of incarnation {}, self.next_incarnation_to_abort = {}",
                 aborted_incarnation,
@@ -683,7 +651,7 @@ impl ExecutionStatuses {
                         )));
                     }
 
-                    // Module validation requirements are irrelevant as the incarnation was aborted.
+                    // incarnation 已 abort，模块 validation requirements 不再相关。
                     status_guard.status = SchedulingStatus::Aborted;
                     status.swap_dependency_status_any(
                         &[DependencyStatus::WaitForExecution],
@@ -721,35 +689,35 @@ impl ExecutionStatuses {
         Ok(())
     }
 
-    /// Checks if an incarnation has already been marked for abort.
+    /// 检查某个 incarnation 是否已经标记为 abort。
     ///
-    /// Most common use: called during an ongoing execution to determine if it has
-    /// been concurrently marked for abort due to push invalidation on its read.
-    /// In this case executor can return early and discard the results.
+    /// 常见用途是在执行中检查当前 incarnation 是否因读取被 push invalidation 而并发标记为 abort。
+    /// 如果是，executor 可以提前返回并丢弃结果。
     #[inline]
     pub(crate) fn already_started_abort(
         &self,
         txn_idx: TxnIndex,
         incarnation: Incarnation,
     ) -> bool {
+        // 执行中轮询只需要看到 abort 门闩是否已越过当前 incarnation。`Relaxed` 不发布输出；
+        // 即使读到稍旧值，后续 finish 路径仍会在状态锁下处理一致性。
         self.statuses[txn_idx as usize]
             .next_incarnation_to_abort
             .load(Ordering::Relaxed)
             > incarnation
     }
 
-    /// Checks if the transaction is ready for scheduling and not stalled.
-    /// This is used to determine if a transaction should be considered
-    /// for execution by the scheduler.
+    /// 检查交易是否已准备好调度且未 stalled。scheduler 用它判断交易是否应进入执行考虑范围。
     pub(crate) fn pending_scheduling_and_not_stalled(&self, txn_idx: TxnIndex) -> bool {
         let status = &self.statuses[txn_idx as usize];
         let guard = status.status_with_incarnation.lock();
         guard.pending_scheduling().is_some() && !status.is_stalled()
     }
 
-    /// Checks that the dependency status is IsSafe. This is used by the scheduler
-    /// when removing a previously propagated stall signal, and it is safe to
-    /// use the shortcutbecause of the best-effort nature of the stall mechanism.
+    /// 检查 dependency status 是否为 IsSafe。
+    ///
+    /// scheduler 移除先前传播的 stall 信号时会使用它。由于 stall 机制本身是 best-effort，使用
+    /// 这个无锁 shortcut 是安全的。
     pub(crate) fn shortcut_executed_and_not_stalled(&self, txn_idx: usize) -> bool {
         let status = &self.statuses[txn_idx];
         status.dependency_shortcut.load(Ordering::Relaxed) == DependencyStatus::IsSafe as u8
@@ -776,20 +744,16 @@ impl ExecutionStatuses {
             .incarnation()
     }
 
-    // If the txn is executing or executed, it might require module validation when a
-    // lower txn that published a module is committed. The validation requirement applies
-    // to the specific incarnation that is returned (i.e. if the incarnation gets aborted
-    // before the validation is performed, then validation can be safely skipped). While
-    // executing, a txn's read-set is only stored locally and can't be validated by other
-    // workers. In this case, the boolean is set to true indicating that the caller may
-    // want to call [ExecutionStatuses::add_module_validation_requirement] (which will
-    // records the requirement to be performed after the execution finishes, but such
-    // logic can also be implemented by the caller). If the incarnation is already
-    // executed, then the boolean is set to false.
+    // 如果交易正在执行或已执行，当更低索引交易提交了模块发布时，它可能需要 module validation。
+    // validation requirement 绑定到返回的特定 incarnation；如果该 incarnation 在执行 validation
+    // 前已 abort，就可以安全跳过。交易执行中时，读集只保存在本地，其他 worker 无法校验；此时
+    // boolean 为 true，表示调用方可能要调用
+    // [ExecutionStatuses::add_module_validation_requirement]，把 requirement 记录到执行完成后处理。
+    // 如果 incarnation 已经执行完成，boolean 为 false，调用方可直接处理。
     //
-    // # Returns
-    // - `Some((incarnation, is_executing))` if the txn requires module validation
-    // - `None` if the txn is not executing / executed.
+    // # 返回
+    // - `Some((incarnation, is_executing))`：交易需要 module validation。
+    // - `None`：交易不处于 executing/executed。
     pub(crate) fn requires_module_validation(
         &self,
         txn_idx: TxnIndex,
@@ -804,22 +768,19 @@ impl ExecutionStatuses {
         }
     }
 
-    /// If the txn is executing, but there has been a module publishing requiring the
-    /// validation of its module reads, it will be recorded in the status to be handled
-    /// after finishing the execution (an abort clears the requirement).
+    /// 如果交易正在执行，但已有模块发布要求校验其 module reads，则把 requirement 记录到状态中，
+    /// 等执行完成后处理；abort 会清除这些 requirement。
     ///
-    /// # Parameters
-    /// - `txn_idx`: The transaction index
-    /// - `incarnation`: The incarnation number
-    /// - `requirements`: The module IDs that need to be validated
+    /// # 参数
+    /// - `txn_idx`：交易索引。
+    /// - `incarnation`：incarnation 编号。
+    /// - `requirements`：需要校验的 module IDs。
     ///
-    /// # Returns
-    /// - `Ok(Some(true))` if the requirements are deferred
-    /// - `Ok(Some(false))` if the requirements are not deferred but must be processed
-    /// by the caller (i.e. the dedicated worker), as execution has already finished.
-    /// - `Ok(None)` if the requirements are no longer relevant, as the incarnation
-    /// that had the requirements has already aborted.
-    /// - `Err` for invariant violations (e.g. validating future incarnation).
+    /// # 返回
+    /// - `Ok(Some(true))`：requirements 已被延后。
+    /// - `Ok(Some(false))`：requirements 未延后，必须由调用方（即专用 worker）处理，因为执行已完成。
+    /// - `Ok(None)`：requirements 不再相关，因为对应 incarnation 已经 abort。
+    /// - `Err`：不变量冲突，例如试图校验未来 incarnation。
     pub(crate) fn defer_module_validation(
         &self,
         txn_idx: TxnIndex,
@@ -836,7 +797,7 @@ impl ExecutionStatuses {
             )));
         }
         if status_guard.incarnation() > incarnation {
-            // Nothing to be done as a higher incarnation has already been created.
+            // 更高 incarnation 已经创建，无需处理。
             return Ok(None);
         }
 
@@ -847,24 +808,23 @@ impl ExecutionStatuses {
                 status_guard.incarnation()
             ))),
             SchedulingStatus::Executing(stored_requirements) => {
-                // Note: we can move the clone out of the critical section if needed.
+                // 如有需要，可把 clone 移出临界区。
                 stored_requirements.extend(requirements.iter().cloned());
                 Ok(Some(true))
             },
             SchedulingStatus::Executed => Ok(Some(false)),
             SchedulingStatus::Aborted => {
-                // Already aborted, nothing to be done.
+                // 已经 abort，无需处理。
                 Ok(None)
             },
         }
     }
 }
 
-// Private interfaces.
+// 私有接口。
 impl ExecutionStatuses {
-    // Updates inner status to PendingScheduling with the new incarnation.
-    // Also updates the dependency status shortcut to ShouldDefer.
-    // The caller must hold the lock on InnerStatus (enforced by the &mut parameter).
+    // 将内部状态更新为带新 incarnation 的 PendingScheduling，同时把 dependency shortcut 更新为
+    // ShouldDefer。调用方必须持有 InnerStatus 锁；这一点由 &mut 参数约束。
     fn to_pending_scheduling(
         &self,
         txn_idx: TxnIndex,
@@ -873,18 +833,17 @@ impl ExecutionStatuses {
         add_to_schedule: bool,
     ) {
         let status = &self.statuses[txn_idx as usize];
-        // Update inner status.
+        // 更新内部状态。
         status_guard.status = SchedulingStatus::PendingScheduling;
         status_guard.incarnation = new_incarnation;
 
-        // Under the lock, update the shortcuts.
+        // 在锁保护下更新 shortcut。
         status
             .dependency_shortcut
             .store(DependencyStatus::ShouldDefer as u8, Ordering::Relaxed);
 
         if add_to_schedule && !status.is_stalled() {
-            // Need to schedule the transaction for re-execution. If stalled, then
-            // scheduling is deferred to the remove_stall.
+            // 需要把交易调度为重新执行。如果当前 stalled，则调度延后到 remove_stall。
             self.execution_queue_manager
                 .add_to_schedule(new_incarnation == 1, txn_idx);
         }
@@ -898,8 +857,8 @@ impl ExecutionStatuses {
         let status = &self.statuses[txn_idx as usize];
         let ret = status_guard.start_executing();
         if ret.is_some() {
-            // When status is PendingScheduling the dependency status should be
-            // WaitForExecution (default or set by abort under lock).
+            // 状态为 PendingScheduling 时，dependency status 应是 WaitForExecution（默认值或在
+            // abort 持锁期间设置）。
             status.swap_dependency_status_any(
                 &[DependencyStatus::ShouldDefer],
                 DependencyStatus::WaitForExecution,
@@ -922,20 +881,20 @@ impl ExecutionStatus {
         }
     }
 
-    /// Performs an atomic swap operation on the dependency status and checks
-    /// that the previous value matches one of the expected values.
-    /// Note that in our implementation, all updates to the status are performed
-    /// while holding the lock on InnerStatus, which is the responsibility
-    /// of the caller.
+    /// 对 dependency status 执行原子 swap，并检查旧值是否属于预期集合。
     ///
-    /// # Parameters
-    /// - `expected_values`: Array of possible expected current status flags
-    /// - `new_value`: The new status flag to set
-    /// - `context`: A string describing the context for error messages
+    /// 本实现中，所有 status 更新都应在持有 InnerStatus 锁时完成；确保这一点是调用方责任。
+    /// 这里使用 `Relaxed`，因为该 atomic 只是锁保护状态的无锁摘要，不发布额外数据；正确性同步
+    /// 来自 InnerStatus 的互斥锁和状态机约束。
     ///
-    /// # Returns
-    /// - `Ok(prev)` if the swap was successful, returning the previous value
-    /// - `Err(PanicError)` if the previous value didn't match any expected value
+    /// # 参数
+    /// - `expected_values`：当前 status flag 允许的旧值集合。
+    /// - `new_value`：要设置的新 status flag。
+    /// - `context`：用于错误消息的调用上下文。
+    ///
+    /// # 返回
+    /// - `Ok(prev)`：swap 成功，并返回旧值。
+    /// - `Err(PanicError)`：旧值不属于预期集合。
     fn swap_dependency_status_any(
         &self,
         expected_values: &[DependencyStatus],
@@ -946,7 +905,7 @@ impl ExecutionStatus {
             self.dependency_shortcut
                 .swap(new_value as u8, Ordering::Relaxed),
         )?;
-        // Note: can avoid a lookup by optimizing expected values representation.
+        // 如有需要，可通过优化 expected values 表示来避免这次查找。
         if !expected_values.contains(&prev) {
             return Err(code_invariant_error(format!(
                 "Incorrect dependency status in {}: expected one of {:?}, found {:?}",
@@ -957,11 +916,13 @@ impl ExecutionStatus {
     }
 
     pub(crate) fn is_stalled(&self) -> bool {
+        // 这是调度状态的快速读取；0/非 0 边界由 add/remove 的 `SeqCst` 更新维护，
+        // 本读取不承担数据发布或锁外状态修改职责。
         self.num_stalls.load(Ordering::Relaxed) > 0
     }
 }
 
-// Testing interfaces.
+// 测试接口。
 #[cfg(test)]
 impl ExecutionStatuses {
     pub(crate) fn new_for_test(
@@ -1041,8 +1002,7 @@ mod tests {
             status.next_incarnation_to_abort.load(Ordering::Relaxed),
             exp_incarnation
         );
-        // TODO(BlockSMTv2): Testing waiting and resolving dependencies here
-        // when support is added.
+        // TODO(BlockSMTv2): 支持等待和依赖解析后，在这里补充测试。
     }
 
     fn check_after_finish_and_abort(
@@ -1087,7 +1047,7 @@ mod tests {
         );
         assert_simple_status_state(status, 0, 0, DependencyStatus::ShouldDefer as u8);
 
-        // Compatible with start (incompatible with abort and finish).
+        // 与 start 兼容；与 abort 和 finish 不兼容。
         for i in [0, 2] {
             assert_err!(statuses.finish_execution(txn_idx, i));
             assert_err!(statuses.finish_abort(txn_idx, i, false));
@@ -1100,7 +1060,7 @@ mod tests {
         );
         assert_simple_status_state(status, 0, 0, DependencyStatus::WaitForExecution as u8);
 
-        // Compatible with finish(0) & finish_abort(0) only. Here, we test finish.
+        // 只与 finish(0) 和 finish_abort(0) 兼容；这里测试 finish。
         assert_none!(statuses.start_executing(txn_idx).unwrap());
         assert_err!(statuses.finish_abort(txn_idx, 1, false));
         assert_err!(statuses.finish_execution(txn_idx, 1));
@@ -1124,7 +1084,7 @@ mod tests {
             },
         );
 
-        // Compatible with abort(0) only.
+        // 只与 abort(0) 兼容。
         assert_none!(statuses.start_executing(txn_idx).unwrap());
         assert_err!(statuses.finish_execution(txn_idx, 0));
         assert_err!(statuses.finish_execution(txn_idx, 1));
@@ -1136,7 +1096,7 @@ mod tests {
         assert_ok_eq!(statuses.start_abort(txn_idx, 0), true);
         assert_ok!(statuses.finish_abort(txn_idx, 0, false));
         if stall_before_finish {
-            // Not rescheduled - deferred for remove_stall.
+            // 不重新调度，延后到 remove_stall。
             statuses
                 .execution_queue_manager
                 .assert_execution_queue(&vec![]);
@@ -1161,14 +1121,14 @@ mod tests {
         status.next_incarnation_to_abort.store(5, Ordering::Relaxed);
         assert_simple_status_state(status, 0, 5, DependencyStatus::ShouldDefer as u8);
 
-        // Compatible with start (incompatible with abort and finish).
+        // 与 start 兼容；与 abort 和 finish 不兼容。
         for i in 0..5 {
-            // Outdated call.
+            // 过期调用。
             assert_ok_eq!(statuses.start_abort(txn_idx, i), false);
             assert_err!(statuses.finish_abort(txn_idx, i, false));
-            // Must have been called already to get to incarnation 5.
+            // 要到达 incarnation 5，之前必须已经调用过。
             assert_err!(statuses.finish_execution(txn_idx, i));
-            // Impossible calls before 5 has even started execution.
+            // incarnation 5 尚未开始执行前，这些调用不可能成立。
             assert_err!(statuses.finish_execution(txn_idx, 5 + i));
             assert_err!(statuses.finish_abort(txn_idx, 5 + i, false));
         }
@@ -1180,7 +1140,7 @@ mod tests {
         );
         assert_simple_status_state(status, 0, 5, DependencyStatus::WaitForExecution as u8);
 
-        // Compatible with finish(5) & finish_abort(5) only. Here, we test abort.
+        // 只与 finish(5) 和 finish_abort(5) 兼容；这里测试 abort。
         assert_none!(statuses.start_executing(txn_idx).unwrap());
         assert_ok_eq!(statuses.start_abort(txn_idx, 4), false);
         assert_err!(statuses.finish_abort(txn_idx, 4, false));
@@ -1194,7 +1154,7 @@ mod tests {
         assert_ok!(statuses.finish_abort(txn_idx, 5, false));
         assert_eq!(status.next_incarnation_to_abort.load(Ordering::Relaxed), 6);
         assert_eq!(status.status_with_incarnation.lock().incarnation(), 5);
-        // Not re-scheduled because finish_execution has not happened.
+        // finish_execution 尚未发生，因此不会重新调度。
         statuses
             .execution_queue_manager
             .assert_execution_queue(&vec![]);
@@ -1203,7 +1163,7 @@ mod tests {
             *status.status_with_incarnation.lock(),
             StatusWithIncarnation::new_for_test(SchedulingStatus::Aborted, 5)
         );
-        // Compatible w. finish_execution(5) only.
+        // 只与 finish_execution(5) 兼容。
         assert_none!(statuses.start_executing(txn_idx).unwrap());
         assert_ok_eq!(statuses.start_abort(txn_idx, 5), false);
         assert_err!(statuses.finish_abort(txn_idx, 5, false));
@@ -1214,7 +1174,7 @@ mod tests {
         if stall_before_finish {
             assert_ok_eq!(statuses.add_stall(txn_idx), true);
         }
-        // Finish execution from aborted, must return Ok(false).
+        // 从 aborted 状态 finish execution，必须返回 Ok(false)。
         assert_ok_eq!(statuses.start_abort(txn_idx, 5), false);
         assert_err!(statuses.finish_abort(txn_idx, 5, false));
         assert_none!(statuses.finish_execution(txn_idx, 5).unwrap());
@@ -1283,7 +1243,7 @@ mod tests {
             ]);
         let executed_status = statuses.get_status(0);
 
-        // Assert correct starting state - provided by new_for_test.
+        // 断言 new_for_test 提供了正确初始状态。
         executed_status
             .dependency_shortcut
             .store(DependencyStatus::IsSafe as u8, Ordering::Relaxed);
@@ -1296,7 +1256,7 @@ mod tests {
         );
         assert_eq!(executed_status.num_stalls.load(Ordering::Relaxed), 1);
 
-        // Adding stalls to an on already stalled status: return false.
+        // 对已经 stalled 的状态继续添加 stall，应返回 false。
         assert_ok_eq!(statuses.add_stall(0), false);
         assert_ok_eq!(statuses.add_stall(0), false);
         assert_ok_eq!(statuses.add_stall(0), false);
@@ -1368,7 +1328,7 @@ mod tests {
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![status]);
         let status = statuses.get_status(0);
 
-        // add_stalls work normally, but without changing dependency shortcut flag.
+        // add_stalls 正常工作，但不改变 dependency shortcut flag。
         assert_ok_eq!(statuses.add_stall(0), true);
         assert_eq!(
             status.dependency_shortcut.load(Ordering::Relaxed),
@@ -1383,7 +1343,7 @@ mod tests {
             expected_flag
         );
 
-        // remove_stalls work normally, but w.o. changing the dependency shortcut flag.
+        // remove_stalls 正常工作，但不改变 dependency shortcut flag。
         assert_ok_eq!(statuses.remove_stall(0), false);
         assert_ok_eq!(statuses.remove_stall(0), false);
         assert_eq!(status.num_stalls.load(Ordering::Relaxed), 1);
@@ -1420,7 +1380,7 @@ mod tests {
         assert_err!(statuses.add_stall(0));
         assert_err!(statuses.add_stall(1));
         assert_ok_eq!(statuses.remove_stall(2), true);
-        // Not re-scheduled (new incarnation = 1 with idx > executed_once_max_idx).
+        // 不重新调度：new incarnation = 1 且 idx > executed_once_max_idx。
         manager.assert_execution_queue(&vec![]);
 
         manager.add_to_schedule(false, 2);
@@ -1447,7 +1407,7 @@ mod tests {
         let manager = &statuses.get_execution_queue_manager();
         let status = &statuses.get_status(txn_idx);
 
-        // add_stalls work normally, but without changing dependency shortcut flag.
+        // add_stalls 正常工作，但不改变 dependency shortcut flag。
         manager.add_to_schedule(false, txn_idx);
         manager.assert_execution_queue(&vec![txn_idx]);
         assert_ok_eq!(statuses.add_stall(txn_idx), true);
@@ -1466,7 +1426,7 @@ mod tests {
             DependencyStatus::ShouldDefer as u8
         );
 
-        // remove_stalls work normally, but w.o. changing the dependency shortcut flag.
+        // remove_stalls 正常工作，但不改变 dependency shortcut flag。
         assert_ok_eq!(statuses.remove_stall(txn_idx), false);
         assert_ok_eq!(statuses.remove_stall(txn_idx), false);
         assert_eq!(status.num_stalls.load(Ordering::Relaxed), 1);
@@ -1476,7 +1436,7 @@ mod tests {
         );
         manager.assert_execution_queue(&vec![]);
 
-        // Similar (inverted) test flow for remove_stalls.
+        // remove_stalls 使用相似但反向的测试流程。
         assert_ok_eq!(statuses.remove_stall(txn_idx), true);
         assert_eq!(status.num_stalls.load(Ordering::Relaxed), 0);
         assert_eq!(
@@ -1510,8 +1470,7 @@ mod tests {
                 ExecutionStatus::new(),
             ]);
         let status = &statuses.get_status(0);
-        // Breaking the invariant, not changing status from PendingScheduling
-        // but updating dependency shortcut flag.
+        // 故意破坏不变量：不把状态从 PendingScheduling 改走，却更新 dependency shortcut flag。
         set_shortcut_to_safe_or_provided(status, case, DependencyStatus::WaitForExecution as u8);
         assert_err!(statuses.start_executing(0));
     }
@@ -1524,9 +1483,9 @@ mod tests {
             (0..20).map(|_| ExecutionStatus::new()).collect(),
         );
 
-        // Statuses for which txn should not get rescheduled:
-        // - stalled,
-        // - new_incarnation = 1 with idx > 10.
+        // 这些状态下交易不应被重新调度：
+        // - 已 stalled；
+        // - new_incarnation = 1 且 idx > 10。
         for (status, txn_idx) in [
             (
                 ExecutionStatus::new_for_test(
@@ -1569,10 +1528,10 @@ mod tests {
                 .assert_execution_queue(&vec![]);
         }
 
-        // Finally, should be scheduled:
-        // - new incarnation > 1 with idx < 10
-        // - new incarnation > 1 with idx > 10
-        // - new incarnation = 1 with idx = 10
+        // 最后这些情况应被调度：
+        // - new incarnation > 1 且 idx < 10；
+        // - new incarnation > 1 且 idx > 10；
+        // - new incarnation = 1 且 idx = 10。
         let mut expected_queue = vec![];
         for (status, txn_idx) in [
             (
@@ -1599,7 +1558,7 @@ mod tests {
         ] {
             *statuses.get_status_mut(txn_idx) = status;
             let status = &statuses.get_status(txn_idx);
-            // Double-check expected state - provided by new_for_test
+            // 复核 new_for_test 提供的预期状态。
             assert!(statuses.is_executed(txn_idx));
             assert_eq!(
                 status.dependency_shortcut.load(Ordering::Relaxed),
@@ -1645,9 +1604,9 @@ mod tests {
                 ExecutionStatus::new(),
             ]);
         let status = &statuses.get_status(0);
-        // Convert to Executing state
+        // 转换到 Executing 状态。
         assert_some_eq!(statuses.start_executing(0).unwrap(), 0);
-        // Break the invariant: reset only the dependency shortcut flag.
+        // 破坏不变量：只重置 dependency shortcut flag。
         status
             .dependency_shortcut
             .store(dependency_status as u8, Ordering::Relaxed);
@@ -1676,7 +1635,7 @@ mod tests {
                 2,
             );
 
-            // remove_stall succeeds as it should.
+            // remove_stall 按预期成功。
             assert_ok_eq!(statuses.remove_stall(0), false);
             assert_eq!(statuses.get_status(0).num_stalls.load(Ordering::Relaxed), 1);
 
@@ -1684,19 +1643,19 @@ mod tests {
                 .get_status_mut(0)
                 .dependency_shortcut
                 .store(wrong_shortcut, Ordering::Relaxed);
-            // Normal removal that would otherwise succeed should now return an error.
+            // 原本会成功的正常 removal 现在应返回错误。
             assert_err!(statuses.remove_stall(0));
         }
 
-        // Number of stalls = 0 for txn 1.
+        // txn 1 的 stalls 数为 0。
         assert_err!(statuses.remove_stall(1));
-        // Incarnation 0 / err for txn 2.
+        // txn 2 是 incarnation 0，应返回错误。
         assert_err!(statuses.remove_stall(2));
     }
 
     #[test]
     fn remove_stall_recheck() {
-        // Executed and stalled status.
+        // Executed 且 stalled 的状态。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![
                 ExecutionStatus::new_for_test(
@@ -1707,11 +1666,11 @@ mod tests {
         let status = &statuses.get_status(0);
 
         rayon::scope(|s| {
-            // Acquire the lock to stop remove_stall call.
+            // 获取锁以阻塞 remove_stall 调用。
             let guard = status.status_with_incarnation.lock();
 
             s.spawn(|_| {
-                // false due to the main thread incrementing stall count below.
+                // 主线程稍后递增 stall count，因此这里返回 false。
                 assert_ok_eq!(statuses.remove_stall(0), false);
             });
 
@@ -1733,7 +1692,7 @@ mod tests {
         let txn_idx = 0;
         let incarnation = 1;
 
-        // Create some test module IDs
+        // 创建若干测试 module IDs。
         let module_id1 = ModuleId::new(AccountAddress::ZERO, Identifier::new("module1").unwrap());
         let module_id2 = ModuleId::new(AccountAddress::ZERO, Identifier::new("module2").unwrap());
 
@@ -1741,7 +1700,7 @@ mod tests {
         let requirements2 = BTreeSet::from([module_id2.clone()]);
         let merged_requirements = BTreeSet::from([module_id1.clone(), module_id2.clone()]);
 
-        // Test scenario 1: Executing status - should defer requirements (Ok(Some(true)))
+        // 场景 1：Executing 状态，应延后 requirements（Ok(Some(true))）。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![
                 ExecutionStatus::new_for_test(
@@ -1752,7 +1711,7 @@ mod tests {
                     0,
                 ),
             ]);
-        // Add the requirements
+        // 添加 requirements。
         assert_some_eq!(
             statuses
                 .defer_module_validation(txn_idx, incarnation, &requirements1)
@@ -1765,11 +1724,11 @@ mod tests {
                 .unwrap(),
             true
         );
-        // Finish execution should return both requirements
+        // finish execution 应返回两个 requirements。
         let returned_requirements = assert_ok!(statuses.finish_execution(txn_idx, incarnation));
         assert_some_eq!(returned_requirements, merged_requirements);
 
-        // Test scenario 2: Executed status - should not defer (Ok(Some(false)))
+        // 场景 2：Executed 状态，不应延后（Ok(Some(false))）。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![
                 ExecutionStatus::new_for_test(
@@ -1785,7 +1744,7 @@ mod tests {
             false
         );
 
-        // Test scenario 3: PendingScheduling status - should error
+        // 场景 3：PendingScheduling 状态，应返回错误。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![
                 ExecutionStatus::new_for_test(
@@ -1798,7 +1757,7 @@ mod tests {
             ]);
         assert_err!(statuses.defer_module_validation(txn_idx, incarnation, &requirements1));
 
-        // Test scenario 4: Aborted status - should return None
+        // 场景 4：Aborted 状态，应返回 None。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![
                 ExecutionStatus::new_for_test(
@@ -1810,7 +1769,7 @@ mod tests {
             .defer_module_validation(txn_idx, incarnation, &requirements1)
             .unwrap());
 
-        // Test scenario 5: Future incarnation - should error
+        // 场景 5：未来 incarnation，应返回错误。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![
                 ExecutionStatus::new_for_test(
@@ -1824,7 +1783,7 @@ mod tests {
 
         assert_err!(statuses.defer_module_validation(txn_idx, incarnation + 1, &requirements1));
 
-        // Test scenario 6: Past incarnation - should return None
+        // 场景 6：过去 incarnation，应返回 None。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![
                 ExecutionStatus::new_for_test(
@@ -1839,7 +1798,7 @@ mod tests {
             .defer_module_validation(txn_idx, incarnation, &requirements1)
             .unwrap());
 
-        // Test scenario 7: Add requirements then abort - should return None from finish_execution
+        // 场景 7：先添加 requirements 再 abort，finish_execution 应返回 None。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![
                 ExecutionStatus::new_for_test(
@@ -1850,14 +1809,14 @@ mod tests {
                     0,
                 ),
             ]);
-        // Add a requirement
+        // 添加一个 requirement。
         assert_some_eq!(
             statuses
                 .defer_module_validation(txn_idx, incarnation, &requirements1)
                 .unwrap(),
             true
         );
-        // Start and finish abort, then finish execution: should return None (aborted)
+        // start/finish abort 后再 finish execution：应返回 None（已 abort）。
         assert_ok_eq!(statuses.start_abort(txn_idx, incarnation), true);
         assert_ok!(statuses.finish_abort(txn_idx, incarnation, false));
         assert_ok_eq!(statuses.finish_execution(txn_idx, incarnation), None);
@@ -1868,7 +1827,7 @@ mod tests {
         let txn_idx = 0;
         let incarnation = 1;
 
-        // Test scenario 1: Error when status is Executing with start_next_incarnation=true
+        // 场景 1：状态为 Executing 且 start_next_incarnation=true 时应出错。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![
                 ExecutionStatus::new_for_test(
@@ -1884,10 +1843,10 @@ mod tests {
             .next_incarnation_to_abort
             .store(incarnation + 1, Ordering::Relaxed);
 
-        // Should error when start_next_incarnation=true on Executing status
+        // Executing 状态下 start_next_incarnation=true 应返回错误。
         assert_err!(statuses.finish_abort(txn_idx, incarnation, true));
 
-        // Test scenario 2: Executed status with start_next_incarnation=true should transition to Executing
+        // 场景 2：Executed 状态且 start_next_incarnation=true 时应转换到 Executing。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(1), vec![
                 ExecutionStatus::new_for_test(
@@ -1900,15 +1859,15 @@ mod tests {
             .next_incarnation_to_abort
             .store(incarnation + 1, Ordering::Relaxed);
 
-        // Execution queue should be empty initially
+        // execution queue 初始应为空。
         statuses
             .execution_queue_manager
             .assert_execution_queue(&vec![]);
 
-        // Should succeed and transition to Executing
+        // 应成功并转换到 Executing。
         assert_ok!(statuses.finish_abort(txn_idx, incarnation, true));
 
-        // Verify the status transitioned to Executing with next incarnation
+        // 验证状态已用下一 incarnation 转换到 Executing。
         let status_guard = status.status_with_incarnation.lock();
         assert_eq!(status_guard.incarnation(), incarnation + 1);
         match &status_guard.status {
@@ -1918,12 +1877,12 @@ mod tests {
             _ => panic!("Expected Executing status, got {:?}", status_guard.status),
         }
 
-        // Verify nothing was added to execution queue (add_to_schedule=false)
+        // 验证没有向 execution queue 添加内容（add_to_schedule=false）。
         statuses
             .execution_queue_manager
             .assert_execution_queue(&vec![]);
 
-        // Verify dependency shortcut is WaitForExecution
+        // 验证 dependency shortcut 为 WaitForExecution。
         assert_eq!(
             status.dependency_shortcut.load(Ordering::Relaxed),
             DependencyStatus::WaitForExecution as u8

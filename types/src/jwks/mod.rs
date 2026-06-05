@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! OIDC provider JWK 集合的公共类型。
+//!
+//! JWK 是 keyless 验证的外部信任根材料：validator 通过共识观察并发布 provider
+//! 的 key set，VM 再用 `iss` + `kid` 精确选择公钥验证 JWT。这里的类型只表示
+//! 链上存储和 Move/Rust 转换，不代表某个 JWT 或 provider 响应已被信任。
+
 use self::{
     jwk::JWK,
     rsa::{INSECURE_TEST_RSA_JWK, RSA_JWK, SECURE_TEST_RSA_JWK},
@@ -34,7 +40,7 @@ pub mod rsa;
 pub mod unsupported;
 
 pub type Issuer = Vec<u8>;
-/// Type for JWK Key ID.
+/// JWK Key ID 的字节表示。
 pub type KID = Vec<u8>;
 
 pub fn secure_test_rsa_jwk() -> RSA_JWK {
@@ -54,8 +60,10 @@ pub fn dummy_issuer() -> Issuer {
     issuer_from_str("https:://dummy.issuer")
 }
 
-/// Move type `0x1::jwks::OIDCProvider` in rust.
-/// See its doc in Move for more details.
+/// Move 类型 `0x1::jwks::OIDCProvider` 的 Rust 表示。
+///
+/// `name` 通常对应 JWT `iss`，`config_url` 是 discovery 文档地址。该类型只是
+/// provider 入口，不直接携带 JWK 公钥。
 #[derive(Default, Serialize, Deserialize)]
 pub struct OIDCProvider {
     pub name: Issuer,
@@ -109,8 +117,9 @@ impl AsMoveValue for OIDCProvider {
     }
 }
 
-/// Move type `0x1::jwks::SupportedOIDCProviders` in rust.
-/// See its doc in Move for more details.
+/// Move 类型 `0x1::jwks::SupportedOIDCProviders` 的 Rust 表示。
+///
+/// 旧配置路径使用它列出允许参与 JWK consensus 的 provider。
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SupportedOIDCProviders {
     pub providers: Vec<OIDCProvider>,
@@ -127,8 +136,10 @@ impl OnChainConfig for SupportedOIDCProviders {
     const TYPE_IDENTIFIER: &'static str = "SupportedOIDCProviders";
 }
 
-/// Move type `0x1::jwks::ProviderJWKs` in rust.
-/// See its doc in Move for more details.
+/// Move 类型 `0x1::jwks::ProviderJWKs` 的 Rust 表示。
+///
+/// 单个 issuer 下的 JWK 集合及其版本。`version` 用于观察更新顺序，
+/// 验证 JWT 时仍需要按 `kid` 精确匹配具体 JWK。
 #[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 pub struct ProviderJWKs {
     #[serde(with = "serde_bytes")]
@@ -206,7 +217,7 @@ impl AsMoveValue for ProviderJWKs {
     }
 }
 
-/// Similar to `ProviderJWKs` except that the JWKs are indexed by their key ID.
+/// 与 `ProviderJWKs` 类似，但 JWK 已按 key ID 建索引，便于验证时按 `kid` 查找。
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ProviderJWKsIndexed {
     pub issuer: Issuer,
@@ -224,8 +235,10 @@ impl ProviderJWKsIndexed {
     }
 }
 
-/// Move type `0x1::jwks::JWKs` in rust.
-/// See its doc in Move for more details.
+/// Move 类型 `0x1::jwks::JWKs` 的 Rust 表示。
+///
+/// 包含多个 provider 的 JWK 集合。调用方应同时匹配 issuer 和 kid，避免跨 provider
+/// 误用同名 key id。
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AllProvidersJWKs {
     pub entries: Vec<ProviderJWKs>,
@@ -268,8 +281,9 @@ impl From<AllProvidersJWKs> for HashMap<Issuer, ProviderJWKs> {
     }
 }
 
-/// Move type `0x1::jwks::ObservedJWKs` in rust.
-/// See its doc in Move for more details.
+/// Move 类型 `0x1::jwks::ObservedJWKs` 的 Rust 表示。
+///
+/// 保存 validator 通过 JWK consensus 观察并认证后的 provider JWK 集合。
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ObservedJWKs {
     pub jwks: AllProvidersJWKs,
@@ -287,7 +301,9 @@ impl OnChainConfig for ObservedJWKs {
     const TYPE_IDENTIFIER: &'static str = "ObservedJWKs";
 }
 
-/// Reflection of Move type `0x1::jwks::PatchedJWKs`.
+/// Move 类型 `0x1::jwks::PatchedJWKs` 的 Rust 映射。
+///
+/// 用于链上 patch 后的 JWK 集合视图，调用方仍需按 issuer/kid 选择具体 key。
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct PatchedJWKs {
     pub jwks: AllProvidersJWKs,
@@ -298,7 +314,9 @@ impl OnChainConfig for PatchedJWKs {
     const TYPE_IDENTIFIER: &'static str = "PatchedJWKs";
 }
 
-/// Reflection of Move type `0x1::jwks::FederatedJWKs`.
+/// Move 类型 `0x1::jwks::FederatedJWKs` 的 Rust 映射。
+///
+/// federated keyless 账户可从特定地址发布的 JWK 集合中取信任根。
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct FederatedJWKs {
     pub jwks: AllProvidersJWKs,
@@ -309,7 +327,11 @@ impl MoveStructType for FederatedJWKs {
     const STRUCT_NAME: &'static IdentStr = ident_str!("FederatedJWKs");
 }
 
-/// A JWK update in format of `ProviderJWKs` and a multi-signature of it as a quorum certificate.
+/// 一个 quorum-certified JWK 更新。
+///
+/// `update` 使用 `ProviderJWKs` 表示某个 issuer 的新 key set，`multi_sig` 是
+/// validator 对该更新的 quorum certificate。消费方必须用当前 epoch verifier
+/// 验证签名后才能把它作为信任根更新。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 pub struct QuorumCertifiedUpdate {
     pub update: ProviderJWKs,
@@ -326,17 +348,20 @@ impl QuorumCertifiedUpdate {
     }
 }
 
-/// To represent a DELETE operation using existing `ProviderJWKs` types,
-/// we put a `RSA_JWK` and set `n` to be this special value.
+/// 使用现有 `ProviderJWKs` 类型表示 DELETE 操作时的特殊载荷。
+///
+/// 删除不会携带真实 RSA modulus，而是把 unsupported JWK payload 设为该值。
 pub const DELETE_COMMAND_INDICATOR: &str = "THIS_IS_A_DELETE_COMMAND";
 
-/// Represents a key-level JWK update.
+/// 单个 key 级别的 JWK 更新。
+///
+/// `base_version` 必须与 issuer 当前版本匹配；`to_upsert = None` 表示删除该 `kid`。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 pub struct KeyLevelUpdate {
     pub issuer: Issuer,
     pub base_version: u64,
     pub kid: KID,
-    pub to_upsert: Option<JWK>, // If none, it is a deletion.
+    pub to_upsert: Option<JWK>, // None 表示删除。
 }
 
 impl KeyLevelUpdate {
@@ -485,8 +510,9 @@ fn repr_conversion_failures() {
     assert!(KeyLevelUpdate::try_from_issuer_level_repr(&issuer_level).is_err());
 }
 
-/// Move event type `0x1::jwks::ObservedJWKsUpdated` in rust.
-/// See its doc in Move for more details.
+/// Move 事件 `0x1::jwks::ObservedJWKsUpdated` 的 Rust 表示。
+///
+/// 事件中的 `epoch` 用于把观测到的 JWK 集合和对应 validator set 绑定。
 #[derive(Serialize, Deserialize)]
 pub struct ObservedJWKsUpdated {
     pub epoch: u64,

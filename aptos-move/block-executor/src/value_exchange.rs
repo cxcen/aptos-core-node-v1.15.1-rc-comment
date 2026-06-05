@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// Cfg due to delayed_field_mock_serialization use and to avoid warning.
+// 因测试中使用 delayed_field_mock_serialization 而加 cfg，避免非测试构建告警。
 #[cfg(test)]
 use crate::types::delayed_field_mock_serialization::{
     deserialize_to_delayed_field_id, mock_layout,
@@ -19,7 +19,7 @@ use aptos_types::{
     write_set::TransactionWrite,
 };
 use bytes::Bytes;
-// Cfg due to delayed_field_mock_serialization use and to avoid warning.
+// 因测试中使用 delayed_field_mock_serialization 而加 cfg，避免非测试构建告警。
 #[cfg(test)]
 use fail::fail_point;
 use move_binary_format::errors::PartialVMResult;
@@ -38,8 +38,7 @@ pub(crate) struct TemporaryValueToIdentifierMapping<'a, T: Transaction, S: TStat
 {
     latest_view: &'a LatestView<'a, T, S>,
     txn_idx: TxnIndex,
-    // These are the delayed field keys that were touched when utilizing this mapping
-    // to replace ids with values or values with ids
+    // 使用该 mapping 做 id/value 双向替换时触达的 delayed field keys。
     delayed_field_ids: RefCell<HashSet<DelayedFieldID>>,
 }
 
@@ -61,9 +60,8 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> TemporaryValueToIdentifier
     }
 }
 
-// For aggregators V2, values are replaced with identifiers at deserialization time,
-// and are replaced back when the value is serialized. The "lifted" values are cached
-// by the `LatestView` in the aggregators multi-version data structure.
+// 对 aggregators V2，反序列化时 value 会被替换成 identifier，序列化时再替换回 value。被“提升”
+// 出来的值由 `LatestView` 缓存在 aggregators 多版本数据结构中。
 impl<T: Transaction, S: TStateView<Key = T::Key>> ValueToIdentifierMapping
     for TemporaryValueToIdentifierMapping<'_, T, S>
 {
@@ -112,14 +110,13 @@ where
     T: Transaction,
     S: TStateView<Key = T::Key>,
 {
-    /// Given bytes, where values were already exchanged with identifiers, returns a list of
-    /// identifiers present in it.
+    /// 给定已经把 value 替换成 identifier 的字节串，返回其中出现的 identifier 集合。
     fn extract_identifiers_from_value(
         &self,
         bytes: &Bytes,
         layout: &MoveTypeLayout,
     ) -> anyhow::Result<HashSet<DelayedFieldID>> {
-        // Cfg due to deserialize_to_delayed_field_id use.
+        // 因测试中使用 deserialize_to_delayed_field_id 而加 cfg。
         #[cfg(test)]
         fail_point!("delayed_field_test", |_| {
             assert_eq!(
@@ -133,11 +130,10 @@ where
             Ok(HashSet::from([id]))
         });
 
-        // TODO[agg_v2](optimize): this performs 2 traversals of a value:
-        //   1) deserialize,
-        //   2) find identifiers to populate the set.
-        //   See if can cache identifiers in advance, or combine it with
-        //   deserialization.
+        // TODO[agg_v2](optimize): 这里会遍历 value 两次：
+        // 1. 反序列化；
+        // 2. 查找 identifier 并填充集合。
+        // 后续可考虑提前缓存 identifier，或与反序列化流程合并。
         let function_value_extension = self.as_function_value_extension();
         let value = ValueSerDeContext::new(function_value_extension.max_value_nest_depth())
             .with_func_args_deserialization(&function_value_extension)
@@ -149,11 +145,11 @@ where
 
         let mut identifiers = HashSet::new();
         find_identifiers_in_value(&value, &mut identifiers)?;
-        // TODO[agg_v2](cleanup): ugly way of converting delayed ids to generic type params.
+        // TODO[agg_v2](cleanup): 这里把 delayed ids 转成泛型参数类型的方式较粗糙。
         Ok(identifiers.into_iter().map(DelayedFieldID::from).collect())
     }
 
-    // Deletion returns a PanicError.
+    // deletion 会返回 PanicError。
     pub(crate) fn does_value_need_exchange(
         &self,
         value: &T::Value,
@@ -167,14 +163,14 @@ where
                     code_invariant_error(format!("Identifier extraction failed with {:?}", e))
                 })
         } else {
-            // Deletion returns an error.
+            // deletion 在该路径中是错误。
             Err(code_invariant_error(
                 "Delete shouldn't be in values considered for exchange",
             ))
         }
     }
 
-    // Exclude deletions, and values that do not contain any delayed field IDs that were written to.
+    // 排除 deletion，以及不包含本交易写过的 delayed field ID 的 value。
     pub(crate) fn filter_value_for_exchange(
         &self,
         value: &T::Value,

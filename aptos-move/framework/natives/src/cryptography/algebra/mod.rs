@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 通用 algebra crypto native。
+//!
+//! Move 侧通过 phantom type tag 指定 BLS12-381/BN254 的 field、group、GT 和序列化格式；
+//! native 将 type tag 映射到 `Structure`/`SerializationFormat`，再把 arkworks 对象存入
+//! session-local `AlgebraContext` 并返回 u64 handle。feature gate 未启用或类型组合不支持
+//! 返回 Move not-implemented abort；handle 越界或类型 downcast 失败是 invariant violation。
+
 #[cfg(feature = "testing")]
 use crate::cryptography::algebra::rand::rand_insecure_internal;
 use crate::cryptography::algebra::{
@@ -46,10 +53,10 @@ pub mod pairing;
 pub mod rand;
 pub mod serialization;
 
-/// Equivalent to `std::error::invalid_argument(0)` in Move.
+/// 等价于 Move 中的 `std::error::invalid_argument(0)`。
 const MOVE_ABORT_CODE_INPUT_VECTOR_SIZES_NOT_MATCHING: u64 = 0x01_0002;
 
-/// Equivalent to `std::error::not_implemented(0)` in Move.
+/// 等价于 Move 中的 `std::error::not_implemented(0)`。
 const MOVE_ABORT_CODE_NOT_IMPLEMENTED: u64 = 0x0C_0001;
 
 pub(crate) const E_CONSTANTS_BLS12381GT_GT_GENERATOR_LOADING_FAILED: u64 = 0x0A_0001;
@@ -72,7 +79,7 @@ pub(crate) const E_HASH_TO_STRUCTURE_BLS12381G2_HASH_FAILED: u64 = 0x0A_000F;
 #[cfg(feature = "testing")]
 pub(crate) const E_RAND_INSECURE_NOT_IMPLEMENTED: u64 = 0x0A_0010;
 
-/// This encodes an algebraic structure defined in `*_algebra.move`.
+/// 编码 `*_algebra.move` 中定义的代数结构。
 #[derive(Copy, Clone, Eq, Hash, PartialEq)]
 pub enum Structure {
     BLS12381Fq12,
@@ -119,7 +126,7 @@ macro_rules! structure_from_ty_arg {
     }};
 }
 
-/// This encodes a supported serialization format defined in `*_algebra.move`.
+/// 编码 `*_algebra.move` 中定义的序列化格式。
 #[derive(Copy, Clone, Eq, Hash, PartialEq)]
 pub enum SerializationFormat {
     BLS12381Fq12LscLsb,
@@ -178,7 +185,7 @@ impl TryFrom<TypeTag> for SerializationFormat {
     }
 }
 
-/// This encodes a supported hash-to-structure suite defined in `*_algebra.move`.
+/// 编码 `*_algebra.move` 中定义的 hash-to-structure suite。
 #[derive(Copy, Clone, Eq, Hash, PartialEq)]
 pub enum HashToStructureSuite {
     Bls12381g1XmdSha256SswuRo,
@@ -201,10 +208,10 @@ impl TryFrom<TypeTag> for HashToStructureSuite {
     }
 }
 
-/// This limit ensures that no more than 1MB will be allocated for elements per VM session.
+/// 限制每个 VM session 的 algebra element 总分配不超过 1MB。
 const MEMORY_LIMIT_IN_BYTES: usize = 1 << 20;
 
-/// Equivalent to `std::error::resource_exhausted(3)` in Move.
+/// 等价于 Move 中的 `std::error::resource_exhausted(3)`。
 const E_TOO_MUCH_MEMORY_USED: u64 = 0x09_0003;
 
 #[derive(Tid, Default)]
@@ -220,16 +227,16 @@ impl SessionListener for AlgebraContext {
     }
 
     fn finish(&mut self) {
-        // No state changes to save.
+        // AlgebraContext 只保存 session-local handle，不写 storage。
     }
 
     fn abort(&mut self) {
-        // No state changes to abort. Context will be reset on new session's start.
+        // abort 不需要回滚 storage；下一次 session start 会清空 handle 表。
     }
 }
 
 impl NativeRuntimeRefCheckModelsCompleted for AlgebraContext {
-    // No native functions in this context return references, so no models to add.
+    // algebra native 不返回 Move 引用，不需要 ref-check model。
 }
 
 impl AlgebraContext {
@@ -241,9 +248,8 @@ impl AlgebraContext {
     }
 }
 
-/// Try getting a pointer to the `handle`-th elements in `context` and assign it to a local variable `ptr_out`.
-/// Then try casting it to a reference of `typ` and assign it in a local variable `ref_out`.
-/// Abort the VM execution with invariant violation if anything above fails.
+/// 从 `AlgebraContext` 取出第 `handle` 个元素并 downcast 成指定 arkworks 类型。
+/// handle 越界或类型不匹配表示 Move type tag 与 native handle 表不一致，按 invariant violation 处理。
 #[macro_export]
 macro_rules! safe_borrow_element {
     ($context:expr, $handle:expr, $typ:ty, $ptr_out:ident, $ref_out:ident) => {
@@ -266,6 +272,7 @@ macro_rules! store_element {
         let context = &mut $context.extensions_mut().get_mut::<AlgebraContext>();
         let new_size = context.bytes_used + std::mem::size_of_val(&$obj);
         if new_size > MEMORY_LIMIT_IN_BYTES {
+            // session-local algebra 对象超过内存上限时返回 Move resource_exhausted abort。
             Err(SafeNativeError::abort_with_message(
                 E_TOO_MUCH_MEMORY_USED,
                 format!(
@@ -278,6 +285,7 @@ macro_rules! store_element {
             context.bytes_used = new_size;
             let ret = target_vec.len();
             target_vec.push(Rc::new($obj));
+            // 返回 u64 handle 给 Move；后续 native 通过该 handle 取回对象。
             Ok(ret)
         }
     }};
@@ -313,7 +321,7 @@ macro_rules! abort_unless_feature_flag_enabled {
     ($context:ident, $flag_opt:expr) => {
         match $flag_opt {
             Some(flag) if $context.get_feature_flags().is_enabled(flag) => {
-                // Continue.
+                // feature gate 已打开，继续执行。
             },
             _ => {
                 return Err(SafeNativeError::abort(MOVE_ABORT_CODE_NOT_IMPLEMENTED));

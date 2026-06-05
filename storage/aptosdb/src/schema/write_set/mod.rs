@@ -1,17 +1,17 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for write set emitted by each transaction
-//! saved to storage.
+//! 本模块定义每笔交易产生的 `WriteSet` 的物理存储 schema。
 //!
-//! Serialized signed transaction bytes identified by version.
+//! key 是交易版本，value 是持久化后的 write set 字节。
 //! ```text
 //! |<--key-->|<-----value----->|
 //! | version | write_set bytes |
 //! ```
 //!
-//! `Version` is serialized in big endian so that records in RocksDB will be in order of it's
-//! numeric value.
+//! `Version` 使用 big-endian 编码，保证同一 column family 内按字节迭代时保持版本顺序。
+//! value 兼容旧的 `WriteSet::Serialize` V0 布局，也可用 V1 保存 hot state key 集合。
+//! 这里的枚举只描述磁盘格式，不改变 `WriteSet` 的哈希语义或对外 BCS 表示。
 
 use crate::schema::{ensure_slice_len_eq, WRITE_SET_CF_NAME};
 use anyhow::Result;
@@ -41,23 +41,26 @@ impl KeyCodec<WriteSetSchema> for Version {
     }
 }
 
-/// Storage-only serialization format for `WriteSet`. Separate from `ValueWriteSet` so that the
-/// `BCSCryptoHash` (which goes through `WriteSet::Serialize` → `ValueWriteSet`) is not affected
-/// for now.
+/// `WriteSet` 的存储专用序列化格式。
+///
+/// 它刻意独立于 `ValueWriteSet`，这样 `BCSCryptoHash` 仍沿用
+/// `WriteSet::Serialize` 到 `ValueWriteSet` 的路径，不会因为热度信息持久化而改变交易
+/// 输出哈希。
 #[derive(Serialize, Deserialize)]
 enum PersistedWriteSet {
-    /// Legacy format: identical BCS layout to `ValueWriteSet::V0`.
+    /// 旧格式：BCS 布局与 `ValueWriteSet::V0` 完全一致。
     V0(WriteSetV0),
-    /// Extended format that also persists the set of hot state keys.
+    /// 扩展格式：额外持久化被标记为 hot 的 state key 集合。
     V1 {
         value: WriteSetV0,
         hotness: BTreeSet<StateKey>,
     },
 }
 
-/// Encode a `WriteSet` for storage. When `persist_hotness` is true, produces the V1 format
-/// (which includes the set of hot state keys); otherwise produces the legacy V0 format
-/// (byte-identical to `bcs::to_bytes(write_set)`).
+/// 按存储格式编码 `WriteSet`。
+///
+/// `persist_hotness` 为 true 时写入 V1，并带上 hot key 集合；否则写入与
+/// `bcs::to_bytes(write_set)` 字节一致的旧 V0 格式，用于保持历史数据兼容。
 pub(crate) fn encode_write_set(
     write_set: &WriteSet,
     persist_hotness: bool,
@@ -69,12 +72,12 @@ pub(crate) fn encode_write_set(
         };
         bcs::to_bytes(&persisted)
     } else {
-        // Delegates to WriteSet::Serialize → ValueWriteSet → V0 layout.
+        // 沿用 WriteSet::Serialize -> ValueWriteSet -> V0 的旧布局。
         bcs::to_bytes(write_set)
     }
 }
 
-/// Decode a `WriteSet` from storage, handling both V0 (legacy) and V1 (with hotness) formats.
+/// 从磁盘字节解码 `WriteSet`，同时接受旧 V0 和带 hotness 的 V1 格式。
 fn decode_write_set(data: &[u8]) -> bcs::Result<WriteSet> {
     match bcs::from_bytes(data)? {
         PersistedWriteSet::V0(ws_v0) => Ok(WriteSet::new_from_value(ValueWriteSet::V0(ws_v0))),

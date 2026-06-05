@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Errors that originate from the PeerManager module
+//! PeerManager 模块产生的错误类型。
 
 use crate::protocols::wire::messaging::v1 as wire;
 use aptos_types::{network_address::NetworkAddress, PeerId};

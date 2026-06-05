@@ -14,7 +14,11 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Transport to build in-memory connections
+/// 用于构建本进程内存连接的 transport。
+///
+/// 该 transport 只在测试、fuzzing 或 testing feature 下启用。它通过
+/// `aptos_memsocket` 的全局 switchboard 连接同一进程内的端口，不经过 OS 网络栈，
+/// 因此没有真实 TCP 的路由、防火墙、半关闭和缓冲区平台差异。
 #[derive(Clone, Debug, Default)]
 pub struct MemoryTransport;
 
@@ -61,7 +65,7 @@ impl Transport for MemoryTransport {
                 ),
             )
         })?;
-        // TODO(philiphayes): base memory transport should not allow trailing protocols
+        // TODO(philiphayes): 基础 memory transport 不应允许尾随协议。
         let socket = MemorySocket::connect(port)?;
         Ok(future::ready(Ok(socket)))
     }
@@ -83,11 +87,13 @@ impl Stream for Listener {
     type Item = io::Result<(future::Ready<io::Result<MemorySocket>>, NetworkAddress)>;
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<Option<Self::Item>> {
+        // `incoming()` 返回的 stream 只临时借用 listener；wake 注册委托给底层 memory channel。
+        // Ready 后把 socket 包成立即完成的 inbound future，保持 `Transport` trait 的统一形态。
         let mut incoming = self.inner.incoming();
         match Pin::new(&mut incoming).poll_next(context) {
             Poll::Ready(Some(Ok(socket))) => {
-                // Dialer addresses for MemoryTransport don't make a ton of sense,
-                // so use port 0 to ensure they aren't used as an address to dial.
+                // MemoryTransport 的 dialer 地址不代表可回拨地址；使用端口 0
+                // 明确表示该地址不应用于后续拨号。
                 let dialer_addr = NetworkAddress::from(Protocol::Memory(0));
                 Poll::Ready(Some(Ok((future::ready(Ok(socket)), dialer_addr))))
             },

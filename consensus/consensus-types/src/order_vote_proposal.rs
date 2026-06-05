@@ -9,15 +9,15 @@ use std::{
     sync::Arc,
 };
 
-/// This structure contains all the information needed by safety rules to
-/// evaluate a QC on a block to produce an order vote.
+/// SafetyRules 生成排序票时需要评估的输入。
+/// 它包含待排序区块、该区块对应的 `BlockInfo`，以及证明该区块已获 quorum 投票的 QC。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OrderVoteProposal {
     #[serde(bound(deserialize = "Block: Deserialize<'de>"))]
     block: Block,
-    /// BlockInfo for the above block
+    /// 上方区块对应的 `BlockInfo`，描述排序位置而非本地执行结果。
     block_info: BlockInfo,
-    /// QuorumCert for the above block
+    /// 该区块的 QC，用于证明排序票签名前置条件已经满足。
     quorum_cert: Arc<QuorumCert>,
 }
 

@@ -27,11 +27,10 @@ use std::{
     fmt::{self, Write},
 };
 
-/// The round of a block is a consensus-internal counter, which starts with 0 and increases
-/// monotonically. It is used for the protocol safety and liveness (please see the detailed
-/// protocol description).
+/// 区块 round 是共识内部计数器，从 0 开始在每个 epoch 内单调递增。
+/// SafetyRules 依赖 round 单调性避免重复签名和回退投票，liveness 逻辑也用它推进 proposer。
 pub type Round = u64;
-/// Author refers to the author's account address
+/// 作者身份，即对应验证者的账户地址。
 pub type Author = AccountAddress;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, Hash, Ord, PartialOrd)]
@@ -124,10 +123,10 @@ pub struct RejectedTransactionSummary {
     pub reason: DiscardedVMStatus,
 }
 
-/// Verify that transactions match the expected BatchKind:
-/// - Encrypted: all txns must be encrypted with valid ciphertext
-/// - Normal: no txns may be encrypted
-/// - None (V1): no encrypted txns allowed
+/// 校验 batch 中的交易是否匹配期望的 `BatchKind`：
+/// - `Encrypted`：所有交易都必须是带有效密文的 encrypted transaction。
+/// - `Normal`：不得包含 encrypted transaction。
+/// - `None`（V1）：旧格式不支持 encrypted transaction。
 pub fn verify_batch_kind_transactions(
     kind: Option<BatchKind>,
     txns: &[SignedTransaction],
@@ -173,7 +172,7 @@ pub fn verify_batch_kind_transactions(
             }
         },
         None => {
-            // V1 batches do not support encrypted transactions
+            // V1 batch 不支持 encrypted transaction。
             for txn in txns {
                 ensure!(
                     !txn.is_encrypted_txn(),
@@ -185,7 +184,7 @@ pub fn verify_batch_kind_transactions(
     Ok(())
 }
 
-/// Validates that a single batch's num_txns and num_bytes are within receiver-side limits.
+/// 校验单个 batch 的交易数量和字节数是否落在接收方限制内。
 pub fn verify_batch_info_limits<T: TBatchInfo>(
     batch: &T,
     max_batch_txns: u64,
@@ -206,21 +205,23 @@ pub fn verify_batch_info_limits<T: TBatchInfo>(
     Ok(())
 }
 
-/// The payload in block.
+/// 区块携带的 payload。
+/// DirectMempool 直接内联用户交易；OptQuorumStore 则混合可用性证明、内联 batch
+/// 和 optimistic batch 摘要，接收方必须分别验证证明、摘要限制和交易内容。
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
     DirectMempool(Vec<SignedTransaction>),
-    /// Deprecated: Do not use.
+    /// 已废弃：不要使用。
     #[doc(hidden)]
     DeprecatedInQuorumStore(()),
-    /// Deprecated: Do not use.
+    /// 已废弃：不要使用。
     #[doc(hidden)]
     DeprecatedInQuorumStoreWithLimit(()),
-    /// Deprecated: Do not use.
+    /// 已废弃：不要使用。
     #[doc(hidden)]
     DeprecatedQuorumStoreInlineHybrid(()),
     OptQuorumStore(OptQuorumStorePayload),
-    /// Deprecated: Do not use.
+    /// 已废弃：不要使用。
     #[doc(hidden)]
     DeprecatedQuorumStoreInlineHybridV2(()),
 }
@@ -242,7 +243,7 @@ impl Payload {
                 ));
                 Payload::OptQuorumStore(opt_qs_payload)
             },
-            // Deprecated variants - return self unchanged
+            // 已废弃变体不应出现在正常路径；保持原值以维持兼容分支形状。
             Payload::DeprecatedInQuorumStore(_)
             | Payload::DeprecatedInQuorumStoreWithLimit(_)
             | Payload::DeprecatedQuorumStoreInlineHybrid(..)
@@ -262,7 +263,7 @@ impl Payload {
         match self {
             Payload::DirectMempool(txns) => txns.len(),
             Payload::OptQuorumStore(opt_qs_payload) => opt_qs_payload.num_txns(),
-            // Deprecated variants - return 0
+            // 已废弃变体不应出现在正常路径；长度按 0 处理。
             Payload::DeprecatedInQuorumStore(_)
             | Payload::DeprecatedInQuorumStoreWithLimit(_)
             | Payload::DeprecatedQuorumStoreInlineHybrid(..)
@@ -278,7 +279,7 @@ impl Payload {
                 let max_txns_to_execute = opt_qs_payload.max_txns_to_execute().unwrap_or(u64::MAX);
                 num_txns.min(max_txns_to_execute)
             },
-            // Deprecated variants - return 0
+            // 已废弃变体不应出现在正常路径；执行长度按 0 处理。
             Payload::DeprecatedInQuorumStore(_)
             | Payload::DeprecatedInQuorumStoreWithLimit(_)
             | Payload::DeprecatedQuorumStoreInlineHybrid(..)
@@ -290,7 +291,7 @@ impl Payload {
         match self {
             Payload::DirectMempool(txns) => txns.is_empty(),
             Payload::OptQuorumStore(opt_qs_payload) => opt_qs_payload.is_empty(),
-            // Deprecated variants - return true (empty)
+            // 已废弃变体不应出现在正常路径；按空 payload 处理。
             Payload::DeprecatedInQuorumStore(_)
             | Payload::DeprecatedInQuorumStoreWithLimit(_)
             | Payload::DeprecatedQuorumStoreInlineHybrid(..)
@@ -307,7 +308,7 @@ impl Payload {
             (Payload::OptQuorumStore(opt_qs1), Payload::OptQuorumStore(opt_qs2)) => {
                 Payload::OptQuorumStore(opt_qs1.extend(opt_qs2))
             },
-            // Deprecated or incompatible - return self
+            // 已废弃或不兼容组合保持左侧 payload。
             (s, _) => s,
         }
     }
@@ -327,7 +328,7 @@ impl Payload {
         !matches!(self, Payload::DirectMempool(_))
     }
 
-    /// This is potentially computationally expensive
+    /// 计算 payload 字节大小，可能需要遍历交易并执行序列化长度计算。
     pub fn size(&self) -> usize {
         match self {
             Payload::DirectMempool(txns) => txns
@@ -336,7 +337,7 @@ impl Payload {
                 .map(|txn| txn.raw_txn_bytes_len())
                 .sum(),
             Payload::OptQuorumStore(opt_qs_payload) => opt_qs_payload.num_bytes(),
-            // Deprecated variants - return 0 size
+            // 已废弃变体不应出现在正常路径；大小按 0 处理。
             Payload::DeprecatedInQuorumStore(_)
             | Payload::DeprecatedInQuorumStoreWithLimit(_)
             | Payload::DeprecatedQuorumStoreInlineHybrid(..)
@@ -375,7 +376,7 @@ impl Payload {
     ) -> anyhow::Result<()> {
         for (batch, payload) in inline_batches {
             verify_batch_info_limits(batch, max_batch_txns, max_batch_bytes)?;
-            // TODO: Can cloning be avoided here?
+            // TODO: 这里是否可以避免克隆交易列表？
             let computed_digest = BatchPayload::new(batch.author(), payload.clone()).hash();
             ensure!(
                 computed_digest == *batch.digest(),
@@ -479,7 +480,7 @@ impl Payload {
             Payload::OptQuorumStore(opt_quorum_store_payload) => {
                 opt_quorum_store_payload.check_epoch(epoch)
             },
-            // Deprecated variants - skip epoch verification
+            // 已废弃变体不应出现在正常路径；直接拒绝。
             Payload::DeprecatedInQuorumStore(_)
             | Payload::DeprecatedInQuorumStoreWithLimit(_)
             | Payload::DeprecatedQuorumStoreInlineHybrid(..)
@@ -565,7 +566,8 @@ impl BatchPayload {
     }
 }
 
-/// The payload to filter.
+/// 拉取新 payload 时需要排除的既有 payload 内容。
+/// DirectMempool 按交易摘要过滤；QuorumStore 路径按 batch/proof 摘要过滤，避免重复拉取。
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 pub enum PayloadFilter {
     DirectMempool(Vec<TransactionSummary>),
@@ -623,7 +625,7 @@ impl From<&Vec<&Payload>> for PayloadFilter {
                             exclude_batches.insert(proof.info().clone());
                         }
                     },
-                    // Deprecated variants - skip (no batches to exclude)
+                    // 已废弃变体没有可排除的 batch。
                     Payload::DeprecatedInQuorumStore(_)
                     | Payload::DeprecatedInQuorumStoreWithLimit(_)
                     | Payload::DeprecatedQuorumStoreInlineHybrid(..)
@@ -776,8 +778,8 @@ mod tests {
     #[test]
     fn test_verify_opt_batches_rejects_before_checking_author() {
         let (_signers, validators) = random_validator_verifier(1, None, false);
-        // Use a random author NOT in the validator set, but with oversized batch.
-        // The limit check should fire before the author check.
+        // 使用不在 validator set 中的随机作者，并故意构造超限 batch。
+        // 限制检查应先于作者检查触发。
         let bad_author = PeerId::random();
         let bad_batch = make_batch_info(bad_author, MAX_BATCH_TXNS + 1, 100);
         let opt_batches: OptBatches<BatchInfo> = BatchPointer::new(vec![bad_batch]);
@@ -785,7 +787,7 @@ mod tests {
         let err =
             Payload::verify_opt_batches(&validators, &opt_batches, MAX_BATCH_TXNS, MAX_BATCH_BYTES)
                 .unwrap_err();
-        // Should fail on batch limit, not author
+        // 应因 batch 限制失败，而不是因作者无效失败。
         assert!(err.to_string().contains("Batch txn count"));
     }
 
@@ -913,7 +915,7 @@ mod tests {
     #[test]
     fn test_verify_inline_batches_rejects_invalid_ciphertext() {
         let author = PeerId::random();
-        // Ciphertext::random() produces ciphertext that won't verify against the sender
+        // `Ciphertext::random()` 生成的密文不会通过 sender 相关校验。
         let txns = vec![create_encrypted_signed_transaction()];
         let batch = make_batch_info_ext_v2_with_txns(author, &txns, BatchKind::Encrypted);
         let inline_batches = vec![(&batch, &txns)];

@@ -42,17 +42,22 @@ pub fn generate_waypoint<V: VMBlockExecutor>(
     Ok(committer.waypoint)
 }
 
-/// If current version + 1 != waypoint.version(), return Ok(false) indicating skipping the txn.
-/// otherwise apply the txn and commit it if the result matches the waypoint.
-/// Returns Ok(true) if committed otherwise Err.
+/// 按 waypoint 决定是否执行并提交 genesis 交易。
+///
+/// 如果当前 DB 的下一个版本不是 `waypoint.version()`，说明 DB 已经 bootstrap 到更高
+/// 版本，或者该节点打算由 state sync 继续追上目标版本，此时跳过 genesis 交易并返回
+/// `Ok(None)`。只有当下一个版本正好等于 waypoint 版本时，才本地执行 genesis 交易、
+/// 校验生成的 waypoint，并把结果同步提交到 storage。返回的 `LedgerInfo` 是这次
+/// bootstrap 产生的 epoch 边界；提交失败会直接返回错误，避免在 waypoint 未落盘时向
+/// 上层报告已完成。
 pub fn maybe_bootstrap<V: VMBlockExecutor>(
     db: &DbReaderWriter,
     genesis_txn: &Transaction,
     waypoint: Waypoint,
 ) -> Result<Option<LedgerInfoWithSignatures>> {
     let ledger_summary = db.reader.get_pre_committed_ledger_summary()?;
-    // if the waypoint is not targeted with the genesis txn, it may be either already bootstrapped, or
-    // aiming for state sync to catch up.
+    // 如果 waypoint 不指向这笔 genesis/hard-fork 交易，它要么已经被本地 DB 覆盖，要么
+    // 会由 state sync 后续补齐；这里不能强行重放，否则会破坏版本连续性。
     if ledger_summary.version().map_or(0, |v| v + 1) != waypoint.version() {
         info!(waypoint = %waypoint, "Skip genesis txn.");
         return Ok(None);
@@ -71,8 +76,11 @@ pub fn maybe_bootstrap<V: VMBlockExecutor>(
 }
 
 pub struct GenesisCommitter {
+    // 只保存 writer 侧所有权；读取所需的父状态已经在 calculate_genesis 阶段固定下来。
     db: Arc<dyn DbWriter>,
+    // 完整的 genesis/hard-fork chunk，包含状态、transaction accumulator 和结尾 LI。
     output: ExecutedChunk,
+    // 从结尾 LI 派生出的 epoch-boundary waypoint，用于调用方在 commit 前校验。
     waypoint: Waypoint,
 }
 
@@ -106,7 +114,9 @@ impl GenesisCommitter {
             true, /* sync_commit */
         )?;
         info!("Genesis commited.");
-        // DB bootstrapped, avoid anything that could fail after this.
+        // 到这里 DB 已经写入 genesis/hard-fork 结果。后续不能再执行可能失败的校验或日志
+        // 依赖逻辑，否则调用方可能看到错误并尝试重跑，而 storage 中的版本边界已经推进；
+        // 正确恢复方式是重启后从 DB 的 pre-committed summary 继续。
 
         Ok(())
     }
@@ -117,9 +127,8 @@ pub fn calculate_genesis<V: VMBlockExecutor>(
     ledger_summary: LedgerSummary,
     genesis_txn: &Transaction,
 ) -> Result<GenesisCommitter> {
-    // DB bootstrapper works on either an empty transaction accumulator or an existing block chain.
-    // In the very extreme and sad situation of losing quorum among validators, we refer to the
-    // second use case said above.
+    // DB bootstrapper 支持两种父边界：空 accumulator 上的真正 genesis，以及已有链上的
+    // hard fork。后者用于极端情况下 validator quorum 丢失后用新 epoch 边界恢复链。
     let genesis_version = ledger_summary.version().map_or(0, |v| v + 1);
     let base_state_view = CachedStateView::new(
         StateViewId::Miscellaneous,
@@ -136,8 +145,8 @@ pub fn calculate_genesis<V: VMBlockExecutor>(
     let execution_output = DoGetExecutionOutput::by_transaction_execution::<V>(
         &V::new(),
         vec![genesis_txn.clone().into()].into(),
-        // TODO(grao): Do we need any auxiliary info for hard fork? Not now, but maybe one day we
-        // will need it.
+        // TODO(grao): 将来 hard fork 可能需要 auxiliary info；当前 genesis/hard-fork 路径
+        // 没有额外辅助数据。
         vec![AuxiliaryInfo::new_empty()],
         &ledger_summary.state,
         base_state_view,
@@ -155,7 +164,7 @@ pub fn calculate_genesis<V: VMBlockExecutor>(
 
     let output = ApplyExecutionOutput::run(execution_output, ledger_summary, db.reader.as_ref())?;
     let timestamp_usecs = if genesis_version == 0 {
-        // TODO(aldenhu): fix existing tests before using real timestamp and check on-chain epoch.
+        // TODO(aldenhu): 在使用真实时间戳并校验链上 epoch 前，需要先修复现有测试。
         GENESIS_TIMESTAMP_USECS
     } else {
         let state_view = CachedStateView::new(

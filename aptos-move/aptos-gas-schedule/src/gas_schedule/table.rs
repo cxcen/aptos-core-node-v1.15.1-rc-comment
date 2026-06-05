@@ -1,7 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines the gas parameters for the table extension.
+//! 本模块定义 table extension native function 的 gas 参数。
+//!
+//! table read 的 common load 参数会在 VM environment 初始化时与全局 `IoPricing` 对齐；其余参数
+//! 表示 native 执行自身的成本，不代表长期 storage fee。
 
 use crate::gas_schedule::NativeGasParameters;
 use aptos_gas_algebra::{InternalGas, InternalGasPerByte};
@@ -11,7 +14,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
     "table",
     NativeGasParameters => .table,
     [
-        // These are dummy value, they copied from storage gas in aptos-core/aptos-vm/src/aptos_vm_impl.rs
+        // 这些是兼容旧 schedule 的占位初始值，源自早期 storage gas；生产初始化会按全局 IO pricing 覆盖。
         [common_load_base_legacy: InternalGas, "common.load.base", 3023850],
         [common_load_base_new: InternalGas, { 7.. => "common.load.base_new" }, 3023850],
         [common_load_per_byte: InternalGasPerByte, "common.load.per_byte", 1510],

@@ -64,7 +64,10 @@ pub static APTOS_TRANSACTION_VALIDATION: Lazy<TransactionValidation> =
         unified_epilogue_v2_name: Identifier::new("unified_epilogue_v2").unwrap(),
     });
 
-/// On-chain functions used to validate transactions
+/// 交易校验使用的链上函数名集合。
+///
+/// Rust 侧根据 feature 和交易形态选择这些 Move 入口；入口调用只产生 session 输出和错误状态，
+/// 不在这里直接提交账户、费用或序列号变更。
 #[derive(Clone, Debug)]
 pub struct TransactionValidation {
     pub module_addr: AccountAddress,
@@ -83,7 +86,7 @@ pub struct TransactionValidation {
     pub unified_prologue_fee_payer_name: Identifier,
     pub unified_epilogue_name: Identifier,
 
-    // Only these v2 functions support Txn Payload V2 format and Orderless transactions
+    // 只有这些 v2 函数支持 Txn Payload V2 格式和 Orderless transaction。
     pub unified_prologue_v2_name: Identifier,
     pub unified_prologue_fee_payer_v2_name: Identifier,
     pub unified_epilogue_v2_name: Identifier,
@@ -142,7 +145,7 @@ pub(crate) fn run_script_prologue(
     let chain_id = txn_data.chain_id();
     let mut gas_meter = UnmeteredGasMeter;
 
-    // Use the new prologues that takes signer from both sender and optional gas payer
+    // 使用新版 prologue，同时传入 sender signer 和可选 gas payer signer。
     if features.is_account_abstraction_enabled()
         || features.is_derivable_account_abstraction_enabled()
     {
@@ -264,9 +267,8 @@ pub(crate) fn run_script_prologue(
             .map_err(expect_no_verification_errors)
             .or_else(|err| convert_prologue_error(err, log_context))
     } else {
-        // Txn payload v2 format, orderless transactions, and any other new features
-        // are only supported with unified_prologue methods. Old prologue functions
-        // do not support these features.
+        // Txn payload v2、orderless transaction 和其他新特性只由 unified_prologue 支持；
+        // 旧 prologue 函数不支持这些格式。
         let txn_sequence_number = match txn_replay_protector {
             ReplayProtector::SequenceNumber(seq_num) => seq_num,
             ReplayProtector::Nonce(_) => {
@@ -411,11 +413,11 @@ pub(crate) fn run_script_prologue(
     }
 }
 
-/// Run the prologue for a multisig transaction. This needs to verify that:
-/// 1. The multisig tx exists
-/// 2. It has received enough approvals to meet the signature threshold of the multisig account
-/// 3. If only the payload hash was stored on chain, the provided payload in execution should
-/// match that hash.
+/// 运行 multisig transaction 的 prologue。
+///
+/// 该 Move 入口需要验证 multisig tx 存在、approval 数量达到 multisig 账户签名阈值，
+/// 并且当链上只存储 payload hash 时，本次执行提供的 payload 必须与该 hash 匹配。
+/// 该函数只做 prologue 校验，失败会转换为交易校验状态，不提交 multisig 状态。
 pub(crate) fn run_multisig_prologue(
     session: &mut SessionExt<impl AptosMoveResolver>,
     module_storage: &impl ModuleStorage,
@@ -427,8 +429,9 @@ pub(crate) fn run_multisig_prologue(
     traversal_context: &mut TraversalContext,
 ) -> Result<(), VMStatus> {
     let unreachable_error = VMStatus::error(StatusCode::UNREACHABLE, None);
-    // Note[Orderless]: Earlier the `provided_payload` was being calculated as bcs::to_bytes(MultisigTransactionPayload::EntryFunction(entry_function)).
-    // So, converting the executable to this format.
+    // 注意[Orderless]：历史上 `provided_payload` 按
+    // `bcs::to_bytes(MultisigTransactionPayload::EntryFunction(entry_function))` 计算；
+    // 这里继续把 executable 转成该格式以保持兼容。
     let provided_payload = match executable {
         TransactionExecutableRef::EntryFunction(entry_function) => bcs::to_bytes(
             &MultisigTransactionPayload::EntryFunction(entry_function.clone()),
@@ -549,8 +552,8 @@ fn run_epilogue(
             module_storage,
         )
     } else {
-        // We can unconditionally do this as this condition can only be true if the prologue
-        // accepted it, in which case the gas payer feature is enabled.
+        // 这里可以无条件走 gas payer epilogue：只有 prologue 接受了 gas payer 交易才会到达该分支，
+        // 此时 gas payer feature 必然已启用。
         if let Some(fee_payer) = txn_data.fee_payer() {
             let (func_name, args) = {
                 if features.is_transaction_simulation_enhancement_enabled() {
@@ -592,7 +595,7 @@ fn run_epilogue(
                 module_storage,
             )
         } else {
-            // Regular tx, run the normal epilogue
+            // 普通交易运行常规 epilogue。
             let (func_name, args) = {
                 if features.is_transaction_simulation_enhancement_enabled() {
                     let args = vec![
@@ -631,7 +634,7 @@ fn run_epilogue(
     }
     .map_err(expect_no_verification_errors)?;
 
-    // Emit the FeeStatement event
+    // 按 feature 配置发出 FeeStatement event；event 仍随 session change set 一起返回。
     if features.is_emit_fee_statement_enabled() {
         emit_fee_statement(session, module_storage, fee_statement, traversal_context)?;
     }
@@ -659,8 +662,10 @@ fn emit_fee_statement(
     Ok(())
 }
 
-/// Run the epilogue of a transaction by calling into `EPILOGUE_NAME` function stored
-/// in the `ACCOUNT_MODULE` on chain.
+/// 运行成功交易的 epilogue。
+///
+/// 该函数调用链上 account module 的 epilogue 入口，生成费用扣除、序列号/nonce 等变更的
+/// session 输出；实际提交仍由上层 executor/storage 处理。
 pub(crate) fn run_success_epilogue(
     session: &mut SessionExt<impl AptosMoveResolver>,
     module_storage: &impl ModuleStorage,
@@ -694,8 +699,9 @@ pub(crate) fn run_success_epilogue(
     .or_else(|err| convert_epilogue_error(err, log_context))
 }
 
-/// Run the failure epilogue of a transaction by calling into `USER_EPILOGUE_NAME` function
-/// stored in the `ACCOUNT_MODULE` on chain.
+/// 运行失败交易的 epilogue。
+///
+/// 即使交易 body 失败，failure epilogue 仍负责生成应收费用等输出；这里仅调用 Move 入口并转换错误。
 pub(crate) fn run_failure_epilogue(
     session: &mut SessionExt<impl AptosMoveResolver>,
     module_storage: &impl ModuleStorage,

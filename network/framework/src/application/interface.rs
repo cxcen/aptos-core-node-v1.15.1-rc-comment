@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 应用接口层把 consensus、mempool、state sync 等上层服务和底层网络 actor 解耦。
+//! `NetworkClient` 按 `NetworkId` 选择对应的 `NetworkSender`，再按远端连接协商出的
+//! `ProtocolIdSet` 选择 DirectSend 或 RPC 协议；因此 validator/fullnode 身份、对端集合
+//! 和协议能力都来自连接元数据，而不是调用方临时推断。
+//! DirectSend 只保证消息进入本地网络队列，RPC 才通过 oneshot 等待远端响应或超时，
+//! 两者的背压、失败和投递语义必须由调用方分别处理。
+
 use crate::{
     application::{error::Error, storage::PeersAndMetadata},
     peer::DisconnectReason,
@@ -16,57 +23,41 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use itertools::Itertools;
 use std::{collections::HashMap, fmt::Debug, sync::Arc, time::Duration};
-
-/// A simple definition to handle all the trait bounds for messages.
-// TODO: we should remove the duplication across the different files
+// TODO: 将这个 trait 约束合并到共享位置，避免多个协议文件重复声明。
 pub trait NetworkMessageTrait: Clone + Message + Send + Sync + 'static {}
 impl<T: Clone + Message + Send + Sync + 'static> NetworkMessageTrait for T {}
-
-/// A simple interface offered by the networking stack to each client application (e.g., consensus,
-/// state sync, mempool, etc.). This interface provides basic support for sending messages,
-/// disconnecting from peers, notifying the network stack of new peers and managing application
-/// specific metadata for each peer (e.g., peer scores and liveness).
-// TODO: Add API calls for managing metadata, updating state, etc.
+// TODO: 后续补充元数据管理、状态更新等面向应用的控制接口。
 #[async_trait]
 pub trait NetworkClientInterface<Message: NetworkMessageTrait>: Clone + Send + Sync {
-    /// Adds the given peer list to the set of discovered peers
-    /// that can potentially be dialed for future connections.
+    /// 将给定 peer 列表加入 discovery 候选集合，后续连接管理器可以尝试拨号。
     async fn add_peers_to_discovery(
         &self,
         _peers: &[(PeerNetworkId, NetworkAddress)],
     ) -> Result<(), Error>;
 
-    /// Requests that the network connection for the specified peer
-    /// is disconnected.
+    /// 请求断开指定 peer 的网络连接，并携带上层选择的断连原因。
     async fn disconnect_from_peer(
         &self,
         _peer: PeerNetworkId,
         _disconnect_reason: DisconnectReason,
     ) -> Result<(), Error>;
 
-    /// Returns a list of available peers (i.e., those that are
-    /// currently connected and support the relevant protocols
-    /// for the client).
+    /// 返回当前已连接且支持本客户端相关协议的可用 peers。
     fn get_available_peers(&self) -> Result<Vec<PeerNetworkId>, Error>;
 
-    /// Returns a handle to the global `PeersAndMetadata` container
+    /// 返回全局 `PeersAndMetadata` 容器的共享句柄，供调用方查询连接状态和协议能力。
     fn get_peers_and_metadata(&self) -> Arc<PeersAndMetadata>;
 
-    /// Sends the given message to the specified peer. Note: this
-    /// method does not guarantee message delivery or handle responses.
+    /// 通过 direct-send 向指定 peer 发送消息；该调用不保证投递成功，也不等待响应。
     fn send_to_peer(&self, _message: Message, _peer: PeerNetworkId) -> Result<(), Error>;
 
-    /// Sends the given message bytes to the specified peer. Note: this
-    /// method does not guarantee message delivery or handle responses.
+    /// 通过 direct-send 向指定 peer 发送已序列化消息 bytes；该调用不保证投递成功，也不等待响应。
     fn send_to_peer_raw(&self, _message: Bytes, _peer: PeerNetworkId) -> Result<(), Error>;
 
-    /// Sends the given message to each peer in the specified peer list.
-    /// Note: this method does not guarantee message delivery or handle responses.
+    /// 向指定 peer 列表逐个发送 direct-send 消息；发送前会按共同支持的协议分组。
     fn send_to_peers(&self, _message: Message, _peers: Vec<PeerNetworkId>) -> Result<(), Error>;
 
-    /// Sends the given message to the specified peer with the corresponding
-    /// timeout. Awaits a response from the peer, or hits the timeout
-    /// (whichever occurs first).
+    /// 通过 RPC 向指定 peer 发送消息，并等待远端响应或 `rpc_timeout` 超时。
     async fn send_to_peer_rpc(
         &self,
         _message: Message,
@@ -74,6 +65,7 @@ pub trait NetworkClientInterface<Message: NetworkMessageTrait>: Clone + Send + S
         _peer: PeerNetworkId,
     ) -> Result<Message, Error>;
 
+    /// 通过 RPC 向指定 peer 发送已序列化消息 bytes，并等待远端响应或超时。
     async fn send_to_peer_rpc_raw(
         &self,
         _message: Bytes,
@@ -81,21 +73,25 @@ pub trait NetworkClientInterface<Message: NetworkMessageTrait>: Clone + Send + S
         _peer: PeerNetworkId,
     ) -> Result<Message, Error>;
 
+    /// 根据每个 peer 支持的首选协议，把同一条消息预先序列化为对应 bytes。
     fn to_bytes_by_protocol(
         &self,
         _peers: Vec<PeerNetworkId>,
         _message: Message,
     ) -> anyhow::Result<HashMap<PeerNetworkId, Bytes>>;
 
+    /// 按 peer monitoring 中记录的延迟信息重排 peers，优先选择延迟更优的连接。
     fn sort_peers_by_latency(&self, _network: NetworkId, _peers: &mut [PeerId]);
 }
 
-/// A network component that can be used by client applications (e.g., consensus,
-/// state sync and mempool, etc.) to interact with the network and other peers.
+/// 面向 consensus、state sync、mempool 等应用的网络客户端。
+///
+/// 该结构只封装协议选择、peer metadata 查询和发送入口；实际连接生命周期、socket IO 和
+/// handler 调度仍由底层 network actor 负责。
 #[derive(Clone, Debug)]
 pub struct NetworkClient<Message> {
-    direct_send_protocols_and_preferences: Vec<ProtocolId>, // Protocols are sorted by preference (highest to lowest)
-    rpc_protocols_and_preferences: Vec<ProtocolId>, // Protocols are sorted by preference (highest to lowest)
+    direct_send_protocols_and_preferences: Vec<ProtocolId>, // 协议按偏好从高到低排序。
+    rpc_protocols_and_preferences: Vec<ProtocolId>,         // 协议按偏好从高到低排序。
     network_senders: HashMap<NetworkId, NetworkSender<Message>>,
     peers_and_metadata: Arc<PeersAndMetadata>,
 }
@@ -115,7 +111,7 @@ impl<Message: NetworkMessageTrait + Clone> NetworkClient<Message> {
         }
     }
 
-    /// Returns the network sender for the specified network ID
+    /// 返回指定 network ID 对应的 network sender。
     fn get_sender_for_network_id(
         &self,
         network_id: &NetworkId,
@@ -128,7 +124,7 @@ impl<Message: NetworkMessageTrait + Clone> NetworkClient<Message> {
         })
     }
 
-    /// Identify the supported protocols from the specified peer's connection
+    /// 从指定 peer 的连接 metadata 中识别其支持的协议集合。
     fn get_supported_protocols(&self, peer: &PeerNetworkId) -> Result<ProtocolIdSet, Error> {
         let peers_and_metadata = self.get_peers_and_metadata();
         peers_and_metadata
@@ -136,8 +132,7 @@ impl<Message: NetworkMessageTrait + Clone> NetworkClient<Message> {
             .map(|peer_metadata| peer_metadata.get_supported_protocols())
     }
 
-    /// Selects the preferred protocol for the specified peer. The preferred protocols
-    /// should be sorted from most to least preferable.
+    /// 为指定 peer 选择首选协议；`preferred_protocols` 应按偏好从高到低排序。
     fn get_preferred_protocol_for_peer(
         &self,
         peer: &PeerNetworkId,
@@ -160,7 +155,7 @@ impl<Message: NetworkMessageTrait + Clone> NetworkClient<Message> {
         &self,
         peers: Vec<PeerNetworkId>,
     ) -> HashMap<ProtocolId, Vec<PeerNetworkId>> {
-        // Sort peers by protocol
+        // 按每个 peer 支持的最佳 direct-send 协议分组。
         let mut peers_per_protocol = HashMap::new();
         let mut peers_without_a_protocol = vec![];
         for peer in peers {
@@ -174,9 +169,8 @@ impl<Message: NetworkMessageTrait + Clone> NetworkClient<Message> {
                 Err(_) => peers_without_a_protocol.push(peer),
             }
         }
-
-        // We only periodically log any unavailable peers (to prevent log spamming)
         if !peers_without_a_protocol.is_empty() {
+            // 只周期性记录不可用 peers，避免协议不匹配时持续刷日志。
             sample!(
                 SampleRate::Duration(Duration::from_secs(10)),
                 warn!(
@@ -241,13 +235,13 @@ impl<Message: NetworkMessageTrait> NetworkClientInterface<Message> for NetworkCl
 
     fn send_to_peers(&self, message: Message, peers: Vec<PeerNetworkId>) -> Result<(), Error> {
         let peers_per_protocol = self.group_peers_by_protocol(peers);
-
-        // Send to all peers in each protocol group and network
+        // 在每个协议组和 network 内向所有 peers 发送。
         for (protocol_id, peers) in peers_per_protocol {
             for (network_id, peers) in &peers
                 .iter()
                 .chunk_by(|peer_network_id| peer_network_id.network_id())
             {
+                // 同一 network/protocol 组内可以复用一次协议选择结果批量发送。
                 let network_sender = self.get_sender_for_network_id(&network_id)?;
                 let peer_ids = peers.map(|peer_network_id| peer_network_id.peer_id());
                 network_sender.send_to_many(peer_ids, protocol_id, message.clone())?;
@@ -290,9 +284,10 @@ impl<Message: NetworkMessageTrait> NetworkClientInterface<Message> for NetworkCl
         message: Message,
     ) -> anyhow::Result<HashMap<PeerNetworkId, Bytes>> {
         let peers_per_protocol = self.group_peers_by_protocol(peers);
-        // Convert to bytes per protocol
         let mut bytes_per_peer = HashMap::new();
+        // 按协议转换为 bytes，避免对同一协议重复序列化。
         for (protocol_id, peers) in peers_per_protocol {
+            // 每种协议只转换一次 bytes，再分配给支持该协议的 peers。
             let bytes: Bytes = protocol_id.to_bytes(&message)?.into();
             for peer in peers {
                 bytes_per_peer.insert(peer, bytes.clone());
@@ -308,8 +303,10 @@ impl<Message: NetworkMessageTrait> NetworkClientInterface<Message> for NetworkCl
     }
 }
 
-/// A network component that can be used by server applications (e.g., consensus,
-/// state sync and mempool, etc.) to respond to network events and network clients.
+/// 服务端应用接收网络事件的包装类型。
+///
+/// 该类型把按 `NetworkId` 分区的 `NetworkEvents` 交给上层服务消费，典型调用方包括
+/// consensus、state sync 和 mempool 的网络处理任务。
 pub struct NetworkServiceEvents<Message> {
     network_and_events: HashMap<NetworkId, NetworkEvents<Message>>,
 }
@@ -319,7 +316,7 @@ impl<Message> NetworkServiceEvents<Message> {
         Self { network_and_events }
     }
 
-    /// Consumes and returns the network and events map
+    /// 消费自身并返回底层 network/events map，调用方随后负责分别轮询各网络事件流。
     pub fn into_network_and_events(self) -> HashMap<NetworkId, NetworkEvents<Message>> {
         self.network_and_events
     }

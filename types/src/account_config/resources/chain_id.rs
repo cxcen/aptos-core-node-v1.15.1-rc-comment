@@ -10,6 +10,7 @@ use move_core_types::{
 use serde::Deserialize;
 
 #[derive(Deserialize)]
+/// `0x1::chain_id::ChainId` Move 资源的 Rust 表示。
 pub struct ChainIdResource {
     chain_id: u8,
 }

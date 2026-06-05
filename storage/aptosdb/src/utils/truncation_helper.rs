@@ -85,20 +85,17 @@ pub(crate) fn truncate_state_kv_db(
     status.set_current_version(current_version);
 
     let mut current_version = current_version;
-    // current_version can be the same with target_version while there is data written to the db before
-    // the progress is recorded -- we need to run the truncate for at least one batch
+    // `current_version` 可能已经等于 `target_version`，但 DB 中仍存在进度记录前写入的数据；
+    // 因此至少要运行一批 truncate。
     loop {
         let target_version_for_this_batch = std::cmp::max(
             current_version.saturating_sub(batch_size as Version),
             target_version,
         );
-        // By writing the progress first, we still maintain that it is less than or equal to the
-        // actual progress per shard, even if it dies in the middle of truncation.
+        // 先写整体进度，即使中途 crash，也能保持该进度小于等于各 shard 实际删除进度。
         state_kv_db.write_progress(target_version_for_this_batch)?;
-        // the first batch can actually delete more versions than the target batch size because
-        // we calculate the start version of this batch assuming the latest data is at
-        // `current_version`. Otherwise, we need to seek all shards to determine the
-        // actual latest version of data.
+        // 第一批实际删除的版本数可能超过目标 batch size，因为这里假设最新数据位于
+        // `current_version` 来计算起点；否则必须先 seek 所有 shard 才能找出真实最新版本。
         truncate_state_kv_db_shards(state_kv_db, target_version_for_this_batch)?;
         current_version = target_version_for_this_batch;
         status.set_current_version(current_version);
@@ -213,8 +210,7 @@ pub(crate) fn find_tree_root_at_or_before(
             return Ok(Some(closest_version));
         }
 
-        // It's possible that it's a partial commit when sharding is not enabled,
-        // look again for the previous version:
+        // 未启用分片时可能遇到部分提交，继续向前查找上一个完整版本。
         if version == 0 {
             return Ok(None);
         }
@@ -225,8 +221,7 @@ pub(crate) fn find_tree_root_at_or_before(
                 return Ok(Some(closest_version));
             }
 
-            // Now we are probably looking at a pruned version in this epoch, look for the previous
-            // epoch ending:
+            // 这里可能已经查到本 epoch 内被裁剪的版本，改为查找上一个 epoch ending。
             let mut iter = ledger_metadata_db.db().iter::<EpochByVersionSchema>()?;
             iter.seek_for_prev(&version)?;
             if let Some((closest_epoch_version, _)) = iter.next().transpose()? {
@@ -531,9 +526,8 @@ fn delete_event_data(
             let num_events_per_version = ledger_db.event_db().prune_event_indices(
                 start_version,
                 latest_version + 1,
-                // Assuming same data will be overwritten into indices, we don't bother to deal
-                // with the existence or placement of indices
-                // TODO: prune data from internal indices
+                // 假设相同数据稍后会覆盖写回这些索引，因此这里不额外处理索引是否存在或位置差异。
+                // TODO: 从内部索引中裁剪数据。
                 None,
             )?;
             ledger_db.event_db().prune_events(

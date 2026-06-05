@@ -1,6 +1,26 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Block-STM v2 的冷校验要求管理。
+//!
+//! 普通读写冲突通过 push validation 处理，但模块发布会影响全局代码缓存和模块解析结果；
+//! 这些读取不在普通资源读集里逐项注册。`ColdValidationRequirements` 维护“某次顺序提交发布了模块后，
+//! 哪些已经执行或正在执行的后续交易还必须重新检查 module read set”的状态。
+//!
+//! 该模块由 `SchedulerV2` 调用：
+//! - 顺序 commit hook 中调用 `record_requirements()` 记录新发布模块影响的交易区间。
+//! - dedicated worker 通过 `get_validation_requirement_to_process()` 拉取低频校验任务。
+//! - 校验完成或被延迟到执行 worker 后，通过 `validation_requirement_processed()` /
+//!   `deferred_requirements_completed()` 解除提交阻塞。
+//! - `is_commit_blocked()` 在提交下一笔交易前快速判断是否仍有未处理要求。
+//!
+//! 不变量：
+//! - 当前实现最多只允许一个 pending requirement；该假设依赖记录只发生在顺序 commit hook 内。
+//! - `min_idx_with_unprocessed_validation_requirement` 是提交阻塞的粗粒度水位，deferred 状态数组
+//!   是单交易精确阻塞条件。
+//! - 原子字段使用 `Relaxed`，因为记录、激活和处理的互斥关系由 `pending_requirements` 锁、
+//!   dedicated worker 所有权以及顺序 commit hook 锁保证。
+
 use crate::{explicit_sync_wrapper::ExplicitSyncWrapper, scheduler_status::ExecutionStatuses};
 use aptos_infallible::Mutex;
 use aptos_mvhashmap::types::{Incarnation, TxnIndex};
@@ -11,91 +31,46 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-/**
- * In BlockSTMv2, validations are not scheduled in waves as separate tasks like
- * in BlockSTMv1. Instead normal validations occur granularly and on-demand, at
- * the time of particular updates. However, global code cache does not support
- * push validation by design. This because most blocks do not contain module
- * publishing, so the trade-off taken is to reduce the overhead on the common
- * read path. Instead, published modules become visible to other workers (executing
- * higher indexed txns) during a txn commit, and it is required that all txns
- * that are executed or executing to validate their module read set. This file
- * provides the primitives for BlockSTMv2 scheduler to manage such requirements.
- *
- * A high-level idea is that at any time, at most one worker is responsible for
- * fulfilling the module validation requirements for an interval of txns. The
- * interval starts at the index of a committed txn that published modules, and
- * ends at the first txn that has never been scheduled for execution. (Note: for
- * contended workloads, the scheduler currently may execute later txns early,
- * losing the benefits of this optimization for higher-indexed txns). The interval
- * induces a traversal of the interval to identify the set of txn versions
- * (txn index & incarnation pair) requiring module read set validation. In order
- * to reduce the time in critical (sequential) section of the code, the traversal
- * is performed after the txn is committed by the same worker if no requirements
- * were already active, or by the designated worker that may have already been
- * performing module validations. When this happens, the start of interval is
- * reset to the newly committed txn (which must be higher than recorded start
- * since txns can not be committed with unfulfilled requirements). The traversal
- * can be done locally, only needing access to the array of statuses. After the
- * traversal is finished and the requirements are properly recorded, the designated
- * worker may get module validation tasks to perform from scheduler's next_task
- * call - depending on a distance threshold from the committed prefix of the block.
- * The rationale for a distance threshold is to (a) prioritize more important
- * work and (b) avoid wasted work as txns that get re-executed after module
- * publishing (with higher incarnation) would no longer require module validation.
- *
- * When the interval is reset, the module requirements are combined together.
- * This might cause some txns to be validated against a module when strictly
- * speaking they would not require it. However, it allows a simpler implementation
- * that is easier to reason about, and is not expected to be a bottleneck.
- *
- * The implementation of ColdValidationRequirements is templated over the type of
- * the requirement. This allows easier testing, as well as future extensions to
- * other types of validation requirements that may be better offloaded to an uncommon
- * dedicated path for optimal performance. TODO(BlockSTMv2): a promising direction
- * is to enable caching use-cases in the VM, whereby cache invalidations might be
- * rare and infeasible to record every access for push validation.
- *
- * Finally, ColdValidationRequirements allows to cheaply check if a txn has
- * unfulfilled requirements, needed by the scheduler to avoid committing such txns.
- *
- * ***IMPORTANT***: The current implementation stores at most one pending requirement
- * (Option instead of Vec). This simplification relies on the fact that requirements
- * are recorded exclusively during the sequential commit hook (record_requirements
- * is called from prepare_and_queue_commit_ready_txn). After recording, the
- * min_idx_with_unprocessed_validation_requirement is lowered to block the next
- * commit via is_commit_blocked, preventing a second record_requirements call
- * before the first pending requirement is activated and processed. If requirements
- * were ever to be added outside the commit path (e.g. from execution or another
- * concurrent source), this assumption would break, and pending_requirements would
- * need to be changed back to a Vec (see commit 0e134ddb6b on main for the prior
- * Vec-based implementation).
- **/
+// Block-STM v2 不像 v1 那样按 wave 独立调度普通校验任务；普通校验在写入或状态变化时按需触发。
+// 全局代码缓存是例外：它有意不支持 push validation，因为多数区块没有模块发布，给常见读路径记录
+// 每次模块访问会带来额外成本。模块在交易 commit 时才对其他 worker 可见，因此已经执行或正在执行的
+// 后续交易必须额外校验 module read set。
+//
+// 高层流程是：任一时刻最多一个 dedicated worker 负责某个交易区间的模块冷校验。区间从发布模块的
+// 已提交交易之后开始，到第一个从未被调度执行的交易之前结束。遍历该区间只需要访问交易状态数组，
+// 可在顺序 commit hook 之外完成，从而缩短串行临界区。遍历完成后，dedicated worker 根据距离已提交前缀
+// 的阈值决定何时处理校验任务；过远的任务可能在对应交易被更高 incarnation 重执行后自然过期。
+//
+// 如果新的区间被记录，模块要求会合并。严格来说这可能让某些交易多校验一个模块，但实现更简单，
+// 且该低频路径预计不是性能瓶颈。
+//
+// `ColdValidationRequirements<R>` 对 requirement 类型泛型化，便于测试，也为未来把 VM 中其他罕见缓存
+// invalidation 卸载到 dedicated path 留出空间。TODO(BlockSTMv2)：可探索 VM 缓存场景，
+// 当缓存 invalidation 很少且每次访问都记录 push validation 不划算时复用该机制。
+//
+// 重要：当前实现只保存一个 pending requirement。该简化依赖要求只在顺序 commit hook 中记录。
+// 记录后 `min_idx_with_unprocessed_validation_requirement` 会降低，使下一笔提交被
+// `is_commit_blocked()` 阻塞，从而防止第一个 pending 被激活和处理前再次记录。如果未来允许执行路径
+// 或其他并发来源记录 requirement，`pending_requirements` 必须改回 Vec，并重新审视
+// `activate_pending_requirements()` 中的起始 index 不变量。
 
-// The requirements are active for the txns with indices keyed in the versions map,
-// for corresponding specific incarnations.
+// active requirements 只作用于 `versions` map 中列出的交易 index 及其对应 incarnation。
 #[derive(Debug)]
 struct ActiveRequirements<R: Clone + Ord> {
     requirements: BTreeSet<R>,
-    // txn_idx -> (incarnation, is_executing) implies that the specified incarnation
-    // of the txn requires additional uncommon / cold validation to be performed before
-    // it can be committed. At the time when the active requirement was recorded,
-    // the status of the given incarnation must have been Executing or Executed (as
-    // otherwise new incarnation will read updated information and not require additional
-    // validation). The boolean is_executing distinguishes between the two cases.
+    // `txn_idx -> (incarnation, is_executing)` 表示该交易版本提交前必须完成额外冷校验。
+    // 记录时目标 incarnation 必须处于 `Executing` 或 `Executed`；否则新的 incarnation 会自然看到
+    // 更新后的模块信息，不需要额外校验。`is_executing` 用来区分是否需要在处理时再次检查目标是否仍在执行。
     //
-    // The bool flag is mainly stored for convenience and slight performance optimization
-    // for when is_executing is false (as processing the requirement in this case does
-    // not need to acquire the status lock). However, when is_executing is true, processing
-    // the requirement does need to double check whether the txn is still executing.
+    // 该 bool 也有轻微性能意义：若记录时已经 `Executed`，处理要求时无需再拿状态锁确认是否仍在执行；
+    // 若记录时是 `Executing`，必须重新检查，以决定校验是否应延迟给执行该交易的 worker。
     versions: BTreeMap<TxnIndex, (Incarnation, bool)>,
 }
 
-// A pending requirement wraps a set of requirements recorded by a txn. It is recorded
-// by the worker after a txn commits, and then combined into active requirements by
-// the worker dedicated to performing the cold requirement tasks.
+// pending requirement 保存某笔已提交交易记录的 requirement 集合。它先由 commit worker 写入，
+// 再由 dedicated worker 激活到 active requirements。
 //
-// from_idx is inclusive, to_idx is exclusive.
+// `from_idx` 闭区间起点，`to_idx` 开区间终点。
 #[derive(Debug)]
 struct PendingRequirement<R: Clone + Ord> {
     requirements: BTreeSet<R>,
@@ -103,12 +78,11 @@ struct PendingRequirement<R: Clone + Ord> {
     to_idx: TxnIndex,
 }
 
-/// If is_deferred is true, the txn was previously observed to be executing. If it is
-/// still executing with the same incarnation when the requirements are dispatched to
-/// the dedicated worker, checking these requirements should be deferred until the
-/// execution finishes and becomes the responsibility of the worker executing the txn.
-/// Note: if needed, we can cache Arc<BTreeSet<R>> for deferred requirements and pass
-/// a shared pointer to the other worker (instead of cloning BTreeSet under status lock).
+/// dedicated worker 取出的单笔冷校验要求。
+///
+/// `is_deferred = true` 表示记录 requirement 时该交易仍在执行。如果派发时同一 incarnation 仍在执行，
+/// 校验应延迟到该执行结束，由执行该交易的 worker 负责完成。需要优化时，可以缓存
+/// `Arc<BTreeSet<R>>` 并把共享指针传给执行 worker，避免在状态锁下克隆集合。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ValidationRequirement<'a, R: Clone + Ord> {
     pub(crate) requirements: &'a BTreeSet<R>,
@@ -124,75 +98,59 @@ impl<'a, R: Clone + Ord> ValidationRequirement<'a, R> {
     }
 }
 
-/// Exposes 4 main APIs:
-/// (1) [ColdValidationRequirements::record_requirements] to record module
-/// validation requirements, called from a sequential commit hook of a transaction.
-/// (2) [ColdValidationRequirements::get_validation_requirement_to_process] if a
-/// requirement exists and has high enough priority,
-/// (3) [ColdValidationRequirements::validation_requirement_processed] to report the
-/// results of performing validation task. It must immediately follow a process task call.
-/// (4) [ColdValidationRequirements::is_commit_blocked] is used by the scheduler
-/// to avoid committing a txn for which unsatisfied validationrequirements exist.
+/// 模块冷校验要求的状态机。
+///
+/// 主要接口：
+/// 1. `record_requirements()`：在交易顺序 commit hook 中记录新发布模块带来的校验要求。
+/// 2. `get_validation_requirement_to_process()`：当要求存在且优先级足够高时，返回 dedicated worker
+///    应处理的下一项任务。
+/// 3. `validation_requirement_processed()`：报告刚处理过的任务结果；调用必须紧跟对应的取任务调用。
+/// 4. `is_commit_blocked()`：供 scheduler 判断下一笔交易是否仍被未满足要求阻塞。
 
 #[derive(Debug)]
 pub(crate) struct ColdValidationRequirements<R: Clone + Ord> {
     num_txns: u32,
-    /// Set to u32::MAX if no requirements are recorded, but the requirements may be
-    /// pending and not yet processed (by the dedicated worker) to become active.
-    /// Cache padded & optimized for reads (updated from txn commit, which is synchronized
-    /// under the commit hooks lock, allowing relaxed memory ordering).
-    /// dedicated_worker_id is accessed by different workers from scheduler's next_task,
-    /// while the next field, min_idx_with_unprocessed_validation_requirement,
-    /// is for determining commit eligibility.
+    /// dedicated worker 的 ID；没有已记录要求时为 `u32::MAX`。
+    ///
+    /// 这里的“已记录”包括 pending 但尚未激活的要求。该字段被多个 worker 在 `next_task()` 中读取；
+    /// 更新发生在顺序 commit hook 或 pending 锁保护下，`Relaxed` 只承担标志读取，不承载数据同步。
     dedicated_worker_id: CachePadded<AtomicU32>,
 
-    /// Tracks the minimum transaction index that has unprocessed validation requirements.
-    /// This index serves as a lower bound above which transactions cannot be committed until
-    /// their validation requirements are processed. The value is u32::MAX when no unprocessed
-    /// requirements exist.
+    /// 仍有未处理冷校验要求的最小交易 index。
     ///
-    /// This variable is updated in three scenarios:
-    /// 1. When new requirements are recorded (decreased to calling_txn_idx + 1)
-    /// 2. When requirements are processed by the dedicated worker (advanced to the
-    ///    minimum index of remaining active requirements, skipping gap indices that
-    ///    have no requirements)
-    /// 3. When all requirements are processed (reset to u32::MAX)
+    /// 该水位阻止 index 不小于它的交易提交；无未处理要求时为 `u32::MAX`。它会在三类场景更新：
+    /// 1. 新要求记录时降低到 `calling_txn_idx + 1`。
+    /// 2. dedicated worker 处理要求后推进到剩余 active requirement 的最小 index，跳过无要求的 gap。
+    /// 3. 所有要求处理完后重置为 `u32::MAX`。
     ///
-    /// Note: This alone is not sufficient to determine if a transaction can be committed.
-    /// For indices below this value, commit eligibility is determined by checking
-    /// `deferred_requirements_status` which tracks requirements that were deferred during
-    /// transaction execution.
-    ///
-    /// The variable is cache-padded and read with a relaxed ordering, as it is frequently
-    /// accessed during commit eligibility checks. Updates occur under the pending_requirements
-    /// lock to ensure atomicity with requirement recording and processing.
+    /// 该水位本身不足以判断某交易可提交：低于水位的交易还可能有 deferred requirement，
+    /// 需要结合 `deferred_requirements_status` 精确检查。字段使用 cache padding 和 Relaxed 读取，
+    /// 因为提交路径频繁访问；更新在 `pending_requirements` 锁下与记录/激活动作保持原子性。
     min_idx_with_unprocessed_validation_requirement: CachePadded<AtomicU32>,
-    /// The above minimum unscheduled index tracks requirements from being recorded to
-    /// being returned from [ColdValidationRequirements::get_validation_requirement_to_process].
-    /// However, this alone is not enough to assure that it is safe to commit a txn, as
-    /// when a txn is executing the requirements may get deferred to until the execution
-    /// finishes. Below array tracks the status of deferred requirements:
-    /// The bits except 2 least significant contain an affected incarnation, while the
-    /// last two bits encode the following:
-    /// 00: default: incarnation is not affected.
-    /// 01: requirement is deferred until the txn finishes execution.
-    /// 10: requirement is completed.
-    /// 11: unreachable.
+    /// 每笔交易 deferred requirement 的精确状态。
+    ///
+    /// 上面的最小 index 水位覆盖“从记录到被 dedicated worker 取出”的阶段；若取出时目标交易仍在执行，
+    /// requirement 会被延迟到该交易执行完成后处理。编码方式为：高位保存受影响 incarnation，低两位表示：
+    /// - `00`：默认值，该 incarnation 不受影响。
+    /// - `01`：requirement 已延迟，等待交易执行结束。
+    /// - `10`：requirement 已完成。
+    /// - `11`：不可达。
     deferred_requirements_status: Vec<CachePadded<AtomicU32>>,
 
-    /// When a txn committed with published modules, they are stored here with from_idx =
-    /// txn's index, and to_idx being the upper bound on which txns may need to be validated.
-    /// If dedicated worker is not yet assigned, the caller takes on the responsibility.
-    /// Pending requirements are processed by the dedicated worker and transformed into
-    /// active requirements (but this is done later and off the commit sequential path).
+    /// 尚未激活的模块发布要求。
     ///
-    /// At most one pending requirement can exist at a time: after record_requirements sets
-    /// min = from_idx, is_commit_blocked(from_idx) blocks the next txn from committing,
-    /// preventing a second record until the first is fully processed and activated.
+    /// 当某交易提交并发布模块时，这里保存 requirement 集合，以及可能受影响的交易区间
+    /// `[from_idx, to_idx)`。若当时没有 dedicated worker，记录者会成为 dedicated worker。
+    /// pending 要求稍后被激活成 active requirements，从而避免在顺序 commit hook 内遍历整段区间。
+    ///
+    /// 当前最多只允许一个 pending：`record_requirements()` 设置最小阻塞 index 后，下一笔提交会被
+    /// `is_commit_blocked()` 阻塞，直到该 pending 被激活和处理。
     pending_requirements: CachePadded<Mutex<Option<PendingRequirement<R>>>>,
 
-    /// No cache padding since these are accessed less frequently and by the designated
-    /// worker. Note: It is important to make sure there are no dangling references.
+    /// active requirements 由 dedicated worker 访问，频率较低，因此不额外 cache padding。
+    ///
+    /// `ValidationRequirement` 会借用其中的 requirement 集合；调用顺序必须保证这些借用不会跨越
+    /// 会清空 active 集合的处理完成路径。
     active_requirements: ExplicitSyncWrapper<ActiveRequirements<R>>,
 }
 
@@ -215,22 +173,21 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
         }
     }
 
-    /// ***IMPORTANT***: This method must only be called during the sequential commit hook
-    /// (i.e. while holding the queueing_commits_lock), as the at-most-one pending requirement
-    /// invariant depends on it. After this call lowers min_idx_with_unprocessed_validation_requirement,
-    /// is_commit_blocked prevents any further commit (and thus any further call to this method)
-    /// until the pending requirement is fully activated and processed. If this method were ever
-    /// called outside the commit path, the Option<PendingRequirement> would need to revert to
-    /// Vec<PendingRequirement>, and the start_idx invariant check in activate_pending_requirements
-    /// would need to be removed or relaxed (see the prior Vec-based implementation on main).
+    /// 记录一次模块发布带来的冷校验要求。
     ///
-    /// Records validation for the specified requirements starting at calling_txn_idx + 1
-    /// until min_never_scheduled_idx, i.e. for all txns that might be affected: record is
-    /// called after a txn publishes the modules (in requirements parameter) during commit.
-    /// Since indices greater or equal to min_never_scheduled_idx were previously never
-    /// scheduled, all their executions are guaranteed to observe the published modules.
+    /// # 调用约束
     ///
-    /// Requirements should not be empty (o.w. there is no reason to record them).
+    /// 只能在顺序 commit hook 中调用，也就是持有 `queueing_commits_lock` 时调用。当前
+    /// “最多一个 pending requirement” 的不变量依赖这个约束：本函数降低
+    /// `min_idx_with_unprocessed_validation_requirement` 后，`is_commit_blocked()` 会阻止后续提交，
+    /// 也就阻止下一次记录，直到当前 pending 被激活并处理。
+    ///
+    /// 如果未来允许从 commit 路径之外记录要求，`Option<PendingRequirement>` 必须恢复为
+    /// `Vec<PendingRequirement>`，并放宽 `activate_pending_requirements()` 的起始 index 检查。
+    ///
+    /// 记录区间为 `(calling_txn_idx, min_never_scheduled_idx)`。不小于
+    /// `min_never_scheduled_idx` 的交易此前从未被调度，之后执行时会自然观察到已发布模块，
+    /// 因此不需要冷校验。`requirements` 不能为空；空集合没有阻塞提交的意义。
     pub(crate) fn record_requirements(
         &self,
         worker_id: u32,
@@ -246,7 +203,7 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
         }
 
         if calling_txn_idx + 1 == std::cmp::min(self.num_txns, min_never_scheduled_idx) {
-            // Requirements are void, since it applies to txns before min_never_scheduled_idx.
+            // 影响区间为空：所有可能受影响交易都在 `min_never_scheduled_idx` 之前。
             return Ok(());
         }
 
@@ -270,10 +227,9 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
             to_idx: min_never_scheduled_idx,
         });
 
-        // Updates to atomic variables while recording pending requirements occur under the
-        // pending_requirements lock to ensure atomicity versus draining to activate.
-        // However, for simplicity and simpler invariants, all updates (including in
-        // validation_requirement_processed) are under the same lock.
+        // 记录 pending 时的原子字段更新在 `pending_requirements` 锁下完成，避免与激活路径 drain
+        // 交错。为了保持不变量简单，相关更新，包括 `validation_requirement_processed()` 中的推进，
+        // 也复用同一把锁。
         let _ = self.dedicated_worker_id.compare_exchange(
             u32::MAX,
             worker_id,
@@ -284,10 +240,8 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
             .min_idx_with_unprocessed_validation_requirement
             .swap(calling_txn_idx + 1, Ordering::Relaxed);
         if prev_min_idx <= calling_txn_idx {
-            // Record may not be called with a calling_txn_idx higher or equal to the
-            // min_from_idx, as committing calling_txn_idx is impossible before the pending
-            // requirements with lower min index are processed and any (lower or equal)
-            // required validations are performed.
+            // 若已有更低或相等的未处理水位，`calling_txn_idx` 本不可能提交到这里；否则说明提交阻塞
+            // 或 pending 激活不变量被破坏。
             return Err(code_invariant_error(format!(
                 "Recording validation requirements, min idx = {} <= calling_txn_idx = {}",
                 prev_min_idx, calling_txn_idx
@@ -301,15 +255,14 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
         self.dedicated_worker_id.load(Ordering::Relaxed) == worker_id
     }
 
-    /// If the caller is the dedicated worker, this method:
-    /// (1) Clears the pending requirements: certain statuses (of executing txns) are marked
-    /// for validation after finishing the execution, and the others that may be affected
-    /// (ones that are executed) are transformed into active requirements.
-    /// (2) Returns the highest priority (lowest idx) active requirement as long as it is
-    /// below the idx_threshold. The reason requirements are drained one by one is (a) for
-    /// simplicity, and (b) to allow unblocking txns for commit as soon as possible.
-    /// Note: The caller may prefer to check is_dedicated_worker before calling this method
-    /// to avoid computing the idx_threshold.
+    /// dedicated worker 拉取下一项可处理的冷校验要求。
+    ///
+    /// 若调用者不是 dedicated worker，直接返回 `None`。否则该函数会先激活 pending requirement：
+    /// 对仍在执行的交易标记 deferred，对已执行交易转入 active requirements。随后只要最低 index
+    /// 的 active requirement 不超过 `idx_threshold`，就返回它。逐项 drain 的目的有两个：
+    /// 实现更简单，并且可在低 index 校验完成后尽快解除提交阻塞。
+    ///
+    /// 调用方可先检查 `is_dedicated_worker()`，避免在不是 dedicated worker 时计算阈值。
     pub(crate) fn get_validation_requirement_to_process<'a>(
         &self,
         worker_id: u32,
@@ -322,24 +275,19 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
 
         self.activate_pending_requirements(statuses)?;
 
-        // activate_pending_requirements may have cleared all requirements and reset the
-        // dedicated worker (when no txns in the range needed validation). Re-check.
-        // Note: even if a concurrent record_requirements re-assigned a dedicated worker
-        // after the reset, it cannot be this worker (it is executing here), so the
-        // check below reliably detects the reset.
+        // 激活 pending 后可能发现区间内没有交易需要校验，于是清空要求并重置 dedicated worker。
+        // 即使并发 `record_requirements()` 随后重新分配 dedicated worker，也不可能分配给当前正在执行
+        // 这里的 worker，因此重新检查可可靠识别 reset。
         if !self.is_dedicated_worker(worker_id) {
             return Ok(None);
         }
 
-        // After the drain, another worker may have concurrently added pending requirements,
-        // reducing the min_idx_with_unprocessed_validation_requirement (to make sure it's blocked
-        // from getting committed). Hence, when obtaining an active validation requirement, the
-        // index should be based on the versions map in active_requirements.
+        // drain 后，其他 worker 可能并发记录新的 pending 并降低全局最小未处理水位。
+        // 因此选择 active requirement 时必须以 `active_requirements.versions` 为准，而不是全局水位。
         let active_reqs = self.active_requirements.dereference();
         let (min_active_requirement_idx, (incarnation, is_executing)) =
             active_reqs.versions.first_key_value().ok_or_else(|| {
-                // Should not be empty as dedicated worker was set in the beginning of the method
-                // and can only be reset by the worker itself.
+                // dedicated worker 在方法开始时存在，且只有它自己能重置；active 为空说明不变量损坏。
                 code_invariant_error(
                     "Empty active requirements in get_validation_requirement_to_process",
                 )
@@ -359,17 +307,15 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
         Ok(None)
     }
 
-    /// Caller must be the dedicated worker, calling after processing a requirement that
-    /// it obtained from [ColdValidationRequirements::get_validation_requirement_to_process]
-    /// (the calls must be alternating).
+    /// 报告刚处理完的一项 active requirement。
     ///
-    /// Note that processing validation requirement may mean (a) completing the actual
-    /// required validation (always if requirement was not deferred), or (b) scheduling it
-    /// in deferred case to be performed if the txn was observed to still be executing.
-    /// validation_completed parameter is true in case (a) and false in case (b).
+    /// 调用者必须是 dedicated worker，并且调用顺序必须与
+    /// `get_validation_requirement_to_process()` 交替。处理 requirement 有两种含义：
+    /// - 已完成实际冷校验。
+    /// - 如果目标交易仍在执行，则已把 requirement 延迟给执行该交易的 worker。
     ///
-    /// The return value indicates if this was the last requirement (i.e. there are no more
-    /// cold validation requirements and the worker is no longer assigned to process them).
+    /// `validation_still_needed = true` 表示走第二种 deferred 路径，提交仍需等目标执行 worker 完成。
+    /// 返回值为 `true` 表示这是最后一项 requirement，dedicated worker 已被释放。
     pub(crate) fn validation_requirement_processed(
         &self,
         worker_id: u32,
@@ -405,14 +351,11 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
             )));
         }
         if validation_still_needed {
-            // min_idx_with_unprocessed_validation_requirement may be increased below, after
-            // deferred status is already updated. When checking if txn can be committed, the
-            // access order is opposite, ensuring that if minimum index is higher, we will
-            // also observe the incremented count below (even w. Relaxed ordering).
+            // 下方可能先更新 deferred 状态，再推进最小未处理水位；提交检查的读取顺序相反，
+            // 因此只要看到水位已经变高，就也会看到这里递增后的 deferred 编码，即使使用 Relaxed。
             //
-            // The reason for using fetch_max is because the deferred requirement can be
-            // fulfilled by a different worker (the one executing the txn), which may report
-            // the requirement as completed before the current worker sets the status here.
+            // 使用 `fetch_max` 是因为真正执行交易的 worker 可能先报告 deferred requirement 已完成；
+            // 当前 dedicated worker 随后再设置阻塞状态时不能把完成状态覆盖回阻塞。
             self.deferred_requirements_status[txn_idx as usize]
                 .fetch_max(blocked_incarnation_status(incarnation), Ordering::Relaxed);
         }
@@ -433,14 +376,13 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
         Ok(())
     }
 
-    /// Correctness of this method relies on the assumption that calls are for monotonically
-    /// increasing txn_idx, which holds for BlockSTMv2 as the method is used to check if the
-    /// next idx can be committed.
+    /// 判断指定交易版本是否仍被冷校验阻塞。
+    ///
+    /// 正确性依赖调用的 `txn_idx` 单调递增；Block-STM v2 只在检查下一笔可提交交易时调用该函数，
+    /// 满足该假设。
     pub(crate) fn is_commit_blocked(&self, txn_idx: TxnIndex, incarnation: Incarnation) -> bool {
-        // The order of checks is important to avoid a concurrency bugs (since recording
-        // happens in the opposite order). We first check that there are no unscheduled
-        // requirements below (incl.) the given index, and then that there are no scheduled
-        // but yet unfulfilled (validated) requirements for the index.
+        // 读取顺序很重要：记录路径按相反顺序写入。这里先检查给定 index 及以下是否仍有未调度/未激活要求，
+        // 再检查该交易是否有已调度但尚未完成的 deferred requirement。
         self.min_idx_with_unprocessed_validation_requirement
             .load(Ordering::Relaxed)
             <= txn_idx
@@ -457,15 +399,14 @@ fn unblocked_incarnation_status(incarnation: Incarnation) -> u32 {
     (incarnation << 2) | 2
 }
 
-// Private utilities / interfaces.
+// 内部辅助接口。
 impl<R: Clone + Ord> ColdValidationRequirements<R> {
-    /// Syncs min_idx_with_unprocessed_validation_requirement to the minimum of active
-    /// versions (or u32::MAX if empty, also clearing requirements and resetting the
-    /// dedicated worker). Only updates when pending is empty — if pending is non-empty,
-    /// a concurrent record_requirements may have lowered min, and we must not overwrite it.
+    /// 把最小未处理水位同步到 active versions 的最小 index。
     ///
-    /// Returns Some(prev_min) when an update was performed (pending was empty at the
-    /// time of the swap), None when skipped (pending was non-empty).
+    /// 如果 active 为空，则把水位设为 `u32::MAX`，清空 requirements 并释放 dedicated worker。
+    /// 只有 pending 为空时才更新；若 pending 非空，并发记录可能已经降低水位，当前 worker 不能覆盖它。
+    ///
+    /// 返回 `Some(prev_min)` 表示完成了 swap；返回 `None` 表示因 pending 非空跳过。
     fn advance_min_unprocessed_idx(&self, active_reqs: &mut ActiveRequirements<R>) -> Option<u32> {
         let new_min = active_reqs
             .versions
@@ -487,10 +428,8 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
         Some(prev_min)
     }
 
-    // Drain and activate any pending requirements. After activation, advances
-    // min_idx_with_unprocessed_validation_requirement to the first active version
-    // (skipping gap indices that have no requirements), or resets it to u32::MAX
-    // if no active requirements exist.
+    // drain 并激活 pending requirements。激活后将最小未处理水位推进到第一个 active version，
+    // 跳过没有要求的 gap；如果没有 active requirement，则重置为 `u32::MAX`。
     fn activate_pending_requirements(
         &self,
         statuses: &ExecutionStatuses,
@@ -524,26 +463,19 @@ impl<R: Clone + Ord> ColdValidationRequirements<R> {
         active_reqs.requirements.extend(pending_req.requirements);
         active_reqs.versions.extend(new_versions);
 
-        // Advance min_unprocessed to the first active version (or u32::MAX if empty).
-        // This is critical to skip gap indices (txns that were PendingScheduling/Aborted
-        // at activation and are not in active versions) — without this, min stays at
-        // starting_idx which unnecessarily blocks gap txns from committing.
+        // 将最小未处理水位推进到第一个 active version，或在 active 为空时重置为 `u32::MAX`。
+        // 这一步必须跳过激活时处于 `PendingScheduling`/`Aborted` 且未进入 active versions 的 gap，
+        // 否则水位会停在 `starting_idx` 并无意义地阻塞 gap 交易提交。
         //
-        // ***IMPORTANT***: Invariant check (when pending is empty, i.e. no concurrent
-        // record happened): prev_min must equal starting_idx. This holds because:
-        // (1) record_requirements set min to from_idx via swap. With at most one pending
-        //     entry (a second record is blocked by is_commit_blocked until the first is
-        //     resolved), starting_idx = from_idx.
-        // (2) No other writer can change min between record and this swap: the dedicated
-        //     worker is here (not in validation_requirement_processed), and pending is
-        //     empty (no concurrent record_requirements).
+        // 重要不变量：当 pending 为空，也就是没有并发记录时，旧水位必须等于 `starting_idx`。
+        // 原因是：
+        // 1. `record_requirements()` 通过 swap 把水位设为 `from_idx`；当前最多一个 pending，
+        //    第二次记录会被 `is_commit_blocked()` 阻塞，直到第一次完成。
+        // 2. 从记录到这里没有其他写者能改变水位：dedicated worker 正在此处运行，pending 也为空。
         //
-        // Note: this invariant would still hold even if multiple requirements existed,
-        // as long as new from_idx values are monotonically non-decreasing (which follows
-        // from the sequential commit order). However, if requirements could ever arrive
-        // with non-monotonic from_idx (e.g. from a concurrent, non-commit source),
-        // prev_min could be lower than starting_idx and this check would need to be
-        // removed or relaxed to prev_min <= starting_idx.
+        // 如果未来支持多个 requirement，只要新的 `from_idx` 仍随顺序提交单调不降，该不变量仍成立。
+        // 若 requirement 可从非 commit 并发来源以非单调 index 到达，则需要删除该检查或放宽为
+        // `prev_min <= starting_idx`。
         if let Some(prev_min) = self.advance_min_unprocessed_idx(active_reqs) {
             if prev_min != starting_idx {
                 return Err(code_invariant_error(format!(
@@ -563,10 +495,10 @@ mod tests {
     use crate::scheduler_status::{ExecutionStatus, SchedulingStatus, StatusWithIncarnation};
     use claims::{assert_err, assert_none, assert_ok, assert_ok_eq, assert_some, assert_some_eq};
 
-    // Test requirements type for easier testing
+    // 测试用 requirement 类型，简化断言。
     type TestRequirement = u32;
 
-    // Helper function to create mock ExecutionStatuses
+    // 创建默认 `ExecutionStatuses` 的测试辅助函数。
     fn create_mock_execution_statuses(num_txns: u32) -> ExecutionStatuses {
         let mut statuses = Vec::new();
         for _ in 0..num_txns {
@@ -578,18 +510,18 @@ mod tests {
         )
     }
 
-    // Helper function to create ExecutionStatuses with specific transaction statuses
+    // 创建带指定交易状态的 `ExecutionStatuses` 测试辅助函数。
     fn create_execution_statuses_with_txns(
         num_txns: u32,
         mut txn_configs: BTreeMap<TxnIndex, (SchedulingStatus, Incarnation)>,
     ) -> ExecutionStatuses {
         let mut statuses = Vec::new();
         for i in 0..num_txns {
-            // Check if this transaction has a specific configuration
+            // 若该交易有专门配置，则使用测试状态覆盖默认状态。
             if let Some((status, incarnation)) = txn_configs.remove(&i) {
                 statuses.push(ExecutionStatus::new_for_test(
                     StatusWithIncarnation::new_for_test(status, incarnation),
-                    0, // num_stalls
+                    0, // `num_stalls`
                 ));
             } else {
                 statuses.push(ExecutionStatus::new());
@@ -625,7 +557,7 @@ mod tests {
         let requirements = ColdValidationRequirements::<TestRequirement>::new(10);
         let statuses = create_mock_execution_statuses(10);
 
-        // Initial state should have no dedicated worker
+        // 初始状态不应有 dedicated worker。
         for id in 0..10 {
             assert!(!requirements.is_dedicated_worker(id));
             assert_none!(requirements
@@ -633,7 +565,7 @@ mod tests {
                 .unwrap());
         }
 
-        // No transactions should be blocked initially
+        // 初始状态下没有交易应被阻塞。
         for i in 0..10 {
             assert!(!requirements.is_commit_blocked(i, 0));
             assert!(!requirements.is_commit_blocked(i, 1));
@@ -666,18 +598,18 @@ mod tests {
             .collect(),
         );
 
-        // Record requirements
+        // 记录一项 requirement。
         requirements
             .record_requirements(1, 3, 9, BTreeSet::from([100]))
             .unwrap();
         assert!(requirements.is_dedicated_worker(1));
 
-        // Should not get any validation requirements
+        // 区间内没有符合条件的交易，因此不应返回校验要求。
         assert_none!(requirements
             .get_validation_requirement_to_process(1, 20, &statuses)
             .unwrap());
 
-        // Worker should be reset
+        // 没有可处理要求时应释放 dedicated worker。
         assert!(!requirements.is_dedicated_worker(1));
     }
 
@@ -701,22 +633,22 @@ mod tests {
 
             assert!(result.is_ok());
             assert!(requirements.is_dedicated_worker(worker_id));
-            // Must be recorded as pending.
+            // 要求应先记录为 pending。
             assert!(requirements.pending_requirements.lock().is_some());
             test_active_requirements_empty(&requirements);
 
-            // Must not be dedicated.
+            // 其他 worker 不应被视为 dedicated。
             assert!(!requirements.is_dedicated_worker(0));
             assert!(!requirements.is_dedicated_worker(2));
 
-            // Transactions above calling_txn_idx+1 should be blocked
+            // `calling_txn_idx + 1` 之后的交易应被阻塞。
             for i in calling_txn_idx + 1..10 {
                 assert!(requirements.is_commit_blocked(i, 0));
-                // This kind of block applies to all incarnations.
+                // pending 水位阻塞适用于所有 incarnation。
                 assert!(requirements.is_commit_blocked(i, 1));
             }
 
-            // Transactions outside range should not be blocked
+            // 影响区间之外的交易不应被阻塞。
             assert!(!requirements.is_commit_blocked(0, 0));
             assert!(!requirements.is_commit_blocked(calling_txn_idx, 0));
         }
@@ -725,18 +657,18 @@ mod tests {
         fn test_record_requirements_edge_cases() {
             let requirements = ColdValidationRequirements::<TestRequirement>::new(10);
 
-            // Test void requirements (adjacent indices)
+            // 相邻 index 形成空影响区间。
             let result = requirements.record_requirements(5, 5, 6, BTreeSet::from([100]));
             assert!(result.is_ok());
 
-            // Test last transaction
+            // 最后一笔交易发布模块不会影响后续交易。
             let result = requirements.record_requirements(0, 9, 10, BTreeSet::from([100]));
             assert!(result.is_ok());
 
             assert!(requirements.pending_requirements.lock().is_none());
             test_active_requirements_empty(&requirements);
 
-            // Dedicated worker should not be assigned.
+            // 空影响区间不应分配 dedicated worker。
             assert!(!requirements.is_dedicated_worker(0));
             assert!(!requirements.is_dedicated_worker(5));
         }
@@ -745,18 +677,18 @@ mod tests {
         fn test_record_requirements_error_conditions() {
             let requirements = ColdValidationRequirements::<TestRequirement>::new(10);
 
-            // Test invalid min_not_scheduled_idx > num_txns
+            // `min_not_scheduled_idx > num_txns` 是非法输入。
             assert_err!(requirements.record_requirements(0, 5, 15, BTreeSet::from([100])));
 
-            // Test min_not_scheduled_idx <= calling_txn_idx
+            // `min_not_scheduled_idx <= calling_txn_idx` 没有合法影响区间。
             assert_err!(requirements.record_requirements(0, 5, 5, BTreeSet::from([100])));
             assert_err!(requirements.record_requirements(0, 5, 4, BTreeSet::from([100])));
 
             assert_ok!(requirements.record_requirements(0, 1, 5, BTreeSet::from([100])));
-            // Second record while first is pending must fail.
+            // 第一个 pending 尚未处理完时，第二次记录必须失败。
             assert_err!(requirements.record_requirements(0, 1, 5, BTreeSet::from([100])));
 
-            // Empty requirements should be rejected (use a fresh instance).
+            // 空 requirement 集合应被拒绝；这里使用新实例避免 pending 干扰。
             let requirements2 = ColdValidationRequirements::<TestRequirement>::new(10);
             assert_err!(requirements2.record_requirements(0, 1, 5, BTreeSet::new()));
         }
@@ -769,18 +701,18 @@ mod tests {
         fn test_dedicated_worker_assignment() {
             let requirements = ColdValidationRequirements::<TestRequirement>::new(10);
 
-            // Initially no dedicated worker
+            // 初始状态没有 dedicated worker。
             assert!(!requirements.is_dedicated_worker(0));
             assert!(!requirements.is_dedicated_worker(1));
 
-            // First worker to record requirements becomes dedicated
+            // 第一个记录 requirement 的 worker 成为 dedicated worker。
             assert_ok!(requirements.record_requirements(5, 2, 8, BTreeSet::from([100])));
             assert!(requirements.is_dedicated_worker(5));
             assert!(!requirements.is_dedicated_worker(3));
 
-            // Second record while first is pending must fail.
+            // 第一个 pending 尚未处理完时，第二次记录必须失败。
             assert_err!(requirements.record_requirements(3, 1, 9, BTreeSet::from([200])));
-            assert!(requirements.is_dedicated_worker(5)); // Still worker 5
+            assert!(requirements.is_dedicated_worker(5)); // 仍然是 worker 5。
             assert!(!requirements.is_dedicated_worker(3));
         }
 
@@ -797,14 +729,14 @@ mod tests {
                 .collect(),
             );
 
-            // Record requirements
+            // 记录 requirement。
             requirements
                 .record_requirements(1, 3, 7, BTreeSet::from([100]))
                 .unwrap();
             assert!(requirements.is_dedicated_worker(1));
             test_active_requirements_empty(&requirements);
 
-            // Get and process requirements.
+            // 逐项获取并处理 requirement。
             assert_some_eq!(
                 requirements
                     .get_validation_requirement_to_process(1, 4, &statuses)
@@ -832,7 +764,7 @@ mod tests {
                 .validation_requirement_processed(1, 5, 2, false)
                 .unwrap());
 
-            // Worker should be reset when no more requirements.
+            // 所有 requirement 处理完成后应释放 dedicated worker。
             assert!(!requirements.is_dedicated_worker(1));
         }
     }
@@ -855,21 +787,20 @@ mod tests {
             .collect();
             let statuses = create_execution_statuses_with_txns(10, txn_configs.clone());
 
-            // Record requirements
+            // 记录 requirement。
             assert_ok!(requirements.record_requirements(1, 2, 7, BTreeSet::from([100, 200])));
 
             let btree_reqs = BTreeSet::from([100, 200]);
 
-            // Since calling_txn_idx is 2 and min_not_scheduled_idx is 7, only
-            // txns 3, 5, and 6 are going to have requirements.
+            // `calling_txn_idx = 2` 且 `min_not_scheduled_idx = 7`，因此只有交易 3、5、6 会有要求。
             for (txn_idx, (status, incarnation)) in txn_configs.into_iter() {
                 if txn_idx == 2 || txn_idx == 7 {
                     continue;
                 }
 
-                // Repeated calls should return the same requirement.
+                // 未报告 processed 之前，重复调用应返回同一项 requirement。
                 for _ in 0..2 {
-                    // Get validation requirement
+                    // 获取校验要求。
                     assert_some_eq!(
                         requirements
                             .get_validation_requirement_to_process(1, 10, &statuses)
@@ -902,7 +833,7 @@ mod tests {
                 assert!(!requirements.is_commit_blocked(txn_idx, incarnation));
             }
 
-            // No more requirements.
+            // 所有 requirement 已处理完成。
             assert!(!requirements.is_dedicated_worker(1));
             test_active_requirements_empty(&requirements);
         }
@@ -915,15 +846,15 @@ mod tests {
                 [(7, (SchedulingStatus::Executed, 1))].into_iter().collect(),
             );
 
-            // Record requirements
+            // 记录 requirement。
             assert_ok!(requirements.record_requirements(1, 3, 9, BTreeSet::from([100])));
 
-            // Get validation requirement with low threshold
+            // 阈值较低时不应取出 index 更高的 requirement。
             assert_none!(requirements
                 .get_validation_requirement_to_process(1, 6, &statuses)
-                .unwrap()); // Should be None due to threshold
+                .unwrap()); // 因阈值限制返回 `None`。
 
-            // Get validation requirement with high threshold
+            // 阈值足够高时可以取出 requirement。
             assert_some!(requirements
                 .get_validation_requirement_to_process(1, 7, &statuses)
                 .unwrap());
@@ -939,19 +870,19 @@ mod tests {
                     .collect(),
             );
 
-            // Record and activate requirements.
+            // 记录并激活 requirement。
             assert_ok!(requirements.record_requirements(1, 3, 7, BTreeSet::from([100])));
             assert_ok!(requirements.activate_pending_requirements(&statuses));
 
-            // Process as deferred (not completed) w.o. calling get (not needed for test).
+            // 直接按 deferred 处理；该测试不需要先调用 get。
             assert_ok!(requirements.validation_requirement_processed(1, 4, 1, true));
 
-            // Should still be blocked for commit
+            // deferred 未完成前仍应阻塞提交。
             assert!(requirements.is_commit_blocked(4, 1));
-            // Higher incarnation should not be blocked (incarnation 1 might be aborted).
+            // 更高 incarnation 不应被旧 deferred 状态阻塞。
             assert!(!requirements.is_commit_blocked(4, 2));
 
-            // Complete the deferred requirement and check unblocked.
+            // 完成 deferred requirement 后应解除阻塞。
             assert_ok!(requirements.deferred_requirements_completed(4, 1));
 
             assert!(!requirements.is_commit_blocked(4, 1));
@@ -981,7 +912,7 @@ mod tests {
                     is_deferred: false
                 })
             );
-            // Wrong worker ID, wrong txn indices, and wrong incarnations should fail.
+            // worker ID、交易 index 或 incarnation 不匹配都应失败。
             assert_err!(requirements.validation_requirement_processed(2, 7, 1, false));
             assert_err!(requirements.validation_requirement_processed(1, 6, 1, false));
             assert_err!(requirements.validation_requirement_processed(1, 8, 1, false));
@@ -1000,7 +931,7 @@ mod tests {
             assert_ok!(requirements.record_requirements(1, 10, 15, BTreeSet::from([500])));
             assert!(requirements.pending_requirements.lock().is_some());
 
-            // Second record while first is still pending must fail.
+            // 第一个 pending 仍存在时，第二次记录必须失败。
             assert_err!(requirements.record_requirements(2, 5, 12, BTreeSet::from([300])));
         }
 
@@ -1017,11 +948,11 @@ mod tests {
                 .collect(),
             );
 
-            // First record + activate + process cycle.
+            // 第一轮记录、激活、处理。
             assert_ok!(requirements.record_requirements(1, 5, 10, BTreeSet::from([100, 200])));
             assert!(requirements.is_dedicated_worker(1));
 
-            // Get and process the two active versions (6 and 9).
+            // 获取并处理两个 active version：6 和 9。
             assert_some_eq!(
                 requirements
                     .get_validation_requirement_to_process(1, 20, &statuses)
@@ -1045,10 +976,10 @@ mod tests {
             assert_ok!(requirements.validation_requirement_processed(1, 9, 2, true));
             test_active_requirements_empty(&requirements);
 
-            // After all requirements processed, dedicated worker is reset.
+            // 所有 requirement 处理完后 dedicated worker 被释放。
             assert!(!requirements.is_dedicated_worker(1));
 
-            // Second record works now (pending was cleared).
+            // pending 已清空，因此第二轮记录可以成功。
             assert_ok!(requirements.record_requirements(2, 10, 15, BTreeSet::from([300])));
             assert!(requirements.is_dedicated_worker(2));
         }

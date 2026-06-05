@@ -1,14 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-/// For all $n > 0$, returns $\floor{\log_2{n}}$, contained within a `Some`.
-/// For $n = 0$, returns `None`.
+/// 对所有 $n > 0$ 返回包在 `Some` 中的 $\floor{\log_2{n}}$。
+/// 当 $n = 0$ 时返回 `None`，由调用方决定这是可恢复输入还是 native 不变式被破坏。
 pub fn log2_floor(n: usize) -> Option<usize> {
     if n == 0 {
         return None;
     }
 
-    // NOTE: n > 0, so n.leading_zeros() cannot equal usize::BITS. Therefore, we will never cast -1 to a usize.
+    // 注意：这里已有 n > 0，因此 n.leading_zeros() 不会等于 usize::BITS，
+    // 也就不会把 -1 转成 usize。
     Some(((usize::BITS - n.leading_zeros()) - 1) as usize)
 }
 
@@ -35,8 +36,8 @@ fn test_log2_floor() {
     assert_eq!(log2_floor(usize::MAX), Some((usize::BITS - 1) as usize));
 }
 
-/// For all $n > 0$, returns $\ceil{\log_2{n}}$, contained within a `Some`.
-/// For $n = 0$, returns `None`.
+/// 对所有 $n > 0$ 返回包在 `Some` 中的 $\ceil{\log_2{n}}$。
+/// 当 $n = 0$ 时返回 `None`，常用于 MSM 等需要非空输入的 gas 模型检查。
 pub fn log2_ceil(n: usize) -> Option<usize> {
     match n {
         0 => None,

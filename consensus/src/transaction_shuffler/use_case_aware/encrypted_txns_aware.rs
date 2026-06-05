@@ -203,9 +203,9 @@ mod tests {
         ]);
 
         let order = two_phase_shuffle(config.clone(), txns);
-        // Encrypted phase: [0] (A1 at output pos 0, try_delay_till = 0+1+2 = 3)
-        // Regular phase starts at output pos 1.
-        // A2(1) at pos 1: ok. A3(2) at pos 2: ok. A1(3) at pos 3: try_delay_till=3, ok.
+        // Encrypted 阶段：[0]（A1 在输出位置 0，try_delay_till = 0+1+2 = 3）。
+        // Regular 阶段从输出位置 1 开始。
+        // A2(1) 在位置 1：ok。A3(2) 在位置 2：ok。A1(3) 在位置 3：try_delay_till=3，ok。
         assert_eq!(order, vec![0, 1, 2, 3]);
 
         let txns = make_txns(&[
@@ -215,8 +215,8 @@ mod tests {
         ]);
 
         let order = two_phase_shuffle(config, txns);
-        // Encrypted: [0] (A1 at pos 0, try_delay_till=3)
-        // Regular: A1(1) blocked until pos 3, A2(2) at pos 1. A1(1) force-popped at pos 2.
+        // Encrypted：[0]（A1 在位置 0，try_delay_till=3）。
+        // Regular：A1(1) 阻塞到位置 3，A2(2) 在位置 1；A1(1) 在位置 2 被强制弹出。
         assert_eq!(order, vec![0, 2, 1]);
     }
 

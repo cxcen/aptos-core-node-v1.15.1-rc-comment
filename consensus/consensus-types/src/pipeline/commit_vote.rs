@@ -18,11 +18,11 @@ use std::fmt::{Debug, Display, Formatter};
 pub struct CommitVote {
     author: Author,
     ledger_info: LedgerInfo,
-    /// Signature on the LedgerInfo along with a status on whether the signature is verified.
+    /// 对 `LedgerInfo` 的提交投票签名，以及缓存的签名验证状态。
     signature: SignatureWithStatus,
 }
 
-// this is required by structured log
+// 结构化日志依赖 `Debug` 输出与 `Display` 保持一致。
 impl Debug for CommitVote {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "{}", self)
@@ -41,7 +41,7 @@ impl Display for CommitVote {
 }
 
 impl CommitVote {
-    /// Generates a new CommitProposal
+    /// 创建新的提交投票，并由本地 signer 签名。
     pub fn new(
         author: Author,
         ledger_info_placeholder: LedgerInfo,
@@ -55,7 +55,7 @@ impl CommitVote {
         ))
     }
 
-    /// Generates a new CommitProposal using a signature over the specified ledger_info
+    /// 使用指定 `ledger_info` 上的签名创建提交投票。
     pub fn new_with_signature(
         author: Author,
         ledger_info: LedgerInfo,
@@ -68,24 +68,23 @@ impl CommitVote {
         }
     }
 
-    /// Return the author of the commit proposal
+    /// 返回提交投票作者。
     pub fn author(&self) -> Author {
         self.author
     }
 
-    /// Return the LedgerInfo associated with this commit proposal
+    /// 返回该提交投票签名的 `LedgerInfo`。
     pub fn ledger_info(&self) -> &LedgerInfo {
         &self.ledger_info
     }
 
-    /// Return the signature of the vote
+    /// 返回提交投票签名。
     pub fn signature(&self) -> &bls12381::Signature {
         self.signature.signature()
     }
 
-    /// Returns the signature along with the verification status of the signature.
-    // Note: SignatureWithStatus has interior mutability for verification status.
-    // Need to make sure the verification status is set to true only the verification is successful.
+    /// 返回签名及其验证状态缓存。
+    // `SignatureWithStatus` 内部带验证状态缓存；只能在签名验证成功后标记为 verified。
     pub fn signature_with_status(&self) -> &SignatureWithStatus {
         &self.signature
     }
@@ -98,8 +97,8 @@ impl CommitVote {
         self.ledger_info.epoch()
     }
 
-    /// Verifies that the consensus data hash of LedgerInfo corresponds to the commit proposal,
-    /// and then verifies the signature.
+    /// 校验提交投票作者与网络发送者一致，并验证 `LedgerInfo` 签名。
+    /// commit vote 表示本地执行结果可被提交阶段采纳，不等同于普通排序 QC。
     pub fn verify(&self, sender: Author, validator: &ValidatorVerifier) -> anyhow::Result<()> {
         ensure!(
             self.author() == sender,

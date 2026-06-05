@@ -33,14 +33,16 @@ pub static FEE_STATEMENT_EVENT_TYPE: Lazy<TypeTag> = Lazy::new(|| {
     }))
 });
 
-/// This trait is used by block executor to abstractly represent an event,
-/// and update its data.
+/// 区块执行器用于抽象表示事件并更新事件数据的 trait。
 pub trait TransactionEvent {
     fn get_event_data(&self) -> &[u8];
     fn set_event_data(&mut self, event_data: Vec<u8>);
 }
 
-/// Support versioning of the data structure.
+/// 支持事件数据结构版本化。
+///
+/// V1 是带 `EventKey` 和序列号的 legacy event stream 事件；V2 是 module event，不携带
+/// `EventKey`。索引器和 API 需要同时保留这两种形态，不能把 V2 事件强行映射到 V1 key。
 #[derive(Hash, Clone, Eq, PartialEq, Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 pub enum ContractEvent {
     V1(ContractEventV1),
@@ -164,8 +166,8 @@ impl ContractEvent {
 
 #[cfg(any(test, feature = "testing"))]
 impl ContractEvent {
-    /// Constructs a V2 event from a type tag string. Only used for tests or benchmarks. Panics if
-    /// type tag cannot be constructed from the string.
+    /// 从 type tag 字符串构造 V2 事件。仅用于测试或 benchmark。
+    /// 如果字符串无法构造 type tag，则会 panic。
     pub fn new_v2_with_type_tag_str(type_tag_str: &str, event_data: Vec<u8>) -> Self {
         use std::str::FromStr;
         ContractEvent::V2(
@@ -174,17 +176,19 @@ impl ContractEvent {
     }
 }
 
-/// Entry produced via a call to the `emit_event` builtin.
+/// 调用 `emit_event` builtin 产生的事件条目。
+///
+/// V1 事件属于 legacy event stream，必须同时携带唯一 `EventKey` 和该 stream 内的序列号。
 #[derive(Hash, Clone, Eq, PartialEq, Serialize, Deserialize, CryptoHasher)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct ContractEventV1 {
-    /// The unique key that the event was emitted to
+    /// 事件发出的唯一 stream key。
     key: EventKey,
-    /// The number of messages that have been emitted to the path previously
+    /// 此前已向该路径发出的消息数量。
     sequence_number: u64,
-    /// The type of the data
+    /// 事件数据类型。
     type_tag: TypeTag,
-    /// The data payload of the event
+    /// 事件数据载荷。
     #[serde(with = "serde_bytes")]
     event_data: Vec<u8>,
 }
@@ -203,7 +207,7 @@ impl ContractEventV1 {
             event_data,
         };
 
-        // Ensure size is "computable".
+        // 确保事件大小可计算。
         event.size()?;
         Ok(event)
     }
@@ -243,12 +247,14 @@ impl std::fmt::Debug for ContractEventV1 {
     }
 }
 
-/// Entry produced via a call to the `emit` builtin.
+/// 调用 `emit` builtin 产生的 module event 条目。
+///
+/// V2 事件只由 `TypeTag` 和 BCS 数据载荷标识；没有 `EventKey` 或 stream 序列号。
 #[derive(Hash, Clone, Eq, PartialEq, Serialize, Deserialize, CryptoHasher)]
 pub struct ContractEventV2 {
-    /// The type of the data
+    /// 事件数据类型。
     type_tag: TypeTag,
-    /// The data payload of the event
+    /// 事件数据载荷。
     #[serde(with = "serde_bytes")]
     event_data: Vec<u8>,
 }
@@ -260,7 +266,7 @@ impl ContractEventV2 {
             event_data,
         };
 
-        // Ensure size of event is "computable".
+        // 确保事件大小可计算。
         event.size()?;
         Ok(event)
     }
@@ -436,6 +442,7 @@ impl std::fmt::Display for ContractEvent {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// 带交易版本号的事件。
 pub struct EventWithVersion {
     pub transaction_version: Version,
     pub event: ContractEvent,
@@ -452,7 +459,7 @@ impl std::fmt::Display for EventWithVersion {
 }
 
 impl EventWithVersion {
-    /// Constructor.
+    /// 构造带交易版本的事件。
     pub fn new(transaction_version: Version, event: ContractEvent) -> Self {
         Self {
             transaction_version,

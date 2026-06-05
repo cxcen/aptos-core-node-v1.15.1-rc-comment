@@ -39,12 +39,13 @@ use tokio::time::timeout;
 
 pub const PENDING_DATA_LOG_FREQ_SECS: u64 = 3;
 
-// TODO(joshlind): add unit tests to the speculative stream state.
+// TODO(joshlind): 为 speculative stream state 补充单元测试。
 
-/// The speculative state that tracks a data stream of transactions or outputs.
-/// This assumes all data is valid and allows the driver to speculatively verify
-/// payloads flowing along the stream without having to block on the executor or
-/// storage. Thus, increasing syncing performance.
+/// 跟踪 transaction/output 数据流的推测状态。
+///
+/// 该结构假设流上数据最终会通过验证，用于在不阻塞 executor 或 storage 的情况下提前校验
+/// payload 连续性、proof ledger info 和 epoch state。真正的执行和提交仍由
+/// `StorageSynchronizerInterface` 完成。
 pub struct SpeculativeStreamState {
     epoch_state: EpochState,
     proof_ledger_info: Option<LedgerInfoWithSignatures>,
@@ -64,28 +65,26 @@ impl SpeculativeStreamState {
         }
     }
 
-    /// Returns the next version that we expect along the stream
+    /// 返回数据流下一条期望版本。
     pub fn expected_next_version(&self) -> Result<Version, Error> {
         self.synced_version.checked_add(1).ok_or_else(|| {
             Error::IntegerOverflow("The expected next version has overflown!".into())
         })
     }
 
-    /// Returns the proof ledger info that all data along the stream should have
-    /// proofs relative to. This assumes the proof ledger info exists!
+    /// 返回当前数据流 proof 应该锚定的 ledger info。
     pub fn get_proof_ledger_info(&self) -> Result<LedgerInfoWithSignatures, Error> {
         self.proof_ledger_info
             .clone()
             .ok_or_else(|| Error::UnexpectedError("The proof ledger info is missing!".into()))
     }
 
-    /// Updates the currently synced version of the stream
+    /// 更新数据流当前已同步版本。
     pub fn update_synced_version(&mut self, synced_version: Version) {
         self.synced_version = synced_version;
     }
 
-    /// Updates the epoch state if we've hit the specified target ledger
-    /// info version and the ledger info has a new epoch state.
+    /// 如果数据流到达携带新 epoch state 的 ledger info 版本，则更新本地 epoch state。
     pub fn maybe_update_epoch_state(
         &mut self,
         ledger_info_with_signatures: LedgerInfoWithSignatures,
@@ -97,7 +96,7 @@ impl SpeculativeStreamState {
         }
     }
 
-    /// Verifies the given ledger info with signatures against the current epoch state
+    /// 使用当前 epoch state 校验 ledger info 签名。
     pub fn verify_ledger_info_with_signatures(
         &mut self,
         ledger_info_with_signatures: &LedgerInfoWithSignatures,
@@ -110,17 +109,16 @@ impl SpeculativeStreamState {
     }
 }
 
-/// A simple struct that holds all information relevant for managing
-/// fallback behaviour to output syncing.
+/// 管理切换到 output syncing 的 fallback 状态。
 #[derive(Clone)]
 pub struct OutputFallbackHandler {
-    // The configuration for the state sync driver
+    // state sync driver 配置。
     driver_configuration: DriverConfiguration,
 
-    // The most recent time at which we fell back to output syncing
+    // 最近一次进入 output fallback 的时间。
     fallback_start_time: Arc<Mutex<Option<Instant>>>,
 
-    // The time service
+    // 时间服务，便于测试和生产路径共享时间来源。
     time_service: TimeService,
 }
 
@@ -134,7 +132,7 @@ impl OutputFallbackHandler {
         }
     }
 
-    /// Initiates a fallback to output syncing (if we haven't already)
+    /// 进入 output syncing fallback；已处于 fallback 时不重置开始时间。
     pub fn fallback_to_outputs(&mut self) {
         let missing_fallback_start_time = self.fallback_start_time.lock().is_none();
         if missing_fallback_start_time {
@@ -146,20 +144,20 @@ impl OutputFallbackHandler {
         }
     }
 
-    /// Returns true iff we're currently in fallback mode
+    /// 返回当前是否仍在 output fallback 窗口内。
     pub fn in_fallback_mode(&mut self) -> bool {
         let fallback_start_time = self.fallback_start_time.lock().take();
         if let Some(fallback_start_time) = fallback_start_time {
             if let Some(fallback_deadline) =
                 fallback_start_time.checked_add(self.get_fallback_duration())
             {
-                // Check if we elapsed the max fallback duration
+                // 超过配置窗口后退出 fallback。
                 if self.time_service.now() >= fallback_deadline {
                     info!(LogSchema::new(LogEntry::AutoBootstrapping)
                         .message("Passed the output fallback deadline! Disabling fallback mode!"));
                     false
                 } else {
-                    // Reinsert the fallback deadline (not enough time has passed)
+                    // fallback 窗口尚未结束，把开始时间放回状态中。
                     self.set_fallback_start_time(fallback_start_time);
                     true
                 }
@@ -173,7 +171,7 @@ impl OutputFallbackHandler {
         }
     }
 
-    /// Returns the fallback duration as defined by the config
+    /// 返回配置定义的 fallback 持续时间。
     fn get_fallback_duration(&self) -> Duration {
         Duration::from_secs(
             self.driver_configuration
@@ -182,7 +180,7 @@ impl OutputFallbackHandler {
         )
     }
 
-    /// Sets the fallback start time internally
+    /// 设置 fallback 开始时间。
     fn set_fallback_start_time(&mut self, fallback_start_time: Instant) {
         if let Some(old_start_time) = self.fallback_start_time.lock().replace(fallback_start_time) {
             warn!(LogSchema::new(LogEntry::Driver).message(&format!(
@@ -193,10 +191,10 @@ impl OutputFallbackHandler {
     }
 }
 
-/// Fetches a data notification from the given data stream listener. Returns an
-/// error if the data stream times out after `max_stream_wait_time_ms`. Also,
-/// tracks the number of consecutive timeouts to identify when the stream has
-/// timed out too many times.
+/// 从数据流 listener 拉取下一条 data notification。
+///
+/// 如果等待超过 `max_stream_wait_time_ms`，函数会记录连续超时次数；连续超时达到上限时返回
+/// critical timeout，让 driver 触发更强的恢复路径。
 pub async fn get_data_notification(
     max_stream_wait_time_ms: u64,
     max_num_stream_timeouts: u64,
@@ -208,21 +206,21 @@ pub async fn get_data_notification(
     let timeout_ms = Duration::from_millis(max_stream_wait_time_ms);
     if let Ok(data_notification) = timeout(timeout_ms, active_data_stream.select_next_some()).await
     {
-        // Update the metrics for the data notification receive latency
+        // 记录 notification 从创建到被 driver 接收的延迟。
         metrics::observe_duration(
             &metrics::DATA_NOTIFICATION_LATENCIES,
             metrics::NOTIFICATION_CREATE_TO_RECEIVE,
             data_notification.creation_time,
         );
 
-        // Reset the number of consecutive timeouts for the data stream
+        // 成功收到数据后清零连续超时计数。
         active_data_stream.num_consecutive_timeouts = 0;
         Ok(data_notification)
     } else {
-        // Increase the number of consecutive timeouts for the data stream
+        // 超时会累计到当前 stream listener。
         active_data_stream.num_consecutive_timeouts += 1;
 
-        // Check if we've timed out too many times
+        // 连续超时过多时升级为 critical 错误。
         if active_data_stream.num_consecutive_timeouts >= max_num_stream_timeouts {
             Err(Error::CriticalDataStreamTimeout(format!(
                 "{:?}",
@@ -237,7 +235,7 @@ pub async fn get_data_notification(
     }
 }
 
-/// Terminates the stream with the provided notification ID and feedback
+/// 使用可选 feedback 终止指定数据流。
 pub async fn terminate_stream_with_feedback<StreamingClient: DataStreamingClient + Clone>(
     streaming_client: &mut StreamingClient,
     data_stream_id: DataStreamId,
@@ -254,7 +252,7 @@ pub async fn terminate_stream_with_feedback<StreamingClient: DataStreamingClient
         .map_err(|error| error.into())
 }
 
-/// Fetches the latest epoch state from the specified storage
+/// 从 storage 读取最新 epoch state。
 pub fn fetch_latest_epoch_state(storage: Arc<dyn DbReader>) -> Result<EpochState, Error> {
     storage.get_latest_epoch_state().map_err(|error| {
         Error::StorageError(format!(
@@ -264,7 +262,7 @@ pub fn fetch_latest_epoch_state(storage: Arc<dyn DbReader>) -> Result<EpochState
     })
 }
 
-/// Fetches the latest synced ledger info from the specified storage
+/// 从 storage 读取最新已同步 ledger info。
 pub fn fetch_latest_synced_ledger_info(
     storage: Arc<dyn DbReader>,
 ) -> Result<LedgerInfoWithSignatures, Error> {
@@ -276,17 +274,18 @@ pub fn fetch_latest_synced_ledger_info(
     })
 }
 
-/// Fetches the latest synced version from the specified storage
+/// 从 storage 读取最新 pre-committed 版本。
 pub fn fetch_pre_committed_version(storage: Arc<dyn DbReader>) -> Result<Version, Error> {
     storage.ensure_pre_committed_version().map_err(|e| {
         Error::StorageError(format!("Failed to get latest version from storage: {e:?}"))
     })
 }
 
-/// Initializes all relevant metric gauges (e.g., after a reboot
-/// or after a state snapshot has been restored).
+/// 初始化所有与同步进度相关的 gauge。
+///
+/// 重启或 state snapshot restore 后，内存中的指标需要从 storage 重新构建。
 pub fn initialize_sync_gauges(storage: Arc<dyn DbReader>) -> Result<(), Error> {
-    // Update the latest synced versions
+    // 从 storage 重建版本类指标。
     let highest_synced_version = fetch_pre_committed_version(storage.clone())?;
     let metrics = [
         metrics::StorageSynchronizerOperations::AppliedTransactionOutputs,
@@ -302,7 +301,7 @@ pub fn initialize_sync_gauges(storage: Arc<dyn DbReader>) -> Result<(), Error> {
         );
     }
 
-    // Update the latest synced epochs
+    // 从 storage 重建 epoch 类指标。
     let highest_synced_epoch = fetch_latest_epoch_state(storage)?.epoch;
     let metrics = [
         metrics::StorageSynchronizerOperations::SyncedEpoch,
@@ -319,9 +318,11 @@ pub fn initialize_sync_gauges(storage: Arc<dyn DbReader>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Handles a notification for committed transactions by
-/// notifying mempool, the event subscription service and
-/// the storage service.
+/// 处理已提交交易通知的后置动作。
+///
+/// storage 已推进后，该函数读取最新版本和 ledger info，并把 commit 边界通知给 mempool、
+/// event subscription service 和 storage service。通知失败会记录错误，但不会回滚已经提交的
+/// storage 状态。
 pub async fn handle_committed_transactions<
     M: MempoolNotificationSender,
     S: StorageServiceNotificationSender,
@@ -332,7 +333,7 @@ pub async fn handle_committed_transactions<
     event_subscription_service: Arc<Mutex<EventSubscriptionService>>,
     storage_service_notification_handler: StorageServiceNotificationHandler<S>,
 ) {
-    // Fetch the latest synced version and ledger info from storage
+    // 从 storage 读取最新同步边界，作为下游通知的版本依据。
     let (latest_synced_version, latest_synced_ledger_info) =
         match fetch_pre_committed_version(storage.clone()) {
             Ok(latest_synced_version) => match fetch_latest_synced_ledger_info(storage.clone()) {
@@ -352,7 +353,7 @@ pub async fn handle_committed_transactions<
             },
         };
 
-    // Handle the commit notification
+    // 分发 commit notification 到 mempool、event subscription 和 storage service。
     if let Err(error) = CommitNotification::handle_transaction_notification(
         committed_transactions.events,
         committed_transactions.transactions,
@@ -370,9 +371,9 @@ pub async fn handle_committed_transactions<
     }
 }
 
-/// Updates the metrics to handle an epoch change event
+/// 根据是否发生 epoch change 更新 epoch 相关指标。
 pub fn update_new_epoch_metrics(storage: Arc<dyn DbReader>, reconfiguration_occurred: bool) {
-    // Update the epoch metric (by reading directly from storage)
+    // 直接从 storage 读取真实最新 epoch。
     let highest_synced_epoch = match fetch_latest_epoch_state(storage.clone()) {
         Ok(epoch_state) => epoch_state.epoch,
         Err(error) => {
@@ -389,7 +390,7 @@ pub fn update_new_epoch_metrics(storage: Arc<dyn DbReader>, reconfiguration_occu
         highest_synced_epoch,
     );
 
-    // Update the incremental epoch metric (by incrementing the current value)
+    // 增量指标只在本批确实发生 reconfiguration 时推进。
     if reconfiguration_occurred {
         metrics::increment_gauge(
             &metrics::STORAGE_SYNCHRONIZER_OPERATIONS,
@@ -399,9 +400,9 @@ pub fn update_new_epoch_metrics(storage: Arc<dyn DbReader>, reconfiguration_occu
     }
 }
 
-/// Updates the metrics to handle newly synced transactions
+/// 根据本批新同步交易数更新版本相关指标。
 pub fn update_new_synced_metrics(storage: Arc<dyn DbReader>, num_synced_transactions: usize) {
-    // Update the version metric (by reading directly from storage)
+    // 真实同步版本从 storage 读取。
     let highest_synced_version = match fetch_pre_committed_version(storage.clone()) {
         Ok(highest_synced_version) => highest_synced_version,
         Err(error) => {
@@ -418,7 +419,7 @@ pub fn update_new_synced_metrics(storage: Arc<dyn DbReader>, num_synced_transact
         highest_synced_version,
     );
 
-    // Update the incremental version metric (by incrementing the current value)
+    // 增量版本指标按本批交易数量累加。
     metrics::increment_gauge(
         &metrics::STORAGE_SYNCHRONIZER_OPERATIONS,
         metrics::StorageSynchronizerOperations::SyncedIncremental.get_label(),
@@ -426,8 +427,7 @@ pub fn update_new_synced_metrics(storage: Arc<dyn DbReader>, num_synced_transact
     );
 }
 
-/// Executes the given list of transactions and
-/// returns the number of transactions in the list.
+/// 执行给定 transaction 列表，并返回列表中的交易数量。
 pub async fn execute_transactions<StorageSyncer: StorageSynchronizerInterface>(
     storage_synchronizer: &mut StorageSyncer,
     notification_metadata: NotificationMetadata,
@@ -447,8 +447,7 @@ pub async fn execute_transactions<StorageSyncer: StorageSynchronizerInterface>(
     Ok(num_transactions)
 }
 
-/// Applies the given list of transaction outputs and
-/// returns the number of outputs in the list.
+/// 应用给定 transaction output 列表，并返回 output 数量。
 pub async fn apply_transaction_outputs<StorageSyncer: StorageSynchronizerInterface>(
     storage_synchronizer: &mut StorageSyncer,
     notification_metadata: NotificationMetadata,

@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! `MVHashMap` 公开给执行器和 VM 视图的基础类型。
+//!
+//! 这些类型描述版本号、读取错误、资源组错误以及存储值是否已经完成 delayed field identifier
+//! 交换。它们不拥有调度状态，但错误中的 `TxnIndex` 会反馈给 scheduler，用于等待依赖或触发 abort。
+
 use aptos_aggregator::{delta_change_set::DeltaOp, types::DelayedFieldsSpeculativeError};
 use aptos_types::{
     error::PanicOr,
@@ -15,65 +20,66 @@ pub type AtomicTxnIndex = AtomicU32;
 pub type TxnIndex = u32;
 pub type Incarnation = u32;
 
-/// Custom error type representing storage version. Result<Index, StorageVersion>
-/// then represents either index of some type (i.e. TxnIndex, Version), or a
-/// version corresponding to the storage (pre-block) state.
+/// 表示区块前存储版本的哨兵错误类型。
+///
+/// 因此 `Result<Index, StorageVersion>` 可同时表示块内版本 index，或基础存储中的 pre-block 状态。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageVersion;
 
-// TODO: Find better representations for this, a similar one for TxnIndex.
+// TODO：为 `Version` 和 `TxnIndex` 寻找更明确的表示，减少 `Result` 语义上的绕行。
 pub type Version = Result<(TxnIndex, Incarnation), StorageVersion>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MVGroupError {
-    /// The base group contents are not initialized.
+    /// 资源组基础内容尚未初始化。
     Uninitialized,
-    /// Entry corresponding to the tag was not found.
+    /// 资源组已初始化，但指定 tag 对应成员不存在。
     TagNotFound,
-    /// A dependency on other transaction has been found during the read.
+    /// 读取时发现对其他交易的依赖，需要等待或重试。
     Dependency(TxnIndex),
 }
 
-/// Returned as Err(..) when failed to read from the multi-version data-structure.
+/// 从普通多版本数据读取失败时返回的错误。
 #[derive(Debug, PartialEq, Eq)]
 pub enum MVDataError {
-    /// No prior entry is found.
+    /// 没有找到当前交易可见的更早版本。
     Uninitialized,
-    /// Read resulted in an unresolved delta value.
+    /// 读取遇到尚无法解析的 delta。
     Unresolved(DeltaOp),
-    /// A dependency on other transaction has been found during the read.
+    /// 读取时发现对其他交易的依赖，需要等待或重试。
     Dependency(TxnIndex),
-    /// Delta application failed, txn execution should fail.
+    /// 应用 delta 失败，当前交易推测执行应失败。
     DeltaApplicationFailure,
 }
 
-/// Returned as Ok(..) when read successfully from the multi-version data-structure.
+/// 从普通多版本数据成功读取时返回的结果。
 #[derive(Debug, PartialEq, Eq)]
 pub enum MVDataOutput<V> {
-    /// Result of resolved delta op, always u128. Unlike with `Version`, we return
-    /// actual data because u128 is cheap to copy and validation can be done correctly
-    /// on values as well (ABA is not a problem).
+    /// 已解析 delta 的结果，始终是 `u128`。
+    ///
+    /// 与普通 `Versioned` 不同，这里直接返回值：`u128` 拷贝便宜，且对值做校验不会遇到 ABA 问题。
     Resolved(u128),
-    /// Information from the last versioned-write. Note that the version is returned
-    /// and not the data to avoid copying big values around.
+    /// 最后一次可见版本写入的信息。
+    ///
+    /// 返回版本和带 layout 的值封装，避免在校验路径中无谓拷贝大对象。
     Versioned(Version, ValueWithLayout<V>),
 }
 
-// TODO[agg_v2](cleanup): once VersionedAggregators is separated from the MVHashMap,
-// seems that MVDataError and MVModulesError can be unified and simplified.
+// TODO[agg_v2](cleanup)：当 `VersionedAggregators` 从 `MVHashMap` 中拆出后，
+// `MVDataError` 与模块相关错误有机会统一并简化。
 #[derive(Debug, PartialEq, Eq)]
 pub enum MVDelayedFieldsError {
-    /// No prior entry is found. This can happen if the aggregator was created
-    /// by an earlier transaction which aborted, re-executed, and did not re-create
-    /// the aggregator (o.w. the ID of the aggregator provided to the reading API
-    /// could not have been obtained). NOTE: We could record & return some additional
-    /// information and save validations in the caller.
+    /// 没有找到当前交易可见的更早 delayed field 条目。
+    ///
+    /// 典型原因是更早交易创建 aggregator 后 abort，并在重执行时没有重新创建；否则读取 API 本身也无法
+    /// 获得该 aggregator ID。后续可记录更多上下文返回给调用方，以减少额外校验。
     NotFound,
-    /// A dependency on another transaction (index returned) was found during the read.
+    /// 读取时发现对另一笔交易的依赖，返回其 index。
     Dependency(TxnIndex),
-    /// While reading, delta application failed at the returned transaction index
-    /// (either it violated the limits when not supposed to, or vice versa).
-    /// Note: we can return affected indices to optimize invalidations by the caller.
+    /// 读取过程中在某个交易 index 处应用 delta 失败。
+    ///
+    /// 失败可能是本应满足限制却越界，也可能是预期越界却未越界。后续可返回受影响 index 帮助调用方优化
+    /// invalidation 范围。
     DeltaApplicationFailure,
 }
 
@@ -93,15 +99,14 @@ impl MVDelayedFieldsError {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum UnsyncGroupError {
-    /// The base group contents are not initialized.
+    /// 资源组基础内容尚未初始化。
     Uninitialized,
-    /// Entry corresponding to the tag was not found.
+    /// 资源组已初始化，但指定 tag 对应成员不存在。
     TagNotFound,
 }
 
-// In order to store base vales at the lowest index, i.e. at index 0, without conflicting
-// with actual transaction index 0, the following struct wraps the index and internally
-// increments it by 1.
+// 为了把 base value 放在最低 index，同时不与真实交易 index 0 冲突，内部存储时把真实 index 加 1。
+// `zero_idx()` 则专门表示 storage/pre-block 版本。
 #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug)]
 pub(crate) struct ShiftedTxnIndex {
     idx: TxnIndex,
@@ -125,16 +130,14 @@ impl ShiftedTxnIndex {
     }
 }
 
-// TODO[agg_v2](cleanup): consider adding `DoesntExist` variant.
-// Currently, "not existing value" is represented as Deletion.
+// TODO[agg_v2](cleanup)：考虑增加 `DoesntExist` 变体。当前“不存在的值”用 `Deletion` 表示。
 #[derive(Debug, PartialEq, Eq)]
 pub enum ValueWithLayout<V> {
-    // When we read from storage, but don't have access to layout, we can only store the raw value.
-    // This should never be returned to the user, before exchange is performed.
+    // 从存储读取但尚未拿到 layout 时，只能保存原始值。在完成 delayed field identifier 交换前，
+    // 该变体不应返回给 VM 用户。
     RawFromStorage(Arc<V>),
-    // We've used the optional layout, and applied exchange to the storage value.
-    // The type layout is Some if there is a delayed field in the resource.
-    // The type layout is None if there is no delayed field in the resource.
+    // 已根据可选 layout 对存储值完成交换。`Some(layout)` 表示资源中包含 delayed field；
+    // `None` 表示资源没有 delayed field，值本身已经可直接使用。
     Exchanged(Arc<V>, Option<Arc<MoveTypeLayout>>),
 }
 
@@ -176,8 +179,9 @@ impl<V: TransactionWrite> ValueWithLayout<V> {
         }
     }
 
-    /// Returns a reference to the underlying value, regardless of whether a layout is present.
-    /// Unlike `extract_value_no_layout`, this method does not panic when a layout is present.
+    /// 返回底层值引用，不关心是否携带 layout。
+    ///
+    /// 与 `extract_value_no_layout()` 不同，存在 layout 时该方法不会 panic。
     pub fn extract_value(&self) -> &V {
         match self {
             ValueWithLayout::RawFromStorage(value) => value.as_ref(),
@@ -185,7 +189,7 @@ impl<V: TransactionWrite> ValueWithLayout<V> {
         }
     }
 
-    /// Returns true if this value has a layout (i.e., contains delayed fields).
+    /// 判断该值是否携带 layout，也就是是否包含 delayed field。
     pub fn has_layout(&self) -> bool {
         matches!(self, ValueWithLayout::Exchanged(_, Some(_)))
     }
@@ -194,7 +198,7 @@ impl<V: TransactionWrite> ValueWithLayout<V> {
 #[derive(Clone, Debug)]
 pub enum UnknownOrLayout<'a> {
     Unknown,
-    // TODO: Make this Arc<MoveTypeLayout> to avoid deep cloning.
+    // TODO：改成 `Arc<MoveTypeLayout>`，避免深拷贝 layout。
     Known(Option<&'a MoveTypeLayout>),
 }
 
@@ -214,7 +218,7 @@ pub(crate) mod test {
 
     #[derive(Clone, Eq, Hash, PartialEq, Debug)]
     pub(crate) struct KeyType<K: Hash + Clone + Debug + Eq>(
-        /// Wrapping the types used for testing to add ModulePath trait implementation.
+        /// 包装测试类型，以便补充 `ModulePath` trait 实现。
         pub K,
     );
 
@@ -250,10 +254,8 @@ pub(crate) mod test {
         }
     }
 
-    // Kind is set to Creation by default as that makes sense for providing
-    // group base values (used in some tests), and most tests do not care about
-    // the kind. Otherwise, there are specific constructors that initialize kind
-    // for the tests that care (testing group commit logic in parallel).
+    // 默认 kind 为 `Creation`，因为测试中提供资源组 base value 时该语义最自然，且多数测试不关心 kind。
+    // 需要覆盖并行资源组提交逻辑的测试可使用专门构造函数设置 kind。
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct TestValue {
         bytes: Bytes,
@@ -330,18 +332,18 @@ pub(crate) mod test {
         }
     }
 
-    // Generate a Vec deterministically based on txn_idx and incarnation.
+    // 基于 `txn_idx` 和 incarnation 确定性生成值。
     fn value_for(txn_idx: TxnIndex, incarnation: Incarnation) -> TestValue {
         TestValue::new(vec![txn_idx * 5, txn_idx + incarnation, incarnation * 5])
     }
 
-    // Generate the value_for txn_idx and incarnation in arc.
+    // 生成 `value_for(txn_idx, incarnation)` 并包入 `Arc`。
     pub(crate) fn arc_value_for(txn_idx: TxnIndex, incarnation: Incarnation) -> Arc<TestValue> {
-        // Generate a Vec deterministically based on txn_idx and incarnation.
+        // 基于 `txn_idx` 和 incarnation 确定性生成值。
         Arc::new(value_for(txn_idx, incarnation))
     }
 
-    // Convert value for txn_idx and incarnation into u128.
+    // 将 `txn_idx` 和 incarnation 对应的测试值转换为 `u128`。
     pub(crate) fn u128_for(txn_idx: TxnIndex, incarnation: Incarnation) -> u128 {
         value_for(txn_idx, incarnation).as_u128().unwrap().unwrap()
     }

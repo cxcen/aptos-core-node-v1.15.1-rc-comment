@@ -23,15 +23,19 @@ use aptos_types::{
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
 
-/// Returns `ReadOptions` with `fill_cache(false)`, suitable for bulk scans that
-/// should not pollute the RocksDB block cache.
+/// 返回带有 `fill_cache(false)` 的 `ReadOptions`，适合不应污染 RocksDB block cache
+/// 的批量扫描。backup 读取可能跨越大量历史版本，禁用填充 cache 可以降低对在线读路径的影响。
 fn no_cache_read_opts() -> ReadOptions {
     let mut opts = ReadOptions::default();
     opts.fill_cache(false);
     opts
 }
 
-/// `BackupHandler` provides functionalities for AptosDB data backup.
+/// `BackupHandler` 提供 AptosDB 数据备份功能。
+///
+/// 它是只读导出器：从本地 ledger/state DB 取出数据、proof 和 epoch ending ledger info。
+/// 调用方必须把导出的 proof 链接到可信 waypoint 或可信 ledger info 后再把备份视为可信；
+/// 本类型不会自行建立信任根，也不会改变生产提交路径。
 #[derive(Clone)]
 pub struct BackupHandler {
     state_store: Arc<StateStore>,
@@ -46,7 +50,11 @@ impl BackupHandler {
         }
     }
 
-    /// Gets an iterator that yields a range of transactions.
+    /// 获取一个产出 transaction 范围的迭代器。
+    ///
+    /// 这里按 version 同步读取 transaction、auxiliary info、transaction info、events 和 write set。
+    /// 若任一列缺失，会在迭代时返回错误，避免生成结构不完整的 chunk。该迭代器本身不携带
+    /// accumulator proof；调用方需要配合 `get_transaction_range_proof()` 校验 chunk。
     pub fn get_transaction_iter(
         &self,
         start_version: Version,
@@ -101,7 +109,7 @@ impl BackupHandler {
             )?;
 
         let zipped = txn_iter.enumerate().map(move |(idx, txn_res)| {
-            let version = start_version + idx as u64; // overflow is impossible since it's check upon txn_iter construction.
+            let version = start_version + idx as u64; // 这里不可能溢出，因为构造 txn_iter 时已经检查过。
 
             let txn = txn_res?;
             let txn_info = txn_info_iter.next().ok_or_else(|| {
@@ -134,8 +142,9 @@ impl BackupHandler {
         Ok(zipped)
     }
 
-    /// Gets the proof for a transaction chunk.
-    /// N.B. the `LedgerInfo` returned will always be in the same epoch of the `last_version`.
+    /// 获取 transaction chunk 的证明。
+    /// 注意：返回的 `LedgerInfo` 一定位于 `last_version` 所属的同一 epoch。
+    /// 调用方需要把该 `LedgerInfo` 的签名链继续验证到可信 waypoint 或已信任的 epoch 变更。
     pub fn get_transaction_range_proof(
         &self,
         first_version: Version,
@@ -162,12 +171,15 @@ impl BackupHandler {
         Ok((accumulator_proof, ledger_info))
     }
 
-    /// Gets the number of items in a state snapshot.
+    /// 获取 state snapshot 中的 item 数量。
     pub fn get_state_item_count(&self, version: Version) -> Result<usize> {
         self.state_store.get_value_count(version)
     }
 
-    /// Iterate through items in a state snapshot
+    /// 遍历 state snapshot 中的 item。
+    ///
+    /// 返回的是指定 version 的 state key/value 视图切片。snapshot 的 root 需要通过
+    /// `get_state_root_proof()` 取得并由调用方验证；单独遍历 item 不构成可信 snapshot。
     pub fn get_state_item_iter(
         &self,
         version: Version,
@@ -187,7 +199,10 @@ impl BackupHandler {
         Ok(Box::new(iterator))
     }
 
-    /// Gets the proof that proves a range of accounts.
+    /// 获取用于证明 account 范围的证明。
+    ///
+    /// 该 proof 只说明从 `rightmost_key` 开始的范围与指定 state root 的关系；state root
+    /// 自身仍要通过 transaction info proof 和可信 ledger info 验证。
     pub fn get_account_state_range_proof(
         &self,
         rightmost_key: HashValue,
@@ -197,7 +212,10 @@ impl BackupHandler {
             .get_value_range_proof(rightmost_key, version)
     }
 
-    /// Gets the epoch, committed version, and synced version of the DB.
+    /// 获取 DB 的 epoch 和 committed version。
+    ///
+    /// 这是本地 metadata 的观测值，适合 backup 客户端决定导出范围；它不是远端节点可接受的
+    /// 可信声明，不能替代 ledger info proof。
     pub fn get_db_state(&self) -> Result<Option<DbState>> {
         Ok(self
             .ledger_db
@@ -209,8 +227,10 @@ impl BackupHandler {
             }))
     }
 
-    /// Gets the proof of the state root at specified version.
-    /// N.B. the `LedgerInfo` returned will always be in the same epoch of the version.
+    /// 获取指定 version 的 state root 证明。
+    /// 注意：返回的 `LedgerInfo` 一定位于该 version 所属的同一 epoch。
+    /// restore 侧通常用这里的 transaction info proof 验证 snapshot root，再把 root 传给
+    /// `StateSnapshotRestore` 作为 expected root hash。
     pub fn get_state_root_proof(
         &self,
         version: Version,

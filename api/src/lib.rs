@@ -27,35 +27,38 @@ pub mod tests;
 mod transactions;
 mod view_function;
 
-/// API categories for the OpenAPI spec
+/// OpenAPI spec 中使用的 API 分类。
+///
+/// 这些 tag 只影响文档分组，不改变路由行为。交易相关接口仍只负责接入、解析、
+/// 校验和异步桥接到 mempool/VM，不在 REST 层承诺最终执行或上链。
 #[derive(Tags)]
 pub enum ApiTags {
-    /// Access to accounts, resources, and modules
+    /// 访问账户、资源和模块。
     Accounts,
-    /// Access to blocks
+    /// 访问区块。
     Blocks,
 
-    /// Access to events
+    /// 访问事件。
     Events,
 
-    /// Experimental APIs, no guarantees
+    /// 实验性 API，不提供稳定性保证。
     Experimental,
 
-    /// General information
+    /// 通用节点信息。
     General,
 
-    /// Access to tables
+    /// 访问 table 项。
     Tables,
 
-    /// Access to transactions
+    /// 访问交易接入和交易查询。
     Transactions,
 
-    /// View functions,
+    /// 执行只读 view function。
     View,
 }
 
-// Note: Many of these exports are just for the test-context crate, which is
-// needed outside of the API, e.g. for fh-stream.
+// 这些导出中有不少是给 test-context crate 使用的，外部测试/工具需要复用 API
+// 启动与 Context 构造逻辑，例如 fh-stream。
 pub use context::Context;
 pub use response::BasicError;
 pub use runtime::{attach_poem_to_runtime, bootstrap, get_api_service};

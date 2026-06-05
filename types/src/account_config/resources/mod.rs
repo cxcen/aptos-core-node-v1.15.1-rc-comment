@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! account_config 下 Move 资源类型的 Rust 映射。
+//!
+//! 这些类型通过 `MoveStructType`/`MoveResource` 绑定 Move type tag，并保持与链上 BCS 布局、
+//! REST/API 响应和 indexer 解码兼容。注释可以解释边界，但不能改变字段顺序、type tag 或
+//! 原始字节含义。
+
 pub mod aggregator;
 pub mod any;
 pub mod chain_id;

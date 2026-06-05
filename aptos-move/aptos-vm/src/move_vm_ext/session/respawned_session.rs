@@ -19,10 +19,15 @@ fn unwrap_or_invariant_violation<T>(value: Option<T>, msg: &str) -> Result<T, VM
         .ok_or_else(|| VMStatus::error(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR, err_msg(msg)))
 }
 
-/// We finish the session after the user transaction is done running to get the change set and
-/// charge gas and storage fee based on it before running storage refunds and the transaction
-/// epilogue. The latter needs to see the state view as if the change set is applied on top of
-/// the base state view, and this struct implements that.
+/// 在既有 change set 之上重新创建的 Move session。
+///
+/// 用户交易主体执行完后，需要先 finish 原 session 得到 change set，才能据此计算 gas、存储费和
+/// refund。随后 abort hook 或 epilogue 又必须在“基础状态 + 上一个 session change set”的视图
+/// 上运行。`RespawnedSession` 用自引用结构同时持有叠加视图、resolver 和新 session，保证新
+/// session 的生命周期不超过它依赖的叠加视图。
+///
+/// 这不是整笔交易回滚：旧 session 已经产出的 change set 会作为新 session 的可见基础继续
+/// 存在，最终通过 `finish_with_squashed_change_set()` 合并。
 #[ouroboros::self_referencing]
 pub struct RespawnedSession<'r> {
     executor_view: ExecutorViewWithChangeSet<'r>,
@@ -84,13 +89,11 @@ impl<'r> RespawnedSession<'r> {
             .map_err(|e| e.into_vm_status())
         })?;
         if assert_no_additional_creation && additional_change_set.has_creation() {
-            // After respawning in the epilogue, there shouldn't be new slots
-            // created, otherwise there's a potential vulnerability like this:
-            // 1. slot created by the user
-            // 2. another user transaction deletes the slot and claims the refund
-            // 3. in the epilogue the same slot gets recreated, and the final write set will have
-            //    a ModifyWithMetadata carrying the original metadata
-            // 4. user keeps doing the same and repeatedly claim refund out of the slot.
+            // epilogue respawn 后不允许再创建新的存储 slot，否则会出现 refund 绕过风险：
+            // 1. 用户主体创建 slot。
+            // 2. 另一笔用户交易删除同一 slot 并领取 refund。
+            // 3. epilogue 又重建该 slot，最终写集携带原 metadata 的 `ModifyWithMetadata`。
+            // 4. 用户可以重复该模式，从同一 slot 反复领取 refund。
             return Err(VMStatus::error(
                 StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
                 err_msg("Unexpected storage allocation after respawning session."),

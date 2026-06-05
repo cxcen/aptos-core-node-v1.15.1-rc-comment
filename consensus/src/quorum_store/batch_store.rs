@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Quorum Store batch 的内存强缓存、持久化索引和远端补取入口。
+//!
+//! `BatchStore` 同时服务本地 batch 生成、远端 batch 接收、执行阶段按 digest 取交易，以及过期清理。
+//! 它维护的核心不变量是：digest 对应的 metadata 可以常驻 cache，payload 根据 quota 决定留在内存或只在 DB
+//! 中持久化；执行器拿到 payload 前必须通过 digest 和 batch info 校验。`DashMap` 允许并发读写，但涉及
+//! `db_cache` 和 `peer_quota` 的路径必须保持固定加锁顺序，避免两个索引互相等待。
+
 use crate::{
     network::QuorumStoreSender,
     quorum_store::{
@@ -37,12 +44,12 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-// Pub(crate) for testing only.
+// `pub(crate)` 仅用于测试直接构造和断言 quota 状态。
 pub(crate) struct QuotaManager {
     memory_balance: usize,
     db_balance: usize,
     batch_balance: usize,
-    // Recording the provided quotas for asserts.
+    // 记录原始 quota，用于释放容量时断言余额不会超过配置上限。
     memory_quota: usize,
     db_quota: usize,
     batch_quota: usize,
@@ -108,8 +115,11 @@ impl QuotaManager {
     }
 }
 
-/// Provides in memory representation of stored batches (strong cache), and allows
-/// efficient concurrent readers.
+/// 已存 batch 的强缓存和持久化访问层。
+///
+/// `BatchStore` 以 `Arc` 共享给 batch writer、batch reader 和执行补取路径。内存缓存保存
+/// `PersistedValue`，其中 payload 可能存在也可能已被 quota 策略裁剪为 DB-only。过期清理以 certified time
+/// 为安全边界，避免把执行仍可能需要的 batch 提前删除。
 pub struct BatchStore {
     epoch: OnceCell<u64>,
     last_certified_time: AtomicU64,
@@ -291,14 +301,15 @@ impl BatchStore {
         quota_manager.free_quota(value.num_bytes() as usize, value.payload_storage_mode());
     }
 
-    // Inserts a PersistedValue into the in-memory db_cache. If an entry with a higher
-    // value is already in the db_cache, Ok(false) is returned. If there was no entry
-    // Ok(true) is returned after the successful insertion. Finally, the method returns
-    // an error if storage quota is exceeded (if in-memory quota is exceeded,
-    // only the metadata is stored in the db-cache).
-    // Note: holds db_cache entry lock (due to DashMap), while accessing peer_quota
-    // DashMap. Hence, peer_quota reference should never be held while accessing the
-    // db_cache to avoid the deadlock (if needed, order is db_cache, then peer_quota).
+    // 将 `PersistedValue` 插入内存 `db_cache`。
+    //
+    // - 如果 cache 中已存在同 digest 且 expiration 更高的值，返回 `Ok(false)`，保留更新的数据。
+    // - 如果没有条目或新条目延长了 expiration，成功写入后返回 `Ok(true)`。
+    // - DB quota 超限会返回错误；仅内存 quota 不足时仍保留 metadata，并把 payload 留在 DB 中。
+    //
+    // 加锁顺序：此函数会先持有 `db_cache` 的 DashMap entry 锁，再访问 `peer_quota`。其他路径不得在持有
+    // `peer_quota` 引用时访问 `db_cache`，否则两个 DashMap 分片锁可能形成死锁。需要同时访问时顺序必须是
+    // `db_cache -> peer_quota`。
     pub(crate) fn insert_to_cache(
         &self,
         value: &PersistedValue<BatchInfoExt>,
@@ -308,7 +319,7 @@ impl BatchStore {
         let expiration_time = value.expiration();
 
         {
-            // Acquire dashmap internal lock on the entry corresponding to the digest.
+            // 获取该 digest 对应的 DashMap entry 锁；锁保护本 digest 的替换和过期比较。
             let cache_entry = self.db_cache.entry(digest);
 
             if let Occupied(entry) = &cache_entry {
@@ -352,7 +363,8 @@ impl BatchStore {
             }
         }
 
-        // Add expiration for the inserted entry, no need to be atomic w. insertion.
+        // 为插入条目记录过期时间。该步骤不需要与 cache 插入原子化：
+        // 清理路径会在真正删除前重新读取最新 expiration，处理同 digest 延长过期时间的竞态。
         #[allow(clippy::unwrap_used)]
         {
             self.expirations.lock().add_item(digest, expiration_time);
@@ -364,7 +376,7 @@ impl BatchStore {
         let last_certified_time = self.last_certified_time();
         if value.expiration() > last_certified_time {
             fail_point!("quorum_store::save", |_| {
-                // Skip caching and storing value to the db
+                // 测试注入路径：跳过 cache 和 DB 写入，用于覆盖上层对未持久化 batch 的处理。
                 Ok(false)
             });
             counters::GAP_BETWEEN_BATCH_EXPIRATION_AND_CURRENT_TIME_WHEN_SAVE.observe(
@@ -382,21 +394,19 @@ impl BatchStore {
         );
     }
 
-    // pub(crate) for testing
+    // `pub(crate)` 用于测试直接触发过期清理。
     #[allow(clippy::unwrap_used)]
     pub(crate) fn clear_expired_payload(&self, certified_time: u64) -> Vec<HashValue> {
-        // To help slow nodes catch up via execution without going to state sync we keep the blocks for 60 extra seconds
-        // after the expiration time. This will help remote peers fetch batches that just expired but are within their
-        // execution window.
+        // 为帮助慢节点通过执行追上进度而不是立刻进入 state sync，batch 过期后还会保留一个缓冲窗口。
+        // 这样远端 peer 在执行窗口内仍能拉取刚过期的 batch，减少短暂网络/执行延迟造成的可用性缺口。
         let expiration_time = certified_time.saturating_sub(self.expiration_buffer_usecs);
         let expired_digests = self.expirations.lock().expire(expiration_time);
         let mut ret = Vec::new();
         for h in expired_digests {
             let removed_value = match self.db_cache.entry(h) {
                 Occupied(entry) => {
-                    // We need to check up-to-date expiration again because receiving the same
-                    // digest with a higher expiration would update the persisted value and
-                    // effectively extend the expiration.
+                    // 删除前重新检查最新 expiration。相同 digest 可能以更高 expiration 被重新接收并更新 cache，
+                    // 旧的 expiration heap 条目不能删除已经延长生命周期的值。
                     if entry.get().expiration() <= expiration_time {
                         self.persist_subscribers.remove(entry.get().digest());
                         Some(entry.remove())
@@ -406,7 +416,7 @@ impl BatchStore {
                 },
                 Vacant(_) => unreachable!("Expired entry not in cache"),
             };
-            // No longer holding the lock on db_cache entry.
+            // 走到这里已不再持有 `db_cache` entry 锁，释放 quota 时不会违反 `db_cache -> peer_quota` 顺序。
             if let Some(value) = removed_value {
                 self.free_quota(value);
                 ret.push(h);
@@ -523,7 +533,7 @@ impl BatchStore {
             if value.payload_storage_mode() == StorageMode::PersistedOnly {
                 self.get_batch_from_db(digest, value.batch_info().is_v2())
             } else {
-                // Available in memory.
+                // payload 仍在内存强缓存中，可直接克隆返回。
                 Ok(value.clone())
             }
         } else {
@@ -531,16 +541,15 @@ impl BatchStore {
         }
     }
 
-    /// This calls lets the caller subscribe to a batch being added to the batch store.
-    /// This can be useful in cases where there are multiple flows to add a batch (like
-    /// direct from author batch / batch requester fetch) to the batch store and either
-    /// flow needs to subscribe to the other.
+    /// 订阅某个 digest 对应 batch 被写入 `BatchStore` 的事件。
+    ///
+    /// 当同一个 batch 可能通过多个路径到达时很有用，例如作者直接发送 batch 与 requester 主动拉取并行发生。
+    /// 订阅者只等待一次写入通知；如果 batch 已经存在，函数会立即触发通知以关闭竞态窗口。
     fn subscribe(&self, digest: HashValue) -> oneshot::Receiver<PersistedValue<BatchInfoExt>> {
         let (tx, rx) = oneshot::channel();
         self.persist_subscribers.entry(digest).or_default().push(tx);
 
-        // This is to account for the race where this subscribe call happens after the
-        // persist call.
+        // 处理订阅晚于 persist 的竞态：如果本地已经有 batch，立即通知并让接收端正常完成。
         if let Ok(value) = self.get_batch_from_local(&digest) {
             self.notify_subscribers(value)
         }
@@ -575,7 +584,9 @@ impl BatchWriter for BatchStore {
 }
 
 pub trait BatchReader: Send + Sync {
-    /// Check if the batch corresponding to the digest exists, return the batch author if true
+    /// 检查 digest 对应 batch 是否存在；存在时返回 batch author。
+    ///
+    /// 该检查可能只命中 metadata，不保证 payload 当前仍在内存；执行阶段需要交易时仍应调用 `get_batch()`。
     fn exists(&self, digest: &HashValue) -> Option<PeerId>;
 
     fn get_batch(
@@ -633,11 +644,11 @@ impl<T: QuorumStoreSender + Clone + Send + Sync + 'static> BatchReaderImpl<T> {
                     defer!({
                         inflight_requests_clone.lock().remove(&batch_digest);
                     });
-                    // TODO(ibalajiarun): Support V2 batch
+                    // TODO(ibalajiarun): 支持 V2 batch 的本地读取和远端补取。
                     if let Ok(mut value) = batch_store.get_batch_from_local(&batch_digest) {
                         Ok(value.take_payload().expect("Must have payload"))
                     } else {
-                        // Quorum store metrics
+                        // 本地缺失时记录 Quorum Store 补取指标，然后向签名者集合请求 payload。
                         counters::MISSED_BATCHES_COUNT.inc();
                         let subscriber_rx = batch_store.subscribe(*batch_info.digest());
                         let payload = requester

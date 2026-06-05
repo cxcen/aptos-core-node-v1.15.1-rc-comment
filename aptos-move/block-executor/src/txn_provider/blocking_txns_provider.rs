@@ -7,6 +7,8 @@ use aptos_types::transaction::{AuxiliaryInfoTrait, BlockExecutableTransaction as
 use once_cell::sync::OnceCell;
 
 pub struct BlockingTxnProvider<T: Transaction + std::fmt::Debug> {
+    /// 每个交易槽位用 `OnceCell` 发布一次；消费者调用 `wait()` 时会阻塞到对应交易被填入。
+    /// 该 provider 适合交易输入异步到达的测试或特殊执行路径，但所有权仍由内部 `Vec` 保存。
     txns: Vec<OnceCell<T>>,
 }
 
@@ -36,7 +38,7 @@ impl<T: Transaction + std::fmt::Debug, A: AuxiliaryInfoTrait> TxnProvider<T, A>
     }
 
     fn get_auxiliary_info(&self, _idx: TxnIndex) -> A {
-        // TODO: The whole struct seems to be dead code for now, implement this when necessary.
+        // TODO: 该结构目前看起来没有生产路径使用；需要恢复使用时再补齐辅助信息语义。
         unimplemented!()
     }
 }

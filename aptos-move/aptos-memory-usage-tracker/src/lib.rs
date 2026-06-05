@@ -22,6 +22,11 @@ use move_vm_types::{
     views::{TypeView, ValueView},
 };
 
+/// 抽象的内存配额账本，用来记录 VM 执行过程中估算出的堆内存占用。
+///
+/// 这里的单位是 `AbstractValueSize`，语义是“跟踪和限制内存使用”，不是 gas 扣费。
+/// 实际 gas 仍由底层 gas meter 负责收取；本 trait 只决定内存是否超过配额以及如何
+/// 报告当前占用。
 pub trait MemoryAlgebra {
     fn new(memory_quota: AbstractValueSize, feature_version: u64) -> Self;
     fn use_heap_memory(&mut self, amount: AbstractValueSize) -> PartialVMResult<()>;
@@ -29,6 +34,9 @@ pub trait MemoryAlgebra {
     fn current_memory_usage(&self) -> AbstractValueSize;
 }
 
+/// 标准内存账本：从初始配额中扣减使用量，并在释放值时归还配额。
+///
+/// feature version 小于 3 时保持兼容行为，不启用内存限制。
 pub struct StandardMemoryAlgebra {
     initial_memory_quota: AbstractValueSize,
     remaining_memory_quota: AbstractValueSize,
@@ -77,13 +85,15 @@ impl MemoryAlgebra for StandardMemoryAlgebra {
         {
             Some(usage) => usage,
             None => AbstractValueSize::zero(),
-            // Note: It's possible for the available memory quota to rise above the initial quota
-            //       under rare circumstances (e.g. values not being tracked initially).
-            //       In such cases, just treat the usage as 0.
+            // 注意：在少数场景下，可用配额可能高于初始配额，例如某些值最初没有被跟踪。
+            //       这类情况下把当前使用量视为 0，避免把补偿释放误报成负占用。
         }
     }
 }
 
+/// 扩展内存账本：在标准账本基础上额外记录峰值内存占用。
+///
+/// 峰值同样是观测值，用于 profile 或诊断，不改变底层 gas charging 结果。
 pub struct ExtendedMemoryAlgebra {
     base: StandardMemoryAlgebra,
     peak_memory_usage: AbstractValueSize,
@@ -123,10 +133,12 @@ impl MemoryAlgebra for ExtendedMemoryAlgebra {
     }
 }
 
-/// Special gas meter implementation that tracks the VM's memory usage based on the operations
-/// executed.
+/// 包装底层 gas meter 的内存跟踪适配器，根据 VM 操作回调估算当前堆内存使用量。
 ///
-/// Must be composed with a base gas meter.
+/// 它必须和一个实际负责扣 gas 的 base gas meter 组合使用：本类型在进入/离开值相关
+/// 操作时维护内存配额和峰值，所有 gas 余额变化仍委托给 `base`。因此内存 quota/tracking
+/// 和 gas charging 是两条独立语义；超过内存配额会返回 `MEMORY_LIMIT_EXCEEDED`，但不会
+/// 把内存占用本身折算成额外 gas。
 pub struct MemoryTrackedGasMeterImpl<G, A> {
     base: G,
 
@@ -170,7 +182,7 @@ where
     }
 }
 
-// TODO: consider switching to a library like https://docs.rs/delegate/latest/delegate/.
+// TODO: 考虑切换到类似 https://docs.rs/delegate/latest/delegate/ 的库。
 macro_rules! delegate {
     ($(
         fn $fn: ident $(<$($lt: lifetime),*>)? (&self $(, $arg: ident : $ty: ty)* $(,)?) -> $ret_ty: ty;
@@ -262,7 +274,7 @@ where
             &mut self,
             is_generic: bool,
             ty: impl TypeView,
-            // TODO(Gas): see if we can get rid of this param
+            // TODO(Gas): 看看能否移除这个参数。
             exists: bool,
         ) -> PartialVMResult<()>;
 
@@ -307,7 +319,8 @@ where
         args: impl ExactSizeIterator<Item = impl ValueView> + Clone,
         num_locals: NumArgs,
     ) -> PartialVMResult<()> {
-        // Save the info for charge_native_function_before_execution.
+        // 记录当前 native 调用是否需要保留入参内存，供
+        // charge_native_function_before_execution 使用。
         self.should_leak_memory_for_native = (*module_id.address() == CORE_CODE_ADDRESS
             && module_id.name().as_str() == "table")
             || (self.feature_version() >= 4
@@ -383,7 +396,7 @@ where
         bytes_loaded: NumBytes,
     ) -> PartialVMResult<()> {
         if self.feature_version() != 0 {
-            // TODO(Gas): Rewrite this in a better way.
+            // TODO(Gas): 用更清晰的方式重写这里的资源加载内存跟踪。
             if let Some(val) = &val {
                 self.use_heap_memory(
                     self.vm_gas_params()

@@ -33,9 +33,11 @@ fn get_latest_ledger_info_in_db_impl(db: &DB) -> Result<Option<LedgerInfoWithSig
 pub(crate) struct LedgerMetadataDb {
     db: Arc<DB>,
 
-    /// We almost always need the latest ledger info and signatures to serve read requests, so we
-    /// cache it in memory in order to avoid reading DB and deserializing the object frequently. It
-    /// should be updated every time new ledger info and signatures are persisted.
+    /// 内存中的最新 `LedgerInfoWithSignatures` 缓存。
+    ///
+    /// 读路径几乎每次都需要最新 ledger info 来确定响应的证明边界，因此这里用 `ArcSwap` 做无锁
+    /// 读取，避免频繁访问 RocksDB 和反序列化。每次新的 ledger info 持久化后都必须同步更新该
+    /// 缓存；读取者拿到的是 `Arc` 指向对象的克隆，不会借用 `LedgerMetadataDb` 内部可变状态。
     latest_ledger_info: ArcSwap<Option<LedgerInfoWithSignatures>>,
 }
 
@@ -88,22 +90,29 @@ impl LedgerMetadataDb {
     }
 }
 
-/// LedgerInfo APIs.
+/// `LedgerInfo` 相关读写接口。
 impl LedgerMetadataDb {
-    /// Returns the latest ledger info, or None if it doesn't exist.
+    /// 返回当前缓存的最新 ledger info；数据库尚无记录时返回 `None`。
+    ///
+    /// 该方法只读取 `ArcSwap`，不会触发 RocksDB IO。返回对象为克隆值，调用方可以跨线程持有。
     pub(crate) fn get_latest_ledger_info_option(&self) -> Option<LedgerInfoWithSignatures> {
         let ledger_info_ptr = self.latest_ledger_info.load();
         let ledger_info: &Option<_> = ledger_info_ptr.deref();
         ledger_info.clone()
     }
 
-    /// Returns the latest ledger info, or NOT_FOUND if it doesn't exist.
+    /// 返回当前最新 ledger info；缺失时报告 `NotFound`。
+    ///
+    /// 上层 API 与状态同步通常需要一个明确的证明边界，不能把缺失静默解释为版本 `0`。
     pub(crate) fn get_latest_ledger_info(&self) -> Result<LedgerInfoWithSignatures> {
         self.get_latest_ledger_info_option()
             .ok_or_else(|| AptosDbError::NotFound(String::from("Genesis LedgerInfo")))
     }
 
-    /// Returns the latest ledger info for a given epoch.
+    /// 返回指定 epoch 的最后一个 ledger info。
+    ///
+    /// `LedgerInfoSchema` 以 epoch 为 key，保存的是该 epoch 结束时的签名 ledger info；
+    /// 如果 epoch 仍未结束或数据已被裁剪，则返回 `NotFound`。
     pub(crate) fn get_latest_ledger_info_in_epoch(
         &self,
         epoch: u64,
@@ -113,8 +122,10 @@ impl LedgerMetadataDb {
             .ok_or_else(|| AptosDbError::NotFound(format!("Last LedgerInfo of epoch {epoch}")))
     }
 
-    /// Returns an iterator that yields epoch ending ledger infos, starting from `start_epoch`, and
-    /// ends at the one before `end_epoch`.
+    /// 返回 epoch ending ledger info 迭代器，范围为 `[start_epoch, end_epoch)`。
+    ///
+    /// 该范围用于状态同步证明 epoch 变更；每个元素都代表前一个 epoch 的结束和下一个 epoch
+    /// validator set 的生效边界。迭代器借用数据库 handle，不能越过 `self` 生命周期。
     pub(crate) fn get_epoch_ending_ledger_info_iter(
         &self,
         start_epoch: u64,
@@ -127,7 +138,9 @@ impl LedgerMetadataDb {
         )
     }
 
-    /// Same as `get_epoch_ending_ledger_info_iter`, but with custom `ReadOptions`.
+    /// 与 `get_epoch_ending_ledger_info_iter()` 相同，但允许传入自定义 `ReadOptions`。
+    ///
+    /// 后台同步可用该入口关闭 cache fill，避免长范围 epoch 证明读取污染在线查询缓存。
     pub(crate) fn get_epoch_ending_ledger_info_iter_with_opts(
         &self,
         start_epoch: u64,
@@ -139,7 +152,10 @@ impl LedgerMetadataDb {
         Ok(EpochEndingLedgerInfoIter::new(iter, start_epoch, end_epoch))
     }
 
-    /// Returns the epoch state for the given epoch.
+    /// 返回指定 epoch 生效时的 `EpochState`。
+    ///
+    /// epoch `N` 的状态记录在 epoch `N - 1` 的最后一个 ledger info 的 `next_epoch_state`
+    /// 中，因此 `epoch` 必须大于 `0`。该函数不推导当前 epoch，只读取已结束 epoch 的证明数据。
     pub(crate) fn get_epoch_state(&self, epoch: u64) -> Result<EpochState> {
         ensure!(epoch > 0, "EpochState only queryable for epoch >= 1.",);
 
@@ -161,7 +177,10 @@ impl LedgerMetadataDb {
         Ok(latest_epoch_state.clone())
     }
 
-    /// Returns ledger info at a specified version, and ensures it's an epoch ending.
+    /// 返回指定版本处的 ledger info，并确认该版本确实是 epoch 结束点。
+    ///
+    /// 该函数先通过版本反查 epoch，再读取该 epoch 的结束 ledger info；如果 ledger info 版本不
+    /// 等于请求版本，或没有携带 `next_epoch_state`，说明该版本不是 reconfiguration 边界。
     pub(crate) fn get_epoch_ending_ledger_info(
         &self,
         version: Version,
@@ -184,13 +203,18 @@ impl LedgerMetadataDb {
         Ok(li)
     }
 
-    /// Stores the latest ledger info in memory.
+    /// 更新内存中的最新 ledger info 缓存。
+    ///
+    /// 调用方应在 ledger info 成功持久化后调用；提前更新会让读请求看到尚未落库的证明边界。
+    /// `ArcSwap::store` 让后续读者立即看到新 `Arc`，旧读者仍可安全持有旧值直到释放。
     pub(crate) fn set_latest_ledger_info(&self, ledger_info_with_sigs: LedgerInfoWithSignatures) {
         self.latest_ledger_info
             .store(Arc::new(Some(ledger_info_with_sigs)));
     }
 
-    /// Writes `ledger_info_with_sigs` to `batch`.
+    /// 将 `ledger_info_with_sigs` 写入 batch，并在 epoch 结束时维护版本到 epoch 的索引。
+    ///
+    /// 这里只组装 batch，不更新内存缓存；外层提交成功后才应调用 `set_latest_ledger_info()`。
     pub(crate) fn put_ledger_info(
         &self,
         ledger_info_with_sigs: &LedgerInfoWithSignatures,
@@ -199,26 +223,28 @@ impl LedgerMetadataDb {
         let ledger_info = ledger_info_with_sigs.ledger_info();
 
         if ledger_info.ends_epoch() {
-            // This is the last version of the current epoch, update the epoch by version index.
+            // 当前版本是本 epoch 的最后版本，写入版本到 epoch 的索引，供按版本反查 epoch。
             batch.put::<EpochByVersionSchema>(&ledger_info.version(), &ledger_info.epoch())?;
         }
         batch.put::<LedgerInfoSchema>(&ledger_info.epoch(), ledger_info_with_sigs)
     }
 }
 
-/// Epoch APIs.
+/// epoch 边界查询接口。
 impl LedgerMetadataDb {
-    /// Returns the epoch at the given version.
+    /// 返回指定版本所属的 epoch。
+    ///
+    /// 通过查找不大于 `version` 的最近 epoch 结束版本来推导：如果找到的结束版本小于请求版本，
+    /// 请求版本属于下一个 epoch；如果相等，则请求版本正好是该 epoch 的最后版本。
     pub(crate) fn get_epoch(&self, version: Version) -> Result<u64> {
         let mut iter = self.db.iter::<EpochByVersionSchema>()?;
-        // Search for the end of the previous epoch.
+        // 查找不大于目标版本的最近 epoch 结束点。
         iter.seek_for_prev(&version)?;
         let (epoch_end_version, epoch) = match iter.next().transpose()? {
             Some(x) => x,
             None => {
-                // There should be a genesis LedgerInfo at version 0 (genesis only consists of one
-                // transaction), so this normally doesn't happen. However this part of
-                // implementation doesn't need to rely on this assumption.
+                // 正常数据库会在 version 0 有 genesis LedgerInfo（genesis 只有一笔交易），但
+                // 这里不依赖该假设；找不到任何 epoch 结束点时按 epoch 0 处理。
                 return Ok(0);
             },
         };
@@ -229,8 +255,8 @@ impl LedgerMetadataDb {
             epoch,
             epoch_end_version
         );
-        // If the obtained epoch ended before the given version, return epoch+1, otherwise
-        // the given version is exactly the last version of the found epoch.
+        // 找到的 epoch 若已经在请求版本之前结束，则请求版本属于下一个 epoch；否则它正好是
+        // 找到的 epoch 的结束版本。
         Ok(if epoch_end_version < version {
             epoch + 1
         } else {
@@ -238,7 +264,9 @@ impl LedgerMetadataDb {
         })
     }
 
-    /// Returns error if the given version is not epoch ending version.
+    /// 确认给定版本是 epoch 结束版本，否则返回错误。
+    ///
+    /// 该检查只查询 `EpochByVersionSchema`，用于保护需要 reconfiguration 证明的调用路径。
     pub(crate) fn ensure_epoch_ending(&self, version: Version) -> Result<()> {
         self.db
             .get::<EpochByVersionSchema>(&version)?
@@ -249,8 +277,10 @@ impl LedgerMetadataDb {
         Ok(())
     }
 
-    /// Returns the latest ended epoch strictly before required version, i.e. if the passed in
-    /// version ends an epoch, return one epoch early than that.
+    /// 返回严格早于 `version` 的最近 epoch 结束点。
+    ///
+    /// 如果 `version` 自身就是 epoch 结束版本，也会返回再早一个结束点；该语义用于构造不包含
+    /// 当前版本边界的历史证明。`version == 0` 时不存在更早的 epoch 结束点。
     pub(crate) fn get_previous_epoch_ending(
         &self,
         version: Version,
@@ -261,20 +291,25 @@ impl LedgerMetadataDb {
         let prev_version = version - 1;
 
         let mut iter = self.db.iter::<EpochByVersionSchema>()?;
-        // Search for the end of the previous epoch.
+        // 从 `version - 1` 开始向前查找，确保结果严格早于传入版本。
         iter.seek_for_prev(&prev_version)?;
         iter.next().transpose()
     }
 }
 
-/// Block APIs.
+/// 区块元数据查询接口。
 impl LedgerMetadataDb {
-    /// Returns the BlockInfo for the given block_height, or None if it doesn't exist in database.
+    /// 按区块高度返回 `BlockInfo`；数据库中没有该高度时返回 `None`。
+    ///
+    /// 区块信息来自 `NewBlockEvent`，不是所有版本都有独立区块记录。
     pub(crate) fn get_block_info(&self, block_height: u64) -> Result<Option<BlockInfo>> {
         self.db.get::<BlockInfoSchema>(&block_height)
     }
 
-    /// Returns the corresponding block height for a given version.
+    /// 返回不大于指定版本的最近区块高度。
+    ///
+    /// 该查询用 `seek_for_prev` 映射交易版本到所在区块；如果相关索引已被裁剪，会返回错误而不是
+    /// 猜测区块高度。
     pub(crate) fn get_block_height_by_version(&self, version: Version) -> Result<u64> {
         let mut iter = self.db.iter::<BlockByVersionSchema>()?;
 
@@ -316,9 +351,12 @@ impl LedgerMetadataDb {
     }
 }
 
-/// Usage APIs.
+/// 状态占用统计接口。
 impl LedgerMetadataDb {
-    /// Returns the state usage, or error if it doesn't exist in database.
+    /// 返回指定版本的状态存储占用统计。
+    ///
+    /// 该统计写在 `VersionDataSchema` 中，用于 API、指标和同步校验；缺失表示该版本 metadata
+    /// 不完整或已被裁剪。
     pub(crate) fn get_usage(&self, version: Version) -> Result<StateStorageUsage> {
         Ok(self
             .db
@@ -327,7 +365,9 @@ impl LedgerMetadataDb {
             .get_state_storage_usage())
     }
 
-    /// Writes the state usage to database.
+    /// 写入指定版本的状态存储占用统计。
+    ///
+    /// 这里直接写入数据库而不是外部 batch，调用方应只在 metadata 单点更新路径使用。
     pub(crate) fn put_usage(&self, version: Version, usage: StateStorageUsage) -> Result<()> {
         self.db.put::<VersionDataSchema>(&version, &usage.into())
     }

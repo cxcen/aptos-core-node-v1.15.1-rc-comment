@@ -1,7 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file defines state store APIs that are related account state Merkle tree.
+//! 维护 Aptos state store、JMT state root、state KV、hot state 和恢复/裁剪边界。
+//!
+//! `StateStore` 由 `AptosDB` 写入路径、state sync restore、DB restore 工具和状态读取接口调用。
+//! 它把底层 RocksDB 中已持久化的 state KV/JMT 与内存中的 `BufferedState` 连接起来：提交路径先写
+//! KV 与 ledger metadata，再由 buffered state 异步或同步提交 checkpoint。安全不变量是版本连续、
+//! state root 与版本号一致、pruner 只裁剪已越过安全窗口且不再被状态视图引用的数据。
 
 use crate::{
     ledger_db::{ledger_metadata_db::LedgerMetadataDb, LedgerDb},
@@ -95,7 +100,8 @@ mod tests;
 
 type StateValueBatch = crate::state_restore::StateValueBatch<StateKey, Option<StateValue>>;
 
-// We assume TARGET_SNAPSHOT_INTERVAL_IN_VERSION > block size.
+// 这里假设 `TARGET_SNAPSHOT_INTERVAL_IN_VERSION` 大于单个 block 的最大版本跨度；否则 snapshot
+// 落后窗口估算会低估待 replay 的 write set 数量。
 const MAX_WRITE_SETS_AFTER_SNAPSHOT: LeafCount = buffered_state::TARGET_SNAPSHOT_INTERVAL_IN_VERSION
     * (buffered_state::ASYNC_COMMIT_CHANNEL_BUFFER_SIZE + 2 + 1/*  Rendezvous channel */)
     * 2;
@@ -165,14 +171,20 @@ pub(crate) struct StateDb {
 
 pub(crate) struct StateStore {
     pub state_db: Arc<StateDb>,
-    /// The `base` of buffered_state is the latest snapshot in state_merkle_db while `current`
-    /// is the latest state sparse merkle tree that is replayed from that snapshot until the latest
-    /// write set stored in ledger_db.
+    /// `buffered_state` 的 base 是 `state_merkle_db` 中最新 snapshot。
+    ///
+    /// 其 current 状态由该 snapshot 重放 ledger DB 中直到最新 write set 的变更得到。提交路径会在
+    /// 这里缓存尚未形成新 snapshot 的状态，避免每次读取都从 RocksDB 重建 JMT。
     buffered_state: Mutex<BufferedState>,
-    /// CurrentState is shared between this and the buffered_state.
-    /// On read, we don't need to lock the `buffered_state` to get the latest state.
+    /// 当前最新 state 与 summary。
+    ///
+    /// 该对象由 `StateStore` 和 `buffered_state` 共享；读路径只需锁住这里即可得到最新状态，
+    /// 不必持有 `buffered_state` 的大锁，从而减少与提交线程的冲突。
     current_state: Arc<Mutex<LedgerStateWithSummary>>,
-    /// Tracks a persisted smt, any state older than that is guaranteed to be found in RocksDB
+    /// 跟踪已经持久化的 sparse merkle tree。
+    ///
+    /// 早于该状态的版本保证能从 RocksDB 读取；晚于它的版本可能仍只存在于 buffered state 或
+    /// 正在提交的异步任务中。
     persisted_state: PersistedState,
     buffered_state_target_items: usize,
     internal_indexer_db: Option<InternalIndexerDB>,
@@ -187,12 +199,11 @@ impl Deref for StateStore {
     }
 }
 
-// "using an Arc<dyn DbReader> as an Arc<dyn StateReader>" is not allowed in stable Rust. Actually we
-// want another trait, `StateReader`, which is a subset of `DbReader` here but Rust does not support trait
-// upcasting coercion for now. Should change it to a different trait once upcasting is stabilized.
-// ref: https://github.com/rust-lang/rust/issues/65991
+// stable Rust 当前不支持把 `Arc<dyn DbReader>` 直接上转为 `Arc<dyn StateReader>`。这里实际需要的是
+// `DbReader` 的状态读取子集；等 trait upcasting coercion 稳定后，应拆出单独 trait。
+// 参考：https://github.com/rust-lang/rust/issues/65991
 impl DbReader for StateDb {
-    /// Returns the latest state snapshot strictly before `next_version` if any.
+    /// 返回严格小于 `next_version` 的最新 state snapshot。
     fn get_state_snapshot_before(
         &self,
         next_version: Version,
@@ -203,9 +214,9 @@ impl DbReader for StateDb {
             .transpose()
     }
 
-    /// Get the latest state value of the given key up to the given version. Only used for testing for now
-    /// but should replace the `get_value_with_proof_by_version` call for VM execution if just fetch the
-    /// value without proof.
+    /// 读取不晚于指定版本的最新 state value。
+    ///
+    /// 当前主要用于测试；若 VM 执行只需要 value 而不需要 proof，后续可用它替代带 proof 的读取。
     fn get_state_value_by_version(
         &self,
         state_key: &StateKey,
@@ -216,8 +227,7 @@ impl DbReader for StateDb {
             .map(|(_, value)| value))
     }
 
-    /// Gets the latest state value and its corresponding version when it's of the given key up
-    /// to the given version.
+    /// 读取指定 key 在给定版本之前的最新 state value 及其实际写入版本。
     fn get_state_value_with_version_by_version(
         &self,
         state_key: &StateKey,
@@ -227,7 +237,7 @@ impl DbReader for StateDb {
             .get_state_value_with_version_by_version(state_key, version)
     }
 
-    /// Returns the proof of the given state key and version.
+    /// 返回指定 state key hash 在指定版本下的 sparse merkle proof。
     fn get_state_proof_by_version_ext(
         &self,
         key_hash: &HashValue,
@@ -246,7 +256,7 @@ impl DbReader for StateDb {
         Ok(proof)
     }
 
-    /// Get the state value with proof given the state key and version
+    /// 读取指定版本的 state value，并返回证明该状态根的扩展 proof。
     fn get_state_value_with_proof_by_version_ext(
         &self,
         key_hash: HashValue,
@@ -265,7 +275,7 @@ impl DbReader for StateDb {
         ))
     }
 
-    /// Get the hot state value with proof given the state key (hash) and version
+    /// 读取指定版本的 hot state value，并返回 hot state root 的 proof。
     fn get_hot_state_value_with_proof_by_version_ext(
         &self,
         key_hash: HashValue,
@@ -308,7 +318,7 @@ impl DbReader for StateStore {
         Ok(self.persisted_state.get_state_summary())
     }
 
-    /// Returns the latest state snapshot strictly before `next_version` if any.
+    /// 返回严格小于 `next_version` 的最新 state snapshot。
     fn get_state_snapshot_before(
         &self,
         next_version: Version,
@@ -316,9 +326,9 @@ impl DbReader for StateStore {
         self.deref().get_state_snapshot_before(next_version)
     }
 
-    /// Get the latest state value of the given key up to the given version. Only used for testing for now
-    /// but should replace the `get_value_with_proof_by_version` call for VM execution if just fetch the
-    /// value without proof.
+    /// 读取不晚于指定版本的最新 state value。
+    ///
+    /// 当前主要用于测试；若 VM 执行只需要 value 而不需要 proof，后续可用它替代带 proof 的读取。
     fn get_state_value_by_version(
         &self,
         state_key: &StateKey,
@@ -327,8 +337,7 @@ impl DbReader for StateStore {
         self.deref().get_state_value_by_version(state_key, version)
     }
 
-    /// Gets the latest state value and the its corresponding version when its of the given key up
-    /// to the given version.
+    /// 读取指定 key 在给定版本之前的最新 state value 及其实际写入版本。
     fn get_state_value_with_version_by_version(
         &self,
         state_key: &StateKey,
@@ -338,7 +347,7 @@ impl DbReader for StateStore {
             .get_state_value_with_version_by_version(state_key, version)
     }
 
-    /// Returns the proof of the given state key and version.
+    /// 返回指定 state key hash 在指定版本下的 sparse merkle proof。
     fn get_state_proof_by_version_ext(
         &self,
         key_hash: &HashValue,
@@ -350,7 +359,7 @@ impl DbReader for StateStore {
             .get_state_proof_by_version_ext(key_hash, version, root_depth, use_hot_state)
     }
 
-    /// Get the state value with proof extension given the state key and version
+    /// 读取指定版本的 state value，并返回扩展 sparse merkle proof。
     fn get_state_value_with_proof_by_version_ext(
         &self,
         key_hash: HashValue,
@@ -389,9 +398,9 @@ impl StateDb {
             })
     }
 
-    /// Reads the persisted hot-state KV and assembles the `HotStateValue` for `key_hash` at
-    /// `version`. Returns `None` when no entry exists (key was never hot, or was evicted at/before
-    /// `version`).
+    /// 从已持久化 hot-state KV 读取指定版本的 `HotStateValue`。
+    ///
+    /// 返回 `None` 表示该 key 从未进入 hot set，或在该版本及其之前已经被驱逐。
     fn get_hot_state_value_by_version(
         &self,
         key_hash: HashValue,
@@ -403,9 +412,9 @@ impl StateDb {
             .ok_or(AptosDbError::HotStateError)?;
         Ok(
             match db.get_hot_state_entry_by_version(key_hash, version)? {
-                // No row at or before `version` — key was never hot.
+                // 该版本之前没有记录，说明 key 从未进入 hot set。
                 None => None,
-                // Eviction tombstone — no hot entry at `version`.
+                // 驱逐 tombstone，表示该版本没有 hot entry。
                 Some((_, None)) => None,
                 Some((hot_since_version, Some(HotStateEntry::Occupied { value, .. }))) => {
                     Some(HotStateValue::new(Some(value), hot_since_version))
@@ -417,8 +426,10 @@ impl StateDb {
         )
     }
 
-    /// Asserts a hot-state KV entry exists — used when the caller has already seen a JMT leaf
-    /// at `version`, so the KV must have the matching entry by invariant.
+    /// 读取必须存在的 hot-state KV entry。
+    ///
+    /// 仅当调用方已经在同版本 JMT 中看到对应 leaf 时使用；此时 KV 必须有匹配 entry，否则说明
+    /// hot state KV 与 hot state merkle 不一致。
     fn expect_hot_state_value_by_version(
         &self,
         key_hash: HashValue,
@@ -471,7 +482,7 @@ impl StateStore {
             state_pruner,
             skip_usage,
         });
-        // TODO(HotState): probably fetch onchain config from storage.
+        // TODO(HotState): 后续应从 storage 读取链上配置，而不是依赖传入默认配置。
         let current_state = Arc::new(Mutex::new(LedgerStateWithSummary::new_empty(
             hot_state_config,
         )));
@@ -516,8 +527,7 @@ impl StateStore {
         }
     }
 
-    // We commit the overall commit progress at the last, and use it as the source of truth of the
-    // commit progress.
+    // overall commit progress 总是在最后写入，并作为重启恢复时的提交进度真相来源。
     pub fn sync_commit_progress(
         ledger_db: Arc<LedgerDb>,
         state_kv_db: Arc<StateKvDb>,
@@ -532,9 +542,8 @@ impl StateStore {
             .get_synced_version()
             .expect("DB read failed.")
         else {
-            // Theoretically someone could bring up a new node and it could crash after saving the
-            // genesis transaction and before writing overall commit progress. Probably not worth
-            // fixing right now.
+            // 理论上新节点可能在保存 genesis 交易后、写入 overall commit progress 前崩溃。
+            // 这种窗口极小，当前只记录并返回，不做额外修复。
             info!("No overall commit progress was found!");
             return;
         };
@@ -548,8 +557,8 @@ impl StateStore {
             .expect("Failed to read ledger commit progress.");
         assert_ge!(ledger_commit_progress, overall_commit_progress);
 
-        // LedgerCommitProgress was not guaranteed to commit after all ledger changes finish,
-        // have to attempt truncating every column family.
+        // `LedgerCommitProgress` 不保证一定在所有 ledger 列族写入完成后才提交；因此重启恢复时
+        // 必须尝试截断每个列族，而不能只相信单个进度标记。
         info!(
             ledger_commit_progress = ledger_commit_progress,
             "Attempt ledger truncation...",
@@ -566,9 +575,8 @@ impl StateStore {
             overall_commit_progress,
             crash_if_difference_is_too_large,
         );
-        // When `delete_on_restart` in config is flipped from true to false, the node will have been
-        // running for a while, so its hot_state_kv_db is extremely unlikely to not have a progress
-        // marker and `sync_state_kv_commit_progress` should work.
+        // 若配置从 `delete_on_restart = true` 切到 `false`，节点通常已经运行过一段时间；
+        // 此时 hot_state_kv_db 几乎一定有 progress marker，可复用普通 state KV 截断逻辑。
         if !delete_hot_state_on_restart && let Some(db) = &hot_state_kv_db {
             Self::sync_state_kv_commit_progress(
                 db,
@@ -577,7 +585,7 @@ impl StateStore {
             );
         }
 
-        // Find truncation targets for both state merkle DBs independently.
+        // 分别计算 cold/hot state merkle DB 的截断目标。
         let cold_merkle_target = Self::find_state_merkle_truncation_target(
             ledger_metadata_db,
             &state_merkle_db,
@@ -596,9 +604,8 @@ impl StateStore {
                 None
             };
 
-        // Truncate both merkle DBs to the min of their targets so they end up at the
-        // same snapshot version. After a partial-commit crash one DB may be one snapshot
-        // ahead of the other; using the min guarantees they are consistent on restart.
+        // 两个 merkle DB 都截断到目标中的较小值，使它们在同一个 snapshot 版本恢复。
+        // 部分提交崩溃后，某个 DB 可能比另一个多一个 snapshot；取最小值可保证重启后一致。
         let merkle_target = hot_merkle_target.map_or(cold_merkle_target, |hot| {
             std::cmp::min(cold_merkle_target, hot)
         });
@@ -614,8 +621,10 @@ impl StateStore {
         }
     }
 
-    /// Reads the state KV commit progress and truncates the state KV DB back to
-    /// `overall_commit_progress`.
+    /// 读取 state KV commit progress，并把 state KV DB 截断回 `overall_commit_progress`。
+    ///
+    /// state KV 分 shard 写入，progress 与数据无法原子落盘；即使 progress 看起来一致，也需要走
+    /// 截断流程来清理可能的部分写入。
     fn sync_state_kv_commit_progress(
         state_kv_db: &StateKvDb,
         overall_commit_progress: Version,
@@ -629,8 +638,7 @@ impl StateStore {
             .expect_version();
         assert_ge!(state_kv_commit_progress, overall_commit_progress);
 
-        // State K/V commit progress isn't (can't be) written atomically with the data,
-        // because there are shards, so we have to attempt truncation anyway.
+        // state KV progress 无法与所有 shard 数据原子写入，因此总是尝试按 progress 范围截断。
         info!(
             state_kv_commit_progress = state_kv_commit_progress,
             "Start state KV truncation..."
@@ -648,8 +656,7 @@ impl StateStore {
         .expect("Failed to truncate state K/V db.");
     }
 
-    /// Validates the state merkle DB commit progress and returns the tree root version
-    /// at or before `overall_commit_progress`.
+    /// 校验 state merkle DB 进度，并返回不晚于 `overall_commit_progress` 的树根版本。
     fn find_state_merkle_truncation_target(
         ledger_metadata_db: &LedgerMetadataDb,
         state_merkle_db: &StateMerkleDb,
@@ -675,7 +682,7 @@ impl StateStore {
             })
     }
 
-    /// Truncates the state merkle DB back to `target_version` if the DB is ahead.
+    /// 如果 state merkle DB 已超过目标版本，则截断回 `target_version`。
     fn truncate_state_merkle_if_needed(state_merkle_db: &StateMerkleDb, target_version: Version) {
         let state_merkle_max_version = get_max_version_in_state_merkle_db(state_merkle_db)
             .expect("Failed to get state merkle max version.")
@@ -719,10 +726,9 @@ impl StateStore {
         let current_state = Arc::new(Mutex::new(LedgerStateWithSummary::new_empty(
             HotStateConfig::default(),
         )));
-        // TODO(HotState): When hot state persistence is needed for this path, load hot state
-        // KV from DB via `load_hot_state_or_empty` and pass the real persisted state and
-        // metadata, instead of empty defaults. This will let both `hot_state_merkle_db` and
-        // `state_merkle_db` catch up correctly during replay.
+        // TODO(HotState): 该路径需要持久化 hot state 时，应通过 `load_hot_state_or_empty`
+        // 从 DB 加载真实 persisted state 与 metadata，而不是传空默认值。这样 replay 时
+        // `hot_state_merkle_db` 和 `state_merkle_db` 都能正确追上。
         let _ = Self::create_buffered_state_from_latest_snapshot(
             &state_db,
             0,
@@ -737,8 +743,10 @@ impl StateStore {
         Ok(base_version)
     }
 
-    /// Creates a `BufferedState` from the latest state snapshot, replaying write sets
-    /// between the snapshot and the committed version.
+    /// 从最新 state snapshot 创建 `BufferedState`。
+    ///
+    /// 启动时会以 snapshot 为 base，重放 snapshot 之后到 synced version 之间的 write set，
+    /// 使内存中的 latest state 与 ledger DB 中的最新交易前缀一致。
     fn create_buffered_state_from_latest_snapshot(
         state_db: &Arc<StateDb>,
         buffered_state_target_items: usize,
@@ -800,16 +808,18 @@ impl StateStore {
             out_persisted_state.clone(),
         );
 
-        // In some backup-restore tests we hope to open the db without consistency check.
+        // 部分 backup-restore 测试需要跳过一致性检查直接打开 DB。
         if hack_for_tests {
             return Ok(buffered_state);
         }
 
-        // Make sure the committed transactions is ahead of the latest snapshot.
+        // 最新交易数必须不小于 snapshot 的下一个版本；否则只有 restore 模式才可能暂时出现。
         let snapshot_next_version = latest_snapshot_version.map_or(0, |v| v + 1);
 
-        // For non-restore cases, always snapshot_next_version <= num_transactions.
+        // 非 restore 路径下应始终满足 `snapshot_next_version <= num_transactions`。
         if snapshot_next_version > num_transactions {
+            // snapshot 已经比 ledger 交易前缀更靠后时，普通启动无法继续重放；这里只记录信息，
+            // 因为 snapshot restore/finalize 的中间阶段会先恢复状态，再补齐 ledger 元数据。
             info!(
                 snapshot_next_version = snapshot_next_version,
                 num_transactions = num_transactions,
@@ -821,8 +831,7 @@ impl StateStore {
             && snapshot_next_version > 0
             && let Some(db) = &state_db.hot_state_merkle_db
         {
-            // TODO(HotState): this is needed while starting with an empty hot state during
-            // development.
+            // TODO(HotState): 开发阶段可能以空 hot state 启动，因此先写入 null node 占位。
             Self::write_hot_state_null_node(db, snapshot_next_version - 1)?;
         }
 
@@ -835,6 +844,8 @@ impl StateStore {
                     num_transactions,
                 );
             }
+            // ledger DB 已经包含 snapshot 之后的 write set，但 state merkle DB 还没形成对应 root。
+            // 启动必须重放这些 write set，恢复 buffered/latest state，并在最后同步提交 checkpoint。
             Self::replay_write_sets_after_snapshot(
                 state_db,
                 snapshot_next_version,
@@ -860,7 +871,9 @@ impl StateStore {
         Ok(buffered_state)
     }
 
-    /// Writes a null node for the hot state merkle tree at the given version.
+    /// 在指定版本为 hot state merkle tree 写入 null node。
+    ///
+    /// 这是空 hot state 启动时的占位根，确保后续读取 root hash 时有明确版本。
     fn write_hot_state_null_node(db: &StateMerkleDb, version: Version) -> Result<()> {
         let tree_update_batch = TreeUpdateBatch {
             node_batch: vec![vec![(NodeKey::new_empty_path(version), Node::Null)]],
@@ -877,7 +890,10 @@ impl StateStore {
         Ok(())
     }
 
-    /// Replays all write sets after the previously committed snapshot until things have caught up.
+    /// 重放上一个已提交 snapshot 之后的所有 write set。
+    ///
+    /// replay 会重建内存 latest state，并在需要时同步提交最后一个 checkpoint，使 state merkle DB
+    /// 追上 ledger DB 的 synced version。
     fn replay_write_sets_after_snapshot(
         state_db: &Arc<StateDb>,
         snapshot_next_version: Version,
@@ -923,15 +939,15 @@ impl StateStore {
         )?;
         let updated = LedgerStateWithSummary::from_state_and_summary(new_state, new_state_summary);
 
-        // `delete_on_restart` wiped the hot state KV for this range; re-write it so it
-        // matches the JMT we're about to commit.
+        // `delete_on_restart` 已清空该范围的 hot state KV；提交 JMT 前需要重新写入 KV，
+        // 保证 hot state merkle 与 KV 能互相证明。
         if delete_hot_state_on_restart && let Some(db) = state_db.hot_state_kv_db.as_ref() {
             let mut sharded_batches = db.new_sharded_native_batches();
             Self::put_hot_state_updates(&hot_state_updates, &mut sharded_batches)?;
             db.commit(num_transactions - 1, None, sharded_batches)?;
         }
 
-        // synchronously commit the snapshot at the last checkpoint here if not committed to disk yet.
+        // 若最后一个 checkpoint 尚未落盘，这里同步提交 snapshot，确保启动完成后状态根可读取。
         buffered_state.update(
             updated,
             hot_state_updates,
@@ -941,14 +957,14 @@ impl StateStore {
         Ok(())
     }
 
-    /// Tries to load the hot state from DB at the latest snapshot version. Returns an empty
-    /// persisted state when loading is not applicable (disabled, no DB, no snapshot).
+    /// 尝试从最新 snapshot 版本加载 hot state。
     ///
-    /// Returns:
-    ///   - `PersistedState` — fed into `BufferedState` as the base hot state.
-    ///   - `[HotStateMetadata; NUM_STATE_SHARDS]` — per-shard LRU metadata for seeding
-    ///     the speculative `State` (which diverges from the `PersistedState`'s `State`
-    ///     during replay).
+    /// 若 hot state 持久化未启用、DB 不存在或没有 snapshot，则返回空 persisted state。
+    ///
+    /// 返回值：
+    /// - `PersistedState`：作为 `BufferedState` 的 base hot state。
+    /// - `[HotStateMetadata; NUM_STATE_SHARDS]`：每个 shard 的 LRU metadata，用于初始化
+    ///   speculative `State`；replay 期间它会与 `PersistedState` 中的 state 分叉再追平。
     fn load_hot_state_or_empty(
         state_db: &Arc<StateDb>,
         hot_state_config: HotStateConfig,
@@ -1006,9 +1022,11 @@ impl StateStore {
 
     pub fn reset(&self) {
         self.buffered_state.lock().quit();
-        // TODO(HotState): restore does not reconstruct the hot state yet, so we pass empty
-        // metadata here. This is safe because callers (restore / state-sync) open the DB with
-        // `empty_buffered_state_for_restore`, so the DashMaps are always empty.
+        // TODO(HotState): 当前 restore 还不会重建 hot state，因此这里传空 metadata。调用方
+        // restore/state-sync 会通过 `empty_buffered_state_for_restore` 打开 DB，内部 DashMap 为空，
+        // 所以不会丢弃已有 hot state 内存内容。
+        // finalize_state_snapshot 写完 ledger 元数据和 pruner 起点后会调用这里，强制 buffered state
+        // 重新以最新 snapshot 为 base，避免继续持有 restore 前的 speculative 链路。
         *self.buffered_state.lock() = Self::create_buffered_state_from_latest_snapshot(
             &self.state_db,
             self.buffered_state_target_items,
@@ -1030,7 +1048,7 @@ impl StateStore {
         self.current_state.lock()
     }
 
-    /// Gets the proof that proves a range of accounts.
+    /// 返回证明账户范围的 sparse merkle range proof。
     pub fn get_value_range_proof(
         &self,
         rightmost_key: HashValue,
@@ -1039,9 +1057,10 @@ impl StateStore {
         self.state_merkle_db.get_range_proof(rightmost_key, version)
     }
 
-    /// Without the executor and execution pipeline, the State and StateSummary for both the
-    /// latest version and the last checkpoint version need to be calculated before committing
-    /// to the DB. This is useful for the db-restore tooling and tests.
+    /// 在没有 executor 和执行流水线时，计算提交所需的 state 与 hot state 更新。
+    ///
+    /// DB restore 工具和测试会直接提供 write set；提交前必须同时计算 latest version 与
+    /// last checkpoint version 的 `State` / `StateSummary`，否则写入 DB 后 state root 无法证明。
     pub fn calculate_state_and_put_updates(
         &self,
         state_update_refs: &StateUpdateRefs,
@@ -1098,7 +1117,7 @@ impl StateStore {
     ) -> Result<()> {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["add_state_kv_batch"]);
 
-        // TODO(aldenhu): put by refs; batch put
+        // TODO(aldenhu): 改为按引用批量写入，减少中间 clone。
         sharded_state_kv_batches
             .par_iter_mut()
             .zip_eq(state_update_refs.shards.par_iter())
@@ -1120,8 +1139,8 @@ impl StateStore {
             })
     }
 
-    // TODO(HotState): multiple writes to the same key are batched (within `for_last_checkpoint`
-    // and `for_latest`) and only the last one is persisted. Revisit later if necessary.
+    // TODO(HotState): 同一个 key 在 `for_last_checkpoint` 和 `for_latest` 内的多次写会被批处理，
+    // 最终只持久化最后一次；如后续需要保留中间 hotness 转换，再重访该语义。
     pub fn put_hot_state_updates(
         hot_state_updates: &HotStateUpdates,
         sharded_hot_state_kv_batches: &mut ShardedStateKvSchemaBatch,
@@ -1182,7 +1201,8 @@ impl StateStore {
                             },
                             &(),
                         )?;
-                        // Self-referential stale entry for the eviction tombstone itself.
+                        // 为 eviction tombstone 自身写入自引用 stale entry，使 pruner 能在窗口过后
+                        // 清理 tombstone 行。
                         batch.put::<StaleStateValueIndexByKeyHashSchema>(
                             &StaleStateValueByKeyHashIndex {
                                 stale_since_version: op.eviction_version,
@@ -1211,21 +1231,19 @@ impl StateStore {
         self.state_db.get_state_storage_usage(version)
     }
 
-    /// Put storage usage stats and State key and value indices into the batch.
-    /// The state KV indices will be generated as follows:
-    /// 1. A deletion at current version is always coupled with stale index for the tombstone with
-    /// `stale_since_version` equal to the version, to ensure tombstone is cleared from db after
-    /// pruner processes the current version.
-    /// 2. An update at current version will first try to find the corresponding old value, if it
-    /// exists, a stale index of that old value will be added. Otherwise, it's a no-op. Because
-    /// non-existence means either the key never shows up or it got deleted. Neither case needs
-    /// extra stale index as 1 cover the latter case.
+    /// 把 storage usage 统计与 state key/value 的 stale index 写入 batch。
+    ///
+    /// state KV stale index 生成规则：
+    /// 1. 当前版本的删除一定会为 tombstone 写入 stale index，并让 `stale_since_version` 等于当前
+    ///    版本；pruner 处理该版本后即可清理 tombstone。
+    /// 2. 当前版本的更新会先查找旧值；若旧值存在，为旧值写入 stale index。若旧值不存在，则说明
+    ///    key 从未出现或已经被删除，不需要额外 stale index；删除场景已由规则 1 覆盖。
     pub fn put_stats_and_indices(
         &self,
         current_state: &State,
         latest_state: &LedgerState,
         state_update_refs: &PerVersionStateUpdateRefs,
-        // TODO(grao): Restructure this function.
+        // TODO(grao): 重构该函数，拆开 usage、stale index 和 batch 写入。
         state_reads: &ShardedStateCache,
         batch: &mut SchemaBatch,
         sharded_state_kv_batches: &mut ShardedStateKvSchemaBatch,
@@ -1242,11 +1260,11 @@ impl StateStore {
         {
             let _timer = OTHER_TIMERS_SECONDS.timer_with(&["put_stats_and_indices__put_usage"]);
             if latest_state.last_checkpoint().next_version() > current_state.next_version() {
-                // has a checkpoint in the chunk
+                // 当前 chunk 内包含新的 checkpoint，需要记录 checkpoint usage。
                 Self::put_usage(latest_state.last_checkpoint(), batch)?;
             }
             if !latest_state.is_checkpoint() {
-                // latest state isn't a checkpoint
+                // latest state 不是 checkpoint 时，还需额外记录最新版本 usage。
                 Self::put_usage(latest_state, batch)?;
             }
             STATE_ITEMS.set(latest_state.usage().items() as i64);
@@ -1264,7 +1282,7 @@ impl StateStore {
     ) {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["put_stale_kv_index"]);
 
-        // calculate total state size in bytes
+        // 按 shard 并行计算旧值 stale index；每个 shard 写入自己的 native batch。
         sharded_state_cache
             .shards
             .par_iter()
@@ -1299,20 +1317,19 @@ impl StateStore {
         for version in first_version..first_version + num_versions as Version {
             let ver_iter = iter
                 .take_while_ref(|(_k, u)| u.version == version)
-                // ignore hot state only ops
-                // TODO(HotState): revisit
+                // 这里只处理会落到 cold state KV 的写入，跳过仅影响 hot state 的操作。
+                // TODO(HotState): 后续复核 hot-only op 是否需要额外 stale index。
                 .filter(|(_key, update)| update.state_op.is_value_write_op());
 
             for (key, update_to_cold) in ver_iter {
                 if update_to_cold.state_op.expect_as_write_op().is_delete() {
-                    // This is a tombstone, can be pruned once this `version` goes out of
-                    // the pruning window.
+                    // 删除会写入 tombstone；当该版本越过裁剪窗口后，tombstone 本身也可被清理。
                     Self::put_state_kv_index(batch, version, version, key);
                 }
 
-                // TODO(aldenhu): cache changes here, should consume it.
+                // TODO(aldenhu): 这里应消费 state cache 中的变更，而不是再次插入覆盖。
                 let old_entry = cache
-                    // TODO(HotState): Revisit: assuming every write op results in a hot slot
+                    // TODO(HotState): 这里暂时假定每个 write op 都会产生对应 hot slot。
                     .insert(
                         (*key).clone(),
                         update_to_cold
@@ -1320,20 +1337,18 @@ impl StateStore {
                             .expect("hot state ops should have been filtered out above"),
                     )
                     .unwrap_or_else(|| {
-                        // n.b. all updated state items must be read and recorded in the state cache,
-                        // otherwise we can't calculate the correct usage. The is_untracked() hack
-                        // is to allow some db tests without real execution layer to pass.
+                        // 所有被更新 state item 都必须先被读取并记录到 state cache，否则无法计算
+                        // 正确 usage。`is_untracked()` 例外只用于没有真实执行层的 DB 测试。
                         assert!(ignore_state_cache_miss, "Must cache read.");
                         StateSlot::new((*key).clone(), StateSlotKind::ColdVacant)
                     });
 
                 let old_version = if old_entry.is_occupied() {
-                    // The value at the old version can be pruned once the pruning window hits
-                    // this `version`.
+                    // 旧版本的 value 在当前版本越过裁剪窗口后即可被清理。
                     old_entry.expect_value_version()
                 } else {
-                    // First write to this key — no old version to prune, but we still record
-                    // the index so that truncation can discover and clean up this entry.
+                    // 第一次写入该 key，没有旧版本需要裁剪；仍写入 index，便于 truncate 发现并清理
+                    // 这次创建的 entry。
                     StaleStateValueByKeyHashIndex::NO_PREV_VERSION
                 };
                 Self::put_state_kv_index(batch, version, old_version, key);
@@ -1480,8 +1495,9 @@ impl StateStore {
         })
     }
 
-    // state sync doesn't query for the progress, but keeps its record by itself.
-    // TODO: change to async comment once it does like https://github.com/aptos-labs/aptos-core/blob/159b00f3d53e4327523052c1b99dd9889bf13b03/storage/backup/backup-cli/src/backup_types/state_snapshot/restore.rs#L147 or overlap at least two chunks.
+    // state sync 当前自己记录 snapshot restore progress，不通过这里查询进度。
+    // TODO: 当 state sync 像 backup restore 一样异步提交或至少重叠两个 chunk 时，改成异步模式。
+    // 参考：https://github.com/aptos-labs/aptos-core/blob/159b00f3d53e4327523052c1b99dd9889bf13b03/storage/backup/backup-cli/src/backup_types/state_snapshot/restore.rs#L147
     pub fn get_snapshot_receiver(
         self: &Arc<Self>,
         version: Version,
@@ -1576,7 +1592,7 @@ impl StateStore {
 }
 
 impl StateValueWriter<StateKey, StateValue> for StateStore {
-    // This already turns on sharded KV
+    // `write_kv_batch` 走 sharded KV 写入路径，progress metadata 与 shard batch 一起提交。
     fn write_kv_batch(
         &self,
         version: Version,
@@ -1604,6 +1620,8 @@ impl StateValueWriter<StateKey, StateValue> for StateStore {
     }
 
     fn kv_finish(&self, version: Version, usage: StateStorageUsage) -> Result<()> {
+        // KV 恢复完成后再写 usage 和 internal indexer 的版本边界。若 chunk 写入中途崩溃，
+        // `StateSnapshotKvRestoreProgress` 会让恢复继续，而不会提前把 usage 暴露为完整 snapshot。
         self.ledger_db.metadata_db().put_usage(version, usage)?;
         if let Some(internal_indexer_db) = self.internal_indexer_db.as_ref() {
             if version > 0 {
@@ -1646,7 +1664,7 @@ impl StateValueWriter<StateKey, StateValue> for StateStore {
             .get::<DbMetadataSchema>(&DbMetadataKey::StateSnapshotKvRestoreProgress(version))?
             .map(|v| v.expect_state_snapshot_progress());
 
-        // verify if internal indexer db and main db are consistent before starting the restore
+        // 开始 restore 前确认 internal indexer DB 与主 DB 的恢复进度一致。
         if let Some(internal_indexer_db) = self.internal_indexer_db.as_ref()
             && internal_indexer_db.statekeys_enabled()
         {
@@ -1656,6 +1674,8 @@ impl StateValueWriter<StateKey, StateValue> for StateStore {
                 (None, None) => (),
                 (None, Some(_)) => (),
                 (Some(main_progress), Some(indexer_progress)) => {
+                    // 主 DB 进度可以等于或落后于 indexer；如果主 DB 已经领先，继续恢复会跳过
+                    // indexer 缺失的 key，导致状态读取可用但内部索引永久有洞。
                     if main_progress.key_hash > indexer_progress.key_hash {
                         bail!(
                             "Inconsistent restore progress between main db and internal indexer db. main db: {:?}, internal indexer db: {:?}",
@@ -1695,7 +1715,7 @@ mod test_only {
     use itertools::Itertools;
 
     impl StateStore {
-        /// assumes state checkpoint at the last version
+        /// 测试辅助：假设最后一个版本带有 state checkpoint。
         pub fn commit_block_for_test<
             UpdateIter: IntoIterator<Item = (StateKey, Option<StateValue>)>,
             VersionIter: IntoIterator<Item = UpdateIter>,

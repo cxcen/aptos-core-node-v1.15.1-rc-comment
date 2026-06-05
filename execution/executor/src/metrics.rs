@@ -22,9 +22,9 @@ use std::time::Duration;
 
 pub static EXECUTE_CHUNK: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名。
         "aptos_executor_execute_chunk_seconds",
-        // metric description
+        // 指标描述。
         "The time spent in seconds of chunk execution in Aptos executor",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
     )
@@ -33,9 +33,9 @@ pub static EXECUTE_CHUNK: Lazy<Histogram> = Lazy::new(|| {
 
 pub static APPLY_CHUNK: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名。
         "aptos_executor_apply_chunk_seconds",
-        // metric description
+        // 指标描述。
         "The time spent in seconds of applying txn output chunk in Aptos executor",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
     )
@@ -44,9 +44,9 @@ pub static APPLY_CHUNK: Lazy<Histogram> = Lazy::new(|| {
 
 pub static COMMIT_CHUNK: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名。
         "aptos_executor_commit_chunk_seconds",
-        // metric description
+        // 指标描述。
         "The time spent in seconds of committing chunk in Aptos executor",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
     )
@@ -55,9 +55,9 @@ pub static COMMIT_CHUNK: Lazy<Histogram> = Lazy::new(|| {
 
 pub static GET_BLOCK_EXECUTION_OUTPUT_BY_EXECUTING: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名。
         "aptos_executor_get_block_execution_output_by_executing_seconds",
-        // metric description
+        // 指标描述。
         "The total time spent in seconds in executing execute_and_state_checkpoint in the BlockExecutorInner.",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
     )
@@ -66,9 +66,9 @@ pub static GET_BLOCK_EXECUTION_OUTPUT_BY_EXECUTING: Lazy<Histogram> = Lazy::new(
 
 pub static OTHER_TIMERS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
-        // metric name
+        // 指标名。
         "aptos_executor_other_timers_seconds",
-        // metric description
+        // 指标描述。
         "The time spent in seconds of others in Aptos executor",
         &["name"],
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
@@ -82,9 +82,9 @@ pub static EXECUTOR_ERRORS: Lazy<IntCounter> = Lazy::new(|| {
 
 pub static BLOCK_EXECUTION_WORKFLOW_WHOLE: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名。
         "aptos_executor_block_execution_workflow_whole_seconds",
-        // metric description
+        // 指标描述。
         "The total time spent in seconds in executing execute_and_state_checkpoint in the BlockExecutorInner.",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
     )
@@ -93,9 +93,9 @@ pub static BLOCK_EXECUTION_WORKFLOW_WHOLE: Lazy<Histogram> = Lazy::new(|| {
 
 pub static UPDATE_LEDGER: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名。
         "aptos_executor_ledger_update_seconds",
-        // metric description
+        // 指标描述。
         "The total time spent in ledger update in the block executor.",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
     )
@@ -104,9 +104,9 @@ pub static UPDATE_LEDGER: Lazy<Histogram> = Lazy::new(|| {
 
 pub static CHUNK_OTHER_TIMERS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
-        // metric name
+        // 指标名。
         "aptos_chunk_executor_other_seconds",
-        // metric description
+        // 指标描述。
         "The time spent in seconds of others in chunk executor.",
         &["name"],
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
@@ -116,9 +116,9 @@ pub static CHUNK_OTHER_TIMERS: Lazy<HistogramVec> = Lazy::new(|| {
 
 pub static VM_EXECUTE_CHUNK: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名。
         "aptos_executor_vm_execute_chunk_seconds",
-        // metric description
+        // 指标描述。
         "The total time spent in seconds of chunk execution in the chunk executor.",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
     )
@@ -127,9 +127,9 @@ pub static VM_EXECUTE_CHUNK: Lazy<Histogram> = Lazy::new(|| {
 
 pub static COMMIT_BLOCKS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名。
         "aptos_executor_commit_blocks_seconds",
-        // metric description
+        // 指标描述。
         "The total time spent in seconds of commiting blocks in Aptos executor ",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
     )
@@ -138,9 +138,9 @@ pub static COMMIT_BLOCKS: Lazy<Histogram> = Lazy::new(|| {
 
 pub static SAVE_TRANSACTIONS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名。
         "aptos_executor_save_transactions_seconds",
-        // metric description
+        // 指标描述。
         "The time spent in seconds of calling save_transactions to storage in Aptos executor",
         exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
     )
@@ -149,19 +149,19 @@ pub static SAVE_TRANSACTIONS: Lazy<Histogram> = Lazy::new(|| {
 
 pub static TRANSACTIONS_SAVED: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
-        // metric name
+        // 指标名。
         "aptos_executor_transactions_saved",
-        // metric description
+        // 指标描述。
         "The number of transactions saved to storage in Aptos executor"
     )
     .unwrap()
 });
 
 //////////////////////////////////////
-// EXECUTED TRANSACTION STATS COUNTERS
+// 已处理交易统计计数器。
 //////////////////////////////////////
 
-/// Count of the executed transactions since last restart.
+/// 自上次重启以来已处理交易数，按处理阶段、交易类型和状态分标签统计。
 pub static PROCESSED_TXNS_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_processed_txns_count",
@@ -171,7 +171,7 @@ pub static PROCESSED_TXNS_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the executed transactions since last restart.
+/// 自上次重启以来失败或重试交易的原因统计；详细标签是否启用由 VM 配置决定。
 pub static PROCESSED_FAILED_TXNS_REASON_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_processed_failed_txns_reason_count",
@@ -181,7 +181,7 @@ pub static PROCESSED_FAILED_TXNS_REASON_COUNT: Lazy<IntCounterVec> = Lazy::new(|
     .unwrap()
 });
 
-/// Counter of executed user transactions by payload type
+/// 按 payload 类型统计已处理的用户交易。
 pub static PROCESSED_USER_TXNS_BY_PAYLOAD: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_processed_user_transactions_by_payload",
@@ -191,7 +191,7 @@ pub static PROCESSED_USER_TXNS_BY_PAYLOAD: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of executed EntryFunction user transactions by module
+/// 按 module 统计已处理的 EntryFunction 用户交易。
 pub static PROCESSED_USER_TXNS_ENTRY_FUNCTION_BY_MODULE: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_processed_user_transactions_entry_function_by_module",
@@ -201,7 +201,7 @@ pub static PROCESSED_USER_TXNS_ENTRY_FUNCTION_BY_MODULE: Lazy<IntCounterVec> = L
     .unwrap()
 });
 
-/// Counter of executed EntryFunction user transaction for core address by method
+/// 对 core address 下的 EntryFunction 用户交易按 method 统计。
 pub static PROCESSED_USER_TXNS_ENTRY_FUNCTION_BY_CORE_METHOD: Lazy<IntCounterVec> =
     Lazy::new(|| {
         register_int_counter_vec!(
@@ -212,7 +212,7 @@ pub static PROCESSED_USER_TXNS_ENTRY_FUNCTION_BY_CORE_METHOD: Lazy<IntCounterVec
         .unwrap()
     });
 
-/// Counter of executed EntryFunction user transaction for core address by method
+/// 对 core address 相关事件按账号和 creation number 统计。
 pub static PROCESSED_USER_TXNS_CORE_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_processed_user_transactions_core_events",
@@ -315,7 +315,7 @@ pub fn update_counters_for_processed_chunk<T>(
             },
             TransactionStatus::Discard(discard_status_code) => {
                 (
-                    // Specialize duplicate txns for alerts
+                    // 把常见重复或时序错误单独标记，便于告警规则区分。
                     if *discard_status_code == StatusCode::SEQUENCE_NUMBER_TOO_OLD {
                         "discard_sequence_number_too_old"
                     } else if *discard_status_code == StatusCode::SEQUENCE_NUMBER_TOO_NEW {
@@ -325,7 +325,7 @@ pub fn update_counters_for_processed_chunk<T>(
                     } else if *discard_status_code == StatusCode::NONCE_ALREADY_USED {
                         "discard_nonce_already_used"
                     } else {
-                        // Only log if it is an interesting discard
+                        // 只有非预期 discard 才采样打日志，避免高频正常拒绝刷屏。
                         sample!(
                             SampleRate::Duration(Duration::from_secs(15)),
                             warn!(

@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 打印从本地 snapshot root 到目标 nibble path 的 JMT 节点。
+//!
+//! 命令会沿路径比较 child hash 和实际节点 hash，帮助定位缺失或损坏节点。
+//! 它只读取并打印本地 DB，不修改 tree，也不替代 state proof 校验。
+
 use crate::{
     db_debugger::common::{parse_nibble_path, DbDir},
     schema::jellyfish_merkle_node::JellyfishMerkleNodeSchema,
@@ -91,6 +96,7 @@ impl Cmd {
         target_child: Option<Nibble>,
         expected_hash: Option<HashValue>,
     ) -> Result<Option<(Version, HashValue)>> {
+        // 按 node key 读取本地 JMT 节点，并在传入 expected hash 时做本地一致性检查。
         let node_key = NodeKey::new(version, pos.clone());
         let node = db.get_node_option(&node_key, "unknown")?;
         let node_type = match node {

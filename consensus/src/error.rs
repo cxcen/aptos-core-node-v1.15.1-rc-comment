@@ -4,6 +4,10 @@
 use crate::pipeline;
 use thiserror::Error;
 
+/// 包装共识 DB 读写错误。
+///
+/// 该类型只用于错误分类和上层日志归因，不改变底层错误内容。调用方通过
+/// `error_kind()` 将它和执行、state sync、mempool、quorum store 等错误区分开。
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct DbError {
@@ -17,6 +21,10 @@ impl From<aptos_storage_interface::AptosDbError> for DbError {
     }
 }
 
+/// 包装 state sync 或执行管线在共识路径中返回的错误。
+///
+/// 共识观察者 fallback 到 state sync、以及正常 pipeline 提交失败时，都会使用该
+/// 类型保持边界清晰：错误来自同步/执行恢复路径，而不是投票安全规则本身。
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct StateSyncError {
@@ -36,6 +44,10 @@ impl From<aptos_executor_types::ExecutorError> for StateSyncError {
     }
 }
 
+/// 包装 mempool 交互错误。
+///
+/// 该错误通常表示 proposal 取交易或提交反馈阶段和 mempool 的边界失败，不代表
+/// 已形成的 block 或 quorum certificate 无效。
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct MempoolError {
@@ -43,6 +55,10 @@ pub struct MempoolError {
     inner: anyhow::Error,
 }
 
+/// 包装 Quorum Store 交互错误。
+///
+/// payload 拉取、批次证明或 QS 客户端路径失败时使用该分类，方便和本地执行、
+/// DB、SafetyRules 的错误分开统计。
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct QuorumStoreError {
@@ -50,6 +66,10 @@ pub struct QuorumStoreError {
     inner: anyhow::Error,
 }
 
+/// 包装共识数据校验错误。
+///
+/// 这类错误代表收到的数据未通过本地验证，例如 observer 消息、payload proof 或
+/// ordered proof 不满足预期。它和网络发送失败不同，属于输入可信度边界。
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct VerifyError {
@@ -57,6 +77,10 @@ pub struct VerifyError {
     inner: anyhow::Error,
 }
 
+/// 返回用于日志和指标聚合的粗粒度错误类别。
+///
+/// 这里只做类型下钻，不修改错误链。`StateSyncError` 内部如果包着
+/// `ExecutorError`，仍归类为 `Execution`，因为根因在执行器而不是同步调度。
 pub fn error_kind(e: &anyhow::Error) -> &'static str {
     if e.downcast_ref::<aptos_executor_types::ExecutorError>()
         .is_some()

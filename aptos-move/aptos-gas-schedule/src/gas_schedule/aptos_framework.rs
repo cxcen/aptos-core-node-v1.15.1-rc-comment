@@ -1,7 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines the gas parameters for Aptos Framework & Stdlib.
+//! 本模块定义 Aptos Framework native function 的 gas 参数。
+//!
+//! 该集合包含 cryptography、account、permissioned signer、transaction context、event、object、
+//! aggregator、randomness、reflection 等 native 的执行成本。它不直接表示 storage commit 成本；
+//! 写入、事件和长期存储费用仍由 gas meter 的 IO/storage fee 路径处理。
 
 use crate::{
     gas_feature_versions::{RELEASE_V1_14, RELEASE_V1_8, RELEASE_V1_9_SKIPPED},
@@ -23,13 +27,14 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [account_create_address_base: InternalGas, "account.create_address.base", 11020],
         [account_create_signer_base: InternalGas, "account.create_signer.base", 11020],
 
-        // Permissioned signer gas parameters
+        // Permissioned signer native gas 参数。
         [permission_address_base: InternalGas, { RELEASE_V1_26 => "permissioned_signer.permission_address.base"}, 11020],
         [is_permissioned_signer_base: InternalGas, { RELEASE_V1_26 => "permissioned_signer.is_permissioned_signer.base"}, 11020],
         [signer_from_permissioned_handle_base: InternalGas, { RELEASE_V1_26 => "permissioned_signer.signer_from_permissioned_handle.base"}, 11020],
 
-        // BN254 algebra gas parameters begin.
-        // Generated at time 1701559125.5498126 by `scripts/algebra-gas/update_bn254_algebra_gas_params.py` with gas_per_ns=209.10511688369482.
+        // BN254 algebra gas 参数开始。
+        // 由 `scripts/algebra-gas/update_bn254_algebra_gas_params.py` 在时间 1701559125.5498126
+        // 以 gas_per_ns=209.10511688369482 生成。
         [algebra_ark_bn254_fq12_add: InternalGas, { 12.. => "algebra.ark_bn254_fq12_add" }, 8090],
         [algebra_ark_bn254_fq12_clone: InternalGas, { 12.. => "algebra.ark_bn254_fq12_clone" }, 8070],
         [algebra_ark_bn254_fq12_deser: InternalGas, { 12.. => "algebra.ark_bn254_fq12_deser" }, 237210],
@@ -102,10 +107,11 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [algebra_ark_bn254_multi_pairing_base: InternalGas, { 12.. => "algebra.ark_bn254_multi_pairing_base" }, 234886460],
         [algebra_ark_bn254_multi_pairing_per_pair: InternalGasPerArg, { 12.. => "algebra.ark_bn254_multi_pairing_per_pair" }, 124293990],
         [algebra_ark_bn254_pairing: InternalGas, { 12.. => "algebra.ark_bn254_pairing" }, 385435650],
-        // BN254 algebra gas parameters end.
+        // BN254 algebra gas 参数结束。
 
-        // BLS12-381 algebra gas parameters begin.
-        // Generated at time 1680606720.0709136 by `scripts/algebra-gas/update_algebra_gas_params.py` with gas_per_ns=204.6.
+        // BLS12-381 algebra gas 参数开始。
+        // 由 `scripts/algebra-gas/update_algebra_gas_params.py` 在时间 1680606720.0709136
+        // 以 gas_per_ns=204.6 生成。
         [algebra_ark_bls12_381_fq12_add: InternalGas, { 8.. => "algebra.ark_bls12_381_fq12_add" }, 66860],
         [algebra_ark_bls12_381_fq12_clone: InternalGas, { 8.. => "algebra.ark_bls12_381_fq12_clone" }, 7750],
         [algebra_ark_bls12_381_fq12_deser: InternalGas, { 8.. => "algebra.ark_bls12_381_fq12_deser" }, 410970],
@@ -167,7 +173,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [algebra_ark_h2c_bls12381g1_xmd_sha256_sswu_per_msg_byte: InternalGasPerByte, { 8.. => "algebra.ark_h2c_bls12381g1_xmd_sha256_sswu_per_msg_byte" }, 1760],
         [algebra_ark_h2c_bls12381g2_xmd_sha256_sswu_base: InternalGas, { 8.. => "algebra.ark_h2c_bls12381g2_xmd_sha256_sswu_base" }, 248975550],
         [algebra_ark_h2c_bls12381g2_xmd_sha256_sswu_per_msg_byte: InternalGasPerByte, { 8.. => "algebra.ark_h2c_bls12381g2_xmd_sha256_sswu_per_msg_byte" }, 1760],
-        // BLS12-381 algebra gas parameters end.
+        // BLS12-381 algebra gas 参数结束。
 
         [bls12381_base: InternalGas, "bls12381.base", 5510],
 
@@ -215,8 +221,8 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [ristretto255_point_parse_arg: InternalGasPerArg, "ristretto255.point_parse_arg", 5510],
 
 
-        // TODO(Alin): These SHA512 gas costs could be unified with the costs in our future SHA512 module
-        // (assuming same implementation complexity, which might not be the case
+        // TODO(Alin): 这些 SHA512 gas cost 后续可与未来 SHA512 module 的成本统一，
+        // 前提是实现复杂度一致；实际可能并不完全一致。
         [ristretto255_sha512_per_byte: InternalGasPerByte, "ristretto255.scalar_sha512_per_byte", 2200],
         [ristretto255_sha512_per_hash: InternalGasPerArg, "ristretto255.scalar_sha512_per_hash", 119100],
 
@@ -238,15 +244,17 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [hash_keccak256_base: InternalGas, { 1.. => "hash.keccak256.base" }, 147040],
         [hash_keccak256_per_byte: InternalGasPerByte, { 1.. => "hash.keccak256.per_byte" }, 1650],
 
-        // Bulletproofs gas parameters begin.
-        // Generated at time 1683148919.0628748 by `scripts/algebra-gas/update_bulletproofs_gas_params.py` with gas_per_ns=10.0.
+        // Bulletproofs gas 参数开始。
+        // 由 `scripts/algebra-gas/update_bulletproofs_gas_params.py` 在时间 1683148919.0628748
+        // 以 gas_per_ns=10.0 生成。
         [bulletproofs_base: InternalGas, { 11.. => "bulletproofs.base" }, 117946510],
         [bulletproofs_per_bit_rangeproof_verify: InternalGasPerArg, { 11.. => "bulletproofs.per_bit_rangeproof_verify" }, 10042530],
         [bulletproofs_per_byte_rangeproof_deserialize: InternalGasPerByte, { 11.. => "bulletproofs.per_byte_rangeproof_deserialize" }, 1210],
-        // Bulletproofs gas parameters end.
+        // Bulletproofs gas 参数结束。
 
-        // Bulletproofs batch verify gas parameters begin.
-        // Generated at time 1738897425.2325199 by `scripts/algebra-gas/update_bulletproofs_batch_verify_gas_params.py` with gas_per_ns=37.59.
+        // Bulletproofs batch verify gas 参数开始。
+        // 由 `scripts/algebra-gas/update_bulletproofs_batch_verify_gas_params.py` 在时间 1738897425.2325199
+        // 以 gas_per_ns=37.59 生成。
         [bulletproofs_verify_base_batch_1_bits_8: InternalGas, { RELEASE_V1_28.. => "bulletproofs.verify.base_batch_1_bits_8" }, 170_995_010],
         [bulletproofs_verify_base_batch_1_bits_16: InternalGas, { RELEASE_V1_28.. => "bulletproofs.verify.base_batch_1_bits_16" }, 250_279_620],
         [bulletproofs_verify_base_batch_1_bits_32: InternalGas, { RELEASE_V1_28.. => "bulletproofs.verify.base_batch_1_bits_32" }, 397_399_290],
@@ -267,17 +275,17 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [bulletproofs_verify_base_batch_16_bits_16: InternalGas, { RELEASE_V1_28.. => "bulletproofs.verify.base_batch_16_bits_16" }, 2_023_933_570],
         [bulletproofs_verify_base_batch_16_bits_32: InternalGas, { RELEASE_V1_28.. => "bulletproofs.verify.base_batch_16_bits_32" }, 3_442_226_440],
         [bulletproofs_verify_base_batch_16_bits_64: InternalGas, { RELEASE_V1_28.. => "bulletproofs.verify.base_batch_16_bits_64" }, 6_039_527_790],
-        // Bulletproofs batch verify gas parameters end.
+        // Bulletproofs batch verify gas 参数结束。
 
         [type_info_type_of_base: InternalGas, "type_info.type_of.base", 11020],
-        // TODO(Gas): the on-chain name is wrong...
+        // TODO(Gas): 链上名称中的 abstract memory unit 命名不准确。
         [type_info_type_of_per_byte_in_str: InternalGasPerByte, "type_info.type_of.per_abstract_memory_unit", 180],
         [type_info_type_name_base: InternalGas, "type_info.type_name.base", 11020],
-        // TODO(Gas): the on-chain name is wrong...
+        // TODO(Gas): 链上名称中的 abstract memory unit 命名不准确。
         [type_info_type_name_per_byte_in_str: InternalGasPerByte, "type_info.type_name.per_abstract_memory_unit", 180],
         [type_info_chain_id_base: InternalGas, { 4.. => "type_info.chain_id.base" }, 5510],
 
-        // TODO(Gas): Fix my cost
+        // TODO(Gas): 后续需要重新校准这些 function info/dispatch 成本。
         [function_info_check_is_identifier_base: InternalGas, { RELEASE_V1_13.. => "function_info.is_identifier.base" }, 5510],
         [function_info_check_is_identifier_per_byte: InternalGasPerByte, { RELEASE_V1_13.. => "function_info.is_identifier.per_byte" }, 30],
         [function_info_check_dispatch_type_compatibility_impl_base: InternalGas, { RELEASE_V1_13.. => "function_info.check_dispatch_type_compatibility_impl.base" }, 10020],
@@ -285,13 +293,13 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [dispatchable_fungible_asset_dispatch_base: InternalGas, { RELEASE_V1_13.. => "dispatchable_fungible_asset.dispatch.base" }, 5510],
         [dispatchable_authenticate_dispatch_base: InternalGas, { RELEASE_V1_26.. => "dispatchable_authenticate.dispatch.base" }, 5510],
 
-        // Reusing SHA2-512's cost from Ristretto
+        // 复用 Ristretto 中 SHA2-512 的成本。
         [hash_sha2_512_base: InternalGas, { 4.. => "hash.sha2_512.base" }, 119100],  // 3_240 * 20
         [hash_sha2_512_per_byte: InternalGasPerByte, { 4.. => "hash.sha2_512.per_byte" }, 2200], // 60 * 20
-        // Back-of-the-envelope approximation from SHA3-256's costs (4000 base, 45 per-byte)
+        // 基于 SHA3-256 成本（4000 base，45 per-byte）的粗略估算。
         [hash_sha3_512_base: InternalGas, { 4.. => "hash.sha3_512.base" }, 165420], // 4_500 * 20
         [hash_sha3_512_per_byte: InternalGasPerByte, { 4.. => "hash.sha3_512.per_byte" }, 1830], // 50 * 20
-        // Using SHA2-256's cost
+        // 复用 SHA2-256 的成本。
         [hash_ripemd160_base: InternalGas, { 4.. => "hash.ripemd160.base" }, 110280], // 3000 * 20
         [hash_ripemd160_per_byte: InternalGasPerByte, { 4.. => "hash.ripemd160.per_byte" }, 1830], // 50 * 20
         [hash_blake2b_256_base: InternalGas, { 6.. => "hash.blake2b_256.base" }, 64330], // 1750 * 20
@@ -302,7 +310,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
 
         [transaction_context_get_txn_hash_base: InternalGas, { 10.. => "transaction_context.get_txn_hash.base" }, 7350],
         [transaction_context_get_script_hash_base: InternalGas, "transaction_context.get_script_hash.base", 7350],
-        // Based on SHA3-256's cost
+        // 基于 SHA3-256 的成本。
         [transaction_context_generate_unique_address_base: InternalGas, { 10.. => "transaction_context.generate_unique_address.base" }, 147040],
         [transaction_context_monotonically_increasing_counter_base: InternalGas, {RELEASE_V1_36.. => "transaction_context.monotonically_increasing_counter.base"}, 7350],
         [transaction_context_sender_base: InternalGas, {RELEASE_V1_12.. => "transaction_context.sender.base"}, 7350],
@@ -322,7 +330,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [code_request_publish_per_byte: InternalGasPerByte, "code.request_publish.per_byte", 70],
 
         [event_write_to_event_store_base: InternalGas, "event.write_to_event_store.base", 200060],
-        // TODO(Gas): the on-chain name is wrong...
+        // TODO(Gas): 链上名称中的 abstract memory unit 命名不准确。
         [event_write_to_event_store_per_abstract_value_unit: InternalGasPerAbstractValueUnit, "event.write_to_event_store.per_abstract_memory_unit", 610],
 
         [state_storage_get_usage_base_cost: InternalGas, "state_storage.get_usage.base", 18380],
@@ -349,10 +357,10 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [aggregator_v2_string_concat_per_byte: InternalGasPerByte, { RELEASE_V1_9_SKIPPED.. =>"aggregator_v2.string_concat.per_byte" }, 30],
 
         [object_exists_at_base: InternalGas, { 7.. => "object.exists_at.base" }, 9190],
-        // Based on SHA3-256's cost
+        // 基于 SHA3-256 的成本。
         [object_user_derived_address_base: InternalGas, { RELEASE_V1_12.. => "object.user_derived_address.base" }, 147040],
 
-        // These are dummy value, they copied from storage gas in aptos-core/aptos-vm/src/aptos_vm_impl.rs
+        // 这些是兼容旧 schedule 的占位初始值，源自早期 storage gas；不要将其理解为 storage commit 成本。
         [object_exists_at_per_byte_loaded: InternalGasPerByte, { 7.. => "object.exists_at.per_byte_loaded" }, 1830],
         [object_exists_at_per_item_loaded: InternalGas, { 7.. => "object.exists_at.per_item_loaded" }, 14700],
         [string_utils_base: InternalGas, { 8.. => "string_utils.format.base" }, 11020],
@@ -360,7 +368,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
 
         [randomness_fetch_and_inc_counter: InternalGas, { RELEASE_V1_23.. => "randomness.fetch_and_inc_counter" }, 10],
 
-        // Reflection
+        // Reflection native。
         [reflect_resolve_base: InternalGas, { RELEASE_V1_39.. => "reflect.resolve_base" }, 40960],
     ]
 );

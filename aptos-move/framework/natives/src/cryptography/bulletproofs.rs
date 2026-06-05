@@ -26,68 +26,69 @@ use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
 pub mod abort_codes {
-    /// Abort code when deserialization fails (leading 0x01 == INVALID_ARGUMENT)
-    /// NOTE: This must match the code in the Move implementation
+    /// 反序列化失败时使用的 abort code（高位 0x01 == INVALID_ARGUMENT）。
+    /// 注意：必须与 Move 实现中的常量保持一致。
     pub const NFE_DESERIALIZE_RANGE_PROOF: u64 = 0x01_0001;
 
-    /// Abort code when input value for a range proof is too large.
-    /// NOTE: This must match the code in the Move implementation
+    /// range proof 输入值超出支持范围时使用的 abort code。
+    /// 注意：必须与 Move 实现中的常量保持一致。
     pub const NFE_VALUE_OUTSIDE_RANGE: u64 = 0x01_0002;
 
-    /// Abort code when the requested range is larger than the maximum supported one.
-    /// NOTE: This must match the code in the Move implementation
+    /// 请求的 bit range 不受支持时使用的 abort code。
+    /// 注意：必须与 Move 实现中的常量保持一致。
     pub const NFE_RANGE_NOT_SUPPORTED: u64 = 0x01_0003;
 
-    /// Abort code when the requested batch size is larger than the maximum supported one.
-    /// NOTE: This must match the code in the Move implementation
+    /// 请求的 batch size 不受支持时使用的 abort code。
+    /// 注意：必须与 Move 实现中的常量保持一致。
     pub const NFE_BATCH_SIZE_NOT_SUPPORTED: u64 = 0x01_0004;
 
-    /// Abort code when the vector lengths of values and blinding factors do not match.
-    /// NOTE: This must match the code in the Move implementation
+    /// values 与 blinding factors 向量长度不一致时使用的 abort code。
+    /// 注意：必须与 Move 实现中的常量保持一致。
     pub const NFE_VECTOR_LENGTHS_MISMATCH: u64 = 0x01_0005;
 
-    /// Invalid RistrettoPoint handle for verify range proof rand base.
+    /// verify range proof 的随机基点 RistrettoPoint handle 无效。
     pub const NFE_INVALID_POINT_VERIFY_RAND_BASE: u64 = 0x0A_0001;
-    /// Invalid RistrettoPoint handle for verify range proof val base.
+    /// verify range proof 的值基点 RistrettoPoint handle 无效。
     pub const NFE_INVALID_POINT_VERIFY_VAL_BASE: u64 = 0x0A_0002;
-    /// Invalid RistrettoPoint handle for verify batch range proof rand base.
+    /// verify batch range proof 的随机基点 RistrettoPoint handle 无效。
     pub const NFE_INVALID_POINT_VERIFY_BATCH_RAND_BASE: u64 = 0x0A_0003;
-    /// Invalid RistrettoPoint handle for verify batch range proof val base.
+    /// verify batch range proof 的值基点 RistrettoPoint handle 无效。
     pub const NFE_INVALID_POINT_VERIFY_BATCH_VAL_BASE: u64 = 0x0A_0004;
-    /// Invalid RistrettoPoint handle for prove range proof rand base.
+    /// prove range proof 的随机基点 RistrettoPoint handle 无效。
     pub const NFE_INVALID_POINT_PROVE_RAND_BASE: u64 = 0x0A_0005;
-    /// Invalid RistrettoPoint handle for prove range proof val base.
+    /// prove range proof 的值基点 RistrettoPoint handle 无效。
     pub const NFE_INVALID_POINT_PROVE_VAL_BASE: u64 = 0x0A_0006;
-    /// Range proof prover (single) failed internally.
+    /// 单个 range proof prover 内部失败。
     pub const NFE_PROVER_SINGLE_FAILED: u64 = 0x0A_0007;
-    /// Invalid RistrettoPoint handle for prove batch range proof rand base.
+    /// prove batch range proof 的随机基点 RistrettoPoint handle 无效。
     pub const NFE_INVALID_POINT_PROVE_BATCH_RAND_BASE: u64 = 0x0A_0008;
-    /// Invalid RistrettoPoint handle for prove batch range proof val base.
+    /// prove batch range proof 的值基点 RistrettoPoint handle 无效。
     pub const NFE_INVALID_POINT_PROVE_BATCH_VAL_BASE: u64 = 0x0A_0009;
-    /// Range proof prover (batch) failed internally.
+    /// 批量 range proof prover 内部失败。
     pub const NFE_PROVER_BATCH_FAILED: u64 = 0x0A_000A;
-    /// Unsupported (batch_size, bit_length) combination when charging verify gas.
+    /// verify gas 计费遇到不支持的 `(batch_size, bit_length)` 组合。
     pub const NFE_VERIFY_BATCH_BITS_UNSUPPORTED: u64 = 0x0A_000B;
 }
 
-/// The Bulletproofs library only seems to support proving [0, 2^{num_bits}) ranges where num_bits is
-/// either 8, 16, 32 or 64.
+/// Bulletproofs 库当前只允许证明 `[0, 2^{num_bits})`，且 `num_bits` 为 8、16、32 或 64。
+///
+/// 不支持的 bit length 是用户输入错误，native 返回 Move abort，而不是 verification `false`。
 fn is_supported_number_of_bits(num_bits: usize) -> bool {
     matches!(num_bits, 8 | 16 | 32 | 64)
 }
 
-/// The Bulletproofs library only supports batch sizes of 1, 2, 4, 8, or 16.
-/// The restriction to powers of two is unfortunate, but remains true. (One can deal with it in
-/// in applications by having the verifier append Pedersen commitment(s) to zero.)
-/// TODO: This is not true (at least not anymore). Consider relaxing.
+/// Bulletproofs 库只允许 batch size 为 1、2、4、8 或 16。
+///
+/// power-of-two 限制并不理想；应用层可让 verifier 追加对 0 的 Pedersen commitment 来补齐。
+/// TODO：这条限制可能已经不再成立，考虑放宽。
 fn is_supported_batch_size(batch_size: usize) -> bool {
     matches!(batch_size, 1 | 2 | 4 | 8 | 16)
 }
 
-/// Public parameters of the Bulletproof range proof system, for both individual and batch proving
-/// The `party_capacity` argument is the max batch size.
-/// TODO: As explained above `is_supported_batch_size`, consider relaxing this. (Ensure it remains
-///  backwards-compatible)
+/// Bulletproof range proof 系统的公共参数，单个和批量证明共用。
+///
+/// `party_capacity` 参数是最大 batch size。
+/// TODO：如 `is_supported_batch_size` 所述，考虑在保持向后兼容的前提下放宽限制。
 static BULLETPROOF_GENERATORS: Lazy<BulletproofGens> =
     Lazy::new(|| BulletproofGens::new(MAX_RANGE_BITS, 16));
 
@@ -99,6 +100,8 @@ fn native_verify_range_proof(
     debug_assert!(ty_args.is_empty());
     debug_assert!(args.len() == 6);
 
+    // Move 实参顺序为 (commitment, val_base, rand_base, proof, num_bits, dst)；弹栈顺序相反。
+    // 支持性检查失败会 Move abort；证明本身验证失败返回 false。
     let dst = safely_pop_arg!(args, Vec<u8>);
     let num_bits = safely_pop_arg!(args, u64) as usize;
     let proof_bytes = safely_pop_arg!(args, Vec<u8>);
@@ -135,7 +138,7 @@ fn native_verify_range_proof(
             )
         })?;
 
-        // TODO(Perf): Is there a way to avoid this unnecessary cloning here?
+        // TODO(Perf)：这里能否避免不必要的复制？
         PedersenGens {
             B: *val_base,
             B_blinding: *rand_base,
@@ -153,6 +156,8 @@ fn native_verify_batch_range_proof(
     debug_assert!(ty_args.is_empty());
     debug_assert!(args.len() == 6);
 
+    // Move 实参顺序为 (commitments, val_base, rand_base, proof, num_bits, dst)；弹栈顺序相反。
+    // commitment 字节会构造成压缩 Ristretto 点，实际合法性由 Bulletproofs verifier 检查。
     let dst = safely_pop_arg!(args, Vec<u8>);
     let num_bits = safely_pop_arg!(args, u64) as usize;
     let proof_bytes = safely_pop_arg!(args, Vec<u8>);
@@ -201,7 +206,7 @@ fn native_verify_batch_range_proof(
             )
         })?;
 
-        // TODO(Perf): Is there a way to avoid this unnecessary cloning here?
+        // TODO(Perf)：这里能否避免不必要的复制？
         PedersenGens {
             B: *val_base,
             B_blinding: *rand_base,
@@ -212,7 +217,7 @@ fn native_verify_batch_range_proof(
 }
 
 #[cfg(feature = "testing")]
-/// This is a test-only native that charges zero gas. It is only exported in testing mode.
+/// 仅测试模式导出的 native，不收取 gas。
 fn native_test_only_prove_range(
     context: &mut SafeNativeContext,
     ty_args: &[Type],
@@ -221,6 +226,8 @@ fn native_test_only_prove_range(
     debug_assert!(ty_args.is_empty());
     debug_assert!(args.len() == 6);
 
+    // Move 实参顺序为 (v, v_blinding, num_bits, dst, val_base, rand_base)；弹栈顺序相反。
+    // 测试 native 仍保持与公开验证 native 一致的 range 和 handle 检查。
     let rand_base_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
     let val_base_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
     let dst = safely_pop_arg!(args, Vec<u8>);
@@ -238,12 +245,12 @@ fn native_test_only_prove_range(
         ));
     }
 
-    // Make sure only the first 64 bits are set.
+    // 确保只有低 64 位被置位；否则输入值不属于被证明的 u64 range。
     if !v.as_bytes()[8..].iter().all(|&byte| byte == 0u8) {
         return Err(SafeNativeError::abort(abort_codes::NFE_VALUE_OUTSIDE_RANGE));
     }
 
-    // Convert Scalar to u64.
+    // 把标量低 64 位按小端解释为 u64。
     let v = LittleEndian::read_u64(v.as_bytes());
 
     let mut t = Transcript::new(dst.as_slice());
@@ -265,14 +272,14 @@ fn native_test_only_prove_range(
             )
         })?;
 
-        // TODO(Perf): Is there a way to avoid this unnecessary cloning here?
+        // TODO(Perf)：这里能否避免不必要的复制？
         PedersenGens {
             B: *val_base,
             B_blinding: *rand_base,
         }
     };
 
-    // Construct a range proof.
+    // 构造 range proof；prover 内部失败映射为 Move internal abort code。
     let (proof, commitment) = bulletproofs::RangeProof::prove_single(
         &BULLETPROOF_GENERATORS,
         &pg,
@@ -295,7 +302,7 @@ fn native_test_only_prove_range(
 }
 
 #[cfg(feature = "testing")]
-/// This is a test-only native that charges zero gas. It is only exported in testing mode.
+/// 仅测试模式导出的 native，不收取 gas。
 fn native_test_only_batch_prove_range(
     context: &mut SafeNativeContext,
     ty_args: &[Type],
@@ -304,6 +311,8 @@ fn native_test_only_batch_prove_range(
     debug_assert!(ty_args.is_empty());
     debug_assert!(args.len() == 6);
 
+    // Move 实参顺序为 (vs, v_blindings, num_bits, dst, val_base, rand_base)；弹栈顺序相反。
+    // 长度不匹配、batch size 不支持或值超出 u64 range 都是 Move abort。
     let rand_base_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
     let val_base_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
     let dst = safely_pop_arg!(args, Vec<u8>);
@@ -340,7 +349,7 @@ fn native_test_only_batch_prove_range(
         ));
     }
 
-    // Make sure only the first 64 bits are set for each Scalar.
+    // 确保每个标量只有低 64 位被置位。
     if !vs
         .iter()
         .all(|v| v.as_bytes()[8..].iter().all(|&byte| byte == 0u8))
@@ -348,7 +357,7 @@ fn native_test_only_batch_prove_range(
         return Err(SafeNativeError::abort(abort_codes::NFE_VALUE_OUTSIDE_RANGE));
     }
 
-    // Convert each Scalar to u64.
+    // 把每个标量的低 64 位按小端解释为 u64。
     let vs = vs
         .iter()
         .map(|v| LittleEndian::read_u64(v.as_bytes()))
@@ -373,14 +382,14 @@ fn native_test_only_batch_prove_range(
             )
         })?;
 
-        // TODO(Perf): Is there a way to avoid this unnecessary cloning here?
+        // TODO(Perf)：这里能否避免不必要的复制？
         PedersenGens {
             B: *val_base,
             B_blinding: *rand_base,
         }
     };
 
-    // Construct a range proof.
+    // 构造批量 range proof；prover 内部失败映射为 Move internal abort code。
     let (proof, commitments) = bulletproofs::RangeProof::prove_multiple(
         &BULLETPROOF_GENERATORS,
         &pg,
@@ -408,11 +417,13 @@ fn native_test_only_batch_prove_range(
 }
 
 /***************************************************************************************************
- * module
+ * 模块
  *
  **************************************************************************************************/
-/// Helper function to gas meter and verify a single Bulletproof range proof for a Pedersen
-/// commitment with `pc_gens` as its commitment key.
+/// 对单个 Pedersen commitment 的 Bulletproof range proof 进行 gas 计费并验证。
+///
+/// `pc_gens` 提供 commitment key。proof 反序列化失败是 Move abort；proof 与 commitment
+/// 不匹配或 transcript 错误则返回 `false`。
 fn verify_range_proof(
     context: &mut SafeNativeContext,
     comm_point: &CompressedRistretto,
@@ -436,7 +447,7 @@ fn verify_range_proof(
         },
     };
 
-    // The (Bullet)proof size is $\log_2(num_bits)$ and its verification time is $O(num_bits)$
+    // Bulletproof 的 proof 大小为 $\log_2(num_bits)$，验证时间为 $O(num_bits)$。
     context.charge(BULLETPROOFS_PER_BIT_RANGEPROOF_VERIFY * NumArgs::new(bit_length as u64))?;
 
     let mut ver_trans = Transcript::new(dst.as_slice());
@@ -454,8 +465,10 @@ fn verify_range_proof(
     Ok(smallvec![Value::bool(success)])
 }
 
-/// Helper function to gas meter and verify a batch Bulletproof range proof for Pedersen
-/// commitments with `pc_gens` as their commitment keys.
+/// 对一组 Pedersen commitments 的批量 Bulletproof range proof 进行 gas 计费并验证。
+///
+/// `(batch_size, bit_length)` 必须先通过支持性检查；计费组合未知时返回 Move abort。
+/// proof 语义验证失败返回 `false`。
 fn verify_batch_range_proof(
     context: &mut SafeNativeContext,
     comm_points: &[CompressedRistretto],
@@ -490,7 +503,7 @@ fn verify_batch_range_proof(
     Ok(smallvec![Value::bool(success)])
 }
 
-/// Charges base gas fee for verifying and deserializing a Bulletproof range proof.
+/// 为 Bulletproof range proof 的反序列化和验证收取基础 gas。
 fn charge_gas(
     context: &mut SafeNativeContext,
     batch_size: usize,

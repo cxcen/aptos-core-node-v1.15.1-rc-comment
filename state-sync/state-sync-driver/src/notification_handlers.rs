@@ -30,13 +30,16 @@ use std::{
     time::Instant,
 };
 
-/// A notification for new data that has been committed to storage
+/// storage 已经提交新数据后的 driver 内部通知。
 #[derive(Clone, Debug)]
 pub enum CommitNotification {
     CommittedStateSnapshot(CommittedStateSnapshot),
 }
 
-/// A commit notification for the new state snapshot
+/// state snapshot 完成提交后的通知内容。
+///
+/// 该结构只用于 state value bootstrap 路径：状态值已写入并 finalize，随后需要把对应交易、事件和
+/// 最后提交的 state index 通知给 driver。
 #[derive(Clone, Debug)]
 pub struct CommittedStateSnapshot {
     pub committed_transaction: CommittedTransactions,
@@ -44,7 +47,10 @@ pub struct CommittedStateSnapshot {
     pub version: Version,
 }
 
-/// A commit notification for new transactions
+/// 新提交交易和可订阅事件的通知负载。
+///
+/// 该负载会被发送给 mempool、event subscription service 和 storage service。通知失败不会改变
+/// 已经提交的存储状态，但会向 driver 返回错误用于日志和指标。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommittedTransactions {
     pub events: Vec<ContractEvent>,
@@ -70,8 +76,10 @@ impl CommitNotification {
         CommitNotification::CommittedStateSnapshot(committed_states)
     }
 
-    /// Handles the commit notification by notifying mempool, the event
-    /// subscription service and the storage service.
+    /// 处理提交后通知，依次通知 storage service、mempool 和事件订阅服务。
+    ///
+    /// storage service 先获知最新版本，以便唤醒 optimistic fetch；mempool 随后删除已提交交易；
+    /// event subscription 最后分发事件。这里不回滚 commit，任何通知错误只返回给调用方处理。
     pub async fn handle_transaction_notification<
         M: MempoolNotificationSender,
         S: StorageServiceNotificationSender,
@@ -84,7 +92,7 @@ impl CommitNotification {
         event_subscription_service: Arc<Mutex<EventSubscriptionService>>,
         mut storage_service_notification_handler: StorageServiceNotificationHandler<S>,
     ) -> Result<(), Error> {
-        // Log the highest synced version and timestamp
+        // 记录本次通知对应的最高同步版本和链上时间戳。
         let blockchain_timestamp_usecs = latest_synced_ledger_info.ledger_info().timestamp_usecs();
         debug!(
             LogSchema::new(LogEntry::NotificationHandler).message(&format!(
@@ -93,17 +101,17 @@ impl CommitNotification {
             ))
         );
 
-        // Notify the storage service of the committed transactions
+        // 通知 storage service 新版本可读，供服务端唤醒等待中的 optimistic fetch。
         storage_service_notification_handler
             .notify_storage_service_of_committed_transactions(latest_synced_version)
             .await?;
 
-        // Notify mempool of the committed transactions
+        // 通知 mempool 删除已提交交易并更新账户序列号相关状态。
         mempool_notification_handler
             .notify_mempool_of_committed_transactions(transactions, blockchain_timestamp_usecs)
             .await?;
 
-        // Notify the event subscription service of the events
+        // 通知事件订阅服务分发本版本事件。
         event_subscription_service
             .lock()
             .notify_events(latest_synced_version, events)?;
@@ -112,18 +120,20 @@ impl CommitNotification {
     }
 }
 
-/// A simple wrapper for a commit notification listener
+/// commit notification listener 的薄封装。
+///
+/// 实现 `Stream` 后，driver 主循环可以直接在 `select!` 中等待 storage synchronizer 发来的提交通知。
 pub struct CommitNotificationListener {
-    // The listener for commit notifications
+    // commit notification 的接收端；sender 由 storage synchronizer pipeline 持有。
     commit_notification_listener: mpsc::UnboundedReceiver<CommitNotification>,
 }
 
 impl CommitNotificationListener {
     pub fn new() -> (mpsc::UnboundedSender<CommitNotification>, Self) {
-        // Create a channel to send and receive commit notifications
+        // 创建无界 channel；提交通知不能因为 driver 短暂繁忙而阻塞同步器的 post-process 任务。
         let (commit_notification_sender, commit_notification_listener) = mpsc::unbounded();
 
-        // Create and return the sender and listener
+        // 返回 sender 给 storage synchronizer，listener 由 driver 持有。
         let commit_notification_listener = Self {
             commit_notification_listener,
         };
@@ -145,19 +155,22 @@ impl FusedStream for CommitNotificationListener {
     }
 }
 
-/// A consensus sync request for a specified target ledger info or duration
+/// consensus 要求 state sync 完成的同步请求。
+///
+/// `SyncDuration` 保存请求开始时间和持续时间；`SyncTarget` 保存必须同步到的目标 ledger info。
+/// 该 enum 被放在 `Arc<Mutex<_>>` 中共享给 continuous syncer，用于限制 stream target。
 pub enum ConsensusSyncRequest {
-    SyncDuration(Instant, ConsensusSyncDurationNotification), // The start time and duration to sync for
-    SyncTarget(ConsensusSyncTargetNotification),              // The target ledger info to sync to
+    SyncDuration(Instant, ConsensusSyncDurationNotification), // 同步持续时间请求及其开始时间。
+    SyncTarget(ConsensusSyncTargetNotification),              // 同步到目标 ledger info 的请求。
 }
 
 impl ConsensusSyncRequest {
-    /// Returns a new sync target request
+    /// 创建新的 target 同步请求。
     pub fn new_with_target(sync_target_notification: ConsensusSyncTargetNotification) -> Self {
         ConsensusSyncRequest::SyncTarget(sync_target_notification)
     }
 
-    /// Returns a new sync duration request
+    /// 创建新的 duration 同步请求，并记录开始时间。
     pub fn new_with_duration(
         start_time: Instant,
         sync_duration_notification: ConsensusSyncDurationNotification,
@@ -165,7 +178,7 @@ impl ConsensusSyncRequest {
         ConsensusSyncRequest::SyncDuration(start_time, sync_duration_notification)
     }
 
-    /// Returns the sync target (if one exists)
+    /// 如果请求包含固定 target ledger info，则返回该 target。
     pub fn get_sync_target(&self) -> Option<LedgerInfoWithSignatures> {
         match self {
             ConsensusSyncRequest::SyncTarget(sync_target_notification) => {
@@ -175,12 +188,15 @@ impl ConsensusSyncRequest {
         }
     }
 
-    /// Returns true iff the sync request is a duration request
+    /// 如果该请求是 duration request，返回 true。
     pub fn is_sync_duration_request(&self) -> bool {
         matches!(self, ConsensusSyncRequest::SyncDuration(_, _))
     }
 
-    /// Returns true iff the sync request has been satisfied
+    /// 判断请求是否已经满足。
+    ///
+    /// duration request 只看本地时间是否达到持续时间；target request 比较最新 synced ledger info
+    /// 版本是否达到目标版本。调用方还必须额外等待 storage synchronizer drain。
     pub fn sync_request_satisfied(
         &self,
         latest_synced_ledger_info: &LedgerInfoWithSignatures,
@@ -188,35 +204,38 @@ impl ConsensusSyncRequest {
     ) -> bool {
         match self {
             ConsensusSyncRequest::SyncDuration(start_time, sync_duration_notification) => {
-                // Get the duration and the current time
+                // 读取请求持续时间和当前时间。
                 let sync_duration = sync_duration_notification.get_duration();
                 let current_time = time_service.now();
 
-                // Check if the duration has been reached
+                // 判断持续时间是否已经达到。
                 current_time.duration_since(*start_time) >= sync_duration
             },
             ConsensusSyncRequest::SyncTarget(sync_target_notification) => {
-                // Get the sync target version and latest synced version
+                // 比较目标版本和当前最新 synced ledger info 版本。
                 let sync_target = sync_target_notification.get_target();
                 let sync_target_version = sync_target.ledger_info().version();
                 let latest_synced_version = latest_synced_ledger_info.ledger_info().version();
 
-                // Check if we've satisfied the target
+                // 达到或超过目标即认为请求满足；超过目标会在响应阶段转成错误。
                 latest_synced_version >= sync_target_version
             },
         }
     }
 }
 
-/// A simple handler for consensus or consensus observer notifications
+/// consensus 或 consensus observer 通知处理器。
+///
+/// 该 handler 保存 active sync request 和原始 consensus listener。任何来自 consensus 的请求都带有
+/// 响应通道；driver 必须在成功、失败或拒绝时调用对应 `respond_*`，否则上游会一直等待。
 pub struct ConsensusNotificationHandler {
-    // The listener for notifications from consensus
+    // consensus/observer 通知接收端。
     consensus_listener: ConsensusNotificationListener,
 
-    // The latest consensus sync request that has been received
+    // 当前阻塞 consensus 的同步请求；`None` 表示 consensus/observer 已经可以接管执行。
     consensus_sync_request: Arc<Mutex<Option<ConsensusSyncRequest>>>,
 
-    // The time service
+    // 时间服务，用于 duration request 起点和满足判断。
     time_service: TimeService,
 }
 
@@ -232,25 +251,30 @@ impl ConsensusNotificationHandler {
         }
     }
 
-    /// Returns true iff there is a sync request currently blocking consensus
+    /// 如果存在正在阻塞 consensus 的 active sync request，返回 true。
     pub fn active_sync_request(&self) -> bool {
         self.consensus_sync_request.lock().is_some()
     }
 
-    /// Returns the active sync request that consensus is waiting on
+    /// 返回 active sync request 的共享句柄。
+    ///
+    /// continuous syncer 读取该句柄来限制 stream target；写入和清除只由 driver 主循环执行。
     pub fn get_sync_request(&self) -> Arc<Mutex<Option<ConsensusSyncRequest>>> {
         self.consensus_sync_request.clone()
     }
 
-    /// Initializes the sync duration request received from consensus
+    /// 初始化来自 consensus 的 duration 同步请求。
+    ///
+    /// 只保存请求和开始时间，不立即回复 consensus；driver 会在持续时间满足且存储 pipeline drain 后
+    /// 再调用响应函数。
     pub async fn initialize_sync_duration_request(
         &mut self,
         sync_duration_notification: ConsensusSyncDurationNotification,
     ) -> Result<(), Error> {
-        // Get the current time
+        // 使用 time service 记录请求开始时间，测试可控。
         let start_time = self.time_service.now();
 
-        // Save the request so we can notify consensus once we've hit the duration
+        // 保存请求，后续由 driver progress loop 检查满足条件并响应。
         let consensus_sync_request =
             ConsensusSyncRequest::new_with_duration(start_time, sync_duration_notification);
         self.consensus_sync_request = Arc::new(Mutex::new(Some(consensus_sync_request)));
@@ -258,21 +282,24 @@ impl ConsensusNotificationHandler {
         Ok(())
     }
 
-    /// Initializes the sync target request received from consensus
+    /// 初始化来自 consensus 的 target 同步请求。
+    ///
+    /// 目标必须不小于本地 committed 和 pre-committed 边界；否则说明请求落后或执行交接异常，需要
+    /// 立即响应错误。目标已经 committed 时立即成功响应。
     pub async fn initialize_sync_target_request(
         &mut self,
         sync_target_notification: ConsensusSyncTargetNotification,
         latest_pre_committed_version: Version,
         latest_synced_ledger_info: LedgerInfoWithSignatures,
     ) -> Result<(), Error> {
-        // Get the target sync version and latest committed version
+        // 读取目标版本和当前 committed 版本。
         let sync_target_version = sync_target_notification
             .get_target()
             .ledger_info()
             .version();
         let latest_committed_version = latest_synced_ledger_info.ledger_info().version();
 
-        // If the target version is old, return an error to consensus (something is wrong!)
+        // 目标早于 committed 或 pre-committed 边界，说明 consensus 请求已经过期或交接状态异常。
         if sync_target_version < latest_committed_version
             || sync_target_version < latest_pre_committed_version
         {
@@ -285,7 +312,7 @@ impl ConsensusNotificationHandler {
             return error;
         }
 
-        // If the committed version is at the target, return successfully
+        // 本地 committed ledger info 已达到目标，直接成功响应。
         if sync_target_version == latest_committed_version {
             info!(
                 LogSchema::new(LogEntry::NotificationHandler).message(&format!(
@@ -299,7 +326,8 @@ impl ConsensusNotificationHandler {
             return result;
         }
 
-        // If the pre-committed version is already at the target, something has else gone wrong
+        // pre-committed 已到目标但 committed 尚未到，说明存在未完成 ledger commit，不能让 state
+        // sync 接管该目标。
         if sync_target_version == latest_pre_committed_version {
             let error = Err(Error::InvalidSyncRequest(
                 sync_target_version,
@@ -309,7 +337,7 @@ impl ConsensusNotificationHandler {
             return error;
         }
 
-        // Save the request so we can notify consensus once we've hit the target
+        // 保存请求，等待 continuous syncer 推进到目标并由 driver 响应。
         let consensus_sync_request =
             ConsensusSyncRequest::new_with_target(sync_target_notification);
         self.consensus_sync_request = Arc::new(Mutex::new(Some(consensus_sync_request)));
@@ -317,17 +345,19 @@ impl ConsensusNotificationHandler {
         Ok(())
     }
 
-    /// Notifies consensus of a satisfied sync request, and removes the active request.
-    /// Note: this assumes that the sync request has already been checked for satisfaction.
+    /// 通知 consensus active sync request 已满足，并清除该请求。
+    ///
+    /// 调用方必须已经确认请求满足且 storage synchronizer 已经 drain。本函数消费保存的 notification，
+    /// 并通过其中的 responder 回复 consensus。
     pub async fn handle_satisfied_sync_request(
         &mut self,
         latest_synced_ledger_info: LedgerInfoWithSignatures,
     ) -> Result<(), Error> {
-        // Remove the active sync request
+        // 先取走请求，避免响应过程中重入或后续检查重复响应。
         let mut sync_request_lock = self.consensus_sync_request.lock();
         let consensus_sync_request = sync_request_lock.take();
 
-        // Notify consensus of the satisfied request
+        // 按请求类型回复 consensus。
         match consensus_sync_request {
             Some(ConsensusSyncRequest::SyncDuration(_, sync_duration_notification)) => {
                 self.respond_to_sync_duration_notification(
@@ -337,12 +367,12 @@ impl ConsensusNotificationHandler {
                 )?;
             },
             Some(ConsensusSyncRequest::SyncTarget(sync_target_notification)) => {
-                // Get the sync target version and latest synced version
+                // target request 需要确认没有同步越过目标版本。
                 let sync_target = sync_target_notification.get_target();
                 let sync_target_version = sync_target.ledger_info().version();
                 let latest_synced_version = latest_synced_ledger_info.ledger_info().version();
 
-                // Check if we've synced beyond the target. If so, notify consensus with an error.
+                // 如果超过目标，说明 stream/proof 上界控制失败，必须以错误响应 consensus。
                 if latest_synced_version > sync_target_version {
                     let error = Err(Error::SyncedBeyondTarget(
                         latest_synced_version,
@@ -355,7 +385,7 @@ impl ConsensusNotificationHandler {
                     return error;
                 }
 
-                // Otherwise, notify consensus that the target has been reached
+                // 精确达到目标，成功响应。
                 self.respond_to_sync_target_notification(sync_target_notification, Ok(()))?;
             },
             None => { /* Nothing needs to be done */ },
@@ -364,19 +394,22 @@ impl ConsensusNotificationHandler {
         Ok(())
     }
 
-    /// Responds to consensus for a sync duration notification using the specified result
+    /// 使用指定结果回复 consensus duration notification。
+    ///
+    /// `latest_synced_ledger_info` 只在 duration request 成功完成时返回给 consensus，用作交接时的
+    /// 证明边界。发送失败表示上游响应通道已关闭。
     pub fn respond_to_sync_duration_notification(
         &self,
         sync_duration_notification: ConsensusSyncDurationNotification,
         result: Result<(), Error>,
         latest_synced_ledger_info: Option<LedgerInfoWithSignatures>,
     ) -> Result<(), Error> {
-        // Wrap the result in an error that consensus can process
+        // 把 driver 内部错误转换为 consensus notification 能理解的错误类型。
         let result = result.map_err(|error| {
             aptos_consensus_notifications::Error::UnexpectedErrorEncountered(format!("{:?}", error))
         });
 
-        // Send the result
+        // 通过原 notification responder 回复上游。
         info!(
             LogSchema::new(LogEntry::NotificationHandler).message(&format!(
                 "Responding to consensus sync duration notification with message: {:?}",
@@ -397,18 +430,18 @@ impl ConsensusNotificationHandler {
             })
     }
 
-    /// Responds to consensus for a sync notification using the specified result
+    /// 使用指定结果回复 consensus target sync notification。
     pub fn respond_to_sync_target_notification(
         &self,
         sync_target_notification: ConsensusSyncTargetNotification,
         result: Result<(), Error>,
     ) -> Result<(), Error> {
-        // Wrap the result in an error that consensus can process
+        // 把 driver 内部错误转换为 consensus notification 能理解的错误类型。
         let result = result.map_err(|error| {
             aptos_consensus_notifications::Error::UnexpectedErrorEncountered(format!("{:?}", error))
         });
 
-        // Send the result
+        // 通过原 notification responder 回复上游。
         info!(
             LogSchema::new(LogEntry::NotificationHandler).message(&format!(
                 "Responding to consensus sync target notification with message: {:?}",
@@ -425,18 +458,21 @@ impl ConsensusNotificationHandler {
             })
     }
 
-    /// Responds successfully to consensus for a commit notification
+    /// 回复 consensus commit notification。
+    ///
+    /// commit notification 无论处理成功或失败都必须响应；否则 consensus 的提交路径可能等待 state
+    /// sync ack。错误只影响上游感知，不回滚已提交存储。
     pub fn respond_to_commit_notification(
         &self,
         commit_notification: ConsensusCommitNotification,
         result: Result<(), Error>,
     ) -> Result<(), Error> {
-        // Wrap the result in an error that consensus can process
+        // 把 driver 内部错误转换为 consensus notification 能理解的错误类型。
         let result = result.map_err(|error| {
             aptos_consensus_notifications::Error::UnexpectedErrorEncountered(format!("{:?}", error))
         });
 
-        // Send the result
+        // 通过原 notification responder 回复上游。
         debug!(
             LogSchema::new(LogEntry::NotificationHandler).message(&format!(
                 "Responding to consensus commit notification with message: {:?}",
@@ -465,26 +501,27 @@ impl FusedStream for ConsensusNotificationHandler {
     }
 }
 
-/// A notification for error transactions and events that have been committed to
-/// storage.
+/// storage synchronizer 处理某个 data notification 失败后的错误通知。
+///
+/// `notification_id` 用于让 driver 向 streaming service 反馈对应 payload 无效，从而终止 stream。
 #[derive(Clone, Debug, Serialize)]
 pub struct ErrorNotification {
     pub error: Error,
     pub notification_id: NotificationId,
 }
 
-/// A simple wrapper for an error notification listener
+/// error notification listener 的薄封装。
 pub struct ErrorNotificationListener {
-    // The listener for error notifications
+    // error notification 接收端；sender 由 storage synchronizer 各阶段持有。
     error_notification_listener: mpsc::UnboundedReceiver<ErrorNotification>,
 }
 
 impl ErrorNotificationListener {
     pub fn new() -> (mpsc::UnboundedSender<ErrorNotification>, Self) {
-        // Create a channel to send and receive error notifications
+        // 创建无界 channel，避免错误上报因 driver 短暂繁忙而阻塞 synchronizer 阶段任务。
         let (error_notification_sender, error_notification_listener) = mpsc::unbounded();
 
-        // Create and return the sender and listener
+        // 返回 sender 给 synchronizer，listener 交给 driver 主循环。
         let error_notification_listener = Self {
             error_notification_listener,
         };
@@ -506,7 +543,10 @@ impl FusedStream for ErrorNotificationListener {
     }
 }
 
-/// A simple handler for sending notifications to mempool
+/// 向 mempool 发送 commit 通知的 handler。
+///
+/// handler 只持有 mempool notification sender；通知失败不会改变已经提交的账本状态，但会让 driver
+/// 记录错误并返回给调用链。
 #[derive(Clone)]
 pub struct MempoolNotificationHandler<M> {
     mempool_notification_sender: M,
@@ -519,7 +559,10 @@ impl<M: MempoolNotificationSender> MempoolNotificationHandler<M> {
         }
     }
 
-    /// Notifies mempool that transactions have been committed.
+    /// 通知 mempool 指定交易已经提交。
+    ///
+    /// mempool 会据此移除已提交交易并更新相关账户状态。该调用是异步的，失败通常表示 mempool
+    /// 服务已关闭或 channel 断开。
     pub async fn notify_mempool_of_committed_transactions(
         &mut self,
         committed_transactions: Vec<Transaction>,
@@ -542,7 +585,9 @@ impl<M: MempoolNotificationSender> MempoolNotificationHandler<M> {
     }
 }
 
-/// A simple handler for sending notifications to the storage service
+/// 向 storage service 发送新提交版本通知的 handler。
+///
+/// storage service 用该通知更新 optimistic fetch 等等待中的请求；通知失败不会回滚 commit。
 #[derive(Clone)]
 pub struct StorageServiceNotificationHandler<M> {
     storage_service_notification_sender: M,
@@ -555,18 +600,18 @@ impl<M: StorageServiceNotificationSender> StorageServiceNotificationHandler<M> {
         }
     }
 
-    /// Notifies the storage service that transactions have been committed
+    /// 通知 storage service 本地已经提交到 `highest_synced_version`。
     pub async fn notify_storage_service_of_committed_transactions(
         &mut self,
         highest_synced_version: u64,
     ) -> Result<(), Error> {
-        // Notify the storage service
+        // 通过 storage service notification sender 发送最新可读版本。
         let result = self
             .storage_service_notification_sender
             .notify_new_commit(highest_synced_version)
             .await;
 
-        // Log any errors
+        // 通知失败只记录并返回错误；数据已经写入存储，不能在这里回滚。
         if let Err(error) = result {
             let error = Error::NotifyStorageServiceError(format!("{:?}", error));
             error!(LogSchema::new(LogEntry::NotificationHandler)

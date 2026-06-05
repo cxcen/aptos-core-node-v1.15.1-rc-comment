@@ -1,7 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This crate provides in-memory representation of Aptos core data structures used by the executor.
+//! 本 crate 提供 executor 使用的 Aptos 核心数据结构内存表示。
+//!
+//! 主要组件是 scratchpad sparse Merkle tree：它把未提交交易产生的状态变更挂在已提交
+//! storage root 之上，让执行器能够在不落盘的情况下查询“基础状态 + 待提交输出”。
 
 mod sparse_merkle;
 

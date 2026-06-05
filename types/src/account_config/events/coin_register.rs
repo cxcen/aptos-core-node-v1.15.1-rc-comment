@@ -14,6 +14,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// account 模块 `CoinRegister` 事件的 Rust 表示。
 pub struct CoinRegister {
     pub account: AccountAddress,
     pub type_info: TypeInfoResource,

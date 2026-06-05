@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 生产 randomness DKG 的 PVSS 实现。
+//!
+//! RealDKG 使用 dealer epoch 的 validator consensus key 签发 transcript，并为
+//! target validator set 的加密公钥生成可验证分享。`aux` 数据中绑定
+//! `(epoch, author)`，用于防止 transcript 在不同 epoch 或 dealer 身份间重放。
+
 use crate::{
     dkg::{
         randomness_dkg::{DKGSessionMetadata, DKGTrait, MayHaveRoundingSummary, RoundingSummary},
@@ -44,15 +50,15 @@ pub type EncPK = <WTrx as TranscriptCore>::EncryptPubKey;
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct DKGPvssConfig {
     pub epoch: u64,
-    // weighted config for randomness generation
+    // 随机数生成使用的加权阈值配置。
     pub wconfig: SSConfig,
-    // Kept for BCS backward compatibility (was used for fast path randomness).
+    // 为 BCS 向后兼容保留，历史上用于 fast path randomness。
     pub fast_wconfig: Option<SSConfig>,
-    // DKG public parameters
+    // DKG public parameters。
     pub pp: DkgPP,
-    // DKG encryption public keys
+    // target validator 的 DKG 加密公钥。
     pub eks: Vec<EncPK>,
-    // Some metrics for caller to consume.
+    // 调用方可消费的取整摘要指标。
     #[serde(skip)]
     pub rounding_summary: RoundingSummary,
 }
@@ -149,6 +155,10 @@ pub fn build_dkg_pvss_config(
 #[derive(Debug)]
 pub struct RealDKG {}
 
+/// Real DKG 的 public parameters。
+///
+/// 包含 session metadata、按 target validator stake 取整后的 PVSS 配置，以及按
+/// dealer validator set 构造的 verifier。
 #[derive(Clone, Debug)]
 pub struct RealDKGPublicParams {
     pub session_metadata: DKGSessionMetadata,
@@ -164,21 +174,21 @@ impl MayHaveRoundingSummary for RealDKGPublicParams {
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Transcripts {
-    // transcript for main path
+    // main path transcript。
     pub main: WTrx,
-    // transcript for fast path (kept for BCS serialization compatibility)
+    // fast path transcript，为 BCS 序列化兼容保留。
     pub fast: Option<WTrx>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct DealtPubKeyShares {
-    // dealt public key share for main path
+    // main path 的 dealt public key share。
     pub main: <WTrx as TranscriptCore>::DealtPubKeyShare,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct DealtSecretKeyShares {
-    // dealt secret key share for main path
+    // main path 的 dealt secret key share。
     pub main: <WTrx as TranscriptCore>::DealtSecretKeyShare,
 }
 
@@ -264,13 +274,13 @@ impl DKGTrait for RealDKG {
         }
     }
 
-    /// Perform extra necessary checks missing in `verify_transcript`.
+    /// 执行 `verify_transcript` 不覆盖的额外检查。
     ///
-    /// Additionally:
-    /// - (needed in block proposal validation) if `check_voting_power`,
-    ///   also check if the dealer set specified in the transcript has enough voting power;
-    /// - (needed in peer transcript verification) if `ensures_single_dealer` is set,
-    ///   also check if the dealer set specified in the transcript only contains the peer.
+    /// 额外语义：
+    /// - block proposal 校验需要 `check_voting_power`，以确认 transcript dealer 集合
+    ///   具备足够 voting power；
+    /// - peer transcript 校验可设置 `ensures_single_dealer`，确认 transcript 中的
+    ///   dealer 集合只包含该 peer。
     fn verify_transcript_extra(
         trx: &Self::Transcript,
         verifier: &ValidatorVerifier,
@@ -303,12 +313,12 @@ impl DKGTrait for RealDKG {
         Ok(())
     }
 
-    /// NOTE: this is used in VM.
+    /// 注意：VM 中会调用该 transcript 校验。
     fn verify_transcript(
         params: &Self::PublicParams,
         trx: &Self::Transcript,
     ) -> anyhow::Result<()> {
-        // Verify dealer indices are valid.
+        // 先确认 transcript 中的 dealer index 均落在 dealer validator set 范围内。
         let dealers = trx
             .main
             .get_dealers()
@@ -359,7 +369,7 @@ impl DKGTrait for RealDKG {
         let mut agg = accumulator.main.to_aggregated();
         agg.aggregate_with(&params.pvss_config.wconfig, &element.main)
             .expect("Transcript aggregation failed");
-        accumulator.main = agg.normalize(); // TODO: this should be updated
+        accumulator.main = agg.normalize(); // TODO: 后续可更新 normalize 策略。
         accumulator.fast = None;
     }
 
@@ -382,7 +392,7 @@ impl DKGTrait for RealDKG {
         }))
     }
 
-    // Test-only function
+    // 仅测试使用的 secret 重构函数。
     fn reconstruct_secret_from_shares(
         pub_params: &Self::PublicParams,
         input_player_share_pairs: Vec<(u64, Self::DealtSecretShare)>,
@@ -422,7 +432,7 @@ impl RealDKG {
         Self::generate_transcript(rng, pub_params, &secret, my_index, sk, pk)
     }
 
-    /// The same dealer deals twice and aggregates the transcripts.
+    /// 同一个 dealer 出两份分享并聚合 transcript，仅用于测试。
     #[cfg(any(test, feature = "testing"))]
     pub fn deal_twice_and_aggregate<R: CryptoRng + RngCore>(
         rng: &mut R,

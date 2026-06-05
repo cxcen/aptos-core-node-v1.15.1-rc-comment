@@ -12,7 +12,10 @@ use aptos_executor_types::*;
 use aptos_types::transaction::SignedTransaction;
 use async_trait::async_trait;
 
-/// A payload manager that directly returns the transactions in a block's payload.
+/// 直接从 block payload 中返回 inline transaction 的 payload manager。
+///
+/// 该实现用于 direct mempool payload：交易已经内联在 proposal 内，不需要再向
+/// Quorum Store 解析批次引用。
 pub struct DirectMempoolPayloadManager {}
 
 impl DirectMempoolPayloadManager {
@@ -32,25 +35,24 @@ impl TPayloadManager for DirectMempoolPayloadManager {
         block: &Block,
         block_txn_filter_config: &BlockTransactionFilterConfig,
     ) -> anyhow::Result<()> {
-        // If the filter is disabled, return early
+        // 过滤器关闭时无需检查 inline transaction。
         if !block_txn_filter_config.is_enabled() {
             return Ok(());
         }
 
-        // Get the inline transactions for the block proposal. Note: all
-        // transactions in a direct mempool payload are inline transactions.
+        // direct mempool payload 中所有交易都是 inline transaction。
         let (inline_transactions, _, _) = get_transactions_from_block(block)?;
         if inline_transactions.is_empty() {
             return Ok(());
         }
 
-        // Fetch the block metadata
+        // 取出 block metadata，供过滤器按 proposer/epoch/时间戳判断。
         let block_id = block.id();
         let block_author = block.author();
         let block_epoch = block.epoch();
         let block_timestamp = block.timestamp_usecs();
 
-        // Identify any denied inline transactions
+        // 找出需要拒绝的 inline transaction。
         let block_transaction_filter = block_txn_filter_config.block_transaction_filter();
         let denied_inline_transactions = block_transaction_filter.get_denied_block_transactions(
             block_id,
@@ -66,7 +68,7 @@ impl TPayloadManager for DirectMempoolPayloadManager {
             ));
         }
 
-        Ok(()) // No transactions were denied
+        Ok(()) // 没有交易被拒绝。
     }
 
     fn check_payload_availability(&self, _block: &Block) -> Result<(), BitVec> {
@@ -82,7 +84,7 @@ impl TPayloadManager for DirectMempoolPayloadManager {
     }
 }
 
-/// Returns the direct mempool transactions from a block's payload.
+/// 从 block payload 中取出 direct mempool 交易。
 fn get_transactions_from_block(
     block: &Block,
 ) -> ExecutorResult<(Vec<SignedTransaction>, Option<u64>, Option<u64>)> {

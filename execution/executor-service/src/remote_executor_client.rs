@@ -72,17 +72,21 @@ pub static REMOTE_SHARDED_BLOCK_EXECUTOR: Lazy<
 });
 
 #[allow(dead_code)]
+/// coordinator 侧的远程 shard 执行客户端。
+///
+/// 客户端拥有网络 controller、每个 shard 的命令发送端、结果接收端以及 state view
+/// RPC 服务。一次 `execute_block` 会先安装当前 state view，再把各 shard 子块发出，
+/// 等所有 shard 返回后清除 state view，避免下一批执行继续持有旧状态。
 pub struct RemoteExecutorClient<S: StateView + Sync + Send + 'static> {
-    // The network controller used to create channels to send and receive messages. We want the
-    // network controller to be owned by the executor client so that it is alive for the entire
-    // lifetime of the executor client.
+    // 网络 controller 负责创建并驱动收发通道，由 executor client 拥有以保证
+    // client 存活期间网络层也持续存活。
     network_controller: NetworkController,
     state_view_service: Arc<RemoteStateViewService<S>>,
-    // Channels to send execute block commands to the executor shards.
+    // 发往各执行 shard 的 execute block 命令通道。
     command_txs: Arc<Vec<Mutex<Sender<Message>>>>,
-    // Channels to receive execution results from the executor shards.
+    // 从各执行 shard 接收执行结果的通道。
     result_rxs: Vec<Receiver<Message>>,
-    // Thread pool used to pre-fetch the state values for the block in parallel and create an in-memory state view.
+    // 并行预取 block 所需状态值并构建内存 state view 的线程池。
     thread_pool: Arc<rayon::ThreadPool>,
 
     phantom: std::marker::PhantomData<S>,
@@ -161,6 +165,7 @@ impl<S: StateView + Sync + Send + 'static> RemoteExecutorClient<S> {
     }
 
     fn get_output_from_shards(&self) -> Result<Vec<Vec<Vec<TransactionOutput>>>, VMStatus> {
+        // 每个 shard 必须返回一次结果；任一 shard 返回 VMStatus 错误都会终止整批输出。
         trace!("RemoteExecutorClient Waiting for results");
         let mut results = vec![];
         for rx in self.result_rxs.iter() {
@@ -185,6 +190,7 @@ impl<S: StateView + Sync + Send + 'static> ExecutorClient<S> for RemoteExecutorC
         onchain_config: BlockExecutorConfigFromOnchain,
     ) -> Result<ShardedExecutionOutput, VMStatus> {
         trace!("RemoteExecutorClient Sending block to shards");
+        // state view 只在本次远程执行期间暴露给 state view service。
         self.state_view_service.set_state_view(state_view);
         let (sub_blocks, global_txns) = transactions.into();
         if !global_txns.is_empty() {
@@ -207,11 +213,13 @@ impl<S: StateView + Sync + Send + 'static> ExecutorClient<S> for RemoteExecutorC
 
         let execution_results = self.get_output_from_shards()?;
 
+        // 所有 shard 返回后释放 state view，防止后续 RPC 误读上一批状态。
         self.state_view_service.drop_state_view();
         Ok(ShardedExecutionOutput::new(execution_results, vec![]))
     }
 
     fn shutdown(&mut self) {
+        // 关闭网络 controller 是 coordinator 侧所有远程通道的停止路径。
         self.network_controller.shutdown();
     }
 }

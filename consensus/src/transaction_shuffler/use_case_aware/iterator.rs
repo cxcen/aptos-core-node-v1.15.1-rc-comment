@@ -50,13 +50,12 @@ where
     pub(super) fn select_next_txn_inner(&mut self) -> Option<Txn> {
         self.delayed_queue.bump_output_idx(self.output_idx);
 
-        // 1. if anything delayed became ready, return it
+        // 1. 如果已有延迟 txn 变为 ready，优先返回它。
         if let Some(txn) = self.delayed_queue.pop_head(true) {
             return Some(txn);
         }
 
-        // 2. Otherwise, seek in the input queue for something that shouldn't be delayed due to either
-        // the sender or the use case.
+        // 2. 否则在输入队列中寻找不受 sender/use case 延迟约束的 txn。
         while let Some(txn) = self.input_queue.pop_front() {
             let input_idx = self.input_idx;
             self.input_idx += 1;
@@ -66,7 +65,7 @@ where
             }
         }
 
-        // 3. If nothing is ready, return the next eligible from the delay queue
+        // 3. 如果没有 ready 的输入 txn，则从延迟队列返回下一个可选 txn。
         self.delayed_queue.pop_head(false)
     }
 }

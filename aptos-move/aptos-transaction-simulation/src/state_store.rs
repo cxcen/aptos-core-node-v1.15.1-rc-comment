@@ -33,24 +33,23 @@ use std::collections::{BTreeMap, HashMap};
  * Traits
  *
  **************************************************************************************************/
-/// Trait that extends [`TStateView`] by adding APIs for querying and modifying state values.
+/// 在 [`TStateView`] 只读能力之上增加本地状态写入和辅助查询的 trait。
 ///
-/// This trait provides a standardized interface for interacting with state stores,
-/// reducing the need for users to build their own state representations or utility functions.
+/// 该接口让 simulation 可以统一操作本地内存状态、远端 fork 状态上的 delta，或测试自定义状态。
+/// 它使用与 VM 相同的 `StateKey`、`StateValue`、`WriteSet` 编码，但不会触发真实 AptosDB 提交。
 ///
-/// It is recommended that transaction-based simulations are built against this trait rather than
-/// a specific state store implementation, so to maximize portability.
+/// 交易模拟代码应优先依赖这个 trait，而不是某个具体 store，实现之间才能保持可迁移。
 pub trait SimulationStateStore: TStateView<Key = StateKey> {
-    /// Sets the state value associated with the given `state_key`.
+    /// 写入指定 `state_key` 对应的状态值。
     fn set_state_value(&self, state_key: StateKey, state_val: StateValue) -> Result<()>;
-    /// Removes the state value associated with the given `state_key`.
+    /// 在本地 overlay 中删除指定 `state_key`。
     fn remove_state_value(&self, state_key: &StateKey) -> Result<()>;
-    /// Applies a `WriteSet`, performing multiple state operations in batch.
+    /// 批量应用 `WriteSet`，语义等同于按顺序执行其中每个 state write。
     fn apply_write_set(&self, write_set: &WriteSet) -> Result<()>;
 
-    /// Stores a Move resource at the specified address.
+    /// 将 Move resource 以 BCS 形式写入指定账号地址。
     ///
-    /// The Rust type representing the Move resource must implement the [`MoveResource`] trait.
+    /// Rust 类型必须实现 [`MoveResource`]，以便构造与链上资源一致的 `StateKey`。
     fn set_resource<R>(&self, addr: AccountAddress, resource: &R) -> Result<()>
     where
         R: MoveResource + Serialize,
@@ -62,9 +61,9 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
             StateValue::new_legacy(bcs::to_bytes(resource)?.into()),
         )
     }
-    /// Fetches a Move resource stored at the specified address.
+    /// 从指定账号地址读取并反序列化 Move resource。
     ///
-    /// The Rust type representing the Move resource must implement the [`MoveResource`] trait.
+    /// 如果状态不存在返回 `None`；BCS 反序列化错误会作为模拟错误返回。
     fn get_resource<R: MoveResource>(&self, addr: AccountAddress) -> Result<Option<R>> {
         let state_key = StateKey::resource_typed::<R>(&addr)?;
 
@@ -73,9 +72,9 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
             None => Ok(None),
         }
     }
-    /// Modifies a Move resource stored at the specified address in-place.
+    /// 原地修改指定账号地址下的 Move resource。
     ///
-    /// The Rust type representing the Move resource must implement the [`MoveResource`] trait.
+    /// 该 helper 先读取、交给闭包修改，再写回本地 overlay；缺失资源会返回错误。
     fn modify_resource<R, F>(&self, addr: AccountAddress, modify: F) -> Result<()>
     where
         R: MoveResource + Serialize,
@@ -112,9 +111,9 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
         )
     }
 
-    /// Sets an on-chain config.
+    /// 写入一个 on-chain config。
     ///
-    /// The Rust type representing the on-chain config must implement the [`OnChainConfig`] trait.
+    /// 该写入只影响当前 simulation store，不会触发 reconfiguration 或共识通知。
     fn set_on_chain_config<C>(&self, config: &C) -> Result<()>
     where
         C: OnChainConfig + Serialize,
@@ -124,9 +123,9 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
             StateValue::new_legacy(bcs::to_bytes(&config)?.into()),
         )
     }
-    /// Gets an on-chain config.
+    /// 读取一个 on-chain config。
     ///
-    /// The Rust type representing the on-chain config must implement the [`OnChainConfig`] trait.
+    /// 读取失败通常表示基础状态没有初始化对应资源，或本地 delta 删除了该配置。
     fn get_on_chain_config<C>(&self) -> Result<C>
     where
         Self: Sized,
@@ -139,9 +138,9 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
             )
         })
     }
-    /// Modifies an on-chain config in-place.
+    /// 原地修改一个 on-chain config。
     ///
-    /// The Rust type representing the on-chain config must implement the [`OnChainConfig`] trait.
+    /// 与 `set_on_chain_config` 一样，这只改变本地 overlay，不会自动执行任何 Move reconfiguration。
     fn modify_on_chain_config<C, F>(&self, modify: F) -> Result<()>
     where
         Self: Sized,
@@ -153,14 +152,14 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
         self.set_on_chain_config(&config)
     }
 
-    /// Stores a compiled Move module, with the module being already serialized into a blob.
+    /// 写入已序列化的 Move module blob。
     fn add_module_blob(&self, module_id: &ModuleId, blob: impl Into<Bytes>) -> Result<()> {
         self.set_state_value(
             StateKey::module_id(module_id),
             StateValue::new_legacy(blob.into()),
         )
     }
-    /// Stores a compiled Move module.
+    /// 序列化并写入 Move module。
     fn add_module(&self, module: &CompiledModule) -> Result<()> {
         let mut blob = vec![];
         module.serialize(&mut blob)?;
@@ -170,7 +169,9 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
             StateValue::new_legacy(blob.into()),
         )
     }
-    /// Gets a Move module.
+    /// 读取并反序列化 Move module。
+    ///
+    /// 反序列化配置取自当前 on-chain feature flags，因此可以模拟不同 feature 版本下的模块格式限制。
     fn get_module(&self, module_id: &ModuleId) -> Result<Option<CompiledModule>>
     where
         Self: Sized,
@@ -191,7 +192,7 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
         Ok(Some(m))
     }
 
-    /// Gets the [`ChainId`] resource that is used to identify the blockchain network.
+    /// 读取用于标识链网络的 [`ChainId`] 资源。
     fn get_chain_id(&self) -> Result<ChainId>
     where
         Self: Sized,
@@ -199,12 +200,12 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
         self.get_on_chain_config()
     }
 
-    /// Sets the [`ChainId`] resource that is used to identify the blockchain network.
+    /// 写入用于标识链网络的 [`ChainId`] 资源。
     fn set_chain_id(&self, chain_id: ChainId) -> Result<()> {
         self.set_on_chain_config(&chain_id)
     }
 
-    /// Gets the on-chain feature flags.
+    /// 读取链上 feature flags。
     fn get_features(&self) -> Result<Features>
     where
         Self: Sized,
@@ -212,7 +213,7 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
         self.get_on_chain_config()
     }
 
-    /// Sets the on-chain feature flags.
+    /// 写入链上 feature flags。
     fn set_features(&self, features: Features) -> Result<()> {
         let bytes = bcs::to_bytes(&features)?;
 
@@ -222,13 +223,16 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
         )
     }
 
-    /// Adds the given account_data to the storage.
+    /// 将 `AccountData` 转成 write set 后应用到当前 store。
     fn add_account_data(&self, account_data: &AccountData) -> Result<()> {
         let write_set = account_data.to_writeset();
         self.apply_write_set(&write_set)
     }
 
-    /// Creates and stores a new account with the given balance and sequence number.
+    /// 创建账号数据并写入当前 store。
+    ///
+    /// 余额资源类型由当前 feature flags 决定，可模拟 legacy coin store、fungible store
+    /// 和 concurrent balance 的不同组合。
     fn store_and_fund_account(
         &self,
         account: Account,
@@ -255,7 +259,7 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
         Ok(data)
     }
 
-    /// Fetches the APT balance of an account from the legacy coin store.
+    /// 从 legacy coin store 读取账号 APT 余额。
     fn get_apt_balance_legacy(&self, address: AccountAddress) -> Result<u64> {
         let coin_store = match self.get_resource::<CoinStoreResource<AptosCoinType>>(address)? {
             Some(coin_store) => coin_store,
@@ -265,7 +269,7 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
         Ok(coin_store.coin())
     }
 
-    /// Fetches the APT balance of an account from the fungible store.
+    /// 从 primary fungible store 读取账号 APT 余额。
     fn get_apt_balance_fungible_store(&self, address: AccountAddress) -> Result<u64> {
         let primary_store_object_address = primary_apt_store(address);
         let resource_group =
@@ -282,13 +286,16 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
         Ok(fungible_store.balance)
     }
 
-    /// Fetches the APT balance of an account.
-    /// This includes both legacy and fungible store balances.
+    /// 读取账号总 APT 余额。
+    ///
+    /// 返回值包含 legacy coin store 和 fungible store 两部分，便于跨迁移阶段模拟。
     fn get_apt_balance(&self, address: AccountAddress) -> Result<u64> {
         Ok(self.get_apt_balance_legacy(address)? + self.get_apt_balance_fungible_store(address)?)
     }
 
-    /// Adds APT to an account's fungible store.
+    /// 直接增加账号 fungible store 中的 APT 余额。
+    ///
+    /// 这是本地状态 patch，不会执行 mint、deposit 或事件逻辑。
     fn fund_apt_fungible_store(&self, address: AccountAddress, amount: u64) -> Result<(u64, u64)> {
         let primary_store_object_address = primary_apt_store(address);
 
@@ -334,9 +341,9 @@ pub trait SimulationStateStore: TStateView<Key = StateKey> {
  * Empty State View
  *
  **************************************************************************************************/
-/// Represents a state view that contains no state.
+/// 不包含任何状态的基础 view。
 ///
-/// This is useful as a base state for situations where no prior state exists.
+/// 常作为纯本地 simulation 的 base；所有读都返回缺失，所有写都必须落在上层 delta 中。
 #[derive(Debug, Clone)]
 pub struct EmptyStateView;
 
@@ -364,7 +371,9 @@ impl TStateView for EmptyStateView {
  * Either State View
  *
  **************************************************************************************************/
-/// Provides a way to dispatch between two types of state views.
+/// 在两种 `StateView` 实现之间做静态分发。
+///
+/// session 用它在本地空状态和远端 debugger state view 之间复用同一套 overlay 逻辑。
 #[derive(Debug, Clone)]
 pub enum EitherStateView<L, R> {
     Left(L),
@@ -433,10 +442,10 @@ where
  *
  **************************************************************************************************/
 
-/// A state storage that allows changes to be stacked on top of a base state view.
+/// 在基础 state view 之上叠加本地变更的状态 store。
 ///
-/// This is useful for staging reversible state changes or performing simulations on top of
-/// remote states.
+/// `states` 中的 `Some` 覆盖 base 中的值，`None` 表示本地删除。读路径总是先查本地 delta，
+/// 未命中时才回退到 base，因此它适合在远端状态上进行可丢弃的交易模拟。
 pub struct DeltaStateStore<V> {
     base: V,
     states: RwLock<HashMap<StateKey, Option<StateValue>>>,
@@ -523,8 +532,7 @@ where
 }
 
 impl<V> DeltaStateStore<V> {
-    /// Creates a new [`DeltaStateStore`] with a given base state view and no additional state
-    /// changes.
+    /// 使用指定基础 view 创建空 delta store。
     pub fn new_with_base(base: V) -> Self {
         Self {
             base,
@@ -532,8 +540,7 @@ impl<V> DeltaStateStore<V> {
         }
     }
 
-    /// Creates a new [`DeltaStateStore`] with a given base state view and the given state
-    /// values.
+    /// 使用指定基础 view 和一组初始覆盖值创建 delta store。
     pub fn new_with_base_and_state_values(
         base: V,
         state_vals: impl IntoIterator<Item = (StateKey, StateValue)>,
@@ -572,27 +579,26 @@ where
  * In Memory State Store
  *
  **************************************************************************************************/
-/// A simple in-memory key-value store, intended for use in simulations.
+/// 面向 simulation 的简单内存 key-value store。
 ///
-/// Currently implemented as an alias for [`DeltaStateStore<EmptyStateView>`], but this is an
-/// implementation detail and may change in the future.
-/// API compatibility will be maintained however.
+/// 当前它是 [`DeltaStateStore<EmptyStateView>`] 的别名；这是实现细节，未来可能变化，但公开
+/// API 会保持兼容。
 pub type InMemoryStateStore = DeltaStateStore<EmptyStateView>;
 
 impl InMemoryStateStore {
-    /// Creates a new empty [`InMemoryStateStore`].
+    /// 创建空的内存状态 store。
     pub fn new() -> Self {
         Self::new_with_base(EmptyStateView)
     }
 
-    /// Creates a new [`InMemoryStateStore`] with the given values.
+    /// 用给定状态值创建内存状态 store。
     pub fn new_with_state_values(
         state_vals: impl IntoIterator<Item = (StateKey, StateValue)>,
     ) -> Self {
         Self::new_with_base_and_state_values(EmptyStateView, state_vals)
     }
 
-    /// Creates a new [`InMemoryStateStore`] from a given Aptos network genesis.
+    /// 从指定 Aptos genesis write set 创建内存状态 store。
     pub fn from_genesis(write_set: &WriteSet, chain_id: ChainId) -> Self {
         let state_store = Self::new();
 
@@ -602,12 +608,12 @@ impl InMemoryStateStore {
         state_store
     }
 
-    /// Creates a new [`InMemoryStateStore`] from the genesis built from the current development branch.
+    /// 使用当前开发分支生成的 genesis 创建内存状态 store。
     pub fn from_head_genesis() -> Self {
         Self::from_genesis(GENESIS_CHANGE_SET_HEAD.write_set(), ChainId::test())
     }
 
-    /// Converts to a [`BTreeMap`] of state keys and values, which can be useful for serialization.
+    /// 转换为按 key 排序的状态映射，方便序列化和测试比较。
     pub fn to_btree_map(&self) -> BTreeMap<StateKey, StateValue> {
         self.states
             .read()
@@ -633,19 +639,17 @@ mod tests {
     use proptest::{collection::vec, prelude::*};
     use std::collections::BTreeMap;
 
-    /// Strategy to generate a [`StateKey`] for testing -- currently a byte array of
-    /// max length 4.
+    /// 生成测试用 [`StateKey`] 的 strategy；当前使用最长 4 字节的 raw key。
     fn key_strategy() -> impl Strategy<Value = StateKey> {
         vec(any::<u8>(), 0..=4).prop_map(|bytes| StateKey::raw(&bytes))
     }
 
-    /// Strategy to generate a [`StateValue`] for testing -- currently a byte array of
-    /// max length 4.
+    /// 生成测试用 [`StateValue`] 的 strategy；当前使用最长 4 字节的 legacy value。
     fn val_strategy() -> impl Strategy<Value = StateValue> {
         vec(any::<u8>(), 0..=4).prop_map(|bytes| StateValue::new_legacy(bytes.into()))
     }
 
-    /// Represents a state store operation for testing purposes.
+    /// 测试用的状态 store 操作。
     #[derive(Debug, Clone)]
     enum Op {
         Read(StateKey),
@@ -668,8 +672,7 @@ mod tests {
     }
 
     proptest! {
-        /// Verifies that [`DeltaStateStore`] maintains the same behavior as if all writes
-        /// were directly applied to the base storage.
+        /// 验证逐条写入 delta 的行为与直接写入基础 store 后读取一致。
         #[test]
         fn test_delta_state_store_has_correct_semantics(
             initial_state in vec((key_strategy(), val_strategy()), 0..=10),
@@ -698,8 +701,7 @@ mod tests {
             }
         }
 
-        /// Verifies that [`DeltaStateStore`] maintains the same behavior as if a write set
-        /// were directly applied to the base storage.
+        /// 验证以 write set 形式写入 delta 的行为与直接写入基础 store 后读取一致。
         #[test]
         fn test_delta_state_store_has_correct_semantics_for_write_set(
             initial_state in vec((key_strategy(), val_strategy()), 0..=10),
@@ -719,8 +721,7 @@ mod tests {
             }
         }
 
-        /// Verifies that [`InMemoryStateStore`] behaves exactly like a [`BTreeMap`],
-        /// a.k.a. a key-value storage.
+        /// 验证 [`InMemoryStateStore`] 的行为等同于普通 key-value `BTreeMap`。
         #[test]
         fn test_in_memory_state_store_behaves_like_btree_map(ops in vec(any::<Op>(), 1..100)) {
             use Op::*;
@@ -729,15 +730,14 @@ mod tests {
             let store1 = InMemoryStateStore::new();
             let store2 = InMemoryStateStore::new();
 
-            // For state store 1, we apply all operations as a write set
-            // Read operations are ignored
+            // store1 把所有写/删操作合成为一个 write set；读操作不产生状态变化。
             store1.apply_write_set(&WriteSet::new_for_test(ops.clone().into_iter().filter_map(|op| match op {
                 Write(key, val) => Some((key, Some(val))),
                 Delete(key) => Some((key, None)),
                 Read(_) => None,
             }))).unwrap();
 
-            // For state store 2 & the reference BTreeMap, we apply the operations one by one
+            // store2 和参考 `BTreeMap` 逐条应用操作，用来和批量 write set 路径对照。
             for op in ops {
                 match op {
                     Write(key, val) => {

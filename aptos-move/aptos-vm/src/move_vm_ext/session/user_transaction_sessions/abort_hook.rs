@@ -19,6 +19,10 @@ use aptos_vm_types::{
 use derive_more::{Deref, DerefMut};
 use move_core_types::vm_status::VMStatus;
 
+/// 用户交易失败后运行 abort hook 的 session。
+///
+/// abort hook 继承 prologue 的系统 change set，但不继承失败用户主体的 change set。finish 时
+/// 只返回系统 session change set，供后续 epilogue 或错误输出继续组合。
 #[derive(Deref, DerefMut)]
 pub struct AbortHookSession<'r> {
     #[deref]

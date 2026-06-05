@@ -13,6 +13,11 @@ use std::{
 };
 
 #[derive(Debug, Default)]
+/// 并行保存交易、执行输出和持久化辅助信息的容器。
+///
+/// 三个向量必须等长，索引位置共同表示同一笔交易的提交材料。
+/// 该类型既可表示待提交交易，也可表示待丢弃或待重试交易；是否进入 ledger
+/// 由外层 `ExecutionOutput` 的字段位置决定。
 pub struct TransactionsWithOutput {
     pub transactions: Vec<Transaction>,
     pub transaction_outputs: Vec<TransactionOutput>,
@@ -82,6 +87,11 @@ impl TransactionsWithOutput {
 }
 
 #[ouroboros::self_referencing]
+/// 进入提交路径的交易集合及其状态更新索引。
+///
+/// `transactions_with_output` 拥有交易和输出，`state_update_refs` 借用这些输出中
+/// 的 write set 建立索引，因此该类型用 self-referencing 结构把所有权和借用
+/// 固定在同一个对象内。外部只能通过方法借用索引，不能拆走底层向量。
 pub struct TransactionsToKeep {
     transactions_with_output: TransactionsWithOutput,
     is_reconfig: bool,
@@ -91,8 +101,10 @@ pub struct TransactionsToKeep {
 }
 
 impl TransactionsToKeep {
-    /// `must_be_block` is a hint to tell the implementation that the last transaction is the only
-    /// checkpoint and there is no need to look further to find other checkpoints.
+    /// 为待提交交易建立状态更新索引。
+    ///
+    /// `must_be_block` 是给实现的提示：最后一笔交易就是唯一 checkpoint，
+    /// 因而不需要继续扫描其它 checkpoint。这条快速路径用于共识 block 的提交边界。
     pub fn index(
         first_version: Version,
         transactions_with_output: TransactionsWithOutput,
@@ -150,7 +162,7 @@ impl TransactionsToKeep {
         Self::make(0, txns, txn_outputs, persisted_auxiliary_infos)
     }
 
-    /// Whether the last txn of this block/chunk is reconfig.
+    /// 判断该 block/chunk 的最后一笔交易是否触发 reconfig。
     pub fn is_reconfig(&self) -> bool {
         *self.borrow_is_reconfig()
     }

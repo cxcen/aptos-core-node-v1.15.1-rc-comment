@@ -1,11 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module implements an in-memory Sparse Merkle Tree that is similar to what we use in
-//! storage to represent world state. This tree will store only a small portion of the state -- the
-//! part of accounts that have been modified by uncommitted transactions. For example, if we
-//! execute a transaction T_i on top of committed state and it modified account A, we will end up
-//! having the following tree:
+//! 本模块实现执行器使用的内存 Sparse Merkle Tree。
+//!
+//! 它只保存未提交交易修改过的一小部分状态，并把其余路径表示为已知 hash 的 unknown
+//! subtree。执行交易 `T_i` 时，如果基于已提交状态修改账户 A，会得到如下结构：
 //! ```text
 //!              S_i
 //!             /   \
@@ -13,12 +12,10 @@
 //!           / \
 //!          x   A
 //! ```
-//! where A has the new state of the account, and y and x are the siblings on the path from root to
-//! A in the tree.
+//! 其中 A 是账户的新状态，x/y 是从 root 到 A 路径上的 sibling。
 //!
-//! This Sparse Merkle Tree is immutable once constructed. If the next transaction T_{i+1} modified
-//! another account B that lives in the subtree at y, a new tree will be constructed and the
-//! structure will look like the following:
+//! 每个 `SparseMerkleTree` 构造后不可变。下一笔交易 `T_{i+1}` 如果修改位于 y 子树下的 B，
+//! 会生成一个新 generation，并复用旧 generation 中未变化的节点：
 //! ```text
 //!                 S_i        S_{i+1}
 //!                /   \      /       \
@@ -30,39 +27,23 @@
 //!          x   A                      z   B
 //! ```
 //!
-//! Using this structure, we are able to query the global state, taking into account the output of
-//! uncommitted transactions. For example, if we want to execute another transaction T_{i+1}', we
-//! can use the tree S_i. If we look for account A, we can find its new value in the tree.
-//! Otherwise, we know the account does not exist in the tree, and we can fall back to storage. As
-//! another example, if we want to execute transaction T_{i+2}, we can use the tree S_{i+1} that
-//! has updated values for both account A and B.
+//! 这种结构让执行器查询全局状态时同时看到未提交输出：使用 `S_i` 可读到 A 的新值，未命中
+//! 内存节点时再回到底层 storage。使用 `S_{i+1}` 则能同时看到 A 和 B 的更新。
 //!
-//! Each version of the tree holds a strong reference (an `Arc<Node>`) to its root as well as one to
-//! its base tree (`S_i` is the base tree of `S_{i+1}` in the above example). The root node in turn,
-//! recursively holds all descendant nodes created in the same version, and weak references
-//! (a `Weak<Node>`) to all descendant nodes that was created from previous versions.
-//! With this construction:
-//!     1. Even if a reference to a specific tree is dropped, the nodes belonging to it won't be
-//! dropped as long as trees depending on it still hold strong references to it via the chain of
-//! "base trees".
-//!     2. Even if a tree is not dropped, when nodes it created are persisted to DB, all of them
-//! and those created by its previous versions can be dropped, which we express by calling "prune()"
-//! on it which replaces the strong references to its root and its base tree with weak references.
-//!     3. We can hold strong references to recently accessed nodes that have already been persisted
-//! in an LRU flavor cache for less DB reads.
+//! 每个 generation 通过 `Arc<Inner>` 持有 root 和子 generation 链。新 generation 的 root
+//! 递归强引用本 generation 创建的节点，对旧 generation 节点只保留 weak handle 和 hash。
+//! 因此：依赖链上的 base tree 会保活尚需查询的节点；持久化后可把 root/base 降级为 weak，
+//! 允许后台 dropper 释放大子树；缓存仍可短期强引用已持久化节点以减少 DB 读取。
 //!
-//! This Sparse Merkle Tree serves a dual purpose. First, to support a leader based consensus
-//! algorithm, we need to build a tree of transactions like the following:
+//! 该结构有两个用途。第一，为基于 leader 的共识执行构建交易树：
 //! ```text
-//! Committed -> T5 -> T6  -> T7
+//! 已提交 -> T5 -> T6  -> T7
 //!              └---> T6' -> T7'
 //!                    └----> T7"
 //! ```
-//! Once T5 is executed, we will have a tree that stores the modified portion of the state. Later
-//! when we execute T6 on top of T5, the output of T5 can be visible to T6.
+//! T5 执行后，其修改子树会成为 T6 的 base，保证后续交易能看到前序未提交输出。
 //!
-//! Second, given this tree representation it is straightforward to compute the root hash of S_i
-//! once T_i is executed. This allows us to verify the proofs we need when executing T_{i+1}.
+//! 第二，执行完 `T_i` 后可直接计算 `S_i` root hash，用于验证执行下一笔交易时读取的 proof。
 
 // See https://play.rust-lang.org/?version=stable&mode=debug&edition=2018&gist=e9c4c53eb80b30d09112fcfb07d481e7
 #![allow(clippy::let_and_return)]
@@ -104,8 +85,10 @@ type NodePosition = bitvec::vec::BitVec<u8, bitvec::order::Msb0>;
 const BITS_IN_NIBBLE: usize = 4;
 const BITS_IN_BYTE: usize = 8;
 
-/// The inner content of a sparse merkle tree, we have this so that even if a tree is dropped, the
-/// INNER of it can still live if referenced by a previous version.
+/// sparse merkle tree 的内部共享状态。
+///
+/// `SparseMerkleTree` clone 只复制 `Arc<Inner>`；只要后续 generation 或 frozen view 仍引用
+/// 这个 `Inner`，其 root 和 child generation 链就不会被释放。
 #[derive(Debug)]
 struct Inner {
     root: Option<SubTree>,
@@ -116,22 +99,19 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        // Drop the root in a different thread, because that's the slowest part.
+        // root 递归释放最慢，交给后台线程异步 drop，避免阻塞当前执行线程。
         SUBTREE_DROPPER.schedule_drop(self.root.take());
 
         let mut stack = self.drain_children_for_drop();
         while let Some(descendant) = stack.pop() {
             if Arc::strong_count(&descendant) == 1 {
-                // The only ref is the one we are now holding, so the
-                // descendant will be dropped after we free the `Arc`, which results in a chain
-                // of such structures being dropped recursively and that might trigger a stack
-                // overflow. To prevent that we follow the chain further to disconnect things
-                // beforehand.
+                // 当前 `Arc` 是唯一强引用；释放它会递归 drop 后代。先抽干后代 children，
+                // 打断长链，降低递归析构导致栈溢出的风险。
                 stack.extend(descendant.drain_children_for_drop());
             }
         }
 
-        // Avoid logging for dummy / empty trees.
+        // dummy/empty tree 不记录 generation 指标，避免噪声。
         if self.generation > 0 {
             self.log_generation("drop");
         }
@@ -152,7 +132,7 @@ impl Inner {
     }
 
     fn root(&self) -> &SubTree {
-        // root only goes away during Drop
+        // root 只会在 Drop 中被 take 掉，正常生命周期内必须存在。
         self.root.as_ref().expect("Root must exist.")
     }
 
@@ -177,16 +157,17 @@ impl Inner {
     }
 }
 
-/// The Sparse Merkle Tree implementation.
+/// 内存 sparse Merkle tree。
 #[derive(Clone, Debug)]
 pub struct SparseMerkleTree {
     inner: Arc<Inner>,
 }
 
 impl SparseMerkleTree {
-    /// Constructs a Sparse Merkle Tree with a root hash. This is often used when we restart and
-    /// the scratch pad and the storage have identical state, so we use a single root hash to
-    /// represent the entire state.
+    /// 用一个 root hash 构造 sparse Merkle tree。
+    ///
+    /// 重启后 scratchpad 与 storage 状态一致时，内存中只需要保存 root hash；非空 root 会被
+    /// 表示为 unknown subtree，后续读取再通过 proof 展开。
     pub fn new(root_hash: HashValue) -> Self {
         let root = if root_hash != *SPARSE_MERKLE_PLACEHOLDER_HASH {
             SubTree::new_unknown(root_hash)
@@ -242,7 +223,7 @@ impl SparseMerkleTree {
         self.inner.root().weak()
     }
 
-    /// Returns the root hash of this tree.
+    /// 返回当前 tree root hash。
     pub fn root_hash(&self) -> HashValue {
         self.inner.root().hash()
     }
@@ -263,9 +244,9 @@ impl SparseMerkleTree {
         self.is_family(other) && self.generation() >= other.generation()
     }
 
-    /// Compares an old and a new SMTs and return the newly created node hashes in between.
+    /// 比较旧/新 SMT，返回两者之间新创建的节点 hash。
     ///
-    /// Assumes 16 shards in total.
+    /// 当前实现假定总共有 16 个 shard，`shard_id` 对应 key hash 的第一个 nibble。
     pub fn new_node_hashes_since(
         &self,
         since_smt: &Self,
@@ -279,12 +260,8 @@ impl SparseMerkleTree {
         let mut subtree = self.root_weak();
         let mut pos = NodePosition::with_capacity(HashValue::LENGTH_IN_BITS);
         let since_generation = since_smt.generation() + 1;
-        // Assume 16 shards here.
-        // We check the top 4 levels first, if there is any leaf node belongs to the shard we are
-        // requesting, we collect that node and return earlier (because there is no nodes below
-        // this point).
-        // Otherwise, once we reach the 5th level (the level of the root of each shard), all nodes
-        // at or below it belongs to the requested shard.
+        // 先检查顶层 4 个 bit：如果遇到目标 shard 内的 leaf，可直接收集并返回；
+        // 否则到达第 5 层后，当前子树及其后代都属于目标 shard。
         for i in (0..4).rev() {
             if let Some(node) = subtree.get_node_if_in_mem(since_generation) {
                 match node.inner() {
@@ -325,7 +302,7 @@ impl SparseMerkleTree {
         node_hashes
     }
 
-    /// Recursively generate the partial node update batch of jellyfish merkle
+    /// 递归收集 JMT partial node 更新所需的新增节点 hash。
     fn new_node_hashes_since_impl(
         subtree: SubTree,
         since_generation: u64,
@@ -377,7 +354,7 @@ impl SparseMerkleTree {
             if pos.len().is_multiple_of(BITS_IN_BYTE) {
                 Some(NibblePath::new_even(bytes))
             } else {
-                // Unused bits in `BitVec` is uninitialized, setting to 0 to make sure.
+                // `BitVec` 未使用 bit 未初始化；置 0 以保证 odd nibble path 编码稳定。
                 if let Some(b) = bytes.last_mut() {
                     *b &= 0xF0
                 }
@@ -415,24 +392,22 @@ impl Default for SparseMerkleTree {
     }
 }
 
-/// `AccountStatus` describes the result of querying an account from this SparseMerkleTree.
+/// `AccountStatus` 描述从这个 SparseMerkleTree 查询账户的结果。
 #[derive(Debug, Eq, PartialEq)]
 pub enum StateStoreStatus {
-    /// The entry exists in the tree, therefore we can give its value.
+    /// 条目存在于树中，因此可以直接给出其值。
     ExistsInScratchPad(HashValue),
 
-    /// The entry does not exist in either the tree or DB. This happens when the search reaches
-    /// an empty node, or a leaf node that has a different account.
+    /// 条目既不存在于树中，也不存在于 DB 中。
+    /// 搜索到达空节点，或到达属于其他账户的叶子节点时会出现这种情况。
     DoesNotExist,
 
-    /// Tree nodes only exist until `depth` on the route from the root to the leaf address, needs
-    /// to check the DB for the rest.
+    /// 从根到叶子地址的路径上，树节点只存在到 `depth`，剩余部分需要查询 DB。
     UnknownSubtreeRoot { hash: HashValue, depth: usize },
 }
 
-/// Possible to use AsRef<HashValue> instead, but HashValue has already implemented AsRef<[u8; 32]>
-/// and Deref<[u8; 32]>, which brings a lot of changes necessary on the calls sites if we add
-/// AsRef<HashValue>.
+/// 这里本可使用 `AsRef<HashValue>`，但 `HashValue` 已经实现 `AsRef<[u8; 32]>`
+/// 和 `Deref<[u8; 32]>`；如果再添加 `AsRef<HashValue>`，调用点需要大量调整。
 pub trait HashValueRef {
     fn hash_ref(&self) -> &HashValue;
 }
@@ -455,8 +430,7 @@ impl HashValueRef for &StateKey {
     }
 }
 
-/// In the entire lifetime of this, in-mem nodes won't be dropped because a reference to the oldest
-/// SMT is held inside.
+/// 在整个生命周期内，in-mem nodes 不会被 drop，因为结构体内部持有 oldest SMT 的引用。
 #[derive(Clone, Debug)]
 pub struct FrozenSparseMerkleTree {
     pub base_smt: SparseMerkleTree,
@@ -486,17 +460,15 @@ impl FrozenSparseMerkleTree {
         self.smt.root_hash()
     }
 
-    /// Constructs a new Sparse Merkle Tree by applying `updates`, which are considered to happen
-    /// all at once.
-    /// Since the tree is immutable, existing tree remains the same and may share parts with the
-    /// new, returned tree.
+    /// 应用 `updates` 构造新的 Sparse Merkle Tree；这些更新视为同时发生。
+    /// 由于 tree 不可变，已有 tree 保持不变，并且可能与返回的新 tree 共享部分节点。
     pub fn batch_update<'a>(
         &self,
         updates: impl Iterator<Item = &'a (impl HashValueRef + 'a, Option<impl HashValueRef + 'a>)>,
         proof_reader: &impl ProofRead,
     ) -> Result<Self, UpdateError> {
-        // Flatten, dedup and sort the updates with a btree map since the updates between different
-        // versions may overlap on the same address in which case the latter always overwrites.
+        // 使用 btree map 展平、去重并排序 updates；不同 versions 的 updates 可能命中同一
+        // address，这种情况下后者总是覆盖前者。
         let kvs = updates
             .map(|(k, v)| (k.hash_ref(), v.as_ref().map(|v| v.hash_ref())))
             .collect::<BTreeMap<_, _>>()
@@ -572,9 +544,9 @@ impl FrozenSparseMerkleTree {
     }
 }
 
-/// A type that implements `ProofRead` can provide proof for keys in persistent storage.
+/// 实现 `ProofRead` 的类型可以为持久化存储中的 keys 提供 proof。
 pub trait ProofRead: Sync {
-    /// Gets verified proof for this key in persistent storage.
+    /// 获取持久化存储中该 key 的已验证 proof。
     fn get_proof(&self, key: &HashValue, root_depth: usize) -> Option<SparseMerkleProofExt>;
 }
 
@@ -584,15 +556,15 @@ impl ProofRead for () {
     }
 }
 
-/// All errors `update` can possibly return.
+/// `update` 可能返回的全部错误。
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum UpdateError {
-    /// The update intends to insert a key that does not exist in the tree, so the operation needs
-    /// proof to get more information about the tree, but no proof is provided.
+    /// update 试图插入一个树中不存在的 key，因此操作需要 proof 获取更多树结构信息，
+    /// 但调用方未提供 proof。
     #[error("Missing Proof")]
     MissingProof,
-    /// At `depth` a persisted subtree was encountered and a proof was requested to assist finding
-    /// details about the subtree, but the result proof indicates the subtree is empty.
+    /// 在 `depth` 遇到一个持久化 subtree，并请求 proof 辅助查找 subtree 细节；
+    /// 但返回的 proof 表明该 subtree 为空。
     #[error(
         "Short proof: key: {}, num_siblings: {}, depth: {}",
         key,

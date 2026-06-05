@@ -15,6 +15,11 @@ use itertools::zip_eq;
 use std::{clone::Clone, sync::Arc};
 
 #[derive(Clone, Debug, Default, Deref)]
+/// ledger update 阶段的输出，连接执行结果和最终提交。
+///
+/// 该对象保存本批交易的 `TransactionInfo`、对应 hash，以及父/子交易累加器。
+/// 它不拥有 `ExecutionOutput`，只拥有由执行输出派生出的 ledger 元数据；
+/// 因此可以作为共识签名、存储校验和 commit 之前的独立边界。
 pub struct LedgerUpdateOutput {
     #[deref]
     inner: Arc<DropHelper<Inner>>,
@@ -67,6 +72,12 @@ impl LedgerUpdateOutput {
 }
 
 #[derive(Default, Debug)]
+/// `LedgerUpdateOutput` 的实际字段。
+///
+/// `parent_accumulator` 表示批次开始前的 ledger 边界，
+/// `transaction_accumulator` 表示应用本批 `transaction_infos` 后的边界。
+/// `first_version()` 直接来自父累加器叶子数，后续校验据此把外部
+/// `TransactionInfo` 与本地派生结果按版本一一对齐。
 pub struct Inner {
     pub transaction_infos: Vec<TransactionInfo>,
     pub transaction_info_hashes: Vec<HashValue>,

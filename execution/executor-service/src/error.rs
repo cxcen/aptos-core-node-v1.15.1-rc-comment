@@ -4,8 +4,11 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// executor-service 在远程执行边界返回的错误。
+///
+/// 这里的错误会跨进程或跨线程序列化传输，因此只保留内部错误文本和
+/// BCS 序列化错误两类边界信息；错误字符串本身由现有实现保持不变。
 #[derive(Clone, Debug, Deserialize, Error, PartialEq, Eq, Serialize)]
-/// Different reasons for executor service fails to execute a block.
 pub enum Error {
     #[error("Internal error: {0}")]
     InternalError(String),

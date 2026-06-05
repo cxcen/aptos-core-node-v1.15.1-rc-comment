@@ -19,6 +19,8 @@ use std::collections::VecDeque;
 
 macro_rules! ark_eq_internal {
     ($context:ident, $args:ident, $ark_typ:ty, $gas:expr) => {{
+        // Move 实参顺序为 (handle_1, handle_2)；native 弹栈顺序相反。
+        // handle 越界或类型不匹配表示 native/Move handle 表不一致，按 invariant violation 处理。
         let handle_2 = safely_pop_arg!($args, u64) as usize;
         let handle_1 = safely_pop_arg!($args, u64) as usize;
         safe_borrow_element!($context, handle_1, $ark_typ, element_1_ptr, element_1);
@@ -35,6 +37,7 @@ pub fn eq_internal(
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(1, ty_args.len());
+    // type 参数决定比较的 arkworks 类型；不支持的结构返回 Move not_implemented abort。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {

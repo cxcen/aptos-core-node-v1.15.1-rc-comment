@@ -6,9 +6,9 @@ use move_vm_types::{loaded_data::runtime_types::Type, values::Value};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 
-/// Type alias representing a raw native function.
+/// raw safe native function 的类型别名。
 ///
-/// A raw native needs to be made into a closure that carries various configurations before
-/// it can be used in the VM.
+/// raw native 需要先经 `SafeNativeBuilder` 包装，捕获 gas parameters、features 和 timed features 后，
+/// 才能注册到 Move VM。
 pub type RawSafeNative =
     fn(&mut SafeNativeContext, &[Type], VecDeque<Value>) -> SafeNativeResult<SmallVec<[Value; 1]>>;

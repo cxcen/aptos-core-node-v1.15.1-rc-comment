@@ -1,19 +1,22 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 交易切片来源元数据。
+//!
+//! block execution、state sync chunk replay 和测试路径对 checkpoint 追加位置、
+//! 连续性判断和版本范围的解释不同。该类型把这些边界显式传给 block executor。
+
 use crate::transaction::Version;
 use aptos_crypto::HashValue;
 
-/// Specifies the kind of transactions for the block executor.
+/// 标识传给 block executor 的交易切片类型。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TransactionSliceMetadata {
-    /// Block execution. Specifies the parent (executed) block, and the child (to be executed)
-    /// block.
+    /// block execution：包含已执行的 parent block 和即将执行的 child block。
     Block { parent: HashValue, child: HashValue },
-    /// Chunk execution, e.g., state sync or replay. Specifies the start (inclusive) and the end
-    /// (exclusive) versions of a transaction slice.
+    /// chunk execution，例如 state sync 或 replay。`begin` 包含在内，`end` 不包含。
     Chunk { begin: Version, end: Version },
-    /// The origin of transactions is not known, e.g., running a test.
+    /// 交易来源未知，例如测试路径。
     Unknown,
 }
 
@@ -44,8 +47,8 @@ impl TransactionSliceMetadata {
         Self::Chunk { begin, end }
     }
 
-    /// Returns the hash of the block where to append the state checkpoint (i.e., the current hash
-    /// of [TransactionSliceMetadata::Block]). For other variants, returns [None].
+    /// 返回需要追加 state checkpoint 的 block hash，即当前
+    /// [TransactionSliceMetadata::Block] 的 child hash。其他变体返回 [None]。
     pub fn append_state_checkpoint_to_block(&self) -> Option<HashValue> {
         use TransactionSliceMetadata::*;
 
@@ -56,11 +59,9 @@ impl TransactionSliceMetadata {
         }
     }
 
-    /// Returns true if transaction slice immediately follows the previous one. That is, if:
-    ///   1. Both are [TransactionSliceMetadata::Block] and the previous child is equal to the
-    ///      current parent.
-    ///   2. Both are [TransactionSliceMetadata::Chunk] and the previous end version is equal to
-    ///      the current start version.
+    /// 判断当前交易切片是否紧接在前一个切片之后：
+    /// 1. 二者都是 [TransactionSliceMetadata::Block]，且前一个 child 等于当前 parent；
+    /// 2. 二者都是 [TransactionSliceMetadata::Chunk]，且前一个 end version 等于当前 begin version。
     pub fn is_immediately_after(&self, previous: &TransactionSliceMetadata) -> bool {
         use TransactionSliceMetadata::*;
 
@@ -77,8 +78,7 @@ impl TransactionSliceMetadata {
         }
     }
 
-    /// Returns the first transaction version for [TransactionSliceMetadata::Chunk], and [None]
-    /// otherwise.
+    /// 若为 [TransactionSliceMetadata::Chunk]，返回首个交易版本；其他变体返回 [None]。
     pub fn begin_version(&self) -> Option<Version> {
         if let TransactionSliceMetadata::Chunk { begin, .. } = self {
             return Some(*begin);

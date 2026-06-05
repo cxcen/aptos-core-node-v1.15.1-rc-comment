@@ -29,18 +29,21 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{convert::TryFrom, fmt, str::FromStr};
 use thiserror::Error;
 
-/// Maximum number of signatures supported in `TransactionAuthenticator`,
-/// across all `AccountAuthenticator`s included.
+/// `TransactionAuthenticator` 支持的签名数量上限，统计所有包含的 `AccountAuthenticator`。
 pub const MAX_NUM_OF_SIGS: usize = 32;
 
-/// An error enum for issues related to transaction or account authentication.
+/// 交易或账户认证相关错误。
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 #[error("{:?}", self)]
 pub enum AuthenticationError {
-    /// The number of signatures exceeds the maximum supported.
+    /// 签名数量超过当前支持上限。
     MaxSignaturesExceeded,
 }
 
+/// 账户认证证明的轻量表示。
+///
+/// 普通 key-based 认证返回派生出的 authentication key；抽象认证返回链上验证函数和认证数据；
+/// `None` 表示该认证器无法提供可静态派生的认证证明。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthenticationProof {
     Key(Vec<u8>),
@@ -65,30 +68,30 @@ impl AuthenticationProof {
     }
 }
 
-/// Each transaction submitted to the Aptos blockchain contains a `TransactionAuthenticator`. During
-/// transaction execution, the executor will check if every `AccountAuthenticator`'s signature on
-/// the transaction hash is well-formed and whether the sha3 hash of the
-/// `AccountAuthenticator`'s `AuthenticationKeyPreimage` matches the `AuthenticationKey` stored
-/// under the participating signer's account address.
+/// 用户交易携带的顶层认证器。
+///
+/// `TransactionAuthenticator` 负责表达单签、多签、multi-agent、fee-payer 和 single-sender 等
+/// 签名布局。`verify` 只检查静态签名材料是否能验证给定 raw transaction；账户地址下保存的
+/// `AuthenticationKey`、抽象认证函数、keyless JWK 等链上条件仍由 VM prologue 或链上逻辑验证。
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum TransactionAuthenticator {
-    /// Single Ed25519 signature
+    /// 单个 Ed25519 签名。
     Ed25519 {
         public_key: Ed25519PublicKey,
         signature: Ed25519Signature,
     },
-    /// K-of-N multisignature
+    /// Ed25519 K-of-N 多签。
     MultiEd25519 {
         public_key: MultiEd25519PublicKey,
         signature: MultiEd25519Signature,
     },
-    /// Multi-agent transaction.
+    /// multi-agent 交易，包含 sender 和 secondary signers。
     MultiAgent {
         sender: AccountAuthenticator,
         secondary_signer_addresses: Vec<AccountAddress>,
         secondary_signers: Vec<AccountAuthenticator>,
     },
-    /// Optional Multi-agent transaction with a fee payer.
+    /// 可带 fee payer 的 multi-agent 交易。
     FeePayer {
         sender: AccountAuthenticator,
         secondary_signer_addresses: Vec<AccountAddress>,
@@ -102,7 +105,7 @@ pub enum TransactionAuthenticator {
 }
 
 impl TransactionAuthenticator {
-    /// Create a single-signature ed25519 authenticator
+    /// 创建 Ed25519 单签认证器。
     pub fn ed25519(public_key: Ed25519PublicKey, signature: Ed25519Signature) -> Self {
         Self::Ed25519 {
             public_key,
@@ -110,7 +113,7 @@ impl TransactionAuthenticator {
         }
     }
 
-    /// Create a (optional) multi-agent fee payer authenticator
+    /// 创建带可选 multi-agent 语义的 fee-payer 认证器。
     pub fn fee_payer(
         sender: AccountAuthenticator,
         secondary_signer_addresses: Vec<AccountAddress>,
@@ -127,7 +130,7 @@ impl TransactionAuthenticator {
         }
     }
 
-    /// Create a multisignature ed25519 authenticator
+    /// 创建 Ed25519 多签认证器。
     pub fn multi_ed25519(
         public_key: MultiEd25519PublicKey,
         signature: MultiEd25519Signature,
@@ -138,7 +141,7 @@ impl TransactionAuthenticator {
         }
     }
 
-    /// Create a multi-agent authenticator
+    /// 创建 multi-agent 认证器。
     pub fn multi_agent(
         sender: AccountAuthenticator,
         secondary_signer_addresses: Vec<AccountAddress>,
@@ -151,12 +154,15 @@ impl TransactionAuthenticator {
         }
     }
 
-    /// Create a single-sender authenticator
+    /// 创建 single-sender 认证器。
     pub fn single_sender(sender: AccountAuthenticator) -> Self {
         Self::SingleSender { sender }
     }
 
-    /// Return Ok if all AccountAuthenticator's public keys match their signatures, Err otherwise
+    /// 检查所有账户认证器的静态签名是否匹配给定 raw transaction。
+    ///
+    /// 该函数不读取链上账户状态，因此不证明 signer 地址下的 authentication key 一定匹配；这部分由
+    /// VM prologue 完成。加密交易会先重建为签名时的加密形态再验签。
     pub fn verify(&self, raw_txn: &RawTransaction) -> Result<()> {
         let num_sigs: usize = self.sender().number_of_signatures()
             + self
@@ -167,9 +173,7 @@ impl TransactionAuthenticator {
         if num_sigs > MAX_NUM_OF_SIGS {
             return Err(Error::new(AuthenticationError::MaxSignaturesExceeded));
         }
-        // For encrypted transactions, signatures are verified over the encrypted form
-        // (not the decrypted payload). Convert back to the encrypted variant for signing
-        // message reconstruction.
+        // 加密交易的签名覆盖原始加密形态，而不是解密后的 payload；验签前需要重建签名消息。
         let raw_txn_for_signing = raw_txn.as_encrypted_variant();
         match self {
             Self::Ed25519 {
@@ -183,14 +187,9 @@ impl TransactionAuthenticator {
                 fee_payer_address,
                 fee_payer_signer,
             } => {
-                // In the fee payer model, the fee payer address can be optionally signed. We
-                // realized when we designed the fee payer model, that we made it too restrictive
-                // by requiring the signature over the fee payer address. So now we need to live in
-                // a world where we support a multitude of different solutions. The modern approach
-                // assumes that some may sign over the address and others will sign over the zero
-                // address, so we verify both and only fail if the signature fails for either of
-                // them. The legacy approach is to assume the address of the fee payer is signed
-                // over.
+                // fee-payer 模型允许不同 signer 对 fee payer 地址的处理存在兼容差异。
+                // 现代路径允许部分 signer 对真实地址签名、部分 signer 对零地址签名；遗留路径则假设
+                // 已对真实 fee payer 地址签名。这里同时尝试两类消息，只在两者都无法验证时失败。
                 let mut to_verify = vec![sender];
                 let _ = secondary_signers
                     .iter()
@@ -330,10 +329,10 @@ impl TransactionAuthenticator {
         }
     }
 
-    /// Collect `(address, auth_key)` pairs for every signer in the transaction,
-    /// in deterministic order: sender, then secondary signers, then fee payer.
-    /// Returns `None` if any signer uses an authenticator incompatible with
-    /// encrypted transactions (keyless, abstract auth, etc.).
+    /// 收集交易中所有 signer 的 `(address, auth_key)`。
+    ///
+    /// 返回顺序固定为 sender、secondary signers、fee payer。若任一 signer 使用不兼容加密交易的
+    /// 认证器（如 keyless、抽象认证等），则返回 `None`。
     pub fn all_signer_auth_keys(
         &self,
         sender_address: AccountAddress,
@@ -372,7 +371,7 @@ impl TransactionAuthenticator {
 
     pub fn all_signers(&self) -> Vec<AccountAuthenticator> {
         match self {
-            // This is to ensure that any new TransactionAuthenticator variant must update this function.
+            // 强制任何新增的 `TransactionAuthenticator` 变体都显式更新该函数。
             Self::Ed25519 { .. }
             | Self::MultiEd25519 { .. }
             | Self::MultiAgent { .. }
@@ -430,7 +429,7 @@ impl TransactionAuthenticator {
                     single_key_authenticators.extend(authenticator.to_single_key_authenticators()?);
                 },
                 AccountAuthenticator::NoAccountAuthenticator => {
-                    //  This case adds no single key authenticators to the vector.
+                    // 这种情况不会向向量中加入 single-key authenticator。
                 },
                 AccountAuthenticator::Abstract { .. } => {},
             };
@@ -527,11 +526,10 @@ pub enum Scheme {
     Abstraction = 4,
     DeriveDomainAbstraction = 5,
     NoScheme = 250,
-    /// Scheme identifier used to derive addresses (not the authentication key) of objects and
-    /// resources accounts. This application serves to domain separate hashes. Without such
-    /// separation, an adversary could create (and get a signer for) a these accounts
-    /// when a their address matches matches an existing address of a MultiEd25519 wallet.
-    /// Add new derived schemes below.
+    /// 用于派生 object/resource account 地址的 scheme 标识，不用于 authentication key。
+    ///
+    /// 该标识对哈希做 domain separation；如果没有这种隔离，攻击者可能构造与既有
+    /// MultiEd25519 钱包地址碰撞的派生账户并获取 signer。新增派生 scheme 应放在下方。
     DeriveAuid = 251,
     DeriveObjectAddressFromObject = 252,
     DeriveObjectAddressFromGuid = 253,
@@ -559,20 +557,23 @@ impl fmt::Display for Scheme {
     }
 }
 
-/// An `AccountAuthenticator` is an abstraction of a signature scheme. It must know:
-/// (1) How to check its signature against a message and public key
-/// (2) How to convert its public key into an `AuthenticationKeyPreimage` structured as
-/// (public_key | signature_scheme_id).
-/// Each on-chain `Account` must store an `AuthenticationKey` (computed via a sha3 hash of `(public
-/// key bytes | scheme as u8)`).
+/// 单个账户 signer 的认证器。
+///
+/// 它抽象了不同签名方案，并需要定义两类能力：
+/// 1. 如何用公钥校验消息签名。
+/// 2. 如何把公钥转换为 `(public_key | signature_scheme_id)` 形式的
+///    `AuthenticationKeyPreimage`。
+///
+/// 链上 `Account` 存储的是由公钥字节和 scheme id 做 sha3 得到的 `AuthenticationKey`；静态验签
+/// 只证明签名和公钥匹配，链上账户 key 是否匹配仍由 prologue 校验。
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum AccountAuthenticator {
-    /// Ed25519 Single signature
+    /// Ed25519 单签。
     Ed25519 {
         public_key: Ed25519PublicKey,
         signature: Ed25519Signature,
     },
-    /// Ed25519 K-of-N multisignature
+    /// Ed25519 K-of-N 多签。
     MultiEd25519 {
         public_key: MultiEd25519PublicKey,
         signature: MultiEd25519Signature,
@@ -586,22 +587,30 @@ pub enum AccountAuthenticator {
     NoAccountAuthenticator,
     Abstract {
         authenticator: AbstractAuthenticator,
-    }, // ... add more schemes here
+    }, // 新增 scheme 时放在这里。
 }
 
+/// 抽象认证器。
+///
+/// 抽象认证不一定直接包含传统意义上的公钥和签名，而是携带一个链上认证函数及其认证数据。
+/// 静态验签阶段只校验 signing message digest 与 `function_info` 绑定正确；真正调用链上函数验证
+/// `auth_data` 的步骤会延后到 VM prologue。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Hash)]
 pub struct AbstractAuthenticator {
-    /// An abstract `authenticator` should be verifiable by the function in `function_info` over the signing_message_digest = sha3_256(signing_message(AASigningData(original_signing_message, function_info))))
-    /// For example, consider the following authentication function:
+    /// 抽象 `authenticator` 应由 `function_info` 指向的函数验证，验证对象为
+    /// `signing_message_digest = sha3_256(signing_message(AASigningData(original_signing_message, function_info)))`。
+    ///
+    /// 例如认证函数可以形如：
     ///
     ///   fun verify(owner: signer, authenticator: vector<u8>, signing_message_digest: vector<u8>) -> signer
     ///
-    /// It might operate by, for example:
-    ///  1. Looking up the public key of `owner` in some table
-    ///  2. Parsing the `authenticator` as an RSA signature
-    ///  2. Verifying this RSA signature over the `signing_message_digest` under this public key
+    /// 它可以执行如下逻辑：
+    /// 1. 在某个表中查找 `owner` 的公钥。
+    /// 2. 将 `authenticator` 解析为 RSA 签名。
+    /// 3. 用该公钥验证 RSA 签名是否覆盖 `signing_message_digest`。
     ///
-    /// Note: Abstract authenticators don't exactly follow the `AccountAuthenticator` paradigm, where an "authenticator" typically consists of a public key and a signature.
+    /// 注意：抽象认证器不完全遵循“authenticator = 公钥 + 签名”的传统 `AccountAuthenticator`
+    /// 模型。
     function_info: FunctionInfo,
     auth_data: AbstractAuthenticationData,
 }
@@ -724,7 +733,7 @@ impl AASigningData {
 }
 
 impl AccountAuthenticator {
-    /// Unique identifier for the signature scheme
+    /// 返回签名方案的唯一 scheme 标识。
     pub fn scheme(&self) -> Scheme {
         match self {
             Self::Ed25519 { .. } => Scheme::Ed25519,
@@ -736,7 +745,7 @@ impl AccountAuthenticator {
         }
     }
 
-    /// Create a single-signature ed25519 authenticator
+    /// 创建 Ed25519 单签账户认证器。
     pub fn ed25519(public_key: Ed25519PublicKey, signature: Ed25519Signature) -> Self {
         Self::Ed25519 {
             public_key,
@@ -744,7 +753,7 @@ impl AccountAuthenticator {
         }
     }
 
-    /// Create a multisignature ed25519 authenticator
+    /// 创建 Ed25519 多签账户认证器。
     pub fn multi_ed25519(
         public_key: MultiEd25519PublicKey,
         signature: MultiEd25519Signature,
@@ -755,17 +764,17 @@ impl AccountAuthenticator {
         }
     }
 
-    /// Create a single-signature authenticator
+    /// 创建通用单签账户认证器。
     pub fn single_key(authenticator: SingleKeyAuthenticator) -> Self {
         Self::SingleKey { authenticator }
     }
 
-    /// Create a multi-signature authenticator
+    /// 创建通用多 key 账户认证器。
     pub fn multi_key(authenticator: MultiKeyAuthenticator) -> Self {
         Self::MultiKey { authenticator }
     }
 
-    /// Create a abstracted authenticator
+    /// 创建不可静态派生 authentication key 的抽象认证器。
     pub fn abstraction(
         function_info: FunctionInfo,
         signing_message_digest: Vec<u8>,
@@ -782,7 +791,7 @@ impl AccountAuthenticator {
         }
     }
 
-    /// Create a domain abstracted authenticator
+    /// 创建可通过 domain abstraction 静态派生 authentication key 的抽象认证器。
     pub fn derivable_abstraction(
         function_info: FunctionInfo,
         signing_message_digest: Vec<u8>,
@@ -818,7 +827,9 @@ impl AccountAuthenticator {
         }
     }
 
-    /// Return Ok if the authenticator's public key matches its signature, Err otherwise
+    /// 检查该账户认证器的静态签名材料是否匹配消息。
+    ///
+    /// 对抽象认证器，这里只校验 digest 绑定关系，具体认证函数执行会延后到 prologue。
     pub fn verify<T: Serialize + CryptoHash>(&self, message: &T) -> Result<()> {
         match self {
             Self::Ed25519 {
@@ -832,7 +843,7 @@ impl AccountAuthenticator {
             Self::SingleKey { authenticator } => authenticator.verify(message),
             Self::MultiKey { authenticator } => authenticator.verify(message),
             Self::NoAccountAuthenticator => bail!("No signature to verify."),
-            // Abstraction delayed the authentication after prologue.
+            // 抽象认证会延后到 prologue 后的链上认证函数执行。
             Self::Abstract { authenticator } => {
                 let original_signing_message = signing_message(message)?;
                 ensure!(
@@ -848,7 +859,7 @@ impl AccountAuthenticator {
         }
     }
 
-    /// Return the raw bytes of `self.public_key`
+    /// 返回认证器中公钥材料的原始字节；无静态公钥的认证器返回空向量。
     pub fn public_key_bytes(&self) -> Vec<u8> {
         match self {
             Self::Ed25519 { public_key, .. } => public_key.to_bytes().to_vec(),
@@ -860,7 +871,7 @@ impl AccountAuthenticator {
         }
     }
 
-    /// Return the raw bytes of `self.signature`
+    /// 返回认证器中签名材料的原始字节；抽象认证返回 `auth_data` 中的抽象签名。
     pub fn signature_bytes(&self) -> Vec<u8> {
         match self {
             Self::Ed25519 { signature, .. } => signature.to_bytes().to_vec(),
@@ -874,9 +885,9 @@ impl AccountAuthenticator {
         }
     }
 
-    /// Return the authentication key derived from `self`'s public key and scheme id,
-    /// or `None` for authenticator types that don't support stateless key derivation
-    /// (V1 Abstract, NoAccountAuthenticator).
+    /// 从认证器公钥和 scheme id 派生 authentication key。
+    ///
+    /// 不支持无状态 key 派生的认证器（如 V1 Abstract、`NoAccountAuthenticator`）返回 `None`。
     pub fn authentication_key(&self) -> Option<AuthenticationKey> {
         match self {
             Self::Ed25519 { .. }
@@ -889,7 +900,7 @@ impl AccountAuthenticator {
             Self::Abstract { authenticator } => {
                 match authenticator.auth_data().abstract_public_key() {
                     Some(abstract_public_key) => {
-                        // DerivableV1: derive auth key from function_info + abstract_public_key
+                        // `DerivableV1` 通过 function_info 和 abstract_public_key 派生 auth key。
                         let func_info_bytes = bcs::to_bytes(authenticator.function_info())
                             .expect("FunctionInfo serialization should not fail");
                         Some(AuthenticationKey::domain_abstraction_address(
@@ -897,14 +908,14 @@ impl AccountAuthenticator {
                             abstract_public_key,
                         ))
                     },
-                    None => None, // V1 Abstract: no public key available
+                    None => None, // V1 Abstract 没有可用公钥。
                 }
             },
             Self::NoAccountAuthenticator => None,
         }
     }
 
-    /// Return an authentication proof derived from `self`'s public key and scheme id
+    /// 返回从该认证器派生出的认证证明。
     pub fn authentication_proof(&self) -> AuthenticationProof {
         match self {
             Self::NoAccountAuthenticator => AuthenticationProof::None,
@@ -921,7 +932,7 @@ impl AccountAuthenticator {
         }
     }
 
-    /// Return the number of signatures included in this account authenticator.
+    /// 返回该账户认证器包含的签名数量。
     pub fn number_of_signatures(&self) -> usize {
         match self {
             Self::Ed25519 { .. } => 1,
@@ -934,8 +945,10 @@ impl AccountAuthenticator {
     }
 }
 
-/// A struct that represents an account authentication key. An account's address is the last 32
-/// bytes of authentication key used to create it
+/// 账户 authentication key。
+///
+/// 账户创建时，账户地址取自 authentication key 的最后 32 字节。后续密钥轮换时，链上账户存储的
+/// authentication key 是 prologue 验证签名材料和账户权限的信任边界。
 #[derive(
     Clone,
     Copy,
@@ -953,27 +966,28 @@ impl AccountAuthenticator {
 pub struct AuthenticationKey([u8; AuthenticationKey::LENGTH]);
 
 impl AuthenticationKey {
-    /// The number of bytes in an authentication key.
+    /// authentication key 的字节长度。
     pub const LENGTH: usize = AccountAddress::LENGTH;
 
-    /// Create an authentication key from `bytes`
+    /// 从原始字节创建 authentication key。
     pub const fn new(bytes: [u8; Self::LENGTH]) -> Self {
         Self(bytes)
     }
 
-    /// Return an authentication key that is impossible (in expectation) to sign for--useful for
-    /// intentionally relinquishing control of an account.
+    /// 返回预期上无法签名控制的 authentication key。
+    ///
+    /// 该值可用于主动放弃账户控制权。
     pub const fn zero() -> Self {
         Self([0; 32])
     }
 
-    /// Create an authentication key from a preimage by taking its sha3 hash
+    /// 对 preimage 取 sha3 哈希创建 authentication key。
     pub fn from_preimage(mut public_key_bytes: Vec<u8>, scheme: Scheme) -> AuthenticationKey {
         public_key_bytes.push(scheme as u8);
         AuthenticationKey::new(*HashValue::sha3_256_of(&public_key_bytes).as_ref())
     }
 
-    /// Construct a preimage from a transaction-derived AUID as (txn_hash || auid_scheme_id)
+    /// 从交易派生的 AUID 构造 preimage，形态为 `(txn_hash || auid_scheme_id)`。
     pub fn auid(mut txn_hash: Vec<u8>, auid_counter: u64) -> Self {
         txn_hash.extend(auid_counter.to_le_bytes().to_vec());
         Self::from_preimage(txn_hash, Scheme::DeriveAuid)
@@ -997,37 +1011,37 @@ impl AuthenticationKey {
         Self::from_preimage(bytes, Scheme::DeriveDomainAbstraction)
     }
 
-    /// Create an authentication key from an Ed25519 public key
+    /// 从 Ed25519 公钥创建 authentication key。
     pub fn ed25519(public_key: &Ed25519PublicKey) -> AuthenticationKey {
         Self::from_preimage(public_key.to_bytes().to_vec(), Scheme::Ed25519)
     }
 
-    /// Create an authentication key from a MultiEd25519 public key
+    /// 从 MultiEd25519 公钥创建 authentication key。
     pub fn multi_ed25519(public_key: &MultiEd25519PublicKey) -> Self {
         Self::from_preimage(public_key.to_bytes(), Scheme::MultiEd25519)
     }
 
-    /// Create an authentication key from an AnyPublicKey
+    /// 从 `AnyPublicKey` 创建 authentication key。
     pub fn any_key(public_key: AnyPublicKey) -> AuthenticationKey {
         Self::from_preimage(public_key.to_bytes(), Scheme::SingleKey)
     }
 
-    /// Create an authentication key from multiple AnyPublicKeys
+    /// 从多个 `AnyPublicKey` 创建 multi-key authentication key。
     pub fn multi_key(public_keys: MultiKey) -> AuthenticationKey {
         Self::from_preimage(public_keys.to_bytes(), Scheme::MultiKey)
     }
 
-    /// Return the authentication key as an account address
+    /// 将 authentication key 解释为账户地址。
     pub fn account_address(&self) -> AccountAddress {
         AccountAddress::new(self.0)
     }
 
-    /// Construct a vector from this authentication key
+    /// 返回 authentication key 的字节向量。
     pub fn to_vec(&self) -> Vec<u8> {
         self.0.to_vec()
     }
 
-    /// Create a random authentication key. For testing only
+    /// 创建随机 authentication key，仅用于测试。
     pub fn random() -> Self {
         let mut rng = OsRng;
         let buf: [u8; Self::LENGTH] = rng.r#gen();
@@ -1104,7 +1118,7 @@ impl fmt::LowerHex for AuthenticationKey {
 
 impl fmt::Display for AuthenticationKey {
     fn fmt(&self, f: &mut fmt::Formatter) -> std::fmt::Result {
-        // Forward to the LowerHex impl with a "0x" prepended (the # flag).
+        // 转发给 `LowerHex` 实现，并通过 `#` 标志添加 `0x` 前缀。
         write!(f, "{:#x}", self)
     }
 }
@@ -1413,22 +1427,19 @@ impl AnySignature {
         message: &T,
         signature: &KeylessSignature,
     ) -> Result<()> {
-        // Verifies the ephemeral signature on (TXN [+ ZKP]). The rest of the verification,
-        // i.e., [ZKPoK of] OpenID signature verification is done in
-        // `AptosVM::run_prologue`.
+        // 这里只验证 `(TXN [+ ZKP])` 上的 ephemeral signature。
+        // 其余验证（即 OpenID 签名或其 ZKPoK）在 `AptosVM::run_prologue` 中完成。
         //
-        // This is because the JWK, under which the [ZKPoK of an] OpenID signature verifies,
-        // can only be fetched from on chain inside the `AptosVM`.
+        // 原因是验证 OpenID 签名或其 ZKPoK 所需的 JWK 只能在 `AptosVM` 内从链上状态读取。
         //
-        // This deferred verification is what actually ensures the `signature.ephemeral_pubkey`
-        // used below is the right pubkey signed by the OIDC provider.
+        // 延迟验证才真正保证下面使用的 `signature.ephemeral_pubkey` 是 OIDC provider 签过的公钥。
 
         let mut txn_and_zkp = TransactionAndProof {
             message,
             proof: None,
         };
 
-        // Add the ZK proof into the `txn_and_zkp` struct, if we are in the ZK path
+        // 如果走 ZK 路径，把 ZK proof 放入 `txn_and_zkp`。
         match &signature.cert {
             EphemeralCertificate::ZeroKnowledgeSig(proof) => txn_and_zkp.proof = Some(proof.proof),
             EphemeralCertificate::OpenIdSig(_) => {},
@@ -1636,9 +1647,7 @@ impl<'de> Deserialize<'de> for EphemeralPublicKey {
             )
             .map_err(serde::de::Error::custom)
         } else {
-            // In order to preserve the Serde data model and help analysis tools,
-            // make sure to wrap our value in a container with the same name
-            // as the original type.
+            // 为保持 Serde 数据模型并辅助格式分析工具，反序列化时仍使用同名容器包装实际值。
             #[derive(::serde::Deserialize)]
             #[serde(rename = "EphemeralPublicKey")]
             enum Value {
@@ -1669,7 +1678,7 @@ impl Serialize for EphemeralPublicKey {
         if serializer.is_human_readable() {
             hex::encode(self.to_bytes().as_slice()).serialize(serializer)
         } else {
-            // See comment in deserialize.
+            // 与反序列化保持一致：使用同名容器维持外部数据模型。
             #[derive(::serde::Serialize)]
             #[serde(rename = "EphemeralPublicKey")]
             enum Value {
@@ -1940,8 +1949,7 @@ mod tests {
 
     #[test]
     fn verify_fee_payer_with_optional_fee_payer_address() {
-        // This massive test basically verifies that various combinations of signatures work
-        // with the appropriate verifiers:
+        // 该大测试验证不同签名组合是否能被对应 verifier 接受。
         let sender = Ed25519PrivateKey::generate_for_testing();
         let sender_pub = sender.public_key();
         let sender_auth = AuthenticationKey::ed25519(&sender_pub);
@@ -2314,7 +2322,7 @@ mod tests {
             SignedTransaction::new_single_sender(raw_txn.clone(), account_auth.clone());
         signed_txn.verify_signature().unwrap();
 
-        // Badly-signed TXN
+        // 签名错误的 TXN。
         raw_txn.expiration_timestamp_secs += 1;
         let signed_txn = SignedTransaction::new_single_sender(raw_txn, account_auth);
         assert!(signed_txn.verify_signature().is_err());
@@ -2354,7 +2362,7 @@ mod tests {
 
         signed_txn.verify_signature().unwrap();
 
-        // Badly-signed TXN
+        // 签名错误的 TXN。
         raw_txn.expiration_timestamp_secs += 1;
         let signed_txn = SignedTransaction::new_single_sender(raw_txn, account_auth);
         assert!(signed_txn.verify_signature().is_err());
@@ -2395,7 +2403,7 @@ mod tests {
         );
     }
 
-    /// Helper: build an `EncryptedPayload::Encrypted` `TransactionPayload`.
+    /// 测试辅助函数：构造 `EncryptedPayload::Encrypted` 的 `TransactionPayload`。
     fn make_encrypted_payload() -> (
         TransactionPayload,
         Ciphertext,
@@ -2427,8 +2435,7 @@ mod tests {
         )
     }
 
-    /// Simulate decryption by mutating the signed transaction's payload
-    /// from Encrypted to Decrypted.
+    /// 通过把 signed transaction 的 payload 从 `Encrypted` 改为 `Decrypted` 来模拟解密。
     fn simulate_decryption(
         signed_txn: &mut SignedTransaction,
         ciphertext: Ciphertext,
@@ -2470,10 +2477,10 @@ mod tests {
         let signature = sender_key.sign(&raw_txn).unwrap();
         let mut signed_txn = SignedTransaction::new(raw_txn, sender_pub, signature);
 
-        // Verify passes with the original Encrypted payload.
+        // 原始 `Encrypted` payload 应通过验签。
         signed_txn.verify_signature().unwrap();
 
-        // Simulate decryption (Encrypted -> Decrypted).
+        // 模拟解密（`Encrypted` -> `Decrypted`）。
         simulate_decryption(
             &mut signed_txn,
             ciphertext,
@@ -2482,7 +2489,7 @@ mod tests {
             encryption_epoch,
         );
 
-        // Signature should still verify because as_encrypted_variant() converts back.
+        // `as_encrypted_variant()` 会转回原始加密形态，因此签名仍应通过验证。
         signed_txn.verify_signature().unwrap();
     }
 
@@ -2508,7 +2515,7 @@ mod tests {
             ChainId::test(),
         );
 
-        // Build fee-payer signing message and sign.
+        // 构造 fee-payer signing message 并签名。
         let fee_payer_message =
             RawTransactionWithData::new_fee_payer(raw_txn.clone(), vec![], fee_payer_addr);
         let sender_sig = sender_key.sign(&fee_payer_message).unwrap();
@@ -2526,10 +2533,10 @@ mod tests {
             fee_payer_auth,
         );
 
-        // Verify passes with Encrypted payload.
+        // `Encrypted` payload 应通过验签。
         signed_txn.verify_signature().unwrap();
 
-        // Simulate decryption.
+        // 模拟解密。
         simulate_decryption(
             &mut signed_txn,
             ciphertext,
@@ -2538,7 +2545,7 @@ mod tests {
             encryption_epoch,
         );
 
-        // Signature should still verify.
+        // 解密后仍应通过验签。
         signed_txn.verify_signature().unwrap();
     }
 

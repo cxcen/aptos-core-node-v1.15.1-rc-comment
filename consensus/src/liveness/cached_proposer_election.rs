@@ -8,17 +8,13 @@ use aptos_infallible::Mutex;
 use aptos_logger::prelude::debug;
 use std::collections::BTreeMap;
 
-// Wrapper around ProposerElection.
-//
-// Function get_valid_proposer can be expensive, and we want to make sure
-// it is computed only once for a given round.
+// `ProposerElection` 的缓存包装层。`get_valid_proposer` 可能读取历史声誉并计算权重，
+// 同一 round 只应计算一次，避免主循环内重复付出成本。
 pub struct CachedProposerElection {
     epoch: u64,
     proposer_election: Box<dyn ProposerElection + Send + Sync>,
-    // We use BTreeMap since we want a fixed window of cached elements
-    // to look back (and caller knows how big of a window it needs).
-    // LRU cache wouldn't work as well, as access order of the elements
-    // would define eviction, and could lead to evicting still needed elements.
+    // 使用 BTreeMap 是因为调用方需要按 round 保留固定窗口。LRU 会按访问顺序淘汰，
+    // 可能删除之后仍需要回看的 round。
     recent_elections: Mutex<BTreeMap<Round, (Author, f64)>>,
     window: usize,
 }

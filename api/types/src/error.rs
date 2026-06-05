@@ -6,14 +6,17 @@ use poem_openapi::{Enum, Object};
 use serde::{Deserialize, Serialize};
 use std::fmt::Formatter;
 
-/// This is the generic struct we use for all API errors, it contains a string
-/// message and an Aptos API specific error code.
+/// 所有 API 错误共享的响应结构。
+///
+/// `message` 保留面向客户端的错误文本，`error_code` 提供 Aptos API 自身的分类；
+/// 提交交易进入 VM 校验后，`vm_error_code` 可进一步携带 VM 状态码。这里的分类用于 REST
+/// 响应边界，不替代 HTTP status code。
 #[derive(Debug, Clone, Serialize, Deserialize, Object)]
 pub struct AptosError {
-    /// A message describing the error
+    /// 描述错误的消息文本。
     pub message: String,
     pub error_code: AptosErrorCode,
-    /// A code providing VM error details when submitting transactions to the VM
+    /// 向 VM 提交交易时提供 VM 错误细节的状态码。
     pub vm_error_code: Option<u64>,
 }
 
@@ -50,68 +53,69 @@ impl AptosError {
     }
 }
 
-/// These codes provide more granular error information beyond just the HTTP
-/// status code of the response.
+/// Aptos API 错误分类。
+///
+/// 这些 code 在 HTTP status code 之外提供更细粒度的失败原因，便于客户端区分找不到资源、
+/// 输入无效、mempool/VM 拒绝和服务端内部错误。
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, Enum)]
 #[oai(rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 #[repr(u32)]
 pub enum AptosErrorCode {
-    /// Account not found at the requested version
+    /// 请求版本下未找到账户。
     AccountNotFound = 101,
-    /// Resource not found at the requested version
+    /// 请求版本下未找到资源。
     ResourceNotFound = 102,
-    /// Module not found at the requested version
+    /// 请求版本下未找到模块。
     ModuleNotFound = 103,
-    /// Struct field not found at the requested version
+    /// 请求版本下未找到 struct 字段。
     StructFieldNotFound = 104,
-    /// Ledger version not found at the requested version
+    /// 未找到请求的 ledger version。
     ///
-    /// Usually means that the version is ahead of the latest version
+    /// 通常表示请求版本高于最新版本。
     VersionNotFound = 105,
-    /// Transaction not found at the requested version or with the requested hash
+    /// 请求版本或请求 hash 对应的交易不存在。
     TransactionNotFound = 106,
-    /// Table item not found at the requested version
+    /// 请求版本下未找到 table item。
     TableItemNotFound = 107,
-    /// Block not found at the requested version or height
+    /// 请求版本或高度对应的区块不存在。
     ///
-    /// Usually means the block is fully or partially pruned or the height / version is ahead
-    /// of the latest version
+    /// 通常表示区块已全部或部分裁剪，或高度 / version 高于最新值。
     BlockNotFound = 108,
-    ///  StateValue not found at the requested version
+    /// 请求版本下未找到 StateValue。
     StateValueNotFound = 109,
 
-    /// Ledger version is pruned
+    /// ledger version 已被裁剪。
     VersionPruned = 200,
-    /// Block is fully or partially pruned
+    /// 区块已全部或部分裁剪。
     BlockPruned = 201,
 
-    /// The API's inputs were invalid
+    /// API 输入无效。
     InvalidInput = 300,
 
-    /// The transaction was an invalid update to an already submitted transaction.
+    /// 交易是对已提交交易的无效更新。
     InvalidTransactionUpdate = 401,
-    /// The sequence number for the transaction is behind the latest sequence number.
+    /// 交易 sequence number 落后于最新 sequence number。
     SequenceNumberTooOld = 402,
-    /// The submitted transaction failed VM checks.
+    /// 已提交交易未通过 VM 检查。
     VmError = 403,
-    /// The transaction was rejected due to a transaction filter.
+    /// 交易因 transaction filter 被拒绝。
     RejectedByFilter = 404,
 
-    /// Health check failed.
+    /// 健康检查失败。
     HealthCheckFailed = 500,
-    /// The mempool is full, no new transactions can be submitted.
+    /// mempool 已满，无法提交新交易。
     MempoolIsFull = 501,
-    /// The transaction was dropped because the inbound transaction rate limit was exceeded.
+    /// 由于超过入站交易速率限制，交易被丢弃。
     RateLimited = 502,
 
-    /// Internal server error
+    /// 内部服务错误。
     InternalError = 600,
-    /// Error from the web framework
+    /// web framework 返回的错误。
     WebFrameworkError = 601,
-    /// BCS format is not supported on this API.
+    /// 此 API 不支持 BCS 格式。
     BcsNotSupported = 602,
-    /// API Disabled
+    /// API 已禁用。
     ApiDisabled = 603,
 }
 

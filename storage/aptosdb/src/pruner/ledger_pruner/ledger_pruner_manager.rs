@@ -16,21 +16,27 @@ use aptos_storage_interface::Result;
 use aptos_types::transaction::{AtomicVersion, Version};
 use std::sync::{atomic::Ordering, Arc};
 
-/// The `PrunerManager` for `LedgerPruner`.
+/// `LedgerPruner` 的 manager。
+///
+/// manager 持有 `AptosDB` 生命周期内的 ledger pruner worker，并在提交新版本后根据保留窗口计算
+/// 可裁剪目标。它不直接删除数据，只负责维护最小可读版本、指标和 worker 唤醒。
 pub(crate) struct LedgerPrunerManager {
+    /// ledger 子库集合，用于 fast sync 完成时统一写入各子 pruner progress。
     ledger_db: Arc<LedgerDb>,
-    /// DB version window, which dictates how many version of other stores like transaction, ledger
-    /// info, events etc to keep.
+    /// 保留的 ledger 版本窗口，决定交易、ledger info、事件等非状态树数据至少保留多少版本。
     prune_window: Version,
-    /// It is None iff the pruner is not enabled.
+    /// 后台 worker；为 `None` 表示配置未启用 ledger pruner。
     pruner_worker: Option<PrunerWorker>,
-    /// Ideal batch size of the versions to be sent to the ledger pruner
+    /// 唤醒 pruner 的理想版本批次大小，避免每个提交版本都触发后台删除。
     pruning_batch_size: usize,
-    /// latest version
+    /// 最近提交版本；受 mutex 保护，因为用户可见最小可行版本会和提交路径并发读取。
     latest_version: Arc<Mutex<Version>>,
-    /// Offset for displaying to users
+    /// 展示给用户的裁剪窗口偏移，用于让用户可见边界比内部硬裁剪边界更保守。
     user_pruning_window_offset: u64,
-    /// The minimal readable version for the ledger data.
+    /// ledger 数据当前最小可读版本。
+    ///
+    /// 使用 `SeqCst` 读写，使提交线程、API 查询和测试轮询以同一顺序观察边界推进；实际 RocksDB
+    /// 删除可见性仍由 pruner 持久化 progress 和批写入成功保证。
     min_readable_version: AtomicVersion,
 }
 
@@ -62,13 +68,15 @@ impl PrunerManager for LedgerPrunerManager {
         }
     }
 
-    /// Sets pruner target version when necessary.
+    /// 根据最新提交版本决定是否唤醒 ledger pruner。
+    ///
+    /// 只有当 `latest_version` 已经超过 `min_readable_version + prune_window` 且积累了至少一个
+    /// `pruning_batch_size` 的待裁剪版本时，才推进 worker 目标，避免频繁小批次删除。
     fn maybe_set_pruner_target_db_version(&self, latest_version: Version) {
         *self.latest_version.lock() = latest_version;
 
         let min_readable_version = self.get_min_readable_version();
-        // Only wake up the ledger pruner if there are `ledger_pruner_pruning_batch_size` pending
-        // versions.
+        // 只有待裁剪版本数达到配置批次后才唤醒 ledger pruner，降低提交路径对后台裁剪的调度压力。
         if self.is_pruner_enabled()
             && latest_version
                 >= min_readable_version + self.pruning_batch_size as u64 + self.prune_window
@@ -105,7 +113,10 @@ impl PrunerManager for LedgerPrunerManager {
 }
 
 impl LedgerPrunerManager {
-    /// Creates a worker thread that waits on a channel for pruning commands.
+    /// 创建等待裁剪命令的后台 worker 线程。
+    ///
+    /// 线程通过 `PrunerWorker` 的唤醒 channel 接收目标推进；manager drop 时 worker 会被 join，
+    /// 但未完成的裁剪范围会依赖持久化 progress 在下次启动继续。
     pub fn new(
         ledger_db: Arc<LedgerDb>,
         ledger_pruner_config: LedgerPrunerConfig,
@@ -163,6 +174,8 @@ impl LedgerPrunerManager {
     fn set_pruner_target_db_version(&self, latest_version: Version) {
         assert!(self.pruner_worker.is_some());
         let min_readable_version = latest_version.saturating_sub(self.prune_window);
+        // 先更新内存最小可读版本，读路径会立即按新边界拒绝旧请求；实际删除由 worker 异步完成，
+        // 若进程在删除前退出，下次启动会从持久化 progress 继续，不会重新放宽该内存边界。
         self.min_readable_version
             .store(min_readable_version, Ordering::SeqCst);
 

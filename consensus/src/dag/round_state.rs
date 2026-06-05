@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! DAG round 推进状态。
+//!
+//! `RoundState` 只决定何时通知 driver 进入新 round；它依赖 strong links 和背压延迟，不签名、
+//! 不排序 anchor，也不修改 DAG store。
+
 use crate::dag::{
     observability::tracing::{observe_round, RoundStage},
     types::NodeCertificate,
@@ -12,6 +17,7 @@ use aptos_types::epoch_state::EpochState;
 use std::{cmp::Ordering, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
 
+/// 本地当前 round 以及推进策略。
 pub struct RoundState {
     current_round: Mutex<Round>,
     event_sender: tokio::sync::mpsc::UnboundedSender<Round>,
@@ -38,9 +44,9 @@ impl RoundState {
     ) {
         let current_round = *self.current_round.lock();
         match current_round.cmp(&highest_strong_links_round) {
-            // we're behind, move forward immediately
+            // 本地 round 落后于最高强链接 round，立即推进。
             Ordering::Less => {
-                // the receiver can be dropped if we move to a new epoch
+                // epoch 切换时 receiver 可能已被丢弃，发送失败可忽略。
                 let _ = self.event_sender.send(highest_strong_links_round + 1);
             },
             Ordering::Equal => self.responsive_check.check_for_new_round(
@@ -70,7 +76,7 @@ impl RoundState {
     }
 }
 
-/// Interface to decide if we should move forward to a new round
+/// 判断是否应进入新 round 的策略接口。
 pub trait ResponsiveCheck: Send + Sync {
     fn check_for_new_round(
         &self,
@@ -82,7 +88,7 @@ pub trait ResponsiveCheck: Send + Sync {
     fn reset(&self);
 }
 
-/// Move as fast as 2f+1
+/// 当已有满足投票权的 strong links 时尽快进入下一 round。
 pub struct OptimisticResponsive {
     event_sender: tokio::sync::mpsc::UnboundedSender<Round>,
 }
@@ -118,10 +124,10 @@ struct AdaptiveResponsiveInner {
     state: State,
 }
 
-/// More sophisticated strategy to move round forward given 2f+1 strong links
-/// Delay if backpressure is triggered.
-/// Move as soon as 3f+1 is ready. (TODO: make it configurable)
-/// Move if minimal wait time is reached.
+/// 更细粒度的响应式 round 推进策略。
+///
+/// 当达到基本 strong-link 阈值但存在背压时延迟；如果所有 validator 都就绪则立即推进；
+/// 或在最小等待时间到达后推进。
 pub struct AdaptiveResponsive {
     inner: Mutex<AdaptiveResponsiveInner>,
     epoch_state: Arc<EpochState>,

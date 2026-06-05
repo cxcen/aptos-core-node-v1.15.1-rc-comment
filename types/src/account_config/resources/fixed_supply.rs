@@ -10,6 +10,7 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// `0x1::collection::FixedSupply` Move 资源的 Rust 表示。
 pub struct FixedSupplyResource {
     current_supply: u64,
     max_supply: u64,

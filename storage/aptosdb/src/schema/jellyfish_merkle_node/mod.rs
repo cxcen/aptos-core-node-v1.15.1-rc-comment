@@ -1,8 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for nodes in the state Jellyfish Merkle Tree.
-//! Node is identified by [NodeKey](jellyfish-merkle::node_type::NodeKey).
+//! 本模块定义 state Jellyfish Merkle Tree 节点的物理存储 schema。
+//!
+//! 节点由 [`NodeKey`] 标识，key 编码包含版本和 nibble path，因此同一版本、同一 state
+//! shard 的节点可以通过 `(Version, shard_id)` 前缀 seek 读取。不要在 schema 外部重建
+//! 这个前缀；seek key 必须委托 `NodeKey::encode_version_and_shard_id`，否则会破坏 restore
+//! 和 snapshot 扫描边界。
 //! ```text
 //! |<----key--->|<-----value----->|
 //! |  node_key  | serialized_node |

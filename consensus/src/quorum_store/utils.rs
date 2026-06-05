@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Quorum Store 的通用调度工具和 mempool 拉取代理。
+//!
+//! 这些工具不拥有共识状态本身，而是为 batch 过期、排序和从 mempool 拉取交易提供小型状态机。
+//! `MempoolProxy` 通过 channel/oneshot 跨任务请求交易；超时只表示本次 batch 生成缺货或背压，
+//! 不会改变 mempool 中交易的所有权。
+
 use crate::monitor;
 use aptos_consensus_types::{
     common::{TransactionInProgress, TransactionSummary},
@@ -72,8 +78,12 @@ impl<I: Ord + Hash> TimeExpirations<I> {
         self.expiries.push((Reverse(expiry_time), item));
     }
 
-    /// Expire and return items corresponding to expiration <= given certified time.
-    /// Unwrap is safe because peek() is called in loop condition.
+    /// 过期并返回 `expiration <= certified_time` 的条目。
+    ///
+    /// # 安全性
+    ///
+    /// `unwrap()` 安全是因为循环条件已经通过 `peek()` 证明堆顶存在；`pop()` 只在同一轮循环内调用，
+    /// 中间没有释放 `self` 或让其他代码修改堆。
     #[allow(clippy::unwrap_used)]
     pub(crate) fn expire(&mut self, certified_time: u64) -> HashSet<I> {
         let mut ret = HashSet::new();
@@ -125,7 +135,8 @@ impl MempoolProxy {
             .clone()
             .try_send(msg)
             .map_err(anyhow::Error::from)?;
-        // wait for response
+        // 等待 mempool 通过 oneshot 返回交易。超时不会取消已经进入 mempool 主循环的请求，
+        // 但本端会丢弃接收端并把本轮拉取视为失败。
         match monitor!(
             "pull_txn",
             timeout(
@@ -193,12 +204,12 @@ impl PartialOrd<Self> for BatchSortKey {
 
 impl Ord for BatchSortKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        // ascending
+        // gas bucket 起点升序，优先选择更低 gas bucket 的 batch。
         match self.gas_bucket_start.cmp(&other.gas_bucket_start) {
             Ordering::Equal => {},
             ordering => return ordering,
         }
-        // descending
+        // 同一 gas bucket 内 batch id 降序，使较新的 batch 排在前面。
         other.batch_key.batch_id.cmp(&self.batch_key.batch_id)
     }
 }

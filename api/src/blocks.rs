@@ -15,7 +15,10 @@ use poem_openapi::{
 };
 use std::sync::Arc;
 
-/// API for block transactions and information
+/// 区块查询 API，负责把 block height/version 映射到本地存储中的区块信息。
+///
+/// 这里读取的是本节点已经提交并保留的 ledger 数据。`with_transactions` 只控制
+/// 是否附带区块内交易，若交易数量超过默认上限，客户端仍需通过交易分页接口补查。
 #[derive(Clone)]
 pub struct BlocksApi {
     pub context: Arc<Context>,
@@ -23,16 +26,14 @@ pub struct BlocksApi {
 
 #[OpenApi]
 impl BlocksApi {
-    /// Get blocks by height
+    /// 按 block height 查询区块。
     ///
-    /// This endpoint allows you to get the transactions in a block
-    /// and the corresponding block information.
+    /// 返回指定高度对应的区块信息，并可选择附带该区块中的交易。
     ///
-    /// Transactions are limited by max default transactions size.  If not all transactions
-    /// are present, the user will need to query for the rest of the transactions via the
-    /// get transactions API.
+    /// 附带交易受默认最大交易数限制；如果响应中没有包含全部交易，调用方需要
+    /// 继续使用 get transactions API 按版本范围查询剩余交易。
     ///
-    /// If the block is pruned, it will return a 410
+    /// 如果区块高度早于本节点保留的最老 block height，返回 410。
     #[oai(
         path = "/blocks/by_height/:block_height",
         method = "get",
@@ -42,11 +43,11 @@ impl BlocksApi {
     async fn get_block_by_height(
         &self,
         accept_type: AcceptType,
-        /// Block height to lookup.  Starts at 0
+        /// 要查询的 block height，从 0 开始。
         block_height: Path<u64>,
-        /// If set to true, include all transactions in the block
+        /// 设为 true 时尝试附带区块内交易。
         ///
-        /// If not provided, no transactions will be retrieved
+        /// 未提供时只返回区块元信息，不读取交易列表。
         with_transactions: Query<Option<bool>>,
     ) -> BasicResultWith404<Block> {
         fail_point_poem("endpoint_get_block_by_height")?;
@@ -63,16 +64,15 @@ impl BlocksApi {
         .await
     }
 
-    /// Get blocks by version
+    /// 按 ledger version 查询其所在区块。
     ///
-    /// This endpoint allows you to get the transactions in a block
-    /// and the corresponding block information given a version in the block.
+    /// 输入区块内任意 ledger version，返回该 version 所属的区块信息，并可选择
+    /// 附带该区块中的交易。
     ///
-    /// Transactions are limited by max default transactions size.  If not all transactions
-    /// are present, the user will need to query for the rest of the transactions via the
-    /// get transactions API.
+    /// 附带交易受默认最大交易数限制；如果响应中没有包含全部交易，调用方需要
+    /// 继续使用 get transactions API 按版本范围查询剩余交易。
     ///
-    /// If the block has been pruned, it will return a 410
+    /// 如果该 version 所在区块已被 pruner 裁剪，返回 410。
     #[oai(
         path = "/blocks/by_version/:version",
         method = "get",
@@ -82,11 +82,11 @@ impl BlocksApi {
     async fn get_block_by_version(
         &self,
         accept_type: AcceptType,
-        /// Ledger version to lookup block information for.
+        /// 用于定位区块的 ledger version。
         version: Path<u64>,
-        /// If set to true, include all transactions in the block
+        /// 设为 true 时尝试附带区块内交易。
         ///
-        /// If not provided, no transactions will be retrieved
+        /// 未提供时只返回区块元信息，不读取交易列表。
         with_transactions: Query<Option<bool>>,
     ) -> BasicResultWith404<Block> {
         fail_point_poem("endpoint_get_block_by_version")?;
@@ -135,7 +135,10 @@ impl BlocksApi {
         self.render_bcs_block(&accept_type, latest_ledger_info, bcs_block)
     }
 
-    /// Renders a [`BcsBlock`] into a [`Block`] if it's a JSON accept type
+    /// 根据 `AcceptType` 渲染区块响应。
+    ///
+    /// JSON 响应会把交易字节解析成人类可读结构；BCS 响应直接返回
+    /// [`BcsBlock`]，尽量保留存储侧已经构造好的二进制形态。
     fn render_bcs_block(
         &self,
         accept_type: &AcceptType,

@@ -5,6 +5,12 @@ use aptos_crypto::HashValue;
 use aptos_logger::Schema;
 use serde::Serialize;
 
+/// executor 结构化日志的字段集合。
+///
+/// 字段同时覆盖 block executor 和 chunk executor：block 相关字段描述 speculative tree
+/// 中的 root/commit 边界，version 相关字段描述 state sync chunk 请求、保留和提交范围。
+/// 所有字段都是可选值，调用方只填当前日志事件能确定的边界，避免为了打日志额外读取
+/// storage 或改变执行流程。
 #[derive(Schema)]
 pub struct LogSchema {
     name: LogEntry,
@@ -46,6 +52,10 @@ impl LogSchema {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// executor 日志事件名。
+///
+/// 这些枚举值会被序列化成 snake_case 标签，用于在日志系统中区分 chunk 同步、共识
+/// block 执行和 speculative cache 相关事件。
 pub enum LogEntry {
     ChunkExecutor,
     BlockExecutor,

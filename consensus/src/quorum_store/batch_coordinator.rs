@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Quorum Store 远端 batch 接收与本地持久化协调。
+//!
+//! `BatchCoordinator` 接收网络中的 batch 消息，先做大小上限、batch kind 和交易过滤校验，再写入
+//! `BatchStore` 并把签名 digest 回发给 batch author。它同时通知 proof manager 和 batch generator，
+//! 让 proof 聚合与 in-progress 交易排除集合保持同步。
+
 use crate::{
     monitor,
     network::{NetworkSender, QuorumStoreSender},
@@ -39,7 +45,10 @@ pub enum BatchCoordinatorCommand {
     NewBatches(PeerId, Vec<Batch<BatchInfoExt>>),
 }
 
-/// The `BatchCoordinator` is responsible for coordinating the receipt and persistence of batches.
+/// 协调 batch 接收、验证、持久化和 signed digest 回发。
+///
+/// 该组件不直接参与提案选择；它的职责是确保本地只为符合配置上限和过滤策略的 batch 签名。
+/// 一旦 batch 被接受，payload 的所有权会转移到 `BatchStore`，后续执行阶段按 digest 读取。
 pub struct BatchCoordinator {
     my_peer_id: PeerId,
     network_sender: Arc<NetworkSender>,
@@ -209,8 +218,8 @@ impl BatchCoordinator {
             return;
         };
 
-        // Filter the transactions in the batches. If any transaction is rejected,
-        // the message will be dropped, and all batches will be rejected.
+        // 对 batch 内所有交易执行节点本地过滤策略。
+        // 只要任意交易被拒绝，就丢弃本次消息中的所有 batch，避免为部分可疑 payload 签名造成作者侧证明混淆。
         if self.transaction_filter_config.is_enabled() {
             let transaction_filter = &self.transaction_filter_config.batch_transaction_filter();
             for batch in batches.iter() {
@@ -251,7 +260,7 @@ impl BatchCoordinator {
 
         let mut persist_requests = vec![];
         for batch in batches.into_iter() {
-            // TODO: maybe don't message batch generator if the persist is unsuccessful?
+            // TODO: 如果后续 persist 失败，是否仍需要通知 batch generator 记录 remote in-progress 状态。
             if let Err(e) = self
                 .sender_to_batch_generator
                 .send(BatchGeneratorCommand::RemoteBatch(batch.clone()))

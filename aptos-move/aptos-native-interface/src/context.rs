@@ -25,12 +25,11 @@ use std::{
     sync::Arc,
 };
 
-/// A proxy between the VM and the native functions, allowing the latter to query VM configurations
-/// or access certain VM functionalities.
+/// VM 与 native function 之间的 Aptos 专用代理。
 ///
-/// It is a wrapper around Move VM's [`NativeContext`], providing improved and Aptos-specific APIs.
-/// Major features include incremental gas charging and less ambiguous error handling. For this
-/// reason, native functions should always use [`SafeNativeContext`] instead of [`NativeContext`].
+/// 它包装 Move VM 的 [`NativeContext`]，向 native 暴露 gas charging、feature flags、
+/// timed features、abstract value size 和 loader context 等 Aptos 语义。native 应使用
+/// [`SafeNativeContext`]，避免直接使用 [`NativeContext`] 时混淆错误分类或漏扣 gas。
 #[allow(unused)]
 pub struct SafeNativeContext<'a, 'b, 'c, 'd> {
     pub(crate) inner: &'d mut NativeContext<'a, 'b, 'c>,
@@ -42,8 +41,8 @@ pub struct SafeNativeContext<'a, 'b, 'c, 'd> {
     pub(crate) native_gas_params: &'d NativeGasParameters,
     pub(crate) misc_gas_params: &'d MiscGasParameters,
 
-    // The fields below were used when there was no access to gas meter in native context. This is
-    // no longer the case, so these can be removed when the feature is stable.
+    // 以下字段服务 legacy native context：当 native 不能直接访问 gas meter 时，先在 context 内累计
+    // gas/memory，执行结束后再交给 VM 处理。feature 稳定后可移除这些字段。
     pub(crate) legacy_gas_used: InternalGas,
     pub(crate) legacy_enable_incremental_gas_charging: bool,
     pub(crate) legacy_heap_memory_usage: u64,
@@ -66,10 +65,10 @@ impl DerefMut for SafeNativeContext<'_, '_, '_, '_> {
 }
 
 impl<'b, 'c> SafeNativeContext<'_, 'b, 'c, '_> {
-    /// Always remember: first charge gas, then execute!
+    /// 必须先扣 gas，再执行 native 操作。
     ///
-    /// In other words, this function **MUST** always be called **BEFORE** executing **any**
-    /// gas-metered operation or library call within a native function.
+    /// native 中任何需要计费的 operation 或库调用之前都必须先调用本函数。扣费失败返回
+    /// `LimitExceeded`，不是 user abort；调用方必须用 `?` 传播该错误。
     #[must_use = "must always propagate the error returned by this function to the native function that called it using the ? operator"]
     #[inline(always)]
     pub fn charge(
@@ -102,14 +101,16 @@ impl<'b, 'c> SafeNativeContext<'_, 'b, 'c, '_> {
         }
     }
 
-    /// Returns true if native functions have access to gas meter and cah charge gas. Otherwise,
-    /// only VM's interpreter needs to charge gas.
+    /// 返回 native function 是否可以直接访问 gas meter 并立即扣 gas。
+    ///
+    /// 在较老 gas feature version 中，native 只累计 legacy gas，由 VM interpreter 在 native 返回后处理。
     pub fn has_direct_gas_meter_access_in_native_context(&self) -> bool {
         self.gas_feature_version >= RELEASE_V1_32
     }
 
-    /// Charges gas for transitive dependencies of the specified module. Used for native dynamic
-    /// dispatch.
+    /// 为指定 module 的传递依赖扣 dependency gas。
+    ///
+    /// 该路径用于 native dynamic dispatch；如果依赖数量或总大小超限，会返回 limit exceeded。
     pub fn charge_gas_for_dependencies(&mut self, module_id: ModuleId) -> SafeNativeResult<()> {
         self.inner
             .loader_context()
@@ -117,9 +118,9 @@ impl<'b, 'c> SafeNativeContext<'_, 'b, 'c, '_> {
             .map_err(LimitExceededError::from_err)
     }
 
-    /// Evaluates the given gas expression within the current context immediately.
+    /// 在当前 native gas parameter 环境中立即求值 gas expression。
     ///
-    /// This can be useful if you have branch conditions depending on gas parameters.
+    /// 当 native 分支逻辑依赖 gas parameter 数值时，可用它读取具体数量而不执行扣费。
     pub fn eval_gas<E>(&self, abstract_amount: E) -> GasQuantity<E::Unit>
     where
         E: GasExpression<NativeGasParameters>,
@@ -127,16 +128,16 @@ impl<'b, 'c> SafeNativeContext<'_, 'b, 'c, '_> {
         abstract_amount.evaluate(self.gas_feature_version, self.native_gas_params)
     }
 
-    /// Computes the abstract size of the input value.
+    /// 计算输入值的 abstract value size。
     pub fn abs_val_size(&self, val: &Value) -> PartialVMResult<AbstractValueSize> {
         self.misc_gas_params
             .abs_val
             .abstract_value_size(val, self.gas_feature_version)
     }
 
-    /// Returns extensions with loader context and gas parameters. Allows to use mutable loader
-    /// context (wrapper around mutable references), while immutably borrowing the extension and
-    /// gas parameters.
+    /// 同时返回 native extensions、loader context 和 abstract value size 参数。
+    ///
+    /// 该函数允许调用者使用可变 loader context，同时只读借用 extensions 和 gas parameters。
     pub fn extensions_with_loader_context_and_gas_params(
         &mut self,
     ) -> (
@@ -154,19 +155,19 @@ impl<'b, 'c> SafeNativeContext<'_, 'b, 'c, '_> {
         )
     }
 
-    /// Computes the abstract size of the input value.
+    /// 计算输入值解引用后的 abstract value size。
     pub fn abs_val_size_dereferenced(&self, val: &Value) -> PartialVMResult<AbstractValueSize> {
         self.misc_gas_params
             .abs_val
             .abstract_value_size_dereferenced(val, self.gas_feature_version)
     }
 
-    /// Returns the gas parameters that are used to define abstract value sizes.
+    /// 返回定义 abstract value size 的 gas 参数。
     pub fn abs_val_gas_params(&self) -> &AbstractValueSizeGasParameters {
         &self.misc_gas_params.abs_val
     }
 
-    /// Returns the current gas feature version.
+    /// 返回当前 gas feature version。
     pub fn gas_feature_version(&self) -> u64 {
         self.gas_feature_version
     }
@@ -185,23 +186,20 @@ impl<'b, 'c> SafeNativeContext<'_, 'b, 'c, '_> {
             .flatten()
     }
 
-    /// Returns a reference to the struct representing on-chain features.
+    /// 返回链上 feature flags。
     pub fn get_feature_flags(&self) -> &Features {
         self.features
     }
 
-    /// Checks if the timed feature corresponding to the given flag is enabled.
+    /// 检查指定 timed feature 是否启用。
     pub fn timed_feature_enabled(&self, flag: TimedFeatureFlag) -> bool {
         self.timed_features.is_enabled(flag)
     }
 
-    /// If gas metering in native context is available:
-    ///   - Records heap memory usage. If exceeds the maximum allowed limit, an error is returned.
+    /// 记录 native 额外 heap memory usage。
     ///
-    /// If not available:
-    ///   - Signals to the VM (and by extension, the gas meter) that the native function has
-    ///     incurred additional heap memory usage that should be tracked.
-    ///   - Charged by the VM after execution.
+    /// 如果 native context 可直接访问 gas meter，会立即记录并在超出 memory limit 时返回错误；
+    /// 否则先累计 legacy heap memory usage，并在 native 执行结束后交给 VM/gas meter 处理。
     pub fn use_heap_memory(&mut self, amount: u64) -> SafeNativeResult<()> {
         if self.timed_feature_enabled(TimedFeatureFlag::FixMemoryUsageTracking) {
             if self.has_direct_gas_meter_access_in_native_context() {
@@ -216,22 +214,21 @@ impl<'b, 'c> SafeNativeContext<'_, 'b, 'c, '_> {
         Ok(())
     }
 
-    /// Loads a function definition corresponding to the given name. The module where the function
-    /// is defined must have been visited and metered (an error is returned otherwise).
+    /// 加载指定 module 中的 function definition。
+    ///
+    /// 该 module 必须已经被 traversal context 访问并完成 dependency gas 计费，否则返回 VM 错误。
     pub fn load_function(
         &mut self,
         module_id: &ModuleId,
         function_name: &Identifier,
     ) -> VMResult<Arc<Function>> {
         // INVARIANT:
-        //   There is no need to meter module loading due to function access. This is because this
-        //   function is only called for native dynamic dispatch, which pre-charges gas before the
-        //   dispatch logic:
-        //      1. Native function to load & charge modules is called.
-        //      2. Native is called to dispatch, which calls this function from native context.
-        //   Currently, native implementations in step (2) check if the module loading was metered,
-        //   but we still keep an invariant check here in case there is a mistake and the gas is
-        //   not charged.
+        //   function access 本身不再为 module loading 计费，因为本函数只用于 native dynamic dispatch，
+        //   而 dispatch 前已经预扣 dependency gas：
+        //      1. native 先加载并计费目标 module；
+        //      2. dispatch native 再从 native context 调用本函数。
+        //   当前步骤 (2) 的 native 实现会检查 module loading 是否已计费；这里仍保留 invariant 检查，
+        //   防止遗漏扣费。
         let module = if self.features.is_lazy_loading_enabled() {
             self.inner
                 .traversal_context()

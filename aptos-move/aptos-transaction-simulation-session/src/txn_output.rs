@@ -14,13 +14,11 @@ use move_core_types::language_storage::{StructTag, TypeTag};
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path};
 
-/// Writes a write set to a file in a human-readable format.
+/// 以便于人工检查的 JSON 形式保存 write set。
 ///
-/// Specifically, state values are decoded and annotated with field names and structure
-/// for easier inspection.
+/// 资源和资源组会尽量借助当前 `state_view` 解码成带字段名的结构；无法解码的状态项保留为十六进制。
 ///
-/// This format is intended for debugging and inspection only, and is not meant to be
-/// reversible.
+/// 该格式只用于调试和审阅，不保证可逆，也不能作为恢复生产 ledger 的输入。
 pub fn save_write_set(
     state_view: &impl StateView,
     write_set_path: &Path,
@@ -111,13 +109,11 @@ pub fn save_write_set(
     Ok(())
 }
 
-/// Saves events to a file, in a human readable format.
+/// 以便于人工检查的 JSON 形式保存事件。
 ///
-/// Specifically, event data is decoded and annotated with field names and structure
-/// for easier inspection.
+/// 事件 payload 会按其 `type_tag` 解析为 Move 结构，方便对照模拟交易输出。
 ///
-/// This format is intended for debugging and inspection only, and is not meant to be
-/// reversible.
+/// 该格式只用于调试和审阅，不保证可逆，也不会被状态同步或存储提交路径消费。
 pub fn save_events(
     events_path: &Path,
     state_view: &impl StateView,

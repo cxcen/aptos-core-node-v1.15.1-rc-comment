@@ -13,13 +13,15 @@ use move_core_types::{
 use move_vm_types::gas::DependencyKind;
 use smallvec::{smallvec, SmallVec};
 
-/// An event occurred during the execution of a function, along with the
-/// gas cost associated with it, if any.
+/// 函数执行期间 profiler 观察到的事件，以及该事件在底层 gas meter 中实际扣到的成本。
+///
+/// 这些事件构成诊断日志：它们描述扣费发生在哪里，但不会重新定义 gas 规则，也不会在
+/// 回放时再次扣费。
 #[derive(Debug, Clone)]
 pub enum ExecutionGasEvent {
-    /// A special event indicating that the program counter has moved to
-    /// a specific offset. This is emitted by the branch instructions
-    /// and is crucial for reconstructing the control flow.
+    /// 表示 program counter 移动到某个 offset 的特殊事件。
+    ///
+    /// branch 指令会发出该事件；重建控制流和渲染 profile 栈时需要它。
     Loc(CodeOffset),
     Bytecode {
         op: Opcodes,
@@ -42,8 +44,7 @@ pub enum ExecutionGasEvent {
     },
 }
 
-/// An enum representing the name of a call frame.
-/// Could be either a script or a function.
+/// 调用帧的名称，可以是脚本、函数或批量交易根节点。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FrameName {
     Script,
@@ -55,19 +56,18 @@ pub enum FrameName {
     TransactionBatch,
 }
 
-/// A struct containing information about a function call, including the name of the
-/// function and all gas events that happened during the call.
+/// 一次调用的 profile 帧，包含帧名以及该调用期间发生的所有 gas 观测事件。
 #[derive(Debug, Clone)]
 pub struct CallFrame {
     pub name: FrameName,
     pub events: Vec<ExecutionGasEvent>,
-    /// Accumulates gas charged by native functions. For frames of non-native functions, kept as 0.
+    /// 累计 native 函数通过直接 meter 路径扣到的 gas；非 native 帧保持为 0。
     pub native_gas: InternalGas,
 }
 
-/// The type of an operation performed on a storage item.
+/// 对 storage item 执行的写操作类型。
 ///
-/// Possible values: Creation, Modification & Deletion.
+/// 可能值包括创建、修改和删除。
 #[derive(Debug, Clone)]
 pub enum WriteOpType {
     Creation,
@@ -75,7 +75,7 @@ pub enum WriteOpType {
     Deletion,
 }
 
-/// Struct representing the transient (IO) cost of a write operation.
+/// 写操作的 transient IO 成本，单位是 internal gas。
 #[derive(Debug, Clone)]
 pub struct WriteTransient {
     pub key: StateKey,
@@ -83,7 +83,7 @@ pub struct WriteTransient {
     pub cost: InternalGas,
 }
 
-/// Struct representing the storage cost of a write operation.
+/// 写操作的 storage fee 成本和 refund，单位是 `Fee`。
 #[derive(Debug, Clone)]
 pub struct WriteStorage {
     pub key: StateKey,
@@ -92,7 +92,7 @@ pub struct WriteStorage {
     pub refund: Fee,
 }
 
-/// Struct representing the transient (IO) cost of an event.
+/// event 的 transient IO 成本，单位是 internal gas。
 #[derive(Debug, Clone)]
 pub struct EventTransient {
     pub ty: TypeTag,
@@ -100,14 +100,14 @@ pub struct EventTransient {
 }
 
 #[derive(Debug, Clone)]
-/// Struct representing the storage cost of an event.
+/// event 的 storage fee 成本，单位是 `Fee`。
 pub struct EventStorage {
     pub ty: TypeTag,
     pub cost: Fee,
 }
 
 #[derive(Debug, Clone)]
-/// Struct representing the cost of a dependency.
+/// 依赖模块加载的成本记录。
 pub struct Dependency {
     pub kind: DependencyKind,
     pub id: ModuleId,
@@ -125,13 +125,17 @@ impl Dependency {
     }
 }
 
-/// Struct containing all execution and io costs.
+/// 一笔交易的 execution 和 IO gas 明细。
+///
+/// `execution_gas` 和 `io_gas` 对应 gas meter/fee statement 中的总量；其他字段是
+/// profiler 记录的分项观测，用于聚合、flamegraph 和一致性检查。storage fee 不属于这个
+/// 结构，而是单独放在 [`StorageFees`] 中。
 #[derive(Debug, Clone)]
 pub struct ExecutionAndIOCosts {
     pub gas_scaling_factor: GasScalingFactor,
-    /// Execution gas - corresponds to FeeStatement::execution_gas_units.
+    /// Execution gas，对应 FeeStatement::execution_gas_units。
     pub execution_gas: InternalGas,
-    /// IO gas - corresponds to FeeStatement::io_gas_units.
+    /// IO gas，对应 FeeStatement::io_gas_units。
     pub io_gas: InternalGas,
 
     pub intrinsic_cost: InternalGas,
@@ -146,7 +150,10 @@ pub struct ExecutionAndIOCosts {
 }
 
 #[derive(Debug, Clone)]
-/// Struct containing all types of storage fees.
+/// storage fee 和 refund 的完整明细。
+///
+/// 这些费用使用 `Fee`/Octa 维度，和 execution/IO internal gas 分开展示。`total` 和
+/// `total_refund` 来自 gas meter，分项列表用于解释以及一致性校验。
 pub struct StorageFees {
     pub total: Fee,
     pub total_refund: Fee,
@@ -157,8 +164,10 @@ pub struct StorageFees {
     pub txn_storage: Fee,
 }
 
-/// A complete log that contains all gas-related information about a transaction, including
-/// the intrinsic cost, a detailed execution log and the write set costs.
+/// 一笔交易完整的 gas profile 日志。
+///
+/// 它包含 execution/IO 明细、storage fee 明细、交易数和峰值内存占用。该结构是观测输出，
+/// 供 CLI、测试和可视化工具消费，不改变交易执行结果。
 #[derive(Debug, Clone)]
 pub struct TransactionGasLog {
     pub exec_io: ExecutionAndIOCosts,
@@ -225,16 +234,17 @@ impl CallFrame {
     }
 }
 
-/// Returns a boilerplate message that callers append to consistency errors
-/// returned from `check_consistency`. The message is intentionally generic --
-/// user-facing tools (e.g. CLIs) add any tool-specific guidance separately.
+/// 返回追加到 `check_consistency` 错误中的通用提示。
+///
+/// 提示文本故意保持通用；CLI 等用户侧工具会在外层追加自己的修复或绕过说明。
 const LIKELY_BUG_NOTE: &str = "This very likely indicates a bug in the gas profiler. \
     Please report at https://github.com/aptos-labs/aptos-core/issues.";
 
 impl StorageFees {
-    /// Returns `Ok(())` if the recorded storage fees and refunds sum to the
-    /// totals reported by the gas meter, otherwise returns the first detected
-    /// inconsistency.
+    /// 如果记录的 storage fee/refund 分项能加总到 gas meter 报告的总量，则返回 `Ok(())`。
+    ///
+    /// 否则返回第一个检测到的不一致。这个检查只验证 profiler 日志内部是否和 meter
+    /// 结果一致，不重新定价 storage，也不修改实际扣费。
     pub fn check_consistency(&self) -> anyhow::Result<()> {
         let mut total = Fee::zero();
         let mut total_refund = Fee::zero();
@@ -267,8 +277,9 @@ impl StorageFees {
         Ok(())
     }
 
-    /// Panics if [`Self::check_consistency`] fails. Used by callers that
-    /// expect strict behavior (tests, internal tools).
+    /// 如果 [`Self::check_consistency`] 失败则 panic。
+    ///
+    /// 供测试和内部工具等需要严格行为的调用者使用。
     pub(crate) fn assert_consistency(&self) {
         if let Err(err) = self.check_consistency() {
             panic!("{}", err);
@@ -277,7 +288,7 @@ impl StorageFees {
 }
 
 impl ExecutionAndIOCosts {
-    /// Returns the total execution + IO gas.
+    /// 返回 execution gas 与 IO gas 的总和。
     pub fn total(&self) -> InternalGas {
         self.execution_gas + self.io_gas
     }
@@ -289,9 +300,10 @@ impl ExecutionAndIOCosts {
         }
     }
 
-    /// Returns `Ok(())` if the itemized execution and IO costs recorded by the
-    /// profiler sum to the totals reported by the gas meter, otherwise returns
-    /// an error describing the discrepancy.
+    /// 如果 profiler 记录的 execution/IO 分项能加总到 gas meter 报告的总量，则返回 `Ok(())`。
+    ///
+    /// 否则返回描述差异的错误。该检查用于发现 profiler 漏记或重复记录事件，不会重新执行
+    /// 交易，也不会重新扣 gas。
     pub fn check_consistency(&self) -> anyhow::Result<()> {
         use ExecutionGasEvent::{Bytecode, Call, CallNative, CreateTy, LoadResource, Loc};
 
@@ -338,8 +350,9 @@ impl ExecutionAndIOCosts {
         Ok(())
     }
 
-    /// Panics if [`Self::check_consistency`] fails. Used by callers that
-    /// expect strict behavior (tests, internal tools).
+    /// 如果 [`Self::check_consistency`] 失败则 panic。
+    ///
+    /// 供测试和内部工具等需要严格行为的调用者使用。
     pub(crate) fn assert_consistency(&self) {
         if let Err(err) = self.check_consistency() {
             panic!("{}", err);

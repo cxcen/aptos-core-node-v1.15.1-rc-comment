@@ -26,11 +26,18 @@ use futures::channel::mpsc::{Receiver, UnboundedSender};
 use std::sync::Arc;
 use tokio::runtime::{Handle, Runtime};
 
-/// Bootstrap of SharedMempool.
-/// Creates a separate Tokio Runtime that runs the following routines:
-///   - outbound_sync_task (task that periodically broadcasts transactions to peers).
-///   - inbound_network_task (task that handles inbound mempool messages and network events).
-///   - gc_task (task that performs GC of all expired transactions by SystemTTL).
+/// 启动 shared mempool 的后台任务。
+///
+/// 传入的 `mempool` 是 `Arc<Mutex<CoreMempool>>`，锁保护 core mempool 主存储和所有派生索引的一致性。
+/// coordinator 会把网络事件、客户端请求、state sync commit、reconfig 和 Quorum Store 请求汇聚到同一事件循环。
+/// VM 校验、账户序列号读取、交易过滤、网络发送和 ACK/retry/backoff 等耗时或异步步骤都在锁外完成；
+/// 锁内只做入池、commit/reject、timeline 推进、parking lot 唤醒、eviction 和 GC 等原子状态变更。
+///
+/// 运行的主要任务包括：
+/// - 周期性 outbound sync：从 timeline 读取 ready 交易，按 peer 优先级广播，并等待 ACK 推进对端游标。
+/// - inbound network task：处理 peer broadcast/ACK、连接变更和异常网络消息。
+/// - GC task：按系统 TTL 清理过期交易，删除时同步维护所有 core mempool 索引。
+/// - coordinator：处理 reconfig、state sync commit 通知和 Quorum Store 的拉取/回包边界。
 pub(crate) fn start_shared_mempool<TransactionValidator, ConfigProvider>(
     executor: &Handle,
     config: &NodeConfig,

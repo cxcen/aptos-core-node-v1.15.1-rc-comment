@@ -14,8 +14,9 @@ use move_core_types::{
 use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
 
-/// A Rust representation of an Account resource.
-/// This is not how the Account is represented in the VM but it's a convenient representation.
+/// 表示 Account Move 资源的 Rust 映射。
+///
+/// 这不是 VM 内部表示 Account 的方式，而是便于 API、测试和状态读取使用的兼容表示。
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct AccountResource {
@@ -29,7 +30,7 @@ pub struct AccountResource {
 }
 
 impl AccountResource {
-    /// Constructs an Account resource.
+    /// 构造 Account 资源。
     pub fn new(
         sequence_number: u64,
         authentication_key: Vec<u8>,
@@ -59,12 +60,12 @@ impl AccountResource {
         }
     }
 
-    /// Return the sequence_number field for the given AccountResource
+    /// 返回给定 AccountResource 的 sequence_number 字段。
     pub fn sequence_number(&self) -> u64 {
         self.sequence_number
     }
 
-    /// Return the authentication_key field for the given AccountResource
+    /// 返回给定 AccountResource 的 authentication_key 字段。
     pub fn authentication_key(&self) -> &[u8] {
         &self.authentication_key
     }
@@ -103,8 +104,7 @@ mod test {
 
     #[test]
     fn test_account_resource_has_special_address() {
-        // Note: module loading gas charging logic depends on this assumption. This should never
-        // change, but a test should catch if address changes at any point.
+        // 注意：模块加载 gas 收费逻辑依赖这一假设。它不应变化；如果地址发生变化，测试应捕获到。
         assert!(AccountResource::struct_tag().address.is_special());
     }
 }

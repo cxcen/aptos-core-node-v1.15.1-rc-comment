@@ -61,19 +61,23 @@ impl HotStateMetadata {
     }
 }
 
-/// Represents the blockchain state at a given version.
-/// n.b. the state can be either persisted or speculative.
+/// 某个账本版本上的区块链状态。
+///
+/// 该状态既可能来自已持久化的 DB，也可能是执行流水线中的 speculative 状态。
+/// `next_version` 表示“下一笔交易应写入的版本”，所以实际最新版本是
+/// `next_version - 1`。pre-commit 阶段可以先构造 speculative state，但只有
+/// commit 之后，ledger DB、state store 和 root hash 才共同成为对外可读的持久版本。
 #[derive(Clone, Debug)]
 pub struct State {
-    /// The next version. If this is 0, the state is the "pre-genesis" empty state.
+    /// 下一笔交易版本；为 0 时表示 genesis 前的空状态。
     next_version: Version,
-    /// The updates made to the state at the current version.
-    ///  N.b. this is not directly iterable, one needs to make a `StateDelta`
-    ///       between this and a `base_version` to list the updates or create a
-    ///       new `State` at a descendant version.
+    /// 当前状态相对祖先层叠加的更新。
+    ///
+    /// 该结构不能直接按“自某版本以来的更新”迭代；如果要列出差异或创建后继状态，
+    /// 必须先用某个 `base_version` 对应的 `State` 构造 `StateDelta`。
     shards: Arc<[MapLayer<HashValue, StateSlot>; NUM_STATE_SHARDS]>,
     hot_state_metadata: [HotStateMetadata; NUM_STATE_SHARDS],
-    /// The total usage of the state at the current version.
+    /// 当前状态的总存储用量，必须与 `next_version` 对应的状态内容一致。
     usage: StateStorageUsage,
     hot_state_config: HotStateConfig,
 }
@@ -160,8 +164,10 @@ impl State {
         self.shards[0].is_descendant_of(&rhs.shards[0])
     }
 
-    /// Returns true if `self` can serve as the base (older) side of a `StateDelta`
-    /// with `current` as the newer side.
+    /// 判断 `self` 是否可以作为 `StateDelta` 的旧基线，而 `current` 作为较新的状态。
+    ///
+    /// 这保护了内存层叠图的祖先关系；如果两者不在同一 LayeredMap 链路上，delta
+    /// 就无法可靠表示版本间差异。
     pub fn can_be_delta_base_of(&self, current: &State) -> bool {
         self.shards
             .iter()
@@ -196,12 +202,11 @@ impl State {
     ) -> Result<(Self, [HotStateShardUpdates; NUM_STATE_SHARDS])> {
         let _timer = TIMER.timer_with(&["state__update"]);
 
-        // 1. The update batch must begin at self.next_version().
+        // 1. 更新批次必须从 `self.next_version()` 开始，保证版本连续。
         assert_eq!(self.next_version(), batched_updates.first_version);
         assert_eq!(self.next_version(), per_version_updates.first_version);
-        // 2. The cache must be at a version equal or newer than `persisted`, otherwise
-        //    updates between the cached version and the persisted version are potentially
-        //    missed during the usage calculation.
+        // 2. 读缓存版本必须不早于 `persisted`。否则计算 usage 时可能漏掉
+        //    cache 版本到 persisted 版本之间已经存在的旧值。
         if persisted.next_version() > state_cache.next_version() {
             let msg = format!(
                 "Persisted version ({}) is ahead of cache version ({}), possibly due to a fork.",
@@ -211,8 +216,7 @@ impl State {
             warn!("{}", msg);
             bail!("{}", msg);
         }
-        // 3. `self` must be at a version equal or newer than the cache, because we assume
-        //    it is overlaid on top of the cache.
+        // 3. `self` 必须不早于 cache；后续逻辑默认 `self` 是叠加在 cache 之上的状态。
         assert!(self.next_version() >= state_cache.next_version());
 
         let overlay = self.make_delta(persisted);
@@ -256,7 +260,8 @@ impl State {
                                 shard_updates.insert(key_hash, op);
                             }
                         }
-                        // Only evict at the checkpoints.
+                        // 只在 checkpoint 处逐出。这样 hot state DB 的历史边界与可证明的
+                        // checkpoint 版本对齐，避免块中间版本被 pruner 提前破坏。
                         for (key_hash, slot) in lru.maybe_evict() {
                             assert!(slot.is_hot());
                             shard_updates
@@ -285,7 +290,7 @@ impl State {
                         lru.into_updates();
                     let new_items = new_items.into_iter().collect_vec();
 
-                    // TODO(aldenhu): change interface to take iter of ref
+                    // TODO(aldenhu): 改接口，直接接收 ref 迭代器，避免收集中间 Vec。
                     let new_layer = overlay.new_layer(&new_items);
                     let new_metadata = HotStateMetadata {
                         latest: new_head,
@@ -305,7 +310,7 @@ impl State {
             .try_into()
             .expect("Known to be 16 shards.");
 
-        // TODO(HotState): extract and pass new hot state onchain config if needed.
+        // TODO(HotState): 如有需要，从链上配置提取并传入新的 hot state config。
         Ok((
             State::new_with_updates(
                 batched_updates.last_version(),
@@ -318,8 +323,10 @@ impl State {
         ))
     }
 
-    /// Applies one update to the LRU. Returns `None` if the op is `MakeHot` and refresh is not
-    /// necessary.
+    /// 把单个状态更新应用到 hot LRU。
+    ///
+    /// 如果操作是 `MakeHot` 且现有 hot 条目还没到刷新间隔，返回 `None`，表示不需要产生
+    /// hot DB 写入；值写入、删除或首次晋升都会返回 `HotInsertionOp`。
     fn apply_one_update(
         lru: &mut HotStateLRU,
         overlay: &LayeredMap<HashValue, StateSlot>,
@@ -412,8 +419,8 @@ impl State {
                 bytes_delta += (key_size + value.size()) as i64;
             }
 
-            // n.b. all updated state items must be read and recorded in the state cache,
-            // otherwise we can't calculate the correct usage.
+            // 所有被更新的 state item 都必须已经被读入并记录到 state cache；否则无法知道
+            // 旧值大小，usage delta 会算错，进而破坏 state summary 与 ledger 版本一致性。
             let old_slot = Self::expect_old_slot(overlay, cache, k);
             if old_slot.is_occupied() {
                 items_delta -= 1;
@@ -432,7 +439,7 @@ impl State {
             return slot;
         }
 
-        // TODO(aldenhu): avoid cloning the state value (by not using DashMap)
+        // TODO(aldenhu): 避免因 DashMap API 克隆 state value。
         cache
             .get(key)
             .unwrap_or_else(|| panic!("Key {:?} must exist in the cache.", key))
@@ -441,7 +448,10 @@ impl State {
     }
 }
 
-/// At a given version, the state and the last checkpoint state at or before the version.
+/// 某个账本版本上的 latest state，以及该版本之前或正好在该版本的最近 checkpoint state。
+///
+/// latest 可用于块中间版本继续执行；last_checkpoint 对应可证明的 state root。二者必须在
+/// 同一状态链上，否则 commit 后 ledger version 与 state root 无法建立一致关系。
 #[derive(Clone, Debug, Deref)]
 pub struct LedgerState {
     last_checkpoint: State,
@@ -476,8 +486,11 @@ impl LedgerState {
         self.latest.is_the_same(&self.last_checkpoint)
     }
 
-    /// In the execution pipeline, at the time of state update, the reads during execution
-    /// have already been recorded.
+    /// 使用执行阶段已经记录的读集合来更新 ledger state。
+    ///
+    /// 执行流水线到这里时，读集合已经覆盖所有会影响 usage 和 hot/cold 转换的 key；
+    /// 因此无需再次访问 DB。该路径用于 pre-commit 后的内存状态推进，真正对外可见仍取决于
+    /// 后续 commit 是否把 ledger DB、state store 和 root hash 一起落盘。
     pub fn update_with_memorized_reads(
         &self,
         persisted_hot_view: Arc<dyn HotStateView>,
@@ -535,8 +548,11 @@ impl LedgerState {
         ))
     }
 
-    /// Old values of the updated keys are read from the DbReader at the version of the
-    /// `persisted_snapshot`.
+    /// 从 `DbReader` 在 `persisted_snapshot` 的版本读取被更新 key 的旧值。
+    ///
+    /// 该路径用于调用方没有现成读集合时补齐 cache。读取版本必须与 persisted snapshot
+    /// 对齐；如果请求的历史版本已经被 pruner 清理，reader 会把错误传回，调用方不能用
+    /// 较新版本的值替代旧值。
     pub fn update_with_db_reader(
         &self,
         persisted_snapshot: &State,

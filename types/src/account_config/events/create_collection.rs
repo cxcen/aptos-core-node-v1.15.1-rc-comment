@@ -14,6 +14,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token 模块 `CreateCollection` 事件的 Rust 表示。
 pub struct CreateCollection {
     creator: AccountAddress,
     collection_name: String,

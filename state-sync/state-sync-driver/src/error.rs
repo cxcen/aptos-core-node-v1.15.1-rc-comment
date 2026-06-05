@@ -53,7 +53,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns a summary label for the error
+    /// 返回用于指标和日志聚合的稳定错误标签。
     pub fn get_label(&self) -> &'static str {
         match self {
             Error::AlreadyBootstrapped(_) => "already_boostrapped",

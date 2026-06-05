@@ -5,7 +5,12 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Implementation of native functions for utf8 strings.
+//! UTF-8 string native 实现。
+//!
+//! string native 从 `vector<u8>` 的 `VectorRef` 借用字节视图，按输入长度或搜索范围扣 gas，
+//! 并通过 `SmallVec` 返回 bool、index 或 substring bytes。即使 Move 层通常先校验
+//! UTF-8，并行 speculative execution 下也不能假设该校验已经发生，因此所有读取都要
+//! 通过 `from_utf8_checked`，失败时返回 VM invariant violation 以便重新执行。
 
 use aptos_gas_schedule::gas_params::natives::move_stdlib::*;
 use aptos_native_interface::{
@@ -21,18 +26,11 @@ use move_vm_types::{
 use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
-// The implementation approach delegates all utf8 handling to Rust.
-// This is possible without copying of bytes because (a) we can
-// get a `std::cell::Ref<Vec<u8>>` from a `vector<u8>` and in turn a `&[u8]`
-// from that (b) assuming that `vector<u8>` embedded in a string
-// is already valid utf8, we can use `str::from_utf8` to
-// create a `&str` view on the bytes without a copy. Once we have this
-// view, we can call ut8 functions like length, substring, etc.
+// 实现把 UTF-8 处理交给 Rust：从 `vector<u8>` 借用 `Ref<Vec<u8>>`，再得到 `&[u8]`；
+// 若字节确实是合法 UTF-8，就可以零拷贝构造 `&str` 并调用 length/substring/search。
 //
-// IMPORTANT: we cannot use unchecked code assuming utf8 because during
-// parallel speculative execution we cannot guarantee Move code did the
-// utf8 check, and we must handle invariant violation gracefully so that
-// re-execution is possible (speculation must never panic!).
+// 重要：不能用 unchecked UTF-8。并行推测执行期间无法保证 Move 代码已经完成 UTF-8
+// 检查；必须把不变量破坏优雅地转成 VM 错误，使重新执行成为可能，推测路径绝不能 panic。
 
 /***************************************************************************************************
  * native fun internal_check_utf8
@@ -55,7 +53,7 @@ fn native_check_utf8(
     )?;
 
     let ok = std::str::from_utf8(s_ref.as_slice()).is_ok();
-    // TODO: extensible native cost tables
+    // TODO: 使用可扩展 native cost table。
 
     Ok(smallvec![Value::bool(ok)])
 }
@@ -102,7 +100,7 @@ fn native_sub_string(
     let i = safely_pop_arg!(args, u64) as usize;
 
     if j < i {
-        // TODO: The abort code should follow the error convention.
+        // TODO: 将 abort code 迁移到统一错误约定。
         return Err(aptos_native_interface::SafeNativeError::abort(1));
     }
 
@@ -145,8 +143,7 @@ fn native_index_of(
         None => s_str.len(),
     };
 
-    // TODO(Gas): What is the algorithm used for the search?
-    //            Ideally it should be something like KMP with O(n) time complexity...
+    // TODO(Gas): 明确搜索算法；理想情况下应类似 KMP，具备 O(n) 复杂度。
     context.charge(STRING_INDEX_OF_PER_BYTE_SEARCHED * NumBytes::new(pos as u64))?;
 
     Ok(smallvec![Value::u64(pos as u64)])

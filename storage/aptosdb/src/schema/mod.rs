@@ -1,10 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines representation of Aptos core data structures at physical level via schemas
-//! that implement [`aptos_schemadb::schema::Schema`].
+//! 本模块把 Aptos 核心数据结构映射到 RocksDB column family 中的物理 schema。
 //!
-//! All schemas are `pub(crate)` so not shown in rustdoc, refer to the source code to see details.
+//! 每个子模块都通过 [`aptos_schemadb::schema::Schema`] 绑定 key 类型、value 类型和
+//! column family 名称。这里的 key 编码就是磁盘排序边界：大多数按 `Version` 或
+//! `Position` 排序的 schema 都使用 big-endian 整数，保证 RocksDB 的字节序迭代顺序
+//! 与数值顺序一致。不要在调用层重新解释或拼接这些 key layout，任何编码变更都必须
+//! 同时迁移历史数据和依赖前缀 seek 的读取路径。
+//!
+//! 所有 schema 都是 `pub(crate)`，主要服务 AptosDB 内部读写、pruner 和 restore 流程。
 
 pub(crate) mod block_by_version;
 pub(crate) mod block_info;

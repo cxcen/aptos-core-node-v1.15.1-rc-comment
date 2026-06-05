@@ -1,14 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Remotely authenticated vs. unauthenticated network end-points:
+//! 远端认证与非认证网络端点：
 //! ---------------------------------------------------
-//! A network end-point operates with remote authentication if it only accepts connections
-//! from a known set of peers (`trusted_peers`) identified by their network identity keys.
-//! This does not mean that the other end-point of a connection also needs to operate with
-//! authentication -- a network end-point running with remote authentication enabled will
-//! connect to or accept connections from an end-point running in authenticated mode as
-//! long as the latter is in its trusted peers set.
+//! 如果一个网络端点只接受来自已知 peer 集合（`trusted_peers`）的连接，并用网络身份
+//! key 识别对端，就称为启用了远端认证。这并不要求连接另一端也必须以同样方式运行；
+//! 只要对端在 trusted peers 集合中，启用远端认证的端点仍可主动连接或接受该对端。
 use aptos_config::{
     config::{
         AccessControlPolicy, BaseConfig, DiscoveryMethod, NetworkConfig, NodeType, Peer, PeerRole,
@@ -51,11 +48,14 @@ enum State {
     STARTED,
 }
 
-/// Build Network module with custom configuration values.
-/// Methods can be chained in order to set the configuration values.
-/// MempoolNetworkHandler and ConsensusNetworkHandler are constructed by calling
-/// [`NetworkBuilder::build`].  New instances of `NetworkBuilder` are obtained
-/// via [`NetworkBuilder::create`].
+/// 使用自定义配置组装 Network 模块。
+///
+/// `NetworkBuilder` 先收集 PeerManager、ConnectivityManager、HealthChecker、
+/// discovery listener 和各应用协议的 sender/event 接口；调用 [`NetworkBuilder::build`]
+/// 后把构造好的组件绑定到给定 runtime handle，调用 [`NetworkBuilder::start`] 后才把
+/// 后台 actor 投递到该 runtime。应用（例如 mempool、consensus）通过
+/// [`NetworkBuilder::add_client_and_service`] 注册 direct send/RPC 协议，并拿到发送端
+/// 和事件端。
 pub struct NetworkBuilder {
     state: State,
     executor: Option<Handle>,
@@ -69,8 +69,11 @@ pub struct NetworkBuilder {
 }
 
 impl NetworkBuilder {
-    /// Return a new NetworkBuilder initialized with default configuration values.
-    // TODO:  Remove `pub`.  NetworkBuilder should only be created through `::create()`
+    /// 返回用默认组件状态初始化的新 `NetworkBuilder`。
+    ///
+    /// 这里会立即创建 PeerManager builder，因为网络没有 PeerManager 无法收发任何连接；
+    /// 其他组件则按配置逐步添加。
+    // TODO: 移除 `pub`。`NetworkBuilder` 应只通过 `::create()` 创建。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         chain_id: ChainId,
@@ -89,8 +92,8 @@ impl NetworkBuilder {
         priority_inbound_peers: Vec<PeerId>,
         inbound_rate_limit_config: Option<RateLimitConfig>,
     ) -> Self {
-        // A network cannot exist without a PeerManager
-        // TODO:  construct this in create and pass it to new() as a parameter. The complication is manual construction of NetworkBuilder in various tests.
+        // 网络不能脱离 PeerManager 存在。
+        // TODO: 在 create 中构造并作为参数传给 new()。难点是多个测试会手动构造 NetworkBuilder。
         let peer_manager_builder = PeerManagerBuilder::create(
             chain_id,
             network_context,
@@ -142,7 +145,7 @@ impl NetworkBuilder {
             authentication_mode,
             MAX_FRAME_SIZE,
             MAX_MESSAGE_SIZE,
-            false, /* Disable proxy protocol */
+            false, /* 禁用 proxy protocol */
             NETWORK_CHANNEL_SIZE,
             MAX_INBOUND_CONNECTIONS,
             TCPBufferCfg::default(),
@@ -167,7 +170,10 @@ impl NetworkBuilder {
         builder
     }
 
-    /// Create a new NetworkBuilder based on the provided configuration.
+    /// 基于节点配置创建新的 `NetworkBuilder`。
+    ///
+    /// 该函数决定认证模式、listen 地址、frame/message 大小、TCP buffer、访问控制和
+    /// discovery 源。它只完成注册和 builder 组装，不启动任何网络任务。
     pub fn create(
         chain_id: ChainId,
         role: RoleType,
@@ -189,7 +195,7 @@ impl NetworkBuilder {
 
         let network_context = NetworkContext::new(role, config.network_id, peer_id);
 
-        // Wrap the access control policy in an Arc
+        // 访问控制策略会被 PeerManager 和 ConnectivityManager 共享，因此放入 Arc。
         let access_control_policy = config.access_control_policy.clone().map(Arc::new);
 
         let mut network_builder = NetworkBuilder::new(
@@ -223,7 +229,7 @@ impl NetworkBuilder {
             config.max_parallel_deserialization_tasks,
         );
 
-        // Always add a connectivity manager to keep track of known peers
+        // 始终添加 connectivity manager，用来维护已知 peer 集合和连接请求。
         let seeds = merge_seeds(config);
 
         network_builder.add_connectivity_manager(
@@ -247,7 +253,7 @@ impl NetworkBuilder {
             base_config,
         );
 
-        // Ensure there are no duplicate source types
+        // 同一个网络中不允许重复注册相同 discovery source，否则更新会互相覆盖语义。
         let set: HashSet<_> = network_builder
             .discovery_listeners
             .as_ref()
@@ -263,7 +269,10 @@ impl NetworkBuilder {
         network_builder
     }
 
-    /// Create the configured Networking components.
+    /// 构造已配置的网络组件，并记录用于后续启动的 runtime handle。
+    ///
+    /// `build` 会推进 PeerManager builder 的内部构造，但不会 spawn 后台任务。调用顺序由
+    /// `state` 保护：必须先注册所有应用协议和 discovery，再 build，最后 start。
     pub fn build(&mut self, executor: Handle) -> &mut Self {
         assert_eq!(self.state, State::CREATED);
         self.state = State::BUILT;
@@ -273,7 +282,11 @@ impl NetworkBuilder {
         self
     }
 
-    /// Start the built Networking components.
+    /// 启动已 build 的网络组件。
+    ///
+    /// 所有 actor 都投递到 [`NetworkBuilder::build`] 传入的 runtime。PeerManager 先启动，
+    /// 然后是 ConnectivityManager、HealthChecker 和 discovery listener。listener 通过
+    /// `take()` 消耗，避免同一 discovery 源被重复启动。
     pub fn start(&mut self) -> &mut Self {
         assert_eq!(self.state, State::BUILT);
         self.state = State::STARTED;
@@ -323,15 +336,13 @@ impl NetworkBuilder {
         self.peer_manager_builder.listen_address()
     }
 
-    /// Add a `network::connectivity_manager::ConnectivityManager` to the network.
+    /// 向网络添加 `network::connectivity_manager::ConnectivityManager`。
     ///
-    /// `network::connectivity_manager::ConnectivityManager` is responsible for ensuring that we are connected
-    /// to a node iff. it is an eligible node and maintaining persistent
-    /// connections with all eligible nodes. A list of eligible nodes is received
-    /// at initialization, and updates are received on changes to system membership.
+    /// ConnectivityManager 根据 seed 和 discovery 更新维护“哪些 peer 应该保持连接”的集合，
+    /// 并通过 PeerManager 的 connection request channel 发起或撤销连接。它只负责连接策略；
+    /// 实际的 transport、握手和连接元数据仍由 PeerManager 处理。
     ///
-    /// Note: a connectivity manager should only be added if the network is
-    /// permissioned.
+    /// 注意：只有 permissioned 网络才应添加 connectivity manager。
     pub fn add_connectivity_manager(
         &mut self,
         seeds: PeerSet,
@@ -428,7 +439,7 @@ impl NetworkBuilder {
         }
     }
 
-    /// Add a HealthChecker to the network.
+    /// 向网络添加 HealthChecker。
     fn add_connection_monitoring(
         &mut self,
         ping_interval_ms: u64,
@@ -437,7 +448,7 @@ impl NetworkBuilder {
         disconnect_on_failure: bool,
         max_parallel_deserialization_tasks: Option<usize>,
     ) -> &mut Self {
-        // Initialize and start HealthChecker.
+        // 注册 health checker 使用的网络协议，并把事件端交给 HealthChecker builder。
         let (hc_network_tx, hc_network_rx) = self.add_client_and_service(
             &health_checker::health_checker_network_config(),
             max_parallel_deserialization_tasks,
@@ -461,9 +472,11 @@ impl NetworkBuilder {
         self
     }
 
-    /// Register a new client and service application with the network. Return
-    /// the client interface for sending messages and the service interface
-    /// for handling network requests.
+    /// 注册新的 client/service 应用协议，并返回发送接口与事件接口。
+    ///
+    /// `NetworkApplicationConfig` 同时描述客户端可发送的 direct send/RPC 协议，以及服务端
+    /// 愿意接收的协议和队列配置。注册动作会把协议映射写入 PeerManager builder；真正的
+    /// channel task 在 `build/start` 之后随 PeerManager 一起运行。
     pub fn add_client_and_service<SenderT: NewNetworkSender, EventsT: NewNetworkEvents>(
         &mut self,
         config: &NetworkApplicationConfig,
@@ -480,16 +493,17 @@ impl NetworkBuilder {
         )
     }
 
-    /// Register a new client application with the network. Return the client
-    /// interface for sending messages.
+    /// 注册客户端应用协议，并返回发送消息所需的 client 接口。
     fn add_client<SenderT: NewNetworkSender>(&mut self, config: &NetworkClientConfig) -> SenderT {
         let (peer_mgr_reqs_tx, connection_reqs_tx) = self.peer_manager_builder.add_client(config);
         SenderT::new(peer_mgr_reqs_tx, connection_reqs_tx)
     }
 
-    /// Register a new service application with the network. Return the service
-    /// interface for handling network requests.
-    // TODO(philiphayes): return new NetworkService (name TBD) interface?
+    /// 注册服务端应用协议，并返回处理网络请求的事件接口。
+    ///
+    /// `allow_out_of_order_delivery` 和反序列化并发度只影响事件端处理方式，不改变 wire
+    /// protocol 或 PeerManager 的连接行为。
+    // TODO(philiphayes): 返回新的 NetworkService（名称待定）接口？
     fn add_service<EventsT: NewNetworkEvents>(
         &mut self,
         config: &NetworkServiceConfig,
@@ -505,13 +519,13 @@ impl NetworkBuilder {
     }
 }
 
-/// Retrieve and merge seeds so that they have all keys associated
+/// 读取并合并 seed 配置，确保地址中的 Noise 公钥也进入 peer key 集合。
 fn merge_seeds(config: &NetworkConfig) -> PeerSet {
     config.verify_seeds().expect("Seeds must be well formed");
     let mut seeds = config.seeds.clone();
 
-    // Merge old seed configuration with new seed configuration
-    // TODO(gnazario): Once fully migrated, remove `seed_addrs`
+    // 合并旧 seed 配置与新 seed 配置。
+    // TODO(gnazario): 完全迁移后移除 `seed_addrs`。
     config
         .seed_addrs
         .iter()
@@ -524,12 +538,12 @@ fn merge_seeds(config: &NetworkConfig) -> PeerSet {
         .for_each(|(peer_id, peer)| {
             seeds
                 .entry(*peer_id)
-                // Sad clone due to Rust not realizing these are two distinct paths
+                // 这里 clone 是为了满足借用检查器；两个路径在逻辑上彼此独立。
                 .and_modify(|seed| seed.extend(peer.clone()).unwrap())
                 .or_insert(peer);
         });
 
-    // Pull public keys out of addresses
+    // 从地址协议栈中提取 Noise 公钥，补齐 trusted peer key 集合。
     seeds.values_mut().for_each(
         |Peer {
              addresses, keys, ..

@@ -37,22 +37,37 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use mini_moka::sync::Cache;
 use std::{sync::Arc, time::Duration};
 
-/// Storage server constants
-const ERROR_LOG_FREQUENCY_SECS: u64 = 5; // The frequency to log errors
+/// Storage server 常量。
+const ERROR_LOG_FREQUENCY_SECS: u64 = 5; // 错误日志采样间隔。
 const STORAGE_SERVER_VERSION: u64 = 1;
-const SUMMARY_LOG_FREQUENCY_SECS: u64 = 5; // The frequency to log the storage server summary (secs)
+const SUMMARY_LOG_FREQUENCY_SECS: u64 = 5; // storage server summary 日志采样间隔。
 
-/// The `Handler` is the "pure" inbound request handler. It contains all the
-/// necessary context and state needed to construct a response to an inbound
-/// request. We usually clone/create a new handler for every request.
+/// storage service 入站请求处理器。
+///
+/// `Handler` 聚合构造响应所需的上下文：storage reader、request moderator、LRU response cache、
+/// optimistic fetch map 和 subscription map。通常每个网络请求 clone 一个 handler，clone 只复制
+/// Arc/cache 句柄，不复制底层存储。
 #[derive(Clone)]
 pub struct Handler<T> {
+    /// 最新 storage server summary 缓存。
     cached_storage_server_summary: Arc<ArcSwap<StorageServerSummary>>,
+
+    /// peer 到 active optimistic fetch 的映射。
     optimistic_fetches: Arc<DashMap<PeerNetworkId, OptimisticFetchRequest>>,
+
+    /// 可缓存 storage response 的 LRU cache。
     lru_response_cache: Cache<StorageServiceRequest, StorageServiceResponse>,
+
+    /// 请求审核器，在读取存储前做限流和可服务性检查。
     request_moderator: Arc<RequestModerator>,
+
+    /// storage reader 实现。
     storage: T,
+
+    /// peer 到 subscription stream 请求队列的映射。
     subscriptions: Arc<DashMap<PeerNetworkId, SubscriptionStreamRequests>>,
+
+    /// 时间源，用于构造 optimistic/subscription request。
     time_service: TimeService,
 }
 
@@ -77,8 +92,10 @@ impl<T: StorageReaderInterface> Handler<T> {
         }
     }
 
-    /// Handles the given storage service request and responds to the
-    /// request directly.
+    /// 处理单个 storage service request，并通过 RPC sender 直接回复。
+    ///
+    /// 该入口会先记录请求和指标，再按请求类型分流：unsupported v2 直接丢弃、optimistic fetch 和
+    /// subscription 会进入等待新数据路径，其它请求同步读取 storage 并回复。
     pub fn process_request_and_respond(
         &self,
         storage_service_config: StorageServiceConfig,
@@ -87,7 +104,7 @@ impl<T: StorageReaderInterface> Handler<T> {
         request: StorageServiceRequest,
         response_sender: ResponseSender,
     ) {
-        // Log the request
+        // 记录收到的请求，trace 级别避免常规同步路径噪声过大。
         trace!(LogSchema::new(LogEntry::ReceivedStorageRequest)
             .request(&request)
             .message(&format!(
@@ -95,15 +112,14 @@ impl<T: StorageReaderInterface> Handler<T> {
                 peer_network_id, protocol_id,
             )));
 
-        // Update the request count
+        // 按网络和请求类型记录入站请求数。
         increment_counter(
             &metrics::STORAGE_REQUESTS_RECEIVED,
             peer_network_id.network_id(),
             request.get_label(),
         );
 
-        // If the request is for transaction v2 data, only process it
-        // if the server supports it. Otherwise, drop the request.
+        // v2 transaction data 请求只有在本节点显式启用时才处理；未启用时直接丢弃该 RPC。
         if request.data_request.is_transaction_data_v2_request()
             && !storage_service_config.enable_transaction_data_v2
         {
@@ -116,13 +132,13 @@ impl<T: StorageReaderInterface> Handler<T> {
             return;
         }
 
-        // Handle any optimistic fetch requests
+        // optimistic fetch 请求不立即回复；它会挂起，直到本地同步到 peer 缺失的数据。
         if request.data_request.is_optimistic_fetch() {
             self.handle_optimistic_fetch_request(peer_network_id, request, response_sender);
             return;
         }
 
-        // Handle any subscription requests
+        // subscription 请求加入该 peer 的订阅流，后续由 subscription worker 在数据可用时回复。
         if request.data_request.is_subscription_request() {
             self.handle_subscription_request(
                 storage_service_config,
@@ -133,31 +149,33 @@ impl<T: StorageReaderInterface> Handler<T> {
             return;
         }
 
-        // Process the request and return the response to the client
+        // 普通请求同步处理并回复。
         let response = self.process_request(&peer_network_id, request.clone(), false);
         self.send_response(request, response, response_sender);
     }
 
-    /// Processes the given request and returns the response
+    /// 处理请求并返回 storage service response。
+    ///
+    /// `optimistic_fetch_related` 只影响日志字段，便于区分普通 peer 请求和后台 optimistic fetch 回复路径。
     pub(crate) fn process_request(
         &self,
         peer_network_id: &PeerNetworkId,
         request: StorageServiceRequest,
         optimistic_fetch_related: bool,
     ) -> aptos_storage_service_types::Result<StorageServiceResponse> {
-        // Process the request and time the operation
+        // 把完整处理过程纳入 latency 指标。
         let process_request = || {
-            // Process the request and handle any errors
+            // 先 validate，再分派到具体读取逻辑。
             match self.validate_and_handle_request(peer_network_id, &request) {
                 Err(error) => {
-                    // Update the error counter
+                    // 按错误类型计数。
                     increment_counter(
                         &metrics::STORAGE_ERRORS_ENCOUNTERED,
                         peer_network_id.network_id(),
                         error.get_label().into(),
                     );
 
-                    // Periodically log the failure
+                    // 错误日志采样输出，避免坏 peer 高频刷日志。
                     sample!(
                             SampleRate::Duration(Duration::from_secs(ERROR_LOG_FREQUENCY_SECS)),
                             warn!(LogSchema::new(LogEntry::StorageServiceError)
@@ -168,18 +186,18 @@ impl<T: StorageReaderInterface> Handler<T> {
                         );
                     );
 
-                    // Return the error
+                    // 错误稍后会转换成对客户端可见的 storage service error。
                     Err(error)
                 },
                 Ok(response) => {
-                    // Update the successful response counter
+                    // 成功响应按网络和响应类型打点。
                     increment_counter(
                         &metrics::STORAGE_RESPONSES_SENT,
                         peer_network_id.network_id(),
                         response.get_label(),
                     );
 
-                    // Return the response
+                    // 返回原始 data response，外层负责 error 映射。
                     Ok(response)
                 },
             }
@@ -192,7 +210,7 @@ impl<T: StorageReaderInterface> Handler<T> {
             None,
         );
 
-        // Transform the request error into a storage service error (for the client)
+        // 将内部错误转换为协议层 storage service error。
         process_result.map_err(|error| match error {
             Error::InvalidRequest(error) => StorageServiceError::InvalidRequest(error),
             Error::TooManyInvalidRequests(error) => {
@@ -203,17 +221,19 @@ impl<T: StorageReaderInterface> Handler<T> {
         })
     }
 
-    /// Validate the request and only handle it if the moderator allows
+    /// 先通过 moderator 验证请求，再执行具体处理。
+    ///
+    /// summary/protocol version 这类轻量请求不走 LRU cache；其它读取请求会先查 cache 再访问 storage。
     fn validate_and_handle_request(
         &self,
         peer_network_id: &PeerNetworkId,
         request: &StorageServiceRequest,
     ) -> Result<StorageServiceResponse, Error> {
-        // Validate the request with the moderator
+        // moderator 会做限流、ignored peer 和可服务性检查。
         self.request_moderator
             .validate_request(peer_network_id, request)?;
 
-        // Process the request
+        // 按 data request 类型分派。
         match &request.data_request {
             DataRequest::GetServerProtocolVersion => {
                 let data_response = self.get_server_protocol_version();
@@ -229,7 +249,9 @@ impl<T: StorageReaderInterface> Handler<T> {
         }
     }
 
-    /// Sends a response via the provided sender
+    /// 通过给定 sender 发送响应。
+    ///
+    /// sender 会消费自身并完成 RPC oneshot；调用后无法再次回复同一请求。
     pub(crate) fn send_response(
         &self,
         request: StorageServiceRequest,
@@ -240,21 +262,25 @@ impl<T: StorageReaderInterface> Handler<T> {
         response_sender.send(response);
     }
 
-    /// Handles the given optimistic fetch request
+    /// 处理 optimistic fetch request。
+    ///
+    /// 该请求会替换同一 peer 之前的 active optimistic fetch。实际回复由 optimistic fetch worker 在
+    /// 本地同步到目标版本后完成。
     pub fn handle_optimistic_fetch_request(
         &self,
         peer_network_id: PeerNetworkId,
         request: StorageServiceRequest,
         response_sender: ResponseSender,
     ) {
-        // Create the optimistic fetch request
+        // 保存原始 request、response sender 和创建时间，供超时与后续回复使用。
         let optimistic_fetch = OptimisticFetchRequest::new(
             request.clone(),
             response_sender,
             self.time_service.clone(),
         );
 
-        // Store the optimistic fetch and check if any existing fetches were found
+        // 同一 peer 只保留一个 active optimistic fetch；新的请求覆盖旧请求。被覆盖的旧
+        // `ResponseSender` 会随旧 entry drop，远端对应 RPC 只能观察到取消或超时。
         if self
             .optimistic_fetches
             .insert(peer_network_id, optimistic_fetch)
@@ -272,7 +298,7 @@ impl<T: StorageReaderInterface> Handler<T> {
             );
         }
 
-        // Update the optimistic fetch metrics
+        // 记录新增 optimistic fetch 事件。
         increment_counter(
             &metrics::OPTIMISTIC_FETCH_EVENTS,
             peer_network_id.network_id(),
@@ -280,8 +306,10 @@ impl<T: StorageReaderInterface> Handler<T> {
         );
     }
 
-    /// Handles the given subscription request. If a failure
-    /// occurs during handling, the client is notified.
+    /// 处理 subscription request。
+    ///
+    /// 同一 peer 的请求按 subscription stream id 分组。stream id 不匹配时创建新订阅流；
+    /// 匹配时把请求追加到已有流。追加失败会立即通知客户端。
     pub fn handle_subscription_request(
         &self,
         storage_service_config: StorageServiceConfig,
@@ -289,44 +317,39 @@ impl<T: StorageReaderInterface> Handler<T> {
         request: StorageServiceRequest,
         response_sender: ResponseSender,
     ) {
-        // Create a new subscription request and get the stream ID
+        // 构造 subscription request，并读取其所属 stream id。
         let subscription_request =
             SubscriptionRequest::new(request.clone(), response_sender, self.time_service.clone());
         let request_stream_id = subscription_request.subscription_stream_id();
 
-        // Update the subscription metrics with the new request
+        // 记录收到新的 subscription request。
         update_new_subscription_metrics(peer_network_id);
 
-        // Get the subscription stream entry for the peer. Internally, this will
-        // lock the entry, to prevent other requests (for the same peer) from
-        // modifying the subscription stream entry.
+        // 获取该 peer 的 stream entry；DashMap entry 会保护同一 peer 的订阅队列修改。
         let subscription_stream_entry = self.subscriptions.entry(peer_network_id);
 
-        // If the entry is empty, or the stream ID does not match the request ID,
-        // create a new subscription stream for the peer. Otherwise, add the
-        // request to the existing stream (the stream IDs match!).
+        // 空 entry 或 stream id 不匹配时创建新流；stream id 匹配时追加到现有流。
         match subscription_stream_entry {
             Entry::Occupied(mut occupied_entry) => {
-                // If the stream has a different ID than the request, replace the stream.
-                // Otherwise, add the request to the existing stream.
+                // 不同 stream id 表示客户端开启了新的订阅生命周期，应替换旧流。
                 let existing_stream_id = occupied_entry.get().subscription_stream_id();
                 if existing_stream_id != request_stream_id {
-                    // Create a new subscription stream for the peer
+                    // 创建新的 subscription stream，并替换旧 entry。
                     let subscription_stream = SubscriptionStreamRequests::new(
                         subscription_request,
                         self.time_service.clone(),
                     );
                     occupied_entry.replace_entry(subscription_stream);
 
-                    // Update the subscription metrics
+                    // 记录新 stream 创建。
                     update_created_stream_metrics(&peer_network_id);
                 } else {
-                    // Add the request to the existing stream
+                    // 同一 stream id 下，请求按 index 追加到现有队列。
                     if let Err((error, subscription_request)) = occupied_entry
                         .get_mut()
                         .add_subscription_request(storage_service_config, subscription_request)
                     {
-                        // Handle the subscription failure
+                        // 追加失败需要释放 sender 并通知客户端。
                         self.handle_subscription_request_failure(
                             peer_network_id,
                             request,
@@ -337,21 +360,23 @@ impl<T: StorageReaderInterface> Handler<T> {
                 }
             },
             Entry::Vacant(vacant_entry) => {
-                // Create a new subscription stream for the peer
+                // 该 peer 尚无 active stream，创建一个新的 subscription stream。
                 let subscription_stream = SubscriptionStreamRequests::new(
                     subscription_request,
                     self.time_service.clone(),
                 );
                 vacant_entry.insert(subscription_stream);
 
-                // Update the subscription metrics
+                // 记录新 stream 创建。
                 update_created_stream_metrics(&peer_network_id);
             },
         }
     }
 
-    /// Handles a subscription request failure by logging the error,
-    /// updating the subscription metrics, and notifying the client.
+    /// 处理 subscription request 入队失败。
+    ///
+    /// 失败通常表示 request index 不连续或 stream 状态不匹配。函数会记录指标，并用原 sender 回复错误，
+    /// 避免客户端一直等待。
     fn handle_subscription_request_failure(
         &self,
         peer_network_id: PeerNetworkId,
@@ -359,7 +384,7 @@ impl<T: StorageReaderInterface> Handler<T> {
         error: Error,
         subscription_request: SubscriptionRequest,
     ) {
-        // Something went wrong when adding the request to the stream
+        // 采样记录失败，避免异常客户端刷日志。
         sample!(
             SampleRate::Duration(Duration::from_secs(ERROR_LOG_FREQUENCY_SECS)),
             warn!(LogSchema::new(LogEntry::SubscriptionRequest)
@@ -369,10 +394,10 @@ impl<T: StorageReaderInterface> Handler<T> {
             );
         );
 
-        // Update the subscription metrics
+        // 记录失败事件。
         update_failed_subscription_metrics(peer_network_id);
 
-        // Notify the client of the failure
+        // 取回 subscription request 持有的 sender，立即回复错误。
         self.send_response(
             request,
             Err(StorageServiceError::InvalidRequest(error.to_string())),
@@ -380,21 +405,23 @@ impl<T: StorageReaderInterface> Handler<T> {
         );
     }
 
-    /// Processes a storage service request for which the response
-    /// might already be cached.
+    /// 处理可缓存的 storage service request。
+    ///
+    /// 缓存 key 包含完整 `StorageServiceRequest`，包括是否压缩；命中时直接 clone response。
+    /// 未命中时读取 storage、构造可选压缩响应，并写回 LRU cache。
     fn process_cachable_request(
         &self,
         peer_network_id: &PeerNetworkId,
         request: &StorageServiceRequest,
     ) -> aptos_storage_service_types::Result<StorageServiceResponse, Error> {
-        // Increment the LRU cache probe counter
+        // 每次可缓存请求都会计一次 probe。
         increment_counter(
             &metrics::LRU_CACHE_EVENT,
             peer_network_id.network_id(),
             LRU_CACHE_PROBE.into(),
         );
 
-        // Check if the response is already in the cache
+        // 命中 cache 时无需访问 storage。
         if let Some(response) = self.lru_response_cache.get(request) {
             increment_counter(
                 &metrics::LRU_CACHE_EVENT,
@@ -404,7 +431,7 @@ impl<T: StorageReaderInterface> Handler<T> {
             return Ok(response.clone());
         }
 
-        // Otherwise, fetch the data from storage and time the operation
+        // cache miss 后访问 storage，并按请求类型记录 fetch latency。
         let fetch_data_response = || match &request.data_request {
             DataRequest::GetStateValuesWithProof(request) => {
                 self.get_state_value_chunk_with_proof(request)
@@ -440,7 +467,7 @@ impl<T: StorageReaderInterface> Handler<T> {
             None,
         )?;
 
-        // Create the storage response and time the operation
+        // 构造协议响应，可能包含压缩，单独计时。
         let create_storage_response = || {
             StorageServiceResponse::new(data_response, request.use_compression)
                 .map_err(|error| error.into())
@@ -453,11 +480,11 @@ impl<T: StorageReaderInterface> Handler<T> {
             None,
         )?;
 
-        // Create and cache the storage response
+        // 写入 LRU cache，后续相同请求可复用。
         self.lru_response_cache
             .insert(request.clone(), storage_response.clone());
 
-        // Return the storage response
+        // 返回已构造的 response。
         Ok(storage_response)
     }
 
@@ -578,7 +605,7 @@ impl<T: StorageReaderInterface> Handler<T> {
     }
 }
 
-/// Updates the subscription metrics with a created subscription stream event
+/// 记录创建 subscription stream 事件。
 fn update_created_stream_metrics(peer_network_id: &PeerNetworkId) {
     increment_counter(
         &metrics::SUBSCRIPTION_EVENTS,
@@ -587,7 +614,7 @@ fn update_created_stream_metrics(peer_network_id: &PeerNetworkId) {
     );
 }
 
-/// Updates the subscription metrics with a failed stream request
+/// 记录 subscription request 失败事件。
 fn update_failed_subscription_metrics(peer_network_id: PeerNetworkId) {
     increment_counter(
         &metrics::SUBSCRIPTION_EVENTS,
@@ -596,7 +623,7 @@ fn update_failed_subscription_metrics(peer_network_id: PeerNetworkId) {
     );
 }
 
-/// Updates the subscription metrics with a new stream request
+/// 记录新的 subscription request 事件。
 fn update_new_subscription_metrics(peer_network_id: PeerNetworkId) {
     increment_counter(
         &metrics::SUBSCRIPTION_EVENTS,
@@ -605,7 +632,9 @@ fn update_new_subscription_metrics(peer_network_id: PeerNetworkId) {
     );
 }
 
-/// Logs the response sent by storage for a peer request
+/// 记录 storage service 发出的响应。
+///
+/// summary 响应通常被 peer 高频轮询，因此只采样记录；错误响应保持 trace 级别输出。
 fn log_storage_response(
     storage_request: StorageServiceRequest,
     storage_response: &aptos_storage_service_types::Result<
@@ -615,8 +644,7 @@ fn log_storage_response(
 ) {
     match storage_response {
         Ok(storage_response) => {
-            // We expect peers to be polling our storage server summary frequently,
-            // so only log this response periodically.
+            // peer 会频繁轮询 summary，采样记录即可。
             if matches!(
                 storage_request.data_request,
                 DataRequest::GetStorageServerSummary

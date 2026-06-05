@@ -17,6 +17,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token_event_store 模块 `DefaultPropertyMutateEvent` legacy 事件的 Rust 表示。
 pub struct DefaultPropertyMutateEvent {
     creator: AccountAddress,
     collection: String,

@@ -9,25 +9,26 @@ use poem::{
 };
 use poem_openapi::payload::Json;
 use std::any::Any;
-// The way I'm determining which errors are framework errors is very janky, as
-// is the way I'm building the response. See:
+// 这里识别 Poem framework error 的方式依赖 `source`，构造响应体也属于适配层
+// workaround。这样做是为了把框架在路由、请求体大小、Content-Type 等接入阶段
+// 产生的错误统一映射成 AptosError JSON，保持 REST API 对外错误格式一致。背景见：
 // - https://github.com/poem-web/poem/issues/343
 
-/// In the OpenAPI spec for this API, we say that every response we return will
-/// be a JSON representation of AptosError. For our own code, this is exactly
-/// what we do. The problem is the Poem framework does not conform to this
-/// format, it can return errors in a different format. The purpose of this
-/// function is to catch those errors and convert them to the correct format.
+/// 将 Poem framework 产生的错误转换为 OpenAPI spec 承诺的 `AptosError` JSON。
+///
+/// API 自己返回的错误已经通过 `response` 模块带上 ledger header 和
+/// `AptosErrorCode`；Poem 在解析 header、路由、请求体或 middleware 阶段抛出的
+/// 错误不遵循这个格式。这里只做 HTTP 错误体规范化，不改变原始状态码，也不把
+/// 业务拒绝伪装成执行结果。
 pub async fn convert_error(error: poem::Error) -> impl poem::IntoResponse {
-    // This is a bit of a hack but errors we return have no source, whereas
-    // those returned by the framework do. As such, if we cannot downcast the
-    // error we know it's one of ours and we just return it directly.
+    // API 自己构造的错误没有 source，framework error 有 source。无法下钻为
+    // framework error 时，说明它已经是本模块生成的 AptosError 响应，直接返回。
     let error_string = error.to_string();
     let is_framework_error = error.has_source();
     if is_framework_error {
-        // Build the response.
+        // 保留 framework 原本的状态码和 header，再替换 body。
         let mut response = error.into_response();
-        // Replace the body with the response.
+        // body 统一替换成 AptosError JSON，避免客户端收到非规范错误格式。
         response.set_body(build_error_response(error_string).take_body());
         response
             .headers_mut()

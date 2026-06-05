@@ -48,13 +48,10 @@ impl CrossShardCommitReceiver {
 pub struct CrossShardCommitSender {
     shard_id: ShardId,
     cross_shard_client: Arc<dyn CrossShardClient>,
-    // The hashmap of source txn index to hashmap of conflicting storage location to the
-    // list shard id and round id. Please note that the transaction indices stored here is
-    // global indices, so we need to convert the local index received from the parallel execution to
-    // the global index.
+    // source txn index -> conflicting storage location -> 依赖该写入的 shard/round 列表。
+    // 这里保存的是全局交易下标，因此来自并行执行的本地下标必须先加上 sub-block offset。
     dependent_edges: HashMap<TxnIndex, HashMap<StateKey, HashSet<(ShardId, RoundId)>>>,
-    // The offset of the first transaction in the sub-block. This is used to convert the local index
-    // in parallel execution to the global index.
+    // sub-block 中第一笔交易的全局下标，用于把并行执行回调里的本地下标转换为全局下标。
     index_offset: TxnIndex,
 }
 
@@ -151,8 +148,8 @@ impl TransactionCommitHook for CrossShardCommitSender {
     }
 }
 
-// CrossShardClient is a trait that defines the interface for sending and receiving messages across
-// shards.
+// 跨 shard 收发消息的接口。发送方只推送已经提交到本 shard 输出中的写入值；
+// 接收方通过 Stop 消息结束对应 round 的等待循环。
 pub trait CrossShardClient: Send + Sync {
     fn send_global_msg(&self, msg: CrossShardMsg);
 

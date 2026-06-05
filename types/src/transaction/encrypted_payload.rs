@@ -17,11 +17,15 @@ use move_core_types::{
 };
 use serde::{Deserialize, Serialize};
 
+/// 解密后明文携带的 nonce 字节。
 pub type DecryptionNonce = [u8; 16];
 
 #[derive(
     Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize, CryptoHasher, BCSCryptoHash,
 )]
+/// 解密成功后的交易明文。
+///
+/// 该结构只保存解出的可执行载荷和解密 nonce；密文完整性仍由外层加密载荷校验流程保证。
 pub struct DecryptedPlaintext {
     executable: TransactionExecutable,
     decryption_nonce: DecryptionNonce,
@@ -47,6 +51,9 @@ impl DecryptedPlaintext {
 impl Plaintext for DecryptedPlaintext {}
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
+/// 加密载荷认证附加数据。
+///
+/// 发送方和 signer authentication key 会参与密文认证，避免同一密文被挪用到不同签名上下文。
 pub enum PayloadAssociatedData {
     V1 {
         sender: AccountAddress,
@@ -70,35 +77,36 @@ impl AssociatedData for PayloadAssociatedData {}
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DecryptionFailureReason {
-    /// Cryptographic decryption failed (e.g., invalid ciphertext, key mismatch).
+    /// 密码学解密失败，例如密文无效或密钥不匹配。
     CryptoFailure,
-    /// Transaction exceeded the per-block encrypted transaction batch limit.
-    /// Should be retried in a subsequent block.
+    /// 交易超过每个区块允许的加密交易批量上限，应在后续区块重试。
     BatchLimitReached,
-    /// The decryption key is not available.
+    /// 解密配置不可用。
     ConfigUnavailable,
-    /// The decryption key is not available.
+    /// 解密密钥不可用。
     DecryptionKeyUnavailable,
-    /// The claimed entry function does not match the one in the decrypted payload
+    /// 声明的入口函数与解密后载荷中的入口函数不一致。
     ClaimedEntryFunctionMismatch,
-    /// The stored payload hash does not match the decrypted payload.
+    /// 存储的载荷哈希与解密后的载荷不匹配。
     PayloadHashMismatch,
-    /// The payload was encrypted for a different epoch than the available decryption key.
+    /// 载荷加密时使用的 epoch 与当前可用解密密钥的 epoch 不一致。
     EpochMismatch,
-    /// The block contains an epoch-ending validator transaction (DKGResult /
-    /// ChunkyDKGResult). Decrypting txns that the VM will skip post-NewEpochEvent
-    /// would leak sender intent, so the txn is failed with retry semantics and
-    /// the user resubmits in the next epoch with the rotated key.
+    /// 区块包含结束 epoch 的验证者交易（DKGResult / ChunkyDKGResult）。
+    /// `NewEpochEvent` 之后 VM 会跳过的交易若被解密，会泄露发送方意图；因此这里以可重试失败
+    /// 标记交易，用户需要在下一个 epoch 使用轮换后的密钥重新提交。
     EpochEndRetry,
-    /// The block's round exceeds the trusted-setup capacity (`num_rounds`).
-    /// The txn cannot be decrypted in this epoch; not retryable until next epoch.
+    /// 区块 round 超过 trusted setup 容量（`num_rounds`）。
+    /// 该交易在当前 epoch 无法解密，直到下一个 epoch 前都不可重试。
     TrustedSetupExhausted,
-    /// The encrypted txn was skipped because the block already reached
-    /// `max_txns_from_block_to_execute`. Should be retried in a subsequent block.
+    /// 区块已经达到 `max_txns_from_block_to_execute`，因此跳过该加密交易；
+    /// 应在后续区块重试。
     ExecuteBlockLimitReached,
 }
 
-// Mirrors EntryFunction in types/src/transaction/script.rs
+/// 声明的入口函数。
+///
+/// 该结构镜像 types/src/transaction/script.rs 中的 EntryFunction，用于在解密前记录客户端声明的
+/// 模块/函数边界；最终仍以解密后载荷和哈希承诺校验为准。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClaimedEntryFunction {
     pub module: ModuleId,
@@ -106,20 +114,23 @@ pub struct ClaimedEntryFunction {
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
+/// 尚未解密的加密交易内部载荷。
 pub struct EncryptedInner {
     pub ciphertext: Ciphertext,
     pub extra_config: TransactionExtraConfig,
     pub payload_hash: HashValue,
-    /// Client-supplied label identifying which epoch's encryption key the
-    /// submitter believes the ciphertext was encrypted under. This is a hint
-    /// used for fast-path rejection when it diverges from the available
-    /// decryption key's epoch — it is not a cryptographic commitment.
-    /// Ciphertext integrity is enforced separately via `Ciphertext::verify`.
+    /// 客户端提供的标签，表示提交者认为该密文使用哪个 epoch 的加密密钥生成。
+    /// 这只是一个快速拒绝提示：当它和当前可用解密密钥的 epoch 不一致时可以提前失败；
+    /// 它不是密码学承诺。密文完整性由 `Ciphertext::verify` 单独校验。
     pub encryption_epoch: u64,
     pub claimed_entry_fun: Option<ClaimedEntryFunction>,
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
+/// 加密交易载荷的状态机。
+///
+/// 载荷只能从 `Encrypted` 转为 `Decrypted` 或 `FailedDecryption`；失败原因决定调用方是否应让用户
+/// 在后续区块或后续 epoch 重试。
 pub enum EncryptedPayload {
     Encrypted(EncryptedInner),
     FailedDecryption {
@@ -184,9 +195,10 @@ impl EncryptedPayload {
         matches!(self, Self::Encrypted(_))
     }
 
-    /// Verify the decrypted plaintext against the stored commitments and, on success,
-    /// transition `self` to `Decrypted`. On mismatch, `self` is left as `Encrypted` and the
-    /// failure reason is returned so the caller can mark the payload failed.
+    /// 使用已存承诺校验解密后的明文；成功时把 `self` 转为 `Decrypted`。
+    ///
+    /// 若载荷哈希或声明入口函数不匹配，`self` 保持 `Encrypted`，并返回失败原因，由调用方决定
+    /// 是否将载荷标记为解密失败。这里不负责执行密文本身的密码学验证。
     pub fn try_into_decrypted(
         &mut self,
         eval_proof: EvalProof,
@@ -237,7 +249,7 @@ impl EncryptedPayload {
         } else {
             bail!("Payload is already in FailedDecryption or Decrypted state");
         }
-        // TODO(ibalajiarun): Avoid the clone
+        // TODO(ibalajiarun): 避免 clone。
     }
 
     pub fn verify(

@@ -23,6 +23,13 @@ use derive_more::Deref;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Deref)]
+/// VM 执行阶段的完整输出，是提交工作流后续阶段的输入边界。
+///
+/// 该类型用 `Arc<DropHelper<Inner>>` 共享不可变结果，避免在 workflow
+/// 阶段之间复制交易、输出和状态缓存。`ExecutionOutput` 只表示执行已完成：
+/// `to_commit` 尚未写入 ledger，`to_discard`/`to_retry` 仍由调用方决定如何处理，
+/// `result_state` 是执行后的状态视图边界，后续 `LedgerUpdateOutput` 和
+/// `StateCheckpointOutput` 会基于它继续派生提交所需数据。
 pub struct ExecutionOutput {
     #[deref]
     inner: Arc<DropHelper<Inner>>,
@@ -46,11 +53,12 @@ impl ExecutionOutput {
         let next_version = first_version + to_commit.len() as Version;
         assert_eq!(next_version, result_state.latest().next_version());
         if is_block {
-            // If it's a block, ensure it ends with state checkpoint.
+            // 共识 block 必须以唯一的状态 checkpoint 或 reconfig 结束，
+            // 这样执行根可以作为后续 ledger update 和签名结果的稳定边界。
             assert!(to_commit.is_empty() || to_commit.ends_with_sole_checkpoint());
             assert!(result_state.is_checkpoint());
         } else {
-            // If it's not, there shouldn't be any transaction to be discarded or retried.
+            // 非 block 路径用于 suffix/空输出等内部拼接，不携带待丢弃或重试交易。
             assert!(to_discard.is_empty() && to_retry.is_empty());
         }
 
@@ -147,30 +155,32 @@ impl ExecutionOutput {
 }
 
 #[derive(Debug)]
+/// `ExecutionOutput` 的实际字段集合。
+///
+/// 字段保持公开是为了 workflow 阶段可以按需借用内部数据；外层 `Arc`
+/// 保证这些借用看到的是同一个执行快照。只有 `to_commit` 会进入提交候选集合，
+/// 其它字段用于错误处理、状态根计算、事件订阅或 epoch 切换判断。
 pub struct Inner {
     pub is_block: bool,
     pub first_version: Version,
-    // Statuses of the input transactions, in the same order as the input transactions.
-    // Contains BlockMetadata/Validator transactions,
-    // but doesn't contain StateCheckpoint/BlockEpilogue, as those get added during execution
+    // 输入交易的状态，顺序与输入交易一致。这里包含 BlockMetadata/Validator
+    // 交易，但不包含执行过程中追加的 StateCheckpoint/BlockEpilogue。
     pub statuses_for_input_txns: Vec<TransactionStatus>,
-    // List of all transactions to be committed, including StateCheckpoint/BlockEpilogue if needed.
+    // 将被提交的完整交易序列，必要时包含 StateCheckpoint/BlockEpilogue。
     pub to_commit: TransactionsToKeep,
     pub to_discard: TransactionsWithOutput,
     pub to_retry: TransactionsWithOutput,
 
     pub result_state: LedgerState,
-    /// State items read during execution, useful for calculating the state storge usage and
-    /// indices used by the db pruner.
+    /// 执行期间读到的状态项，用于计算状态存储占用和 DB pruner 使用的索引。
     pub state_reads: ShardedStateCache,
-    /// Updates to hot state, mainly used to compute hot state root hashes.
+    /// hot state 的更新集合，主要用于计算 hot state root hash。
     pub hot_state_updates: HotStateUpdates,
 
-    /// Optional StateCheckpoint payload
+    /// 可选的 StateCheckpoint/BlockEpilogue 负载，表示 block 结束信息。
     pub block_end_info: Option<BlockEndInfo>,
-    /// Optional EpochState payload.
-    /// Only present if the block is the last block of an epoch, and is parsed output of the
-    /// state cache.
+    /// 可选的 EpochState 负载。仅当该 block 是 epoch 最后一个 block 时存在，
+    /// 内容来自 state cache 解析出的新 epoch 状态。
     pub next_epoch_state: Option<EpochState>,
     pub subscribable_events: Planned<Vec<ContractEvent>>,
 }

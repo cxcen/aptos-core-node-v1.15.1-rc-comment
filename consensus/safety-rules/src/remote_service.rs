@@ -11,6 +11,8 @@ use aptos_secure_net::{NetworkClient, NetworkServer};
 use std::net::SocketAddr;
 
 pub trait RemoteService {
+    /// 创建通过网络发送序列化请求的 SafetyRules client。
+    /// 该 client 只知道服务端地址和超时配置，不持有 SafetyRules 状态或私钥。
     fn client(&self) -> SerializerClient {
         let network_client = NetworkClient::new(
             "safety-rules".to_string(),
@@ -23,10 +25,12 @@ pub trait RemoteService {
 
     fn server_address(&self) -> SocketAddr;
 
-    /// Network Timeout in milliseconds.
+    /// 网络超时时间，单位为毫秒。
     fn network_timeout_ms(&self) -> u64;
 }
 
+/// 在给定地址上运行 SafetyRules 网络服务。
+/// 服务端持有真实 SafetyRules 实例和持久化存储，循环处理序列化请求；当前函数没有正常关闭路径。
 pub fn execute(storage: PersistentSafetyStorage, listen_addr: SocketAddr, network_timeout_ms: u64) {
     let mut safety_rules = SafetyRules::new(storage, false);
     if let Err(e) = safety_rules.consensus_state() {
@@ -73,6 +77,7 @@ impl TSerializerClient for RemoteClient {
     fn request(&mut self, input: SafetyRulesInput) -> Result<Vec<u8>, Error> {
         let input_message = serde_json::to_vec(&input)?;
         loop {
+            // 远程 client 会持续重试同一条请求，直到服务端返回可反序列化的响应。
             match self.process_one_message(&input_message) {
                 Err(err) => warn!("Failed to communicate with SafetyRules service: {}", err),
                 Ok(value) => return Ok(value),

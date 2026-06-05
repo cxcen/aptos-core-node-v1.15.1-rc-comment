@@ -48,8 +48,10 @@ impl TransactionAuxiliaryDataDb {
         self.db.get::<TransactionAuxiliaryDataSchema>(&version)
     }
 
-    /// Returns an iterator that yields `num_transaction_infos` transaction infos starting from
-    /// `start_version`.
+    /// 返回从 `start_version` 开始的连续 `TransactionAuxiliaryData` 迭代器。
+    ///
+    /// 该接口只在测试中启用，用来断言辅助数据按交易版本连续落库；生产读取路径通过单版本查询
+    /// 或更高层存储接口访问。
     #[cfg(test)]
     pub(crate) fn get_transaction_auxiliary_data_iter(
         &self,
@@ -61,7 +63,9 @@ impl TransactionAuxiliaryDataDb {
         iter.expect_continuous_versions(start_version, num_transaction_auxiliary_data)
     }
 
-    /// Saves transaction inf at `version`.
+    /// 将指定版本的 `TransactionAuxiliaryData` 写入 batch。
+    ///
+    /// 该入口仅用于测试或 fuzzing 构造数据；正常提交路径由执行输出统一驱动。
     #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn put_transaction_auxiliary_data(
         version: Version,
@@ -71,7 +75,9 @@ impl TransactionAuxiliaryDataDb {
         batch.put::<TransactionAuxiliaryDataSchema>(&version, transaction_auxiliary_data)
     }
 
-    /// Deletes the transaction info between a range of version in [begin, end)
+    /// 删除 `[begin, end)` 范围内的交易辅助数据。
+    ///
+    /// 函数只修改传入 batch，不提交；调用方负责与交易主表和 metadata 裁剪进度协调。
     pub(crate) fn prune(begin: Version, end: Version, batch: &mut SchemaBatch) -> Result<()> {
         for version in begin..end {
             batch.delete::<TransactionAuxiliaryDataSchema>(&version)?;

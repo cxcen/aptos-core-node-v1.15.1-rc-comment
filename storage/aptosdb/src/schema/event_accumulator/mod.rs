@@ -1,10 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for the event accumulator.
+//! 本模块定义 event accumulator 节点哈希的物理存储 schema。
 //!
-//! Each version has its own event accumulator and a hash value is stored on each position within an
-//! accumulator. See `storage/accumulator/lib.rs` for details.
+//! 每个交易版本都有独立 event accumulator，key 先按版本、再按 accumulator 内 post-order
+//! `Position` 排序。调用方依赖这个顺序批量恢复某个版本的 event accumulator。
 //! ```text
 //! |<--------key------->|<-value->|
 //! | version | position |  hash   |

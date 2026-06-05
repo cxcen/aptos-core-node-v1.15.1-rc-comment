@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 pub enum OptBlockBody {
     V0 {
         validator_txns: Vec<ValidatorTransaction>,
-        // T of the block (e.g. one or more transaction(s)
+        // 区块携带的共识 payload，通常是交易 batch 或 Quorum Store 引用。
         payload: Payload,
-        // Author of the block that can be validated by the author's public key and the signature
+        // 区块作者；optimistic proposal 本身不在外层携带提案者签名。
         author: Author,
-        // QC of the grandparent block
+        // 祖父区块 QC，用于 optimistic ordering 路径的安全检查。
         grandparent_qc: QuorumCert,
     },
 }
@@ -51,13 +51,12 @@ impl OptBlockBody {
 pub enum ProposalExt {
     V0 {
         validator_txns: Vec<ValidatorTransaction>,
-        /// T of the block (e.g. one or more transaction(s)
+        /// 区块携带的共识 payload，通常是交易 batch 或 Quorum Store 引用。
         payload: Payload,
-        /// Author of the block that can be validated by the author's public key and the signature
+        /// 区块作者；外层 `Block` 的签名必须能由该作者公钥验证。
         author: Author,
-        /// Failed authors from the parent's block to this block.
-        /// I.e. the list of consecutive proposers from the
-        /// immediately preceeding rounds that didn't produce a successful block.
+        /// 从父区块到当前区块之间未成功产块的作者列表。
+        /// 这些条目对应紧邻当前 round 之前、连续缺失成功 proposal 的轮次。
         failed_authors: Vec<(Round, Author)>,
     },
 }

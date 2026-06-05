@@ -17,7 +17,7 @@ pub fn primary_apt_store(address: AccountAddress) -> AccountAddress {
     create_derived_object_address(address, AccountAddress::TEN)
 }
 
-/// The balance resource held under an account.
+/// 账户下保存的 fungible asset 余额资源。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct FungibleStoreResource {
@@ -59,10 +59,10 @@ impl MoveStructType for FungibleStoreResource {
 
 impl MoveResource for FungibleStoreResource {}
 
-/// The balance resource held under an account.
+/// 并发 fungible balance 资源的 Rust 表示。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConcurrentFungibleBalanceResource {
-    /// The balance of the fungible metadata.
+    /// 表示 fungible metadata 对应的余额。
     balance: AggregatorResource<u64>,
 }
 
@@ -87,8 +87,9 @@ impl MoveResource for ConcurrentFungibleBalanceResource {}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// 表示 coin 到 fungible asset 的迁移标记资源。
 pub struct MigrationFlag {
-    // Thanks to the "feature" of 1-byte empty struct
+    // 受 1 字节空结构体这一“特性”影响，这里用 dummy 字段保持布局。
     dummy: bool,
 }
 

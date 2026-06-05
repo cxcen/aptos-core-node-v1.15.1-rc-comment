@@ -1,18 +1,17 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for an index to help us find out which epoch a
-//! ledger version is in, by storing a version <-> epoch pair for each version where the epoch
-//! number bumps: a pair (`version`, `epoch_num`) indicates that the last version of `epoch_num` is
-//! `version`.
+//! 本模块定义 ledger version 到 epoch 边界的物理索引 schema。
+//!
+//! 只有 epoch 发生切换的边界版本会写入一条 `(version, epoch_num)`：其中 `version` 表示
+//! `epoch_num` 的最后一个 ledger version。读取方通过 seek/prev 找到某版本所属 epoch。
 //!
 //! ```text
 //! |<--key-->|<---value-->|
 //! | version | epoch_num  |
 //! ```
 //!
-//! `version` is serialized in big endian so that records in RocksDB will be in order of their
-//! numeric value.
+//! `version` 使用 big-endian 编码，使 RocksDB 反向 seek 能按数值边界定位。
 
 use crate::schema::{ensure_slice_len_eq, EPOCH_BY_VERSION_CF_NAME};
 use anyhow::Result;

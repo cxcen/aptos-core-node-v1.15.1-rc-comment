@@ -1,5 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
+
+//! permissioned signer 相关 native。
+//!
+//! 这些 native 只在 `PERMISSIONED_SIGNER` feature gate 打开时可用；关闭时统一返回
+//! `EPERMISSION_SIGNER_DISABLED` Move abort。参数从尾部逆序弹出，扣固定 gas 后返回
+//! `SmallVec` 中的 bool/address/signer。把 master signer 当 permissioned signer 读取
+//! 权限地址时返回 `ENOT_PERMISSIONED_SIGNER`，不是 VM invariant violation。
+
 use aptos_gas_schedule::gas_params::natives::{
     aptos_framework::{
         IS_PERMISSIONED_SIGNER_BASE, PERMISSION_ADDRESS_BASE, SIGNER_FROM_PERMISSIONED_HANDLE_BASE,
@@ -20,7 +28,7 @@ use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
 mod abort_codes {
-    /// Access permission information from a master signer
+    /// 对 master signer 读取 permission 信息。
     pub const ENOT_PERMISSIONED_SIGNER: u64 = 3;
 }
 
@@ -29,8 +37,7 @@ const EPERMISSION_SIGNER_DISABLED: u64 = 9;
 /***************************************************************************************************
  * native fun is_permissioned_signer_impl
  *
- *   Returns true if the signer passed in is a permissioned signer
- *   gas cost: base_cost
+ *   返回传入 signer 是否为 permissioned signer；gas cost: base_cost。
  *
  **************************************************************************************************/
 fn native_is_permissioned_signer_impl(
@@ -58,8 +65,8 @@ fn native_is_permissioned_signer_impl(
 /***************************************************************************************************
  * native fun permission_address
  *
- *   Returns the permission storage address if the signer passed in is a permissioned signer
- *   gas cost: base_cost
+ *   若传入 signer 是 permissioned signer，返回其 permission storage address；
+ *   gas cost: base_cost。
  *
  **************************************************************************************************/
 fn native_permission_address(
@@ -91,8 +98,8 @@ fn native_permission_address(
 /***************************************************************************************************
  * native fun signer_from_permissioned_handle_impl
  *
- *   Returns the permission signer from a master signer.
- *   gas cost: base_cost
+ *   根据 master address 和 permission address 构造 permissioned signer；
+ *   gas cost: base_cost。
  *
  **************************************************************************************************/
 fn native_signer_from_permissioned(
@@ -122,7 +129,8 @@ fn native_signer_from_permissioned(
 /***************************************************************************************************
  * native fun borrow_address
  *
- *   gas cost: base_cost
+ *   返回 signer 地址；当 feature gate 关闭时拒绝 permissioned signer。
+ *   gas cost: base_cost。
  *
  **************************************************************************************************/
 #[inline]

@@ -66,44 +66,61 @@ use std::{
 };
 use tokio::runtime::Handle;
 
-// Useful constants
-const PEER_METRICS_FREQ_SECS: u64 = 5; // The frequency to update peer metrics and logs
+// 常量：peer 指标采样频率和请求调度策略共享这些值。
+const PEER_METRICS_FREQ_SECS: u64 = 5; // 更新 peer 指标和日志的最小采样间隔，避免高频请求路径持续打日志。
 
-/// An [`AptosDataClientInterface`] that fulfills requests from remote peers' Storage Service
-/// over AptosNet.
+/// 通过 AptosNet 向远端 peer 的 Storage Service 发起请求的
+/// [`AptosDataClientInterface`] 实现。
 ///
-/// The `AptosDataClient`:
+/// `AptosDataClient` 位于 state sync/data streaming 与网络 storage service
+/// 之间，负责把上层的精确数据需求转换成网络请求，并在返回后做轻量校验、类型转换和 peer 评分更新。
 ///
-/// 1. Sends requests to connected Aptos peers.
-/// 2. Does basic type conversions and error handling on the responses.
-/// 3. Routes requests to peers that advertise availability for that data.
-/// 4. Maintains peer scores based on each peer's observed quality of service
-///    and upper client reports of invalid or malicious data.
-/// 5. Selects high quality peers to send each request to.
-/// 6. Exposes a condensed data summary of our peers' data advertisements.
+/// 主要职责：
 ///
-/// The client currently assumes 1-request => 1-response. Streaming responses
-/// are handled at an upper layer.
+/// 1. 向已连接的 Aptos peer 发送 storage service 请求。
+/// 2. 将 `StorageServiceResponse` 转换为调用方期望的具体响应类型，并把网络错误归一化为 data client 错误。
+/// 3. 根据 peer 宣告的可服务数据范围选择可满足请求的 peer。
+/// 4. 根据观测到的服务质量，以及上层通过 response callback 报告的无效或恶意数据，维护 peer 评分。
+/// 5. 在同一优先级内按延迟、validator 距离或随机回退选择较可靠 peer。
+/// 6. 汇总未被禁用 peer 的 data summary，供 streaming service 规划 stream。
 ///
-/// The client is expected to be cloneable and usable from many concurrent tasks
-/// and/or threads.
+/// 当前层只建模 `1 request -> 1 response` 的 RPC。订阅式或连续 stream 的生命周期由上层维护，
+/// 本层只保证同一订阅 stream 尽量粘到同一个 peer，并在 peer 不再可服务时让上层终止 stream。
+///
+/// 结构体可克隆，并被多个 async 任务并发使用。内部共享状态通过 `Arc`、`ArcSwap` 和
+/// `Mutex` 管理；调用方不获得这些状态的独占所有权。
 #[derive(Clone, Debug)]
 pub struct AptosDataClient {
-    /// The base config of the node.
+    /// 节点基础配置。
+    ///
+    /// 通过 `Arc` 共享给 peer priority 计算逻辑，clone 不复制配置内容。
     base_config: Arc<BaseConfig>,
-    /// The config for the AptosNet data client.
+    /// AptosNet data client 配置。
+    ///
+    /// 请求大小、multi-fetch、压缩、transaction v2 等策略均从这里读取；运行期间按不可变快照使用。
     data_client_config: Arc<AptosDataClientConfig>,
-    /// The underlying AptosNet storage service client.
+    /// 底层 AptosNet storage service client。
+    ///
+    /// 真正的 RPC 发送、timeout 和可用 peer 列表读取都委托给它。
     storage_service_client: StorageServiceClient<NetworkClient<StorageServiceMessage>>,
-    /// The state of the active subscription stream.
+    /// 当前活跃订阅 stream 的状态。
+    ///
+    /// 该锁只保护 stream id 到 peer 的粘性选择，不跨网络 await 持有。每个订阅请求会短暂取锁，
+    /// 如果请求属于同一 stream 且旧 peer 仍可服务，则继续复用旧 peer；否则清理状态并让上层重建 stream。
     active_subscription_state: Arc<Mutex<Option<SubscriptionState>>>,
-    /// All of the data-client specific data we have on each network peer.
+    /// 每个网络 peer 在 data client 层的摘要、分数和请求计数。
+    ///
+    /// `PeerStates` 内部负责自己的同步；这里通过 `Arc` 共享给 poller、请求路径和 response callback。
     peer_states: Arc<PeerStates>,
-    /// A cached, aggregate data summary of all unbanned peers' data summaries.
+    /// 未被禁用 peer 的聚合 data summary 缓存。
+    ///
+    /// 使用 `ArcSwap` 实现无锁读路径：请求规划可以读取一致快照，poller 周期性构造新快照后原子替换。
     global_summary_cache: Arc<ArcSwap<GlobalDataSummary>>,
-    /// Used for generating the next request/response id.
+    /// 请求/响应 id 生成器。
+    ///
+    /// id 用于日志、指标和 response callback 关联一次 RPC；它不承载共识或存储顺序语义。
     response_id_generator: Arc<U64IdGenerator>,
-    /// Time service used for calculating peer lag
+    /// 用于计算 peer lag、评分冷却和测试中虚拟时间推进的时间源。
     time_service: TimeService,
 }
 
@@ -116,11 +133,11 @@ impl AptosDataClient {
         storage_service_client: StorageServiceClient<NetworkClient<StorageServiceMessage>>,
         runtime: Option<Handle>,
     ) -> (Self, DataSummaryPoller) {
-        // Wrap the configs in an Arc (to be shared across components)
+        // 配置在 data client、poller 和请求选择逻辑之间共享；`Arc` clone 只复制句柄。
         let base_config = Arc::new(base_config);
         let data_client_config = Arc::new(data_client_config);
 
-        // Create the data client
+        // 创建 data client 本体。此处只初始化共享状态，不启动后台任务。
         let data_client = Self {
             base_config,
             data_client_config: data_client_config.clone(),
@@ -132,7 +149,7 @@ impl AptosDataClient {
             time_service: time_service.clone(),
         };
 
-        // Create the data summary poller
+        // 创建 data summary poller；调用方负责启动 poller，使 peer 摘要持续刷新。
         let data_summary_poller = DataSummaryPoller::new(
             data_client_config,
             data_client.clone(),
@@ -145,38 +162,47 @@ impl AptosDataClient {
         (data_client, data_summary_poller)
     }
 
-    /// Returns the max number of output reductions as defined by the config
+    /// 返回配置允许的一次响应中最大 output reduction 数。
+    ///
+    /// legacy transaction-or-output 请求使用该上限约束 server 端降级成本。
     fn get_max_num_output_reductions(&self) -> u64 {
         self.data_client_config.max_num_output_reductions
     }
 
-    /// Returns the maximum number of bytes that can be returned in a single response
+    /// 返回单个 storage response 允许携带的最大字节数。
+    ///
+    /// transaction v2 请求会把该值发送给 server，使大批量数据按响应大小切片。
     fn get_max_response_bytes(&self) -> u64 {
         self.data_client_config.max_response_bytes
     }
 
-    /// Returns the peers and metadata struct
+    /// 返回网络层维护的 peer metadata 共享句柄。
+    ///
+    /// 调用方只读取连接状态、network id、distance 等元数据；实际同步由网络层对象内部保证。
     pub fn get_peers_and_metadata(&self) -> Arc<PeersAndMetadata> {
         self.storage_service_client.get_peers_and_metadata()
     }
 
-    /// Returns true iff transaction v2 is enabled, and
-    /// the client should use transaction v2 data requests.
+    /// 判断 data client 是否应使用 transaction v2 请求类型。
+    ///
+    /// 该开关影响请求 enum 变体和响应字节上限的传递，不改变上层接口返回的语义类型。
     fn is_transaction_v2_enabled(&self) -> bool {
         self.data_client_config.enable_transaction_data_v2
     }
 
-    /// Updates the metrics and logs for peer states. This includes
-    /// peer priorities and request distributions.
+    /// 更新 peer 状态相关指标和日志。
+    ///
+    /// 高频请求计数直接从 `PeerStates` 读取；peer priority 分类使用采样宏限频，避免在请求密集时
+    /// 每次都遍历所有连接 peer。该函数只观测当前状态，不修改请求路由策略。
     pub fn update_peer_metrics_and_logs(&self) {
-        // Update the peer request logs and metrics
+        // 刷新按 peer 和请求类型聚合的请求分布日志/指标。
         self.peer_states.update_peer_request_logs_and_metrics();
 
-        // Update the peer priority metrics and logs (infrequently)
+        // 低频刷新 peer priority 指标，防止周期性全量扫描影响请求路径。
         sample!(
             SampleRate::Duration(Duration::from_secs(PEER_METRICS_FREQ_SECS)),
             {
-                // Update the priority and regular peer metrics
+                // 更新高优先级 peer 与普通 peer 的粗粒度指标。
                 match self.get_priority_and_regular_peers() {
                     Ok((priority_peers, regular_peers)) => {
                         update_priority_and_regular_peer_metrics(&priority_peers, &regular_peers);
@@ -191,7 +217,7 @@ impl AptosDataClient {
                     },
                 };
 
-                // Update the fine-grained peer priority metrics
+                // 更新每个 `PeerPriority` 桶的细粒度指标。
                 match self.get_peers_by_priorities() {
                     Ok(peers_by_priorities) => {
                         update_peer_priority_metrics(&peers_by_priorities);
@@ -209,91 +235,107 @@ impl AptosDataClient {
         );
     }
 
-    /// Update a peer's storage summary
+    /// 更新指定 peer 宣告的 storage summary。
+    ///
+    /// poller 在收到 peer 的 storage service summary 后调用该函数；后续全局 summary 重算时才会把它
+    /// 纳入聚合缓存。
     pub fn update_peer_storage_summary(&self, peer: PeerNetworkId, summary: StorageServerSummary) {
         self.peer_states.update_summary(peer, summary)
     }
 
-    /// Recompute and update the global data summary cache
+    /// 重新计算并替换全局 data summary 缓存。
+    ///
+    /// 重算前会先清理已断开的 peer，避免上层 streaming service 根据陈旧 summary 创建无法服务的 stream。
+    /// `ArcSwap::store` 以原子替换方式发布新快照，读者要么看到旧 summary，要么看到新 summary。
     pub fn update_global_summary_cache(&self) -> crate::error::Result<(), Error> {
-        // Before calculating the summary, we should garbage collect
-        // the peer states (to handle disconnected peers).
+        // 先清理断开的 peer，否则它们的旧广告会污染聚合可用范围。
         self.garbage_collect_peer_states()?;
 
-        // Calculate the global data summary
+        // 基于剩余 peer 的最新广告计算聚合 summary。
         let global_data_summary = self.peer_states.calculate_global_data_summary();
 
-        // Update the cached data summary
+        // 原子发布新 summary，正在读取旧 `Arc` 的任务可继续完成。
         self.global_summary_cache
             .store(Arc::new(global_data_summary));
 
         Ok(())
     }
 
-    /// Garbage collects the peer states to remove data for disconnected peers
+    /// 清理已断开 peer 在 data client 层的状态。
+    ///
+    /// 只删除当前网络层不可见的 peer；仍连接但评分较低或 summary 为空的 peer 会保留，
+    /// 由后续请求选择逻辑决定是否使用。
     fn garbage_collect_peer_states(&self) -> crate::error::Result<(), Error> {
-        // Get all connected peers
+        // 从底层 storage service client 读取当前仍可用的 peer 集合。
         let all_connected_peers = self.get_all_connected_peers()?;
 
-        // Garbage collect the disconnected peers
+        // 交给 `PeerStates` 删除不在集合中的 peer 记录。
         self.peer_states
             .garbage_collect_peer_states(all_connected_peers);
 
         Ok(())
     }
 
-    /// Chooses peers randomly weighted by distance and
-    /// latency from the given set of serviceable peers.
+    /// 从可服务 peer 集合中按 validator 距离和延迟加权随机选择若干 peer。
+    ///
+    /// optimistic fetch 关心“越接近最新链头越好”，因此先考虑 validator 网络距离，再结合延迟。
+    /// 如果加权选择返回数量不足，会用随机 peer 补齐，保证调用方得到尽可能多的候选。
     fn choose_random_peers_by_distance_and_latency(
         &self,
         serviceable_peers: HashSet<PeerNetworkId>,
         num_peers_to_choose: usize,
     ) -> HashSet<PeerNetworkId> {
-        // Choose peers weighted by distance and latency
+        // 按距离和延迟进行加权选择；输入集合会被 clone 用于不足时回退补齐。
         let selected_peers = utils::choose_random_peers_by_distance_and_latency(
             serviceable_peers.clone(),
             self.get_peers_and_metadata(),
             num_peers_to_choose,
         );
 
-        // Extend the selected peers with random peers (if necessary)
+        // 如果指标缺失或加权结果不足，从原可服务集合中随机补齐。
         utils::extend_with_random_peers(selected_peers, serviceable_peers, num_peers_to_choose)
     }
 
-    /// Chooses several connected peers to service the given request.
-    /// Returns an error if no single peer can service the request.
+    /// 为给定 storage request 选择一个或多个已连接且可服务的 peer。
+    ///
+    /// 选择流程先按 `PeerPriority` 分桶，再按请求类型使用不同策略：
+    ///
+    /// - subscription 请求只能选择一个 peer，并维护 stream 粘性。
+    /// - optimistic fetch 在优先级内按 validator 距离和延迟选择。
+    /// - 精确区间请求在优先级内按延迟选择。
+    ///
+    /// 如果没有任何 peer 宣告能够服务该请求，返回 `DataIsUnavailable`，上层会重试、换 stream
+    /// 或等待新的全局 summary。
     pub(crate) fn choose_peers_for_request(
         &self,
         request: &StorageServiceRequest,
     ) -> crate::error::Result<HashSet<PeerNetworkId>, Error> {
-        // Get all peers grouped by priorities
+        // 读取当前连接 peer，并按节点配置和网络 metadata 计算优先级。
         let peers_by_priorities = self.get_peers_by_priorities()?;
 
-        // Identify the peers that can service the request (ordered by priority)
+        // 按优先级顺序筛出真正能服务该请求的数据 peer。
         let mut serviceable_peers_by_priorities = vec![];
         for priority in PeerPriority::get_all_ordered_priorities() {
-            // Identify the serviceable peers for the priority
+            // 当前优先级中，只有 summary 覆盖请求范围且未被冷却/禁用的 peer 会留下。
             let peers = self.identify_serviceable(&peers_by_priorities, priority, request);
 
-            // Add the serviceable peers to the ordered list
+            // 保留分桶顺序，后续选择会从高优先级向低优先级消耗。
             serviceable_peers_by_priorities.push(peers);
         }
 
-        // If the request is a subscription request, select a single
-        // peer (as we can only subscribe to a single peer at a time).
+        // subscription 请求一次只能绑定一个 peer，否则 stream index 和连续性无法由单一服务端保证。
         if request.data_request.is_subscription_request() {
             return self
                 .choose_peer_for_subscription_request(request, serviceable_peers_by_priorities);
         }
 
-        // Otherwise, determine the number of peers to select for the request
+        // 非订阅请求根据 multi-fetch 配置决定并发 fan-out 数量。
         let multi_fetch_config = self.data_client_config.data_multi_fetch_config;
         let num_peers_for_request = if multi_fetch_config.enable_multi_fetch {
-            // Calculate the total number of priority serviceable peers
+            // 统计可服务 peer 数量。最低优先级 peer 通常可靠性差，只有没有其它候选时才纳入。
             let mut num_serviceable_peers = 0;
             for (index, peers) in serviceable_peers_by_priorities.iter().enumerate() {
-                // Only include the lowest priority peers if no other peers are
-                // available (the lowest priority peers are generally unreliable).
+                // 若已经有更高优先级候选，则跳过最后一个最低优先级桶。
                 if (num_serviceable_peers == 0)
                     || (index < serviceable_peers_by_priorities.len() - 1)
                 {
@@ -301,25 +343,25 @@ impl AptosDataClient {
                 }
             }
 
-            // Calculate the number of peers to select for the request
+            // 根据 bucket 大小把可服务 peer 数映射为 fan-out；peer 越多，并发请求越多。
             let peer_ratio_for_request =
                 num_serviceable_peers / multi_fetch_config.multi_fetch_peer_bucket_size;
             let mut num_peers_for_request = multi_fetch_config.min_peers_for_multi_fetch
                 + (peer_ratio_for_request * multi_fetch_config.additional_requests_per_peer_bucket);
 
-            // Bound the number of peers by the number of serviceable peers
+            // fan-out 不应超过当前可服务 peer 总数。
             num_peers_for_request = min(num_peers_for_request, num_serviceable_peers);
 
-            // Ensure the number of peers is no larger than the maximum
+            // 同时受配置上限约束，避免单个请求产生过多网络任务。
             min(
                 num_peers_for_request,
                 multi_fetch_config.max_peers_for_multi_fetch,
             )
         } else {
-            1 // Multi-fetch is disabled (only select a single peer)
+            1 // multi-fetch 关闭时只选择一个 peer。
         };
 
-        // Verify that we have at least one peer to service the request
+        // 没有可用 peer 时提前返回，避免后续选择逻辑给出空集合但无法解释原因。
         if num_peers_for_request == 0 {
             return Err(Error::DataIsUnavailable(format!(
                 "No peers are available to service the given request: {:?}",
@@ -327,7 +369,7 @@ impl AptosDataClient {
             )));
         }
 
-        // Choose the peers based on the request type
+        // 按请求类型选择 peer：optimistic fetch 和精确数据请求使用不同权重。
         if request.data_request.is_optimistic_fetch() {
             self.choose_peers_for_optimistic_fetch(
                 request,
@@ -343,35 +385,36 @@ impl AptosDataClient {
         }
     }
 
-    /// Chooses several peers to service the given optimistic fetch
-    /// request. Peers are selected first by priority, and then by
-    /// validator distance and latency (within priority groups).
+    /// 为 optimistic fetch 请求选择多个 peer。
+    ///
+    /// optimistic fetch 请求的是“从已知版本之后继续给我最新数据”，对 peer 是否接近最新链头更敏感。
+    /// 因此这里先按优先级消耗候选，再在每个桶内按 validator 距离和延迟加权。
     fn choose_peers_for_optimistic_fetch(
         &self,
         request: &StorageServiceRequest,
         serviceable_peers_by_priorities: Vec<HashSet<PeerNetworkId>>,
         num_peers_for_request: usize,
     ) -> crate::error::Result<HashSet<PeerNetworkId>, Error> {
-        // Select peers by priority (starting with the highest priority first)
+        // 从最高优先级桶开始选择，只有数量不足时才进入下一个优先级桶。
         let mut selected_peers = HashSet::new();
         for serviceable_peers in serviceable_peers_by_priorities {
-            // Select peers by distance and latency
+            // 当前桶只选择仍需补足的数量，避免低优先级 peer 挤掉高优先级候选。
             let num_peers_remaining = num_peers_for_request.saturating_sub(selected_peers.len());
             let peers = self.choose_random_peers_by_distance_and_latency(
                 serviceable_peers,
                 num_peers_remaining,
             );
 
-            // Add the peers to the entire set
+            // 合并到最终集合；`HashSet` 自然去重。
             selected_peers.extend(peers);
 
-            // If we have selected enough peers, return early
+            // 达到 fan-out 目标后提前返回，避免扫描低优先级 peer。
             if selected_peers.len() >= num_peers_for_request {
                 return Ok(selected_peers);
             }
         }
 
-        // If selected peers is empty, return an error
+        // 至少选到一个 peer 即可继续；完全为空表示所有候选桶都不可用。
         if !selected_peers.is_empty() {
             Ok(selected_peers)
         } else {
@@ -382,32 +425,33 @@ impl AptosDataClient {
         }
     }
 
-    /// Chooses several peers to service the specific data request.
-    /// Peers are selected first by priority, and then by latency
-    /// (within priority groups).
+    /// 为精确数据请求选择多个 peer。
+    ///
+    /// 这类请求已经指定版本/epoch 范围，候选 peer 的 summary 已证明可服务，因此同一优先级内主要按
+    /// 历史延迟加权，降低 tail latency。
     fn choose_peers_for_specific_data_request(
         &self,
         request: &StorageServiceRequest,
         serviceable_peers_by_priorities: Vec<HashSet<PeerNetworkId>>,
         num_peers_for_request: usize,
     ) -> crate::error::Result<HashSet<PeerNetworkId>, Error> {
-        // Select peers by priority (starting with the highest priority first)
+        // 从高优先级到低优先级依次选择。
         let mut selected_peers = HashSet::new();
         for serviceable_peers in serviceable_peers_by_priorities {
-            // Select peers by distance and latency
+            // 精确请求不需要 validator distance 权重，只按延迟倾向选择响应更快的 peer。
             let num_peers_remaining = num_peers_for_request.saturating_sub(selected_peers.len());
             let peers = self.choose_random_peers_by_latency(serviceable_peers, num_peers_remaining);
 
-            // Add the peers to the entire set
+            // 合并本优先级桶中选出的 peer。
             selected_peers.extend(peers);
 
-            // If we have selected enough peers, return early
+            // 达到 fan-out 目标后不再触碰更低优先级 peer。
             if selected_peers.len() >= num_peers_for_request {
                 return Ok(selected_peers);
             }
         }
 
-        // If selected peers is empty, return an error
+        // 完全为空时把请求内容带入错误，便于定位 summary 或连接状态问题。
         if !selected_peers.is_empty() {
             Ok(selected_peers)
         } else {
@@ -418,43 +462,47 @@ impl AptosDataClient {
         }
     }
 
-    /// Chooses a single peer to service the given subscription request.
-    /// Peers are selected first by priority, and then by validator
-    /// distance and latency (within priority groups).
+    /// 为 subscription 请求选择单个 peer。
+    ///
+    /// 订阅请求依赖单调递增的 `subscription_stream_index`。同一 stream 必须尽量由同一个 peer 服务；
+    /// 如果该 peer 不再可服务，函数返回错误让上层显式终止旧 stream 并重建。
     fn choose_peer_for_subscription_request(
         &self,
         request: &StorageServiceRequest,
         serviceable_peers_by_priorities: Vec<HashSet<PeerNetworkId>>,
     ) -> crate::error::Result<HashSet<PeerNetworkId>, Error> {
-        // Prioritize peer selection by choosing the highest priority peer first
+        // 按优先级顺序尝试选择；一旦某个桶选到 peer，即停止扫描更低优先级。
         for serviceable_peers in serviceable_peers_by_priorities {
             if let Some(selected_peer) =
                 self.choose_serviceable_peer_for_subscription_request(request, serviceable_peers)?
             {
-                return Ok(hashset![selected_peer]); // A peer was found!
+                return Ok(hashset![selected_peer]); // 找到唯一订阅 peer。
             }
         }
 
-        // Otherwise, no peer was selected, return an error
+        // 没有任何 peer 能继续服务该订阅，请求方需要等待或重新规划 stream。
         Err(Error::DataIsUnavailable(format!(
             "Unable to select peers for subscription request: {:?}",
             request
         )))
     }
 
-    /// Chooses a peer that can service the given subscription request.
-    /// If not peer can service the request, None is returned.
+    /// 在一个优先级桶内选择可服务 subscription 请求的 peer。
+    ///
+    /// 若当前请求属于已存在的 stream，必须先检查旧 peer 是否仍在本桶可服务集合中。为了避免锁跨
+    /// await，本函数只在同步代码段内读取和更新 `active_subscription_state`，实际网络请求在锁释放后发生。
+    /// 如果该桶没有候选 peer，返回 `Ok(None)`，调用方会继续尝试下一个优先级桶。
     fn choose_serviceable_peer_for_subscription_request(
         &self,
         request: &StorageServiceRequest,
         serviceable_peers: HashSet<PeerNetworkId>,
     ) -> crate::error::Result<Option<PeerNetworkId>, Error> {
-        // If there are no serviceable peers, return None
+        // 当前优先级桶没有候选 peer，交给调用方尝试下一个桶。
         if serviceable_peers.is_empty() {
             return Ok(None);
         }
 
-        // Get the stream ID from the request
+        // 从订阅请求中提取 stream id；非订阅变体到达这里表示调用方违反前置条件。
         let request_stream_id = match &request.data_request {
             DataRequest::SubscribeTransactionsWithProof(request) => {
                 request.subscription_stream_metadata.subscription_stream_id
@@ -476,23 +524,20 @@ impl AptosDataClient {
             },
         };
 
-        // Grab the lock on the active subscription state
+        // 只在更新订阅粘性状态时短暂持锁，不在锁内执行网络或异步等待。
         let mut active_subscription_state = self.active_subscription_state.lock();
 
-        // If we have an active subscription and the request is for the same
-        // stream ID, use the same peer (as long as it is still serviceable).
+        // 如果当前请求属于同一 stream，优先复用旧 peer，保证 stream index 由同一服务端推进。
         if let Some(subscription_state) = active_subscription_state.take() {
             if subscription_state.subscription_stream_id == request_stream_id {
-                // The stream IDs match. Verify that the request is still serviceable.
+                // stream id 匹配后，需要确认旧 peer 仍然在当前可服务集合中。
                 let peer_network_id = subscription_state.peer_network_id;
                 return if serviceable_peers.contains(&peer_network_id) {
-                    // The previously chosen peer can still service the request
+                    // 旧 peer 仍可服务，把状态放回锁内并继续使用它。
                     *active_subscription_state = Some(subscription_state);
                     Ok(Some(peer_network_id))
                 } else {
-                    // The previously chosen peer is either: (i) unable to service
-                    // the request; or (ii) no longer the highest priority peer. So
-                    // we need to return an error so the stream will be terminated.
+                    // 旧 peer 已不能服务，或不再处于当前最高可用优先级；返回错误让上层终止该 stream。
                     Err(Error::DataIsUnavailable(format!(
                         "The peer that we were previously subscribing to should no \
                         longer service the subscriptions! Peer: {:?}, request: {:?}",
@@ -502,13 +547,13 @@ impl AptosDataClient {
             }
         }
 
-        // Otherwise, choose a new peer to handle the subscription request
+        // 新 stream 或旧状态不匹配时，在当前桶内按距离/延迟选择一个 peer。
         let selected_peer = self
             .choose_random_peers_by_distance_and_latency(serviceable_peers, 1)
             .into_iter()
             .next();
 
-        // If a peer was selected, update the active subscription state
+        // 成功选择后记录 stream id 与 peer 的绑定，下一次订阅请求会优先复用。
         if let Some(selected_peer) = selected_peer {
             let subscription_state = SubscriptionState::new(selected_peer, request_stream_id);
             *active_subscription_state = Some(subscription_state);
@@ -517,13 +562,15 @@ impl AptosDataClient {
         Ok(selected_peer)
     }
 
-    /// Chooses peers randomly weighted by latency from the given set of serviceable peers
+    /// 从可服务 peer 集合中按延迟加权随机选择若干 peer。
+    ///
+    /// 延迟指标不足时会回退到随机补齐，因此调用方不需要因为新 peer 缺少历史样本而特殊处理。
     fn choose_random_peers_by_latency(
         &self,
         serviceable_peers: HashSet<PeerNetworkId>,
         num_peers_to_choose: usize,
     ) -> HashSet<PeerNetworkId> {
-        // Choose peers weighted by latency
+        // 优先选择历史延迟较低的 peer。
         let selected_peers = utils::choose_peers_by_latency(
             self.data_client_config.clone(),
             num_peers_to_choose as u64,
@@ -532,24 +579,27 @@ impl AptosDataClient {
             true,
         );
 
-        // Extend the selected peers with random peers (if necessary)
+        // 如果延迟加权无法选满，从剩余可服务 peer 随机补齐。
         utils::extend_with_random_peers(selected_peers, serviceable_peers, num_peers_to_choose)
     }
 
-    /// Identifies the peers with the specified priority that can service the given request
+    /// 在指定优先级桶内识别能服务给定请求的 peer。
+    ///
+    /// 可服务性由 `PeerStates` 根据 peer 的 advertised summary、评分冷却状态和请求范围判断。
+    /// 该函数不改变 peer 状态，只返回当前快照下的候选集合。
     fn identify_serviceable(
         &self,
         peers_by_priorities: &BTreeMap<PeerPriority, HashSet<PeerNetworkId>>,
         priority: PeerPriority,
         request: &StorageServiceRequest,
     ) -> HashSet<PeerNetworkId> {
-        // Get the peers for the specified priority
+        // 读取指定优先级桶；没有该桶时使用空集合。
         let prospective_peers = peers_by_priorities
             .get(&priority)
             .unwrap_or(&hashset![])
             .clone();
 
-        // Identify and return the serviceable peers
+        // 逐个询问 `PeerStates`，过滤掉 summary 不覆盖、被冷却或不可用的 peer。
         prospective_peers
             .into_iter()
             .filter(|peer| {
@@ -559,7 +609,9 @@ impl AptosDataClient {
             .collect()
     }
 
-    /// Returns all peers connected to us
+    /// 返回当前与本节点连接的所有 storage service peer。
+    ///
+    /// 空集合被视为错误，因为 data client 无法在没有 peer 的情况下满足任何网络数据请求。
     fn get_all_connected_peers(&self) -> crate::error::Result<HashSet<PeerNetworkId>, Error> {
         let connected_peers = self.storage_service_client.get_available_peers()?;
         if connected_peers.is_empty() {
@@ -571,24 +623,27 @@ impl AptosDataClient {
         Ok(connected_peers)
     }
 
-    /// Returns all peers grouped by priorities
+    /// 返回按 `PeerPriority` 分组的已连接 peer。
+    ///
+    /// priority 依赖节点配置、网络身份和 peer metadata。调用方会按 `BTreeMap` 中的优先级顺序选择，
+    /// 因此这里保留结构化分桶而不是直接返回扁平集合。
     fn get_peers_by_priorities(
         &self,
     ) -> crate::error::Result<BTreeMap<PeerPriority, HashSet<PeerNetworkId>>, Error> {
-        // Get all connected peers
+        // 先获取当前连接 peer；没有连接时直接向上传播错误。
         let all_connected_peers = self.get_all_connected_peers()?;
 
-        // Group the peers by priority
+        // 逐个 peer 计算优先级并写入对应桶。
         let mut peers_by_priorities = BTreeMap::new();
         for peer in all_connected_peers {
-            // Get the priority for the peer
+            // 根据 base config、network metadata 和 peer id 计算该 peer 的优先级。
             let priority = priority::get_peer_priority(
                 self.base_config.clone(),
                 self.get_peers_and_metadata(),
                 &peer,
             );
 
-            // Insert the peer into the priority map
+            // 同一优先级下使用集合存放，避免重复 peer。
             peers_by_priorities
                 .entry(priority)
                 .or_insert_with(HashSet::new)
@@ -598,15 +653,17 @@ impl AptosDataClient {
         Ok(peers_by_priorities)
     }
 
-    /// Returns all priority and regular peers. We define "priority peers" as
-    /// high-priority peers only, and "regular peers" as all other priority categories.
+    /// 返回高优先级 peer 与普通 peer 两个集合。
+    ///
+    /// 这里的 “priority peer” 只表示 `is_high_priority_peer()` 为 true 的 peer；
+    /// 其它 priority 分类统一归入 regular，用于粗粒度连接指标和日志。
     pub fn get_priority_and_regular_peers(
         &self,
     ) -> crate::error::Result<(HashSet<PeerNetworkId>, HashSet<PeerNetworkId>), Error> {
-        // Get all connected peers
+        // 指标只统计当前连接中的 peer。
         let all_connected_peers = self.get_all_connected_peers()?;
 
-        // Gather the priority and regular peers
+        // 根据配置和 metadata 把 peer 分入高优先级或普通集合。
         let mut priority_peers = hashset![];
         let mut regular_peers = hashset![];
         for peer in all_connected_peers {
@@ -624,8 +681,13 @@ impl AptosDataClient {
         Ok((priority_peers, regular_peers))
     }
 
-    /// Sends the specified storage request to a number of peers
-    /// in the network and decodes the first successful response.
+    /// 将 storage request 并发发送给若干 peer，并解码第一个成功响应。
+    ///
+    /// peer 集合由请求类型和 peer summary 决定。multi-fetch 会为同一逻辑请求启动多个 Tokio task；
+    /// 任意 task 返回合法响应后，其它未完成 task 会通过 abort handle 取消。取消只停止本地等待，
+    /// 已经发出的网络 RPC 可能仍在远端执行，但其结果不会再影响调用方。
+    ///
+    /// 如果所有 peer 都失败，会收集各失败原因并返回 `DataIsUnavailable`，上层据此选择重试或重建 stream。
     async fn send_request_and_decode<T, E>(
         &self,
         request: StorageServiceRequest,
@@ -635,10 +697,10 @@ impl AptosDataClient {
         T: TryFrom<StorageServiceResponse, Error = E> + Send + Sync + 'static,
         E: Into<Error>,
     {
-        // Select the peers to service the request
+        // 根据 request 的数据范围、订阅属性和 multi-fetch 配置选择 peer。
         let peers = self.choose_peers_for_request(&request)?;
 
-        // If peers is empty, return an error
+        // 理论上选择函数应保证非空；这里保留防御性检查，避免空 fan-out 静默挂起。
         if peers.is_empty() {
             return Err(Error::DataIsUnavailable(format!(
                 "No peers were chosen to service the given request: {:?}",
@@ -646,18 +708,18 @@ impl AptosDataClient {
             )));
         }
 
-        // Update the metrics for the number of selected peers (for the request)
+        // 记录该请求实际 fan-out 的 peer 数。
         metrics::observe_value_with_label(
             &metrics::MULTI_FETCHES_PER_REQUEST,
             &request.get_label(),
             peers.len() as f64,
         );
 
-        // Send the requests to the peers (and gather abort handles for the tasks)
+        // 为每个 peer 启动独立 task，并保存 abort handle 以便首个成功后取消其它等待。
         let mut sent_requests = FuturesUnordered::new();
         let mut abort_handles = vec![];
         for peer in peers {
-            // Send the request to the peer
+            // 克隆 data client 和 request 进入 task；共享状态通过 `Arc` 持有。
             let aptos_data_client = self.clone();
             let request = request.clone();
             let sent_request = tokio::spawn(async move {
@@ -667,41 +729,43 @@ impl AptosDataClient {
             });
             let abort_handle = sent_request.abort_handle();
 
-            // Gather the tasks and abort handles
+            // `FuturesUnordered` 让最快完成的 task 先被处理；abort handle 用于关闭剩余 task。
             sent_requests.push(sent_request);
             abort_handles.push(abort_handle);
         }
 
-        // Wait for the first successful response and abort all other tasks.
-        // If all requests fail, gather the errors and return them.
+        // 等待第一个成功响应。所有失败都会被记录，直到没有剩余 task。
         let num_sent_requests = sent_requests.len();
         let mut sent_request_errors = vec![];
         for _ in 0..num_sent_requests {
             if let Ok(response_result) = sent_requests.select_next_some().await {
                 match response_result {
                     Ok(response) => {
-                        // We received a valid response. Abort all pending tasks.
+                        // 已拿到可解码响应，取消其它未完成 task，避免重复唤醒调用方。
                         for abort_handle in abort_handles {
                             abort_handle.abort();
                         }
-                        return Ok(response); // Return the response
+                        return Ok(response); // 返回首个成功响应。
                     },
                     Err(error) => {
-                        // Gather the error and continue waiting for a response
+                        // 当前 peer 失败，继续等待其它 peer 可能成功的响应。
                         sent_request_errors.push(error)
                     },
                 }
             }
         }
 
-        // Otherwise, all requests failed and we should return an error
+        // 所有 fan-out 请求都失败，把错误集合带回给上层日志和重试逻辑。
         Err(Error::DataIsUnavailable(format!(
             "All {} attempts failed for the given request: {:?}. Errors: {:?}",
             num_sent_requests, request, sent_request_errors
         )))
     }
 
-    /// Sends a request to a specific peer and decodes the response
+    /// 向指定 peer 发送请求并解码为调用方期望的 payload 类型。
+    ///
+    /// 该函数处理请求延迟指标、压缩契约校验和 enum 变体转换。反序列化/解压相关转换放入
+    /// `spawn_blocking`，避免大响应在 async worker 上占用过久。
     pub async fn send_request_to_peer_and_decode<T, E>(
         &self,
         peer: PeerNetworkId,
@@ -712,28 +776,27 @@ impl AptosDataClient {
         T: TryFrom<StorageServiceResponse, Error = E> + Send + 'static,
         E: Into<Error>,
     {
-        // Start the timer for the request
+        // 请求计时器只有在收到有效 storage response 时才记录成功延迟。
         let timer = start_request_timer(&metrics::REQUEST_LATENCIES, &request.get_label(), peer);
 
-        // Get the response from the peer
+        // 发送 RPC 并等待底层 storage service client 返回原始 response。
         let response = self
             .send_request_to_peer(peer, request.clone(), request_timeout_ms)
             .await;
 
-        // If an error occurred, stop the timer (without updating the metrics)
-        // and return the error. Otherwise, stop the timer and update the metrics.
+        // 失败请求不写入成功延迟直方图；成功响应才停止并记录 timer。
         let storage_response = match response {
             Ok(storage_response) => {
-                timer.stop_and_record(); // Update the latency metrics
+                timer.stop_and_record(); // 记录成功响应延迟。
                 storage_response
             },
             Err(error) => {
-                timer.stop_and_discard(); // Discard the timer without updating the metrics
+                timer.stop_and_discard(); // 丢弃 timer，避免错误请求污染成功延迟指标。
                 return Err(error);
             },
         };
 
-        // Ensure the response obeys the compression requirements
+        // 校验压缩契约：请求是否启用压缩必须与响应实际编码一致。
         let (context, storage_response) = storage_response.into_parts();
         if request.use_compression && !storage_response.is_compressed() {
             return Err(Error::InvalidResponse(format!(
@@ -747,12 +810,12 @@ impl AptosDataClient {
             )));
         }
 
-        // Try to convert the storage service enum into the exact variant we're expecting.
-        // We do this using spawn_blocking because it involves serde and compression.
+        // 将 storage service 的 enum 响应转换成调用方期望的具体类型。该过程可能触发 serde 和解压，
+        // 因此放到 blocking pool 中执行。
         tokio::task::spawn_blocking(move || {
             match T::try_from(storage_response) {
                 Ok(new_payload) => Ok(Response::new(context, new_payload)),
-                // If the variant doesn't match what we're expecting, report the issue
+                // enum 变体不匹配表示远端响应类型错误，需要通过 callback 影响该 peer 评分。
                 Err(err) => {
                     context
                         .response_callback
@@ -765,17 +828,20 @@ impl AptosDataClient {
         .map_err(|error| Error::UnexpectedErrorEncountered(error.to_string()))?
     }
 
-    /// Sends a request to a specific peer
+    /// 向指定 peer 发送原始 storage service 请求。
+    ///
+    /// 该层只负责网络发送、错误归类和 peer score 初步更新；响应 payload 是否可信由上层验证，
+    /// 若之后发现 proof 或数据无效，会通过 `ResponseCallback` 再次扣分。
     async fn send_request_to_peer(
         &self,
         peer: PeerNetworkId,
         request: StorageServiceRequest,
         request_timeout_ms: u64,
     ) -> crate::error::Result<Response<StorageServiceResponse>, Error> {
-        // Generate a unique id for the request
+        // 生成本地唯一请求 id，用于日志和 response callback 关联。
         let id = self.response_id_generator.next();
 
-        // Update the sent request metrics
+        // 发送前记录 trace 和请求计数，便于诊断 peer 选择与 fan-out 行为。
         trace!(
             (LogSchema::new(LogEntry::StorageServiceRequest)
                 .event(LogEvent::SendRequest)
@@ -786,7 +852,7 @@ impl AptosDataClient {
         );
         self.update_sent_request_metrics(peer, &request);
 
-        // Send the request and process the result
+        // 委托底层 storage service client 执行 RPC，并设置单请求 timeout。
         let result = self
             .storage_service_client
             .send_request(
@@ -805,19 +871,15 @@ impl AptosDataClient {
                         .peer(&peer))
                 );
 
-                // Update the received response metrics
+                // 原始 storage response 成功返回，先更新接收计数。
                 self.update_received_response_metrics(peer, &request);
 
-                // For now, record all responses that at least pass the data
-                // client layer successfully. An alternative might also have the
-                // consumer notify both success and failure via the callback.
-                // On the one hand, scoring dynamics are simpler when each request
-                // is successful or failed but not both; on the other hand, this
-                // feels simpler for the consumer.
+                // 只要响应通过 data client 层的网络和类型边界，先记为一次成功服务。
+                // 若后续 consumer 发现 proof、版本或 payload 无效，会通过 callback 再报告坏响应。
+                // 这样每次 RPC 在 data client 层有明确的网络成功/失败记录，同时保留上层语义校验反馈。
                 self.peer_states.update_score_success(peer);
 
-                // Package up all of the context needed to fully report an error
-                // with this RPC.
+                // 打包后续错误回调需要的上下文；payload 被消费后仍能定位原 peer 和请求。
                 let response_callback = AptosNetResponseCallback {
                     data_client: self.clone(),
                     id,
@@ -828,9 +890,7 @@ impl AptosDataClient {
                 Ok(Response::new(context, response))
             },
             Err(error) => {
-                // Convert network error and storage service error types into
-                // data client errors. Also categorize the error type for scoring
-                // purposes.
+                // 将网络层和 storage service client 错误归一化为 data client 错误，同时决定评分维度。
                 let client_error = match error {
                     aptos_storage_service_client::Error::RpcError(rpc_error) => match rpc_error {
                         RpcError::NotConnected(_) => {
@@ -868,7 +928,9 @@ impl AptosDataClient {
         }
     }
 
-    /// Updates the score of the peer who sent the response with the specified id
+    /// 根据 response callback 报告更新指定 peer 的错误评分。
+    ///
+    /// `_id` 和 `_request` 当前只保留给未来更细粒度的日志/审计使用；评分实际按 peer 和错误类型聚合。
     fn notify_bad_response(
         &self,
         _id: ResponseId,
@@ -879,8 +941,9 @@ impl AptosDataClient {
         self.peer_states.update_score_error(peer, error_type);
     }
 
-    /// Creates a storage service request using the given data request
-    /// and sends it across the network
+    /// 根据 `DataRequest` 构造 storage service 请求并发送到网络。
+    ///
+    /// 压缩开关在这里统一写入 `StorageServiceRequest`，保证所有接口方法遵守同一配置。
     async fn create_and_send_storage_request<T, E>(
         &self,
         request_timeout_ms: u64,
@@ -896,31 +959,35 @@ impl AptosDataClient {
             .await
     }
 
-    /// Updates the metrics for the responses received via the data client
+    /// 更新 data client 成功收到响应后的全局和 peer 级指标。
+    ///
+    /// 这里表示 RPC 层成功返回，不等价于上层 proof 验证通过。
     fn update_received_response_metrics(
         &self,
         peer: PeerNetworkId,
         request: &StorageServiceRequest,
     ) {
-        // Update the global received response metrics
+        // 更新按请求类型和 peer 维度聚合的成功响应计数。
         increment_request_counter(&metrics::SUCCESS_RESPONSES, &request.get_label(), peer);
 
-        // Update the received response counter for the specific peer
+        // 更新 `PeerStates` 内部的 peer 级响应计数，供周期性日志和评分观察使用。
         self.peer_states
             .increment_received_response_counter(peer, request);
     }
 
-    /// Updates the metrics for the requests sent via the data client
+    /// 更新 data client 发出请求后的全局和 peer 级指标。
     fn update_sent_request_metrics(&self, peer: PeerNetworkId, request: &StorageServiceRequest) {
-        // Increment the global request counter
+        // 更新全局请求计数。
         increment_request_counter(&metrics::SENT_REQUESTS, &request.get_label(), peer);
 
-        // Update the sent request counter for the specific peer
+        // 更新 peer 级请求计数，用于观察某个 peer 是否被过度选择。
         self.peer_states
             .increment_sent_request_counter(peer, request);
     }
 
-    /// Returns the peer states
+    /// 返回 peer states 的共享句柄。
+    ///
+    /// 测试和上层组件可通过该句柄读取或注入 peer 状态；所有权仍由 `Arc` 共享管理。
     pub fn get_peer_states(&self) -> Arc<PeerStates> {
         self.peer_states.clone()
     }
@@ -1229,7 +1296,10 @@ impl AptosDataClientInterface for AptosDataClient {
     }
 }
 
-/// The AptosNet-specific request context needed to update a peer's scoring.
+/// AptosNet 请求的回调上下文，用于在响应被消费后更新 peer 评分。
+///
+/// data client 在返回 `Response<T>` 时把该对象放进 `ResponseContext`。如果上层验证发现 payload
+/// 类型、proof 或数据内容无效，会调用 `notify_bad_response()`，从而把语义错误反馈给最初提供数据的 peer。
 struct AptosNetResponseCallback {
     data_client: AptosDataClient,
     id: ResponseId,
@@ -1256,8 +1326,10 @@ impl fmt::Debug for AptosNetResponseCallback {
     }
 }
 
-/// A struct that holds a subscription state, including
-/// the subscription stream ID and the peer serving the requests.
+/// 当前 subscription stream 的本地粘性状态。
+///
+/// `subscription_stream_id` 标识上层创建的连续订阅；`peer_network_id` 是当前负责该 stream 的 peer。
+/// 该结构只在 `active_subscription_state` 锁内读写，不跨 await 移动到异步临界区。
 #[derive(Clone, Debug)]
 struct SubscriptionState {
     peer_network_id: PeerNetworkId,
@@ -1273,12 +1345,14 @@ impl SubscriptionState {
     }
 }
 
-/// Updates the metrics for the number of connected peers (priority and regular)
+/// 更新高优先级和普通 peer 的连接数量指标。
+///
+/// 该函数只用于观测，不影响 peer 选择。日志和 gauge 使用同一快照，便于对齐排查。
 fn update_priority_and_regular_peer_metrics(
     priority_peers: &HashSet<PeerNetworkId>,
     regular_peers: &HashSet<PeerNetworkId>,
 ) {
-    // Log the number of connected peers
+    // 先记录日志，保留本次采样的两个集合大小。
     let num_priority_peers = priority_peers.len();
     let num_regular_peers = regular_peers.len();
     info!(
@@ -1290,7 +1364,7 @@ fn update_priority_and_regular_peer_metrics(
             )))
     );
 
-    // Update the connected peer metrics
+    // 再更新指标 gauge；下一次采样会覆盖旧值。
     set_gauge(
         &metrics::CONNECTED_PEERS,
         PRIORITIZED_PEER,
@@ -1303,17 +1377,19 @@ fn update_priority_and_regular_peer_metrics(
     );
 }
 
-/// Updates the metrics for the number of connected peers by priority
+/// 按 `PeerPriority` 更新连接 peer 数指标。
+///
+/// 输入来自一次 peer 分桶快照；函数内部不再访问网络 metadata，避免日志和指标看到不同集合。
 fn update_peer_priority_metrics(
     peers_by_priority: &BTreeMap<PeerPriority, HashSet<PeerNetworkId>>,
 ) {
-    // Calculate the number of peers by priority
+    // 把 peer 集合转换为每个优先级的数量，方便日志和 gauge 共用。
     let mut num_peers_by_priority = BTreeMap::new();
     for (priority, peers) in peers_by_priority {
         num_peers_by_priority.insert(priority, peers.len());
     }
 
-    // Log the number of connected peers by priority
+    // 记录细粒度优先级分布。
     info!(
         (LogSchema::new(LogEntry::PeerStates)
             .event(LogEvent::PriorityPeerCategories)
@@ -1323,7 +1399,7 @@ fn update_peer_priority_metrics(
             )))
     );
 
-    // Update the connected peer priority metrics
+    // 更新每个优先级桶的 gauge。
     for (priority, num_peers) in num_peers_by_priority {
         set_gauge(
             &metrics::CONNECTED_PEERS_AND_PRIORITIES,

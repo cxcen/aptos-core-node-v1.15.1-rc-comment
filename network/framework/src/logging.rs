@@ -1,24 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//!
-//! This module is to contain all networking logging information.
-//!
-//! ```
-//! use aptos_config::network_id::NetworkContext;
-//! use aptos_logger::info;
-//! use aptos_types::{PeerId, network_address::NetworkAddress};
-//! use aptos_network::logging::NetworkSchema;
-//!
-//! info!(
-//!   NetworkSchema::new(&NetworkContext::mock())
-//!     .remote_peer(&PeerId::random())
-//!     .network_address(&NetworkAddress::mock()),
-//!   field_name = "field",
-//!   "Value is {} message",
-//!   5
-//! );
-//! ```
+//! 网络日志 schema 集中维护连接、远端对端、发现来源和网络上下文等字段。
+//! 调用方通过链式方法只填当前日志事件需要的字段，避免在每个网络 actor 中重复拼接
+//! `NetworkId`、`PeerId`、`ConnectionId` 和地址信息。这里不持有连接生命周期，只负责
+//! 把已有元数据借用到结构化日志中。
 
 use crate::{
     connectivity_manager::DiscoverySource,

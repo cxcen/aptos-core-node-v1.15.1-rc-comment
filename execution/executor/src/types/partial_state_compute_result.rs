@@ -14,10 +14,19 @@ use aptos_storage_interface::{
 };
 use once_cell::sync::OnceCell;
 
+/// 分阶段构造的 state compute 结果。
+///
+/// chunk executor 会先得到 `ExecutionOutput`，再补齐 state checkpoint，最后补齐 ledger
+/// update。`OnceCell` 让对象可以在多个阶段之间共享不可变引用，同时只允许每个阶段结果
+/// 设置一次；这表达了“结果逐步完成，但每一步完成后不可回滚或覆盖”的所有权语义。调用
+/// 方只有在 `ledger_update_output` 已设置后才能得到完整 `StateComputeResult` 并提交。
 #[derive(Clone, Debug)]
 pub struct PartialStateComputeResult {
+    /// VM 执行或应用 transaction outputs 后的结果，创建时即存在。
     pub execution_output: ExecutionOutput,
+    /// state checkpoint 阶段产出的状态摘要，设置一次后供 ledger update 和 commit 使用。
     pub state_checkpoint_output: OnceCell<StateCheckpointOutput>,
+    /// ledger update 阶段产出的 transaction accumulator，设置后结果才是完整可提交状态。
     pub ledger_update_output: OnceCell<LedgerUpdateOutput>,
 }
 
@@ -31,8 +40,8 @@ impl PartialStateComputeResult {
     }
 
     pub fn new_empty(ledger_summary: LedgerSummary) -> Self {
-        // Deliberately not reusing Self::new() here to make sure we don't leave
-        // any OnceCell unset.
+        // 这里刻意不复用 Self::new()，确保空结果的两个 OnceCell 都已设置。空 chunk 常用
+        // 于边界对齐，调用方仍可能要求它表现得像完整结果。
         let execution_output = ExecutionOutput::new_empty(ledger_summary.state);
         let ledger_update_output = OnceCell::new();
         ledger_update_output
@@ -95,7 +104,8 @@ impl PartialStateComputeResult {
         self.ledger_update_output.get().map(|ledger_update_output| {
             StateComputeResult::new(
                 self.execution_output.clone(),
-                // ledger_update_output is set in a later stage, so it's safe to `expect` here.
+                // 能进入这个闭包说明 ledger_update_output 已在后续阶段设置；完整结果必须
+                // 同时拥有 state checkpoint，因此这里可以把缺失视为内部阶段顺序错误。
                 self.ensure_state_checkpoint_output()
                     .expect("StateCheckpointOutput missing.")
                     .clone(),

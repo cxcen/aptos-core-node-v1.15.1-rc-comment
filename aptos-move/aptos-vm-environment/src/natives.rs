@@ -6,7 +6,10 @@ use move_core_types::language_storage::CORE_CODE_ADDRESS;
 use move_vm_runtime::native_functions::NativeFunctionTable;
 use std::collections::HashSet;
 
-/// Builds and returns all Aptos native functions.
+/// 构建并返回 Aptos VM 注册的全部 native function。
+///
+/// Move stdlib、Aptos framework 和 table natives 共用同一个 `SafeNativeBuilder`，因此它们看到
+/// 相同的 gas feature version、native gas parameters、feature flags 和 timed features。
 pub fn aptos_natives_with_builder(
     builder: &mut SafeNativeBuilder,
     inject_create_signer_for_gov_sim: bool,
@@ -23,6 +26,7 @@ pub fn aptos_natives_with_builder(
     ]);
 
     #[allow(unreachable_code)]
+    // vector 的这些方法由 bytecode instruction 实现并按 instruction gas 计费，不能重复注册为 native。
     aptos_move_stdlib::natives::all_natives(CORE_CODE_ADDRESS, builder)
         .into_iter()
         .filter(|(_, name, func_name, _)|

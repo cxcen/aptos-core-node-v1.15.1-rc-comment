@@ -35,18 +35,21 @@ use poem_openapi::{
 };
 use std::{collections::BTreeMap, convert::TryInto, str::FromStr, sync::Arc};
 
-/// API for accounts, their associated resources, and modules
+/// 账户 API，负责读取账户摘要、资源、余额和模块字节码。
+///
+/// 所有查询都先确定一个 ledger version：请求未指定时使用本节点 latest version；
+/// 指定时会校验该 version 未超过 latest 且未落入 pruner 裁剪范围。API 只读取
+/// 本地已提交状态，不等待新交易执行。
 pub struct AccountsApi {
     pub context: Arc<Context>,
 }
 
 #[OpenApi]
 impl AccountsApi {
-    /// Get account
+    /// 获取账户摘要。
     ///
-    /// Return the authentication key and the sequence number for an account
-    /// address. Optionally, a ledger version can be specified. If the ledger
-    /// version is not specified in the request, the latest ledger version is used.
+    /// 返回账户地址对应的 authentication key 和 sequence number。可选
+    /// `ledger_version` 用于读取历史状态；未指定时使用 latest ledger version。
     #[oai(
         path = "/accounts/:address",
         method = "get",
@@ -56,11 +59,11 @@ impl AccountsApi {
     async fn get_account(
         &self,
         accept_type: AcceptType,
-        /// Address of account with or without a `0x` prefix
+        /// 账户地址，可带或不带 `0x` 前缀。
         address: Path<Address>,
-        /// Ledger version to get state of account
+        /// 用于读取账户状态的 ledger version。
         ///
-        /// If not provided, it will be the latest version
+        /// 未提供时使用 latest version。
         ledger_version: Query<Option<U64>>,
     ) -> BasicResultWith404<AccountData> {
         fail_point_poem("endpoint_get_account")?;
@@ -75,13 +78,12 @@ impl AccountsApi {
         .await
     }
 
-    /// Get account resources
+    /// 获取账户下的全部资源。
     ///
-    /// Retrieves all account resources for a given account and a specific ledger version.  If the
-    /// ledger version is not specified in the request, the latest ledger version is used.
+    /// 在指定 ledger version 读取账户资源；未指定 version 时使用 latest ledger version。
     ///
-    /// The Aptos nodes prune account state history, via a configurable time window.
-    /// If the requested ledger version has been pruned, the server responds with a 410.
+    /// Aptos 节点会按配置裁剪历史账户状态。如果请求的 ledger version 已被裁剪，
+    /// 服务端返回 410。
     #[oai(
         path = "/accounts/:address/resources",
         method = "get",
@@ -91,22 +93,20 @@ impl AccountsApi {
     async fn get_account_resources(
         &self,
         accept_type: AcceptType,
-        /// Address of account with or without a `0x` prefix
+        /// 账户地址，可带或不带 `0x` 前缀。
         address: Path<Address>,
-        /// Ledger version to get state of account
+        /// 用于读取账户状态的 ledger version。
         ///
-        /// If not provided, it will be the latest version
+        /// 未提供时使用 latest version。
         ledger_version: Query<Option<U64>>,
-        /// Cursor specifying where to start for pagination
+        /// 分页起始游标。
         ///
-        /// This cursor cannot be derived manually client-side. Instead, you must
-        /// call this endpoint once without this query parameter specified, and
-        /// then use the cursor returned in the X-Aptos-Cursor header in the
-        /// response.
+        /// 客户端不能手工推导该游标；应先不带该参数调用一次，然后把响应
+        /// `X-Aptos-Cursor` header 中返回的值传给下一次请求。
         start: Query<Option<StateKeyWrapper>>,
-        /// Max number of account resources to retrieve
+        /// 最多返回的账户资源数量。
         ///
-        /// If not provided, defaults to default page size.
+        /// 未提供时使用默认 page size，并受最大 page size 限制。
         limit: Query<Option<u16>>,
     ) -> BasicResultWith404<Vec<MoveResource>> {
         fail_point_poem("endpoint_get_account_resources")?;
@@ -127,14 +127,13 @@ impl AccountsApi {
         .await
     }
 
-    /// Get account balance
+    /// 获取账户余额。
     ///
-    /// Retrieves account balance for coins / fungible asset (only for primary fungible asset store)
-    /// for a given account, asset type and a specific ledger version.  If the
-    /// ledger version is not specified in the request, the latest ledger version is used.
+    /// 按资产类型读取 coin 或 fungible asset 余额。fungible asset 仅读取 primary
+    /// fungible asset store；指定 ledger version 时读取该历史点，未指定时使用 latest。
     ///
-    /// The Aptos nodes prune account state history, via a configurable time window.
-    /// If the requested ledger version has been pruned, the server responds with a 410.
+    /// Aptos 节点会按配置裁剪历史账户状态。如果请求的 ledger version 已被裁剪，
+    /// 服务端返回 410。
     #[oai(
         path = "/accounts/:address/balance/:asset_type",
         method = "get",
@@ -144,12 +143,12 @@ impl AccountsApi {
     async fn get_account_balance(
         &self,
         accept_type: AcceptType,
-        /// Address of account with or without a `0x` prefix
+        /// 账户地址，可带或不带 `0x` 前缀。
         address: Path<Address>,
         asset_type: Path<AssetType>,
-        /// Ledger version to get state of account
+        /// 用于读取账户状态的 ledger version。
         ///
-        /// If not provided, it will be the latest version
+        /// 未提供时使用 latest version。
         ledger_version: Query<Option<U64>>,
     ) -> BasicResultWith404<u64> {
         fail_point_poem("endpoint_get_account_balance")?;
@@ -164,13 +163,13 @@ impl AccountsApi {
         .await
     }
 
-    /// Get account modules
+    /// 获取账户发布的模块。
     ///
-    /// Retrieves all account modules' bytecode for a given account at a specific ledger version.
-    /// If the ledger version is not specified in the request, the latest ledger version is used.
+    /// 在指定 ledger version 读取账户发布的全部模块字节码；未指定 version 时使用
+    /// latest ledger version。
     ///
-    /// The Aptos nodes prune account state history, via a configurable time window.
-    /// If the requested ledger version has been pruned, the server responds with a 410.
+    /// Aptos 节点会按配置裁剪历史账户状态。如果请求的 ledger version 已被裁剪，
+    /// 服务端返回 410。
     #[oai(
         path = "/accounts/:address/modules",
         method = "get",
@@ -180,22 +179,20 @@ impl AccountsApi {
     async fn get_account_modules(
         &self,
         accept_type: AcceptType,
-        /// Address of account with or without a `0x` prefix
+        /// 账户地址，可带或不带 `0x` 前缀。
         address: Path<Address>,
-        /// Ledger version to get state of account
+        /// 用于读取账户状态的 ledger version。
         ///
-        /// If not provided, it will be the latest version
+        /// 未提供时使用 latest version。
         ledger_version: Query<Option<U64>>,
-        /// Cursor specifying where to start for pagination
+        /// 分页起始游标。
         ///
-        /// This cursor cannot be derived manually client-side. Instead, you must
-        /// call this endpoint once without this query parameter specified, and
-        /// then use the cursor returned in the X-Aptos-Cursor header in the
-        /// response.
+        /// 客户端不能手工推导该游标；应先不带该参数调用一次，然后把响应
+        /// `X-Aptos-Cursor` header 中返回的值传给下一次请求。
         start: Query<Option<StateKeyWrapper>>,
-        /// Max number of account modules to retrieve
+        /// 最多返回的账户模块数量。
         ///
-        /// If not provided, defaults to default page size.
+        /// 未提供时使用默认 page size，并受最大 page size 限制。
         limit: Query<Option<u16>>,
     ) -> BasicResultWith404<Vec<MoveModuleBytecode>> {
         fail_point_poem("endpoint_get_account_modules")?;
@@ -217,18 +214,21 @@ impl AccountsApi {
     }
 }
 
-/// A struct representing Account related lookups for resources and modules
+/// 单个账户查询过程中的共享上下文。
+///
+/// 构造时已经解析并校验 lookup ledger version，后续资源、模块和事件 handle 查询
+/// 都复用同一个版本边界，避免同一次请求中混用不同 ledger 视图。
 pub struct Account {
     context: Arc<Context>,
-    /// Address of account
+    /// 被查询的账户地址。
     address: Address,
-    /// Lookup ledger version
+    /// 已校验的 lookup ledger version。
     pub ledger_version: u64,
-    /// Where to start for pagination
+    /// 分页起始 state key。
     start: Option<StateKey>,
-    /// Max number of items to retrieve
+    /// 最多读取的条目数。
     limit: Option<u16>,
-    /// Current ledger info
+    /// 请求开始时读取到的 latest ledger info，用于响应 header 和错误映射。
     pub latest_ledger_info: LedgerInfo,
 }
 
@@ -255,14 +255,14 @@ impl Account {
         })
     }
 
-    // These functions map directly to endpoint functions.
+    // 下面的方法与 endpoint 一一对应；它们只做本地状态读取和响应格式转换。
 
-    /// Retrieves the [`AccountData`] for the associated account
+    /// 读取账户对应的 [`AccountData`]。
     ///
-    /// * JSON: Return a JSON encoded version of [`AccountData`]
-    /// * BCS: Return a BCS encoded version of [`AccountData`]
+    /// * JSON：返回 [`AccountData`] 的 JSON 表示。
+    /// * BCS：返回 [`AccountData`] 的 BCS 编码；若数据库已有账户资源字节则直接复用。
     pub fn account(self, accept_type: &AcceptType) -> BasicResultWith404<AccountData> {
-        // Retrieve the Account resource and convert it accordingly
+        // 先读取 Account resource，再根据 DEFAULT_ACCOUNT_RESOURCE 判断是否生成 stateless 账户。
         let state_value_opt = self.get_account_resource()?;
 
         let account_resource = if let Some(state_value) = &state_value_opt {
@@ -301,7 +301,7 @@ impl Account {
             }
         };
 
-        // Convert the AccountResource into the summary object AccountData
+        // 将 AccountResource 转成摘要对象 AccountData；BCS 路径尽量复用原始资源字节。
         match accept_type {
             AcceptType::Json => BasicResponse::try_from_json((
                 account_resource.into(),
@@ -332,7 +332,7 @@ impl Account {
                                 &self.latest_ledger_info,
                             )
                         })?;
-                // query coin balance
+                // 读取 coin 余额资源；资源不存在时按 0 处理。
                 let state_value = self.context.get_state_value_poem(
                     &StateKey::resource(&self.address.into(), &coin_store_type_tag).map_err(
                         |err| {
@@ -392,7 +392,7 @@ impl Account {
                         .group
                         .get(&ConcurrentFungibleBalanceResource::struct_tag())
                     {
-                        // query potential concurrent fa balance
+                        // 如果普通 FA store 余额为 0，再检查可能存在的 concurrent FA 余额。
                         let concurrent_fa_balance_resource =
                             bcs::from_bytes::<ConcurrentFungibleBalanceResource>(
                                 concurrent_fa_balance,
@@ -423,7 +423,7 @@ impl Account {
         }
     }
 
-    /// Retrieves the account resource for the associated account
+    /// 读取账户的 `AccountResource` 原始 BCS 字节。
     fn get_account_resource(&self) -> Result<Option<Vec<u8>>, BasicErrorWith404> {
         let state_key =
             StateKey::resource_typed::<AccountResource>(self.address.inner()).map_err(|e| {
@@ -438,13 +438,12 @@ impl Account {
             .get_state_value_poem(&state_key, self.ledger_version, &self.latest_ledger_info)
     }
 
-    /// Retrieves the move resources associated with the account
+    /// 读取账户关联的 Move resources。
     ///
-    /// * JSON: Return a JSON encoded version of [`Vec<MoveResource>`]
-    /// * BCS: Return a sorted BCS encoded version of BCS encoded resources [`BTreeMap<StructTag, Vec<u8>>`]
+    /// * JSON：把资源字节解析为 [`Vec<MoveResource>`]。
+    /// * BCS：返回按 `StructTag` 排序的 BCS 资源字节 [`BTreeMap<StructTag, Vec<u8>>`]。
     ///
-    /// Note: For the BCS response, if results are being returned in pages, i.e. with the
-    /// `start` and `limit` query parameters, the results will only be sorted within each page.
+    /// 注意：BCS 分页响应只保证当前页内部排序；跨页顺序由 storage 分页游标继续约束。
     pub fn resources(self, accept_type: &AcceptType) -> BasicResultWith404<Vec<MoveResource>> {
         let max_account_resources_page_size = self.context.max_account_resources_page_size();
         let (resources, next_state_key) = self
@@ -453,7 +452,7 @@ impl Account {
                 self.address.into(),
                 self.start.as_ref(),
                 self.ledger_version,
-                // Just use the max as the default
+                // 账户资源列表默认取配置允许的最大页大小。
                 determine_limit(
                     self.limit,
                     max_account_resources_page_size,
@@ -472,7 +471,7 @@ impl Account {
 
         match accept_type {
             AcceptType::Json => {
-                // Resolve the BCS encoded versions into `MoveResource`s
+                // JSON 路径需要结合 state view 和 converter 将 BCS 资源字节解析为 MoveResource。
                 let state_view = self
                     .context
                     .latest_state_view_poem(&self.latest_ledger_info)?;
@@ -496,7 +495,7 @@ impl Account {
                 .map(|v| v.with_cursor(next_state_key))
             },
             AcceptType::Bcs => {
-                // Put resources in a BTreeMap to ensure they're ordered the same every time
+                // BCS 路径用 BTreeMap 固定当前页内的输出顺序。
                 let resources: BTreeMap<StructTag, Vec<u8>> = resources.into_iter().collect();
                 BasicResponse::try_from_bcs((
                     resources,
@@ -508,13 +507,12 @@ impl Account {
         }
     }
 
-    /// Retrieves the move modules' bytecode associated with the account
+    /// 读取账户关联的 Move module bytecode。
     ///
-    /// * JSON: Return a JSON encoded version of [`Vec<MoveModuleBytecode>`] with parsed ABIs
-    /// * BCS: Return a sorted BCS encoded version of bytecode [`BTreeMap<MoveModuleId, Vec<u8>>`]
+    /// * JSON：返回带 ABI 解析结果的 [`Vec<MoveModuleBytecode>`]。
+    /// * BCS：返回按 `MoveModuleId` 排序的 bytecode [`BTreeMap<MoveModuleId, Vec<u8>>`]。
     ///
-    /// Note: For the BCS response, if results are being returned in pages, i.e. with the
-    /// `start` and `limit` query parameters, the results will only be sorted within each page.
+    /// 注意：BCS 分页响应只保证当前页内部排序；跨页顺序由 storage 分页游标继续约束。
     pub fn modules(self, accept_type: &AcceptType) -> BasicResultWith404<Vec<MoveModuleBytecode>> {
         let max_account_modules_page_size = self.context.max_account_modules_page_size();
         let (modules, next_state_key) = self
@@ -523,7 +521,7 @@ impl Account {
                 self.address.into(),
                 self.start.as_ref(),
                 self.ledger_version,
-                // Just use the max as the default
+                // 账户模块列表默认取配置允许的最大页大小。
                 determine_limit(
                     self.limit,
                     max_account_modules_page_size,
@@ -542,7 +540,7 @@ impl Account {
 
         match accept_type {
             AcceptType::Json => {
-                // Read bytecode and parse ABIs for output
+                // JSON 路径解析 bytecode 中的 ABI，供客户端直接展示/检索。
                 let mut converted_modules = Vec::new();
                 for (_, module) in modules {
                     converted_modules.push(
@@ -566,7 +564,7 @@ impl Account {
                 .map(|v| v.with_cursor(next_state_key))
             },
             AcceptType::Bcs => {
-                // Sort modules by name
+                // BCS 路径按 module id 排序，避免 HashMap 顺序影响响应稳定性。
                 let modules: BTreeMap<MoveModuleId, Vec<u8>> = modules
                     .into_iter()
                     .map(|(key, value)| (key.into(), value))
@@ -581,16 +579,16 @@ impl Account {
         }
     }
 
-    /// Retrieves an event key from a [`MoveStructTag`] and a [`Identifier`] field name
+    /// 从 [`MoveStructTag`] 和 [`Identifier`] 字段名解析事件流 [`EventKey`]。
     ///
-    /// e.g. If there's the `CoinStore` module, it has a field named `withdraw_events` for
-    /// the withdraw events to lookup the key
+    /// 例如 `CoinStore` 资源里有 `withdraw_events` 字段，API 会读取该字段中的
+    /// `EventHandle` 并提取 key。
     pub fn find_event_key(
         &self,
         struct_tag: MoveStructTag,
         field_name: Identifier,
     ) -> Result<EventKey, BasicErrorWith404> {
-        // Parse the struct tag
+        // 先把 API 类型转换成 Move 的 StructTag，非法类型作为 400 返回。
         let struct_tag: StructTag = (&struct_tag)
             .try_into()
             .context("Given event handle was invalid")
@@ -602,7 +600,7 @@ impl Account {
                 )
             })?;
 
-        // Find the resource and retrieve the struct field
+        // 在同一 ledger version 下读取资源并查找指定字段。
         let (_, resource) = self.find_resource(&struct_tag)?;
         let (_id, value) = resource
             .into_iter()
@@ -617,7 +615,7 @@ impl Account {
                 )
             })?;
 
-        // Deserialize the event handle to retrieve the key
+        // 把字段值重新序列化后按 EventHandle 反序列化，从中提取 EventKey。
         let event_handle_bytes = bcs::to_bytes(&value)
             .context("Failed to serialize event handle from storage")
             .map_err(|err| {
@@ -627,7 +625,7 @@ impl Account {
                     &self.latest_ledger_info,
                 )
             })?;
-        // Deserialization may fail because the bytes are not EventHandle struct type.
+        // 反序列化失败通常说明字段类型不是 EventHandle，按输入无效处理。
         let event_handle: EventHandle = bcs::from_bytes(&event_handle_bytes)
             .context(format!(
                 "Deserialization error, field({}) type is not a EventHandle struct",
@@ -643,8 +641,10 @@ impl Account {
         Ok(*event_handle.key())
     }
 
-    /// Find a resource associated with an account. If the resource is an enum variant,
-    /// returns the variant name in the option.
+    /// 查找账户上的资源并解析字段。
+    ///
+    /// 如果目标资源是 enum variant，返回值中的 `Option<Identifier>` 表示 variant 名。
+    /// 该方法使用已经校验过的 ledger version，因此会自然受 pruner 边界约束。
     fn find_resource(
         &self,
         resource_type: &StructTag,

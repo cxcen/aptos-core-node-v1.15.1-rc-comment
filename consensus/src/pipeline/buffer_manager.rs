@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! ordered block pipeline 的缓冲区和阶段调度器。
+//!
+//! `BufferManager` 维护 ordered/executed/signed/aggregated block 的有序链表，以及执行、签名、持久化阶段的
+//! root 游标。它还处理 commit vote/proof、可靠广播、reset 和 epoch stop。reset 是与 state sync 的关键交接点：
+//! 旧请求会被 abort 或等待完成，incoming block 队列会被清空，直到 `ongoing_tasks` 归零后才 ACK。
+
 use crate::{
     block_storage::tracing::{observe_block, BlockStage},
     consensus_observer::{
@@ -99,16 +105,17 @@ pub fn create_channel<T>() -> (Sender<T>, Receiver<T>) {
     unbounded::<T>()
 }
 
-/// BufferManager handles the states of ordered blocks and
-/// interacts with the execution phase, the signing phase, and
-/// the persisting phase.
+/// 管理 ordered block 状态并驱动执行、签名和持久化阶段。
+///
+/// buffer 中的元素按 round 顺序推进，状态从 `Ordered` 到 `Executed`、`Signed`、`Aggregated`。
+/// root 游标指向第一个尚未完成相应阶段的元素；commit proof 到达后可以跳过签名聚合直接推进 head。
 pub struct BufferManager {
     author: Author,
 
     buffer: Buffer<BufferItem>,
 
-    // the roots point to the first *unprocessed* item.
-    // None means no items ready to be processed (either all processed or no item finishes previous stage)
+    // root 指向第一个“尚未处理”的元素。
+    // `None` 表示当前没有可处理元素：要么全部完成，要么前置阶段还没有产出可推进项。
     execution_root: BufferItemRootType,
     execution_schedule_phase_tx: Sender<CountedRequest<ExecutionRequest>>,
     execution_schedule_phase_rx: Receiver<ExecutionWaitRequest>,
@@ -123,7 +130,7 @@ pub struct BufferManager {
     reliable_broadcast: ReliableBroadcast<CommitMessage, ExponentialBackoff>,
     commit_proof_rb_handle: Option<DropGuard>,
 
-    // message received from the network
+    // 从网络收到的 commit vote/proof 消息接收端；启动后被验证任务 take 走。
     commit_msg_rx: Option<
         aptos_channels::aptos_channel::Receiver<
             AccountAddress,
@@ -142,13 +149,10 @@ pub struct BufferManager {
     epoch_state: Arc<EpochState>,
 
     ongoing_tasks: Arc<AtomicU64>,
-    // Since proposal_generator is not aware of reconfiguration any more, the suffix blocks
-    // will not have the same timestamp as the reconfig block which violates the invariant
-    // that block.timestamp == state.timestamp because no txn is executed in suffix blocks.
-    // We change the timestamp field of the block info to maintain the invariant.
-    // If the executed blocks are b1 <- b2 <- r <- b4 <- b5 with timestamp t1..t5
-    // we replace t5 with t3 (from reconfiguration block) since that's the last timestamp
-    // being updated on-chain.
+    // proposal generator 不再感知 reconfiguration，因此 suffix blocks 的 timestamp 可能不同于 reconfig block。
+    // 但 suffix block 不执行交易，链上 state timestamp 不会继续更新；为维持 `block.timestamp == state.timestamp`
+    // 不变量，需要把 suffix block 的 block info timestamp 改为 reconfig block 的 timestamp。
+    // 例如执行链为 b1 <- b2 <- r <- b4 <- b5，timestamp 为 t1..t5，则把 b5 的 timestamp 替换为 r 的 t3。
     end_epoch_timestamp: OnceCell<u64>,
     previous_commit_time: Instant,
     reset_flag: Arc<AtomicBool>,
@@ -158,18 +162,18 @@ pub struct BufferManager {
     highest_committed_round: Round,
     latest_round: Round,
 
-    // Consensus publisher for downstream observers.
+    // 下游 observer 发布器；observer 模式下本地不需要再广播 commit vote。
     consensus_observer_config: ConsensusObserverConfig,
     consensus_publisher: Option<Arc<ConsensusPublisher>>,
 
     pending_commit_proofs: BTreeMap<Round, LedgerInfoWithSignatures>,
 
     max_pending_rounds_in_commit_vote_cache: u64,
-    // If the buffer manager receives a commit vote for a block that is not in buffer items, then
-    // the vote will be cached. We can cache upto max_pending_rounds_in_commit_vote_cache (100) blocks.
+    // 如果收到的 commit vote 对应 block 尚未进入 buffer，则先缓存。
+    // 最多缓存未来 `max_pending_rounds_in_commit_vote_cache` 个 round，避免恶意远未来 vote 占用内存。
     pending_commit_votes: BTreeMap<Round, HashMap<AccountAddress, CommitVote>>,
-    // Items are popped from the buffer when sending to the persisting phase since callback is not clonable.
-    // but we need to keep the pending blocks for reset.
+    // 发送到 persisting phase 时会从 buffer 弹出元素，因为回调不可 clone；但 reset 仍需要等待这些 block 的
+    // commit_ledger 完成，因此这里保留 pending block 引用。
     pending_commit_blocks: BTreeMap<Round, Arc<PipelinedBlock>>,
 }
 
@@ -268,12 +272,12 @@ impl BufferManager {
     }
 
     fn do_reliable_broadcast(&self, message: CommitMessage) -> Option<DropGuard> {
-        // If consensus observer is enabled, we don't need to broadcast
+        // consensus observer 模式不参与投票广播。
         if self.consensus_observer_config.observer_enabled {
             return None;
         }
 
-        // Otherwise, broadcast the message and return the drop guard
+        // 普通 validator 模式启动 reliable broadcast，并返回 drop guard 供后续取消重播任务。
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         let task = self.reliable_broadcast.broadcast(
             message,
@@ -337,11 +341,11 @@ impl BufferManager {
         let block_id = vote.commit_info().id();
         let round = vote.commit_info().round();
 
-        // Don't need to store commit vote if we have already committed up to that round
+        // 已提交到该 round 时无需缓存 commit vote；后续收到也只需要 ACK。
         if round <= self.highest_committed_round {
             true
         } else
-        // Store the commit vote only if it is for one of the next 100 rounds.
+        // 只缓存未来有限窗口内的 vote，防止远未来 round 消息造成无界缓存。
         if round > self.highest_committed_round
             && self.highest_committed_round + self.max_pending_rounds_in_commit_vote_cache > round
         {
@@ -365,21 +369,23 @@ impl BufferManager {
         &mut self,
         round: Round,
     ) -> Option<LedgerInfoWithSignatures> {
-        // split at `round`
+        // 以 `round` 为边界切分 pending commit proof。
         let mut remainder = self.pending_commit_proofs.split_off(&(round + 1));
 
-        // keep the second part after split
+        // 保留大于 `round` 的后半部分，较旧 proof 会从 pending 集合移除。
         std::mem::swap(&mut self.pending_commit_proofs, &mut remainder);
         let mut to_remove = remainder;
 
-        // return the last of the first part
+        // 返回被移除前缀中 round 最大的 commit proof，用于推进当前 buffer item。
         to_remove
             .pop_last()
             .map(|(_round, commit_proof)| commit_proof)
     }
 
-    /// process incoming ordered blocks
-    /// push them into the buffer and update the roots if they are none.
+    /// 处理新到达的 ordered blocks。
+    ///
+    /// 函数把 blocks 推入 buffer，同时立即向 execution schedule phase 发送请求。若之前缓存过同 round 的 commit
+    /// vote，会把匹配当前 block id 的 vote 带入 `BufferItem`。
     async fn process_ordered_blocks(&mut self, ordered_blocks: OrderedBlocks) {
         let OrderedBlocks {
             ordered_blocks,
@@ -395,8 +401,8 @@ impl BufferManager {
             self.buffer.len() + 1,
         );
 
-        // Record BlockOrdered stage. BlockProposed + register_block are done
-        // earlier in round_manager::process_proposal (before execution starts).
+        // 记录 `BlockOrdered` 阶段。`BlockProposed` 和 `register_block` 已在
+        // `round_manager::process_proposal` 中、执行开始前完成。
         {
             let store = aptos_transaction_tracing::store::TransactionTraceStore::global();
             if store.is_enabled() {
@@ -431,9 +437,9 @@ impl BufferManager {
         self.buffer.push_back(item);
     }
 
-    /// Set the execution root to the first not executed item (Ordered) and send execution request
-    /// Set to None if not exist
-    /// Return Some(block_id) if the block needs to be scheduled for retry
+    /// 将 execution root 推进到第一个尚未执行的 `Ordered` 元素。
+    ///
+    /// 如果没有可执行元素则设为 `None`。若 root 没有变化，说明同一 block 仍需等待/重试，返回其 block id。
     fn advance_execution_root(&mut self) -> Option<HashValue> {
         let cursor = self.execution_root;
         self.execution_root = self
@@ -442,7 +448,7 @@ impl BufferManager {
                 item.is_ordered()
             });
         if self.execution_root.is_some() && cursor == self.execution_root {
-            // Schedule retry.
+            // root 未前进，调用方需要安排重试，避免执行阶段响应丢失后停滞。
             self.execution_root
         } else {
             sample!(
@@ -452,15 +458,15 @@ impl BufferManager {
                     cursor, self.execution_root
                 )
             );
-            // Otherwise do nothing, because the execution wait phase is driven by the response of
-            // the execution schedule phase, which is in turn fed as soon as the ordered blocks
-            // come in.
+            // root 成功前进时无需额外发送 wait 请求：execution wait phase 由 schedule phase 的响应驱动，
+            // schedule phase 在 ordered blocks 到达时已经收到请求。
             None
         }
     }
 
-    /// Set the signing root to the first not signed item (Executed) and send execution request
-    /// Set to None if not exist
+    /// 将 signing root 推进到第一个尚未签名的 `Executed` 元素，并发送签名请求。
+    ///
+    /// 如果没有可签名元素则设为 `None`；root 未变化时通过延迟重试避免同一请求丢失导致停滞。
     async fn advance_signing_root(&mut self) {
         let cursor = self.signing_root;
         self.signing_root = self
@@ -495,8 +501,10 @@ impl BufferManager {
         }
     }
 
-    /// Pop the prefix of buffer items until (including) target_block_id
-    /// Send persist request.
+    /// 弹出直到 `target_block_id` 为止的 buffer 前缀，并发送持久化请求。
+    ///
+    /// 被弹出的 blocks 会进入 `pending_commit_blocks`，用于 reset 时等待 commit ledger 完成。达到 commit proof
+    /// 的目标 block 后，函数向 persisting phase 转移 blocks 和 ledger info 的所有权。
     async fn advance_head(&mut self, target_block_id: HashValue) {
         let mut blocks_to_persist: Vec<Arc<PipelinedBlock>> = vec![];
 
@@ -516,7 +524,7 @@ impl BufferManager {
                     .expect("executed_blocks should be not empty")
                     .block();
                 observe_block(block.timestamp_usecs(), BlockStage::COMMIT_CERTIFIED);
-                // Record Certified tracing stage — uses block_txns mapping (no payload iteration)
+                // 记录 `Certified` tracing 阶段；使用 block_txns 映射，不重新遍历 payload。
                 if aptos_transaction_tracing::store::TransactionTraceStore::global().is_enabled() {
                     let store = aptos_transaction_tracing::store::TransactionTraceStore::global();
                     for eb in &aggregated_item.executed_blocks {
@@ -526,8 +534,7 @@ impl BufferManager {
                         );
                     }
                 }
-                // As all the validators broadcast commit votes directly to all other validators,
-                // the proposer do not have to broadcast commit decision again.
+                // 所有 validator 已直接向彼此广播 commit vote，因此 proposer 不需要再额外广播 commit decision。
                 let commit_proof = aggregated_item.commit_proof.clone();
                 if let Some(consensus_publisher) = &self.consensus_publisher {
                     let message =
@@ -546,8 +553,7 @@ impl BufferManager {
                     .await
                     .expect("Failed to send persist request");
                 if commit_proof.ledger_info().ends_epoch() {
-                    // the epoch ends, reset to avoid executing more blocks, execute after
-                    // this persisting request will result in BlockNotFound
+                    // epoch 结束后立即 reset，避免继续执行后续 block；在该持久化请求之后继续执行会遇到 `BlockNotFound`。
                     self.reset().await;
                 }
                 info!("Advance head to {:?}", self.buffer.head_cursor());
@@ -558,13 +564,14 @@ impl BufferManager {
         unreachable!("Aggregated item not found in the list");
     }
 
-    /// Reset any request in buffer manager, this is important to avoid race condition with state sync.
-    /// Internal requests are managed with ongoing_tasks.
-    /// Incoming ordered blocks are pulled, it should only have existing blocks but no new blocks until reset finishes.
+    /// reset buffer manager 内所有请求，避免与 state sync 发生竞态。
+    ///
+    /// 内部阶段请求通过 `ongoing_tasks` 计数管理；incoming ordered blocks 队列会被 drain，在 reset ACK 返回前不应再有
+    /// 新 block 进入旧 pipeline。
     async fn reset(&mut self) {
         while let Some((_, block)) = self.pending_commit_blocks.pop_first() {
-            // Those blocks don't have any dependencies, should be able to finish commit_ledger.
-            // Abort them can cause error on epoch boundary.
+            // 这些 block 已经进入持久化路径，不再依赖 buffer 中其他项，应允许其完成 `commit_ledger`。
+            // 强制 abort 可能在 epoch 边界制造错误。
             block.wait_for_commit_ledger().await;
         }
         while let Some(item) = self.buffer.pop_front() {
@@ -579,7 +586,7 @@ impl BufferManager {
         self.signing_root = None;
         self.previous_commit_time = Instant::now();
         self.commit_proof_rb_handle.take();
-        // purge the incoming blocks queue
+        // 清空尚未进入 buffer 的 ordered blocks 队列，并 abort 其 pipeline futures。
         while let Ok(Some(blocks)) = self.block_rx.try_next() {
             for b in blocks.ordered_blocks {
                 if let Some(futs) = b.abort_pipeline() {
@@ -587,13 +594,15 @@ impl BufferManager {
                 }
             }
         }
-        // Wait for ongoing tasks to finish before sending back ack.
+        // 等待所有阶段任务退出后再 ACK reset；`SeqCst` 与 `TaskGuard` 配合，提供保守的关闭观察顺序。
         while self.ongoing_tasks.load(Ordering::SeqCst) > 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
-    /// It pops everything in the buffer and if reconfig flag is set, it stops the main loop
+    /// 处理外部 reset/stop 请求。
+    ///
+    /// `Stop` 会在 reset 完成后结束主循环；`TargetRound` 会更新 committed round 并丢弃不再需要的 pending proof。
     async fn process_reset_request(&mut self, request: ResetRequest) {
         let ResetRequest { tx, signal } = request;
         info!("Receive reset");
@@ -614,7 +623,7 @@ impl BufferManager {
     }
 
     async fn process_execution_schedule_response(&mut self, response: ExecutionWaitRequest) {
-        // pass through to the execution wait phase
+        // schedule phase 的输出直接转发给 execution wait phase。
         let request = self.create_new_request(response);
         self.execution_wait_phase_tx
             .send(request)
@@ -622,11 +631,13 @@ impl BufferManager {
             .expect("Failed to send execution wait request.");
     }
 
-    /// If the response is successful, advance the item to Executed.
+    /// 处理执行响应，成功时把对应 buffer item 推进为 `Executed`。
+    ///
+    /// 响应可能在 reset 或 head 聚合后才到达；找不到对应 item 时直接丢弃，避免旧结果污染新 pipeline。
     #[allow(clippy::unwrap_used)]
     async fn process_execution_response(&mut self, response: ExecutionResponse) {
         let ExecutionResponse { block_id, inner } = response;
-        // find the corresponding item, may not exist if a reset or aggregated happened
+        // 查找对应 item；reset 或聚合推进 head 后，该 item 可能已经不存在。
         let current_cursor = self.buffer.find_elem_by_key(self.execution_root, block_id);
         if current_cursor.is_none() {
             return;
@@ -658,9 +669,9 @@ impl BufferManager {
             return;
         }
 
-        // Handle reconfiguration timestamp reconciliation.
-        // end epoch timestamp is set to the first block that causes the reconfiguration.
-        // once it's set, any subsequent block commit info will be set to this timestamp.
+        // 处理 reconfiguration timestamp 对齐。
+        // epoch end timestamp 设置为第一个触发 reconfiguration 的 block 时间戳；一旦设置，后续 suffix block 的
+        // commit info 都使用该 timestamp。
         if self.end_epoch_timestamp.get().is_none() {
             let maybe_reconfig_timestamp = executed_blocks
                 .iter()
@@ -708,7 +719,9 @@ impl BufferManager {
         CommitMessage::Vote(commit_vote)
     }
 
-    /// If the signing response is successful, advance the item to Signed and broadcast commit votes.
+    /// 处理签名响应，成功时把 item 推进为 `Signed` 并广播 commit vote。
+    ///
+    /// 签名响应可能晚于 reset/聚合到达；只有仍处于 `Executed` 的 item 才会被推进。
     async fn process_signing_response(&mut self, response: SigningResponse) {
         let SigningResponse {
             signature_result,
@@ -725,15 +738,15 @@ impl BufferManager {
             "Receive signing response {}",
             commit_ledger_info.commit_info()
         );
-        // find the corresponding item, may not exist if a reset or aggregated happened
+        // 查找对应 item；reset 或聚合推进后可能已经不存在。
         let current_cursor = self
             .buffer
             .find_elem_by_key(self.signing_root, commit_ledger_info.commit_info().id());
         if current_cursor.is_some() {
             let item = self.buffer.take(&current_cursor);
-            // it is possible that we already signed this buffer item (double check after the final integration)
+            // 可能已经对该 item 签过名；只有仍是 `Executed` 状态时才推进。
             if item.is_executed() {
-                // we have found the buffer item
+                // 找到可推进的 buffer item，并启动 commit vote reliable broadcast。
                 let mut signed_item = item.advance_to_signed(self.author, signature);
                 let signed_item_mut = signed_item.unwrap_signed_mut();
                 let commit_vote = signed_item_mut.commit_vote.clone();
@@ -748,9 +761,10 @@ impl BufferManager {
         }
     }
 
-    /// process the commit vote messages
-    /// it scans the whole buffer for a matching blockinfo
-    /// if found, try advancing the item to be aggregated
+    /// 处理 commit vote / commit decision 消息。
+    ///
+    /// 函数会扫描 buffer 查找匹配 block info 的 item；找到后尝试聚合签名并推进为 `Aggregated`。
+    /// 找不到时会按 round 缓存有限窗口内的 vote/proof。
     fn process_commit_message(&mut self, commit_msg: IncomingCommitRequest) -> Option<HashValue> {
         let IncomingCommitRequest {
             req,
@@ -759,7 +773,7 @@ impl BufferManager {
         } = commit_msg;
         match req {
             CommitMessage::Vote(vote) => {
-                // find the corresponding item
+                // 查找 commit vote 对应的 buffer item。
                 let author = vote.author();
                 let commit_info = vote.commit_info().clone();
                 debug!("Receive commit vote {} from {}", commit_info, author);
@@ -798,7 +812,7 @@ impl BufferManager {
                 } else if self.try_add_pending_commit_vote(vote) {
                     reply_ack(protocol, response_sender);
                 } else {
-                    reply_nack(protocol, response_sender); // TODO: send_commit_vote() doesn't care about the response and this should be direct send not RPC
+                    reply_nack(protocol, response_sender); // TODO: `send_commit_vote()` 不关心响应，该路径应改为 direct send 而不是 RPC。
                 }
             },
             CommitMessage::Decision(commit_proof) => {
@@ -825,11 +839,11 @@ impl BufferManager {
                 } else if self.try_add_pending_commit_proof(commit_proof.into_inner()) {
                     reply_ack(protocol, response_sender);
                 } else {
-                    reply_nack(protocol, response_sender); // TODO: send_commit_proof() doesn't care about the response and this should be direct send not RPC
+                    reply_nack(protocol, response_sender); // TODO: `send_commit_proof()` 不关心响应，该路径应改为 direct send 而不是 RPC。
                 }
             },
             CommitMessage::Ack(_) => {
-                // It should be filtered out by verify, so we log errors here
+                // ACK 理论上应在 verify 阶段被过滤；到达这里说明上游过滤异常，记录错误。
                 error!("Unexpected ack message");
             },
             CommitMessage::Nack => {
@@ -839,8 +853,10 @@ impl BufferManager {
         None
     }
 
-    /// this function retries all the items until the signing root
-    /// note that there might be other signed items after the signing root
+    /// 必要时重新广播从 head 到 signing root 之前的 signed items。
+    ///
+    /// signing root 之后仍可能存在 signed item，但它们不属于当前重播窗口。commit vote 不持久化，节点崩溃后可能丢失
+    /// 已 ACK 的 vote，因此会周期性重新发起 reliable broadcast。
     async fn rebroadcast_commit_votes_if_needed(&mut self) {
         if self.previous_commit_time.elapsed()
             < Duration::from_millis(COMMIT_VOTE_BROADCAST_INTERVAL_MS)
@@ -859,8 +875,7 @@ impl BufferManager {
                 let signed_item = item.unwrap_signed_mut();
                 let re_broadcast = match &signed_item.rb_handle {
                     None => true,
-                    // Since we don't persist the votes, nodes that crashed would lose the votes even after send ack,
-                    // We'll try to re-initiate the broadcast after 30s.
+                    // commit vote 不持久化；节点即使已经 ACK，崩溃后也可能丢失 vote，因此 30s 后重新发起广播。
                     Some((start_time, _)) => {
                         start_time.elapsed()
                             >= Duration::from_millis(COMMIT_VOTE_REBROADCAST_INTERVAL_MS)
@@ -951,7 +966,7 @@ impl BufferManager {
             }
         });
         while !self.stop {
-            // advancing the root will trigger sending requests to the pipeline
+            // 推进 root 会触发向 pipeline 阶段发送请求；select 的各分支负责在响应到达后继续推进后续 root。
             ::tokio::select! {
                 Some(blocks) = self.block_rx.next(), if !self.need_back_pressure() => {
                     self.latest_round = blocks.latest_round();
@@ -984,7 +999,7 @@ impl BufferManager {
                     })
                 },
                 Some(Ok(round)) = self.persisting_phase_rx.next() => {
-                    // see where `need_backpressure()` is called.
+                    // 持久化完成后推进 committed round，并裁剪 backpressure 计算依赖的 pending 状态。
                     self.pending_commit_votes = self.pending_commit_votes.split_off(&(round + 1));
                     self.highest_committed_round = round;
                     self.pending_commit_blocks = self.pending_commit_blocks.split_off(&(round + 1));
@@ -1007,7 +1022,7 @@ impl BufferManager {
                     self.rebroadcast_commit_votes_if_needed().await
                     });
                 },
-                // no else branch here because interval.tick will always be available
+                // 不需要 else 分支，因为 `interval.tick()` 始终可用。
             }
         }
         info!("Buffer manager stops.");

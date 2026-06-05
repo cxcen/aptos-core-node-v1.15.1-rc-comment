@@ -5,10 +5,10 @@ use aptos_types::account_address::AccountAddress;
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 use std::{fmt, str::FromStr};
 
-/// The address of an account
+/// 账户地址的 API 表示。
 ///
-/// This is represented in a string as a 64 character hex string, sometimes
-/// shortened by stripping leading 0s, and adding a 0x.
+/// 在 REST JSON 中序列化为带 `0x` 前缀的十六进制字符串。普通地址可表示为 64 个十六进制字符；
+/// 特殊地址可能通过省略前导 0 以短格式展示。
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Address(AccountAddress);
 
@@ -17,21 +17,20 @@ impl Address {
         &self.0
     }
 
-    /// Represent an account address in a way that is compliant with the v1 address
-    /// standard. The standard is defined as part of AIP-40, read more here:
+    /// 按 v1 address 标准表示账户地址。该标准定义在 AIP-40 中，详情见：
     /// <https://github.com/aptos-foundation/AIPs/blob/main/aips/aip-40.md>
     ///
-    /// In short, all special addresses MUST be represented in SHORT form, e.g.
+    /// 简言之，所有 special address MUST 使用 SHORT form，例如：
     ///
     /// 0x1
     ///
-    /// All other addresses MUST be represented in LONG form, e.g.
+    /// 其它地址 MUST 使用 LONG form，例如：
     ///
     /// 0x002098630cfad4734812fa37dc18d9b8d59242feabe49259e26318d468a99584
     ///
-    /// For an explanation of what defines a special address, see `is_special`.
+    /// 关于 special address 的判定规则，见 `is_special`。
     ///
-    /// All string representations of addresses MUST be prefixed with 0x.
+    /// 地址的所有字符串表示 MUST 带有 `0x` 前缀。
     pub fn to_standard_string(&self) -> String {
         self.0.to_standard_string()
     }
@@ -39,11 +38,9 @@ impl Address {
 
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        // While the inner type, AccountAddress, has a Display impl already, we don't
-        // use it. As part of the AIP-40 migration, the Display impl of the inner
-        // AccountAddress was changed to conform to AIP-40, but doing that for the API
-        // would constitute a breaking change. So we keep an explicit display impl
-        // here that maintains the existing address formatting behavior.
+        // 内部类型 AccountAddress 已有 Display 实现，但 API 不能直接使用它。AIP-40
+        // 迁移时 AccountAddress 的 Display 改为符合 AIP-40；如果 API 也跟随改变，
+        // 会造成破坏性变更。因此这里保留显式 Display 实现，维持既有地址格式。
         write!(f, "{}", self.0.to_hex_literal())
     }
 }

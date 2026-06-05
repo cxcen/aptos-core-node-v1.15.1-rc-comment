@@ -1,6 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! DAG RPC 和本地处理错误类型。
+//!
+//! 错误字符串是网络/日志观测面的一部分，注释只解释分类，不改 `#[error]` 文本。
+
 use aptos_bitvec::BitVec;
 use aptos_consensus_types::common::Round;
 use serde::{Deserialize, Serialize};

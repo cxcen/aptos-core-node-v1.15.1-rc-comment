@@ -1,6 +1,23 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Block-STM v2 调度器。
+//!
+//! 本模块维护块内交易的执行队列、abort/stall 传播、顺序 commit hook、post-commit 任务以及
+//! 模块发布后的冷校验要求。调用方是 Block-STM worker：worker 从 `next_task()` 拉取任务，
+//! 执行 VM、处理 abort manager、运行顺序 commit hook，并把状态转移结果回报给调度器。
+//!
+//! 关键不变量：
+//! - 交易 index 仍决定最终提交顺序；并发执行只改变“何时产生推测输出”，不改变串行语义。
+//! - `ExecutionStatuses` 是单笔交易调度状态的事实来源，`SchedulerV2` 只通过它的受控 API
+//!   开始执行、开始 abort、完成执行和完成 abort。
+//! - `AbortedDependencies` 记录更高 index 交易曾因某笔交易输出而 abort，用于传播 stall，
+//!   减少立刻重执行又再次被同一依赖 invalidation 的浪费。
+//! - 模块发布读校验走 `ColdValidationRequirements` 的低频路径，因为全局代码缓存不参与普通
+//!   push validation；提交前必须确认这些要求已处理或已过期。
+//! - 原子字段大量使用 `Relaxed`，因为正确性同步主要由状态锁、armed lock 和 commit hook
+//!   的顺序协议提供；`SeqCst` 只用于全局 halt/done 这类需要统一观察顺序的标志。
+
 use crate::{
     cold_validation::{ColdValidationRequirements, ValidationRequirement},
     scheduler::ArmedLock,
@@ -18,115 +35,43 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
 
-/**
-================================ BlockSTMv2 Scheduler (SchedulerV2) ================================
+// ================================ BlockSTMv2 Scheduler (`SchedulerV2`) ================================
+//
+// `SchedulerV2` 的主要职责：
+//
+// 1. **任务分发**：通过 `TaskKind` 把执行、模块冷校验、post-commit 和控制任务交给 worker。
+// 2. **交易生命周期协调**：所有交易的 `PendingScheduling`、`Executing`、`Executed`、
+//    abort/stall 计数和 incarnation 都由 `ExecutionStatuses` 维护，调度器只负责按顺序调用它。
+// 3. **并发依赖管理**：`AbortManager` 在某笔交易完成时携带它 invalidation 的更高 index 交易集合；
+//    `AbortedDependencies` 再把这些关系转化为 stall/unstall 传播，避免高 index 交易在低 index 依赖
+//    尚不稳定时反复做无效重执行。
+// 4. **提交顺序**：`next_to_commit_idx` 和 `CommitMarkerFlag` 保证 commit hook 仍按原始交易顺序执行。
+//    `queueing_commits_lock` 只串行化 commit hook 的派发，不保护 VM 输出本身。
+// 5. **执行进度控制**：`executed_once_max_idx` 确保第一次重执行要等所有更低 index 至少产生一次推测写；
+//    `min_never_scheduled_idx` 给模块冷校验提供上界，因为从未调度过的交易之后会自然看到已发布模块。
+// 6. **停止与完成**：`halt()` 停止继续执行新交易，但 post-commit 队列中已经产生的任务仍可被消费，
+//    直到 `is_done` 发布最终完成状态。
+//
+// 该设计通过依赖、abort 和提交顺序的细粒度管理扩大并行度；stall 机制是性能启发式，不改变串行语义。
 
-This module implements [SchedulerV2], the core component of the BlockSTMv2 execution engine.
-[SchedulerV2] orchestrates the parallel execution of transactions within a block, managing
-their lifecycle from initial scheduling through execution, potential aborts and re-executions,
-and eventual commit and post-commit processing.
-
-Key Responsibilities:
----------------------
-1.  **Task Management**: [SchedulerV2] provides tasks to worker threads. These tasks can be
-    to execute a transaction, or to perform post-commit processing for a committed transaction.
-    It uses a [TaskKind] enum to represent these different types of tasks.
-
-2.  **Transaction Lifecycle Coordination**: It interacts closely with `ExecutionStatuses` (from
-    `scheduler_status.rs`) to track and update the state of each transaction (e.g.,
-    `PendingScheduling`, `Executing`, `Executed`, `Aborted`).
-
-3.  **Concurrency Control & Dependency Management**:
-    -   **Abort Handling**: It utilizes an [AbortManager] to handle invalidations. When a
-        transaction's execution output might affect other transactions that read its prior
-        state, those dependent transactions are aborted and rescheduled.
-    -   **Stall Propagation**: It manages [AbortedDependencies] to track which transactions
-        have been previously aborted due to changes in a dependency. This information is
-        used to implement a "stall" mechanism. If a transaction T_i is stalled (e.g.,
-        because a lower-indexed transaction T_j it depends on was aborted and T_j might
-        abort T_i again), T_i's re-execution might be deferred. Stalls propagate through
-        the dependency graph that the scheduler automatically builds and maintains.
-
-4.  **Commit Sequencing**: [SchedulerV2] ensures that transactions are committed in their
-    original sequence (by transaction index). It manages a `next_to_commit_idx` and uses
-    `CommitMarkerFlag`s to track the commit state of each transaction (NotCommitted,
-    CommitStarted, Committed). A lock (`queueing_commits_lock`) is used to serialize
-    the dispatching of sequential commit hooks. Once the lock is acquired,
-    [SchedulerV2::start_commit] and [SchedulerV2::end_commit] are called to
-    start and end the commit process for a transaction (which includes the caller
-    specified sequential commit hooks / logic).
-
-5.  **Execution Flow Control**:
-    -   **`executed_once_max_idx`**: Tracks the highest transaction index up to which all
-        transactions have been executed at least once. This is used to intelligently
-        defer the first re-execution of a transaction until all preceding transactions
-        have produced their initial speculative writes.
-    -   **`min_never_scheduled_idx`**: An optimization that tracks the minimum transaction
-        index that has not yet been scheduled. This is currently used to identify maximum
-        range of the interval that may require a traversal for module read validation
-        (after a committed txn that publishes a module), but can be generally useful for
-        tracking the evolution of the "active" interval of the scheduler.
-        TODO(BlockSTMv2): consider constraining the interval to have a maximum size, for
-        optimizing performance as well as for integration w. execution pooling, etc.
-
-6.  **Halt and Completion**: Provides mechanisms to halt ongoing execution prematurely and
-    to determine when all transactions in the block are fully processed and committed.
-
-Interaction with Other Components:
----------------------------------
--   **`ExecutionStatuses`**: The source of truth for the status (scheduling state, incarnation,
-    stall count) of individual transactions. [SchedulerV2] queries and updates these statuses.
--   **[ExecutionQueueManager]**: Embedded within `ExecutionStatuses`, it manages the actual
-    queue of transactions ready for execution. [SchedulerV2] interacts with it to pop
-    transactions for execution and to add transactions back (e.g., upon re-scheduling).
--   **[AbortManager]**: Used by worker threads during `[SchedulerV2::finish_execution]`. When a worker
-    completes a transaction, it uses the [AbortManager] to identify and initiate aborts for
-    dependent transactions that read its (now potentially changed) output. [SchedulerV2]
-    consumes the [AbortManager] to finalize these aborts and update dependencies.
--   **Worker Threads**: Continuously request tasks from [SchedulerV2] via [SchedulerV2::next_task].
-    They execute these tasks and report results (e.g., via [SchedulerV2::finish_execution],
-    [SchedulerV2::end_commit]).
-
-Conceptual Execution Model:
---------------------------
-Workers request tasks. [SchedulerV2] prioritizes:
-1.  **Post-Commit Processing Tasks**: If there are transactions that have been committed and
-    are awaiting their parallel post-commit logic, these are dispatched first. This provides
-    more parallelism and ensures that committed work is finalized promptly.
-2.  **Execution Tasks**: If no post-commit tasks are pending, [SchedulerV2] attempts to pop
-    a transaction from the [ExecutionQueueManager]. If successful, it transitions the
-    transaction's state to `Executing` and returns an `Execute` task to the worker.
-3.  **Control Tasks**: If no work is immediately available, `NextTask` is returned, signaling
-    the worker to try again. If all work is done or the scheduler is halted, `Done` is returned.
-
-The design aims to maximize parallelism while ensuring correctness through careful management
-of dependencies, aborts, and commit sequencing. The stall mechanism is a best-effort
-heuristic to reduce wasted work from cascading aborts.
-**/
-
-/// Manages push-invalidations caused by a transaction's output and handles aborting dependent transactions.
+/// 管理某笔交易输出引起的 push invalidation，并启动依赖交易的 abort。
 ///
-/// [AbortManager] is a non-Sync struct designed for a worker executing a particular transaction
-/// (the "owner transaction", identified by `owner_txn_idx` and `owner_incarnation`).
-/// When the owner transaction finishes execution, its writes might necessitate the re-execution
-/// of other transactions that read the same data locations. [AbortManager] is used by the
-/// worker thread responsible for the owner transaction to:
+/// `AbortManager` 不是 `Sync`，它只属于正在执行某个 owner 交易的 worker。owner 交易完成后，
+/// 它的写可能使更高 index 交易读取过的旧值失效；该 worker 通过 `AbortManager`：
 ///
-/// 1.  Identify such dependent transactions.
-/// 2.  Attempt to initiate their abort by calling [SchedulerV2::start_abort] on the scheduler.
-/// 3.  Track the outcome of these abort attempts within its `invalidations` map.
+/// 1. 收集需要 invalidation 的依赖交易。
+/// 2. 调用 `SchedulerV2::start_abort()` 尝试启动这些交易的 abort。
+/// 3. 在 `invalidated_dependencies` 中记录 abort 是否真的启动。
 ///
-/// After a transaction's execution attempt is processed by the scheduler, the [AbortManager] instance
-/// is transferred by value (moving ownership) to the [SchedulerV2::finish_execution] function.
-/// This transfer enforces a clear ownership model and ensures that the [AbortManager]'s state
-/// is correctly consumed and finalized.
+/// 执行尝试结束后，`AbortManager` 会按值移动到 `SchedulerV2::finish_execution()`。这个所有权转移
+/// 保证 invalidation 结果只能被消费一次：成功启动 abort 的交易必须在 `finish_execution()` 中继续
+/// 调用 `finish_abort()`，否则状态机会停在半完成位置。
 pub(crate) struct AbortManager<'a> {
     owner_txn_idx: TxnIndex,
     owner_incarnation: Incarnation,
     scheduler: &'a SchedulerV2,
-    // Transaction index in the map implies a write by (owner_txn_idx, owner_incarnation)
-    // invalidated a read by the said transaction. If the incarnation is stored in the
-    // entry, then start_abort call was successful, implying a promise to call finish_abort.
+    // map 中的交易 index 表示 `(owner_txn_idx, owner_incarnation)` 的写使该交易的读失效。
+    // 若 entry 中保存了 incarnation，说明 `start_abort()` 已成功，随后必须调用 `finish_abort()`。
     invalidated_dependencies: BTreeMap<TxnIndex, Option<Incarnation>>,
 }
 
@@ -148,8 +93,7 @@ impl<'a> AbortManager<'a> {
         &mut self,
         dependencies: BTreeMap<TxnIndex, Incarnation>,
     ) -> Result<(), PanicError> {
-        // Might want to consider iterating over incarnations in reverse order to ensure
-        // that invalidate method implementation can avoid outdated try_abort calls.
+        // 可以考虑按 incarnation 逆序遍历，以便 `invalidate()` 更容易跳过过期 abort 尝试。
         for (txn_idx, incarnation) in dependencies {
             self.invalidate(txn_idx, incarnation)?;
         }
@@ -171,42 +115,29 @@ impl<'a> AbortManager<'a> {
             )));
         }
 
-        // Decide whether to proceed with an abort attempt based on the current state of
-        // `self.invalidated_dependencies`. Separated in two steps (as computing action_needed,
-        // then performing the action) in order to satisfy the borrowing rules.
+        // 先根据本地记录决定是否需要 abort，再执行动作；分成两步是为了满足借用规则。
         let action_needed = match self.invalidated_dependencies.get(&invalidated_txn_idx) {
             None => {
-                // An abort attempt is needed as there's no prior record for this `invalidated_txn_idx`.
+                // 本 `AbortManager` 尚未处理过该交易，需要尝试 abort。
                 true
             },
             Some(None) => {
-                // This means an abort was previously attempted for `invalidated_txn_idx` by this
-                // AbortManager instance, but that attempt was not successful (e.g., `start_abort`
-                // returned None because the transaction incarnation was already aborted).
-                // We try again with the current `invalidated_incarnation`.
+                // 之前尝试过但未成功，例如目标 incarnation 已经被其他路径 abort；当前 incarnation
+                // 可能更新，因此再尝试一次。
                 true
             },
             Some(Some(stored_successful_abort_incarnation)) => {
-                // An abort was previously successful for `stored_successful_abort_incarnation`.
                 if *stored_successful_abort_incarnation < invalidated_incarnation {
-                    // A previous invalidation targeted an older incarnation of `invalidated_txn_idx`
-                    // which was successfully aborted and recorded.
-                    // Now, a newer incarnation of the same `invalidated_txn_idx` is being targeted.
-                    // This is an error: `SchedulerV2::finish_execution` must consume the AbortManager
-                    // instance for the `stored_successful_abort_incarnation` before an attempt to
-                    // abort a higher incarnation of the same `invalidated_txn_idx` can be made.
+                    // 同一个 `AbortManager` 已经成功 abort 了旧 incarnation，却又看到同一交易更高
+                    // incarnation。这会破坏“成功 abort 后必须先被 `finish_execution()` 消费”的承诺。
                     return Err(code_invariant_error(format!(
                         "Lower incarnation {} than {} already invalidated by Abort Manager for txn version ({}, {})",
                         *stored_successful_abort_incarnation, invalidated_incarnation,
                         self.owner_txn_idx, self.owner_incarnation
                     )));
                 }
-                // If *stored_incarnation >= invalidated_incarnation, it means either the same
-                // or a newer incarnation (compared to the current invalidation) has already been
-                // successfully aborted by this AbortManager instance. This can happen because
-                // the reads from outdated incarnations are not assumed to be (eagerly) cleared.
-                // In such cases, no new abort action is needed for this specific call. Note also
-                // that an incarnation can register multiple reads that may later be invalidated.
+                // 已经成功 abort 了相同或更新 incarnation；旧 incarnation 的读记录不保证会被立即清理，
+                // 因此后续看到较旧 invalidation 时直接忽略。一个 incarnation 也可能注册多个读位置。
                 false
             },
         };
@@ -215,8 +146,7 @@ impl<'a> AbortManager<'a> {
             let abort_outcome: Option<Incarnation> =
                 self.start_abort(invalidated_txn_idx, invalidated_incarnation)?;
 
-            // Update self.invalidations with the outcome. This will either insert a new entry
-            // or update an existing one from None to Some(outcome).
+            // 记录本次 abort 结果；可能插入新条目，也可能把之前的 `None` 更新成 `Some(incarnation)`。
             self.invalidated_dependencies
                 .insert(invalidated_txn_idx, abort_outcome);
         }
@@ -224,12 +154,12 @@ impl<'a> AbortManager<'a> {
         Ok(())
     }
 
-    /// Attempts to initiate an abort for the given transaction and incarnation via the scheduler.
+    /// 通过调度器尝试启动指定交易 incarnation 的 abort。
     ///
-    /// Returns:
-    /// - `Ok(Some(incarnation))` if [SchedulerV2::start_abort] was successful for `incarnation`.
-    /// - `Ok(None)` if [SchedulerV2::start_abort] returned false (e.g., already aborted).
-    /// - `Err(PanicError)` if [SchedulerV2::start_abort] itself returns an error.
+    /// 返回值区分三种情况：
+    /// - `Ok(Some(incarnation))`：该 incarnation 的 abort 已成功启动，调用方承诺稍后完成收尾。
+    /// - `Ok(None)`：状态已不允许启动 abort，例如目标已被其他路径处理。
+    /// - `Err(PanicError)`：`ExecutionStatuses` 检测到不变量损坏。
     fn start_abort(
         &self,
         txn_idx: TxnIndex,
@@ -243,8 +173,8 @@ impl<'a> AbortManager<'a> {
             .then_some(incarnation))
     }
 
-    // For invalidated dependencies that are mapped to an incarnation, [SchedulerV2::start_abort]
-    // was successful, and the [SchedulerV2::finish_abort] still needs to be performed.
+    // 消费本 manager。返回 map 中 `Some(incarnation)` 的条目表示 `start_abort()` 已成功，
+    // `finish_execution()` 必须继续调用 `finish_abort()`。
     fn take(
         self,
     ) -> (
@@ -260,26 +190,18 @@ impl<'a> AbortManager<'a> {
     }
 }
 
-/// Tracks downstream transactions previously aborted by an owner and manages stall propagation.
+/// 记录某个 owner 交易曾经 abort 过的下游交易，并负责传播 stall 状态。
 ///
-/// When an owner transaction T_owner (re-)executes and its write set changes, it might cause
-/// other transactions (T_dep) that read T_owner's output to be aborted. This struct,
-/// associated with T_owner, keeps a record of such T_dep transactions.
+/// 当 owner 交易重新执行且写集变化时，读取过它旧输出的更高 index 交易可能被 abort。
+/// `AbortedDependencies` 绑定到 owner index，保存这些下游交易，并在 owner 自身处于 stall 或
+/// unstalled 时把信号传播给下游。
 ///
-/// It also tracks which of these dependencies it has actively propagated stalls to (for later
-/// removal) since such dependencies might be detected concurrently to stalls being added/removed
-/// elsewhere. The primary purpose is to manage these "stalls". If T_owner itself is aborted or
-/// stalled, it's likely that its previously aborted dependencies (T_dep) will also need to be
-/// re-aborted if they re-execute. To prevent wasted work, a stall can be propagated from T_owner
-/// to these T_dep transactions.
+/// 下游集合被拆成 `not_stalled_deps` 与 `stalled_deps`，因为依赖记录可能与其他线程的 stall/unstall
+/// 传播并发出现。这样可以只对尚未传播过的依赖调用 `add_stall()`，也只对已经传播过的依赖调用
+/// `remove_stall()`。
 ///
-/// This struct distinguishes between dependencies for which a stall has been actively
-/// propagated (`stalled_deps`) and those for which it has not (`not_stalled_deps`).
-/// The `is_stalled` flag indicates whether the owner transaction itself is considered stalled
-/// from the perspective of this [AbortedDependencies] instance, which then dictates whether
-/// to propagate `add_stall` or `remove_stall` to its dependencies.
-///
-/// An invariant is maintained: `stalled_deps` and `not_stalled_deps` must always be disjoint.
+/// 不变量：`stalled_deps` 与 `not_stalled_deps` 必须始终不相交；外层 `SchedulerV2`
+/// 用每个 index 对应的 `Mutex` 保护该结构。
 struct AbortedDependencies {
     is_stalled: bool,
     not_stalled_deps: BTreeSet<TxnIndex>,
@@ -303,20 +225,19 @@ impl AbortedDependencies {
         }
     }
 
-    // Calls add_stall on the status and adds all indices from not_stalled to stalled.
-    // Inserts indices for which add_stall returned true into the propagation queue.
+    // 对所有尚未传播 stall 的依赖调用 `add_stall()`，并把真正发生状态变化的 index 加入传播队列。
     fn add_stall(
         &mut self,
         statuses: &ExecutionStatuses,
         stall_propagation_queue: &mut BTreeSet<usize>,
     ) -> Result<(), PanicError> {
         for idx in &self.not_stalled_deps {
-            // Assert the invariant in tests.
+            // 测试中显式检查两个集合不相交的不变量。
             #[cfg(test)]
             assert!(!self.stalled_deps.contains(idx));
 
             if statuses.add_stall(*idx)? {
-                // May require recursive add_stalls.
+                // 该依赖的状态变化可能继续影响它自己记录的下游依赖。
                 stall_propagation_queue.insert(*idx as usize);
             }
         }
@@ -326,22 +247,20 @@ impl AbortedDependencies {
         Ok(())
     }
 
-    // Calls [ExecutionStatuses::remove_stall] on the status and adds all indices from
-    // stalled to not_stalled. Inserts indices for which remove_stall returned true into
-    // the stall propagation queue. If such status is pending scheduling, ExecutionStatuses
-    // uses execution queue manager to add the transaction to execution queue.
+    // 对所有已传播 stall 的依赖调用 `remove_stall()`，并把真正解除 stall 的 index 加入传播队列。
+    // 若解除后的交易处于可调度状态，`ExecutionStatuses` 会通过 `ExecutionQueueManager` 重新入队。
     fn remove_stall(
         &mut self,
         statuses: &ExecutionStatuses,
         stall_propagation_queue: &mut BTreeSet<usize>,
     ) -> Result<(), PanicError> {
         for idx in &self.stalled_deps {
-            // Assert the invariant in tests.
+            // 测试中显式检查两个集合不相交的不变量。
             #[cfg(test)]
             assert!(!self.not_stalled_deps.contains(idx));
 
             if statuses.remove_stall(*idx)? {
-                // May require recursive remove_stalls.
+                // 下游依赖也可能需要递归解除 stall。
                 stall_propagation_queue.insert(*idx as usize);
             }
         }
@@ -352,30 +271,26 @@ impl AbortedDependencies {
     }
 }
 
-/// Manages the execution queue for the BlockSTMv2 scheduler, tracks scheduling progress,
-/// and exposes proxy interfaces to certain implementation details (e.g., scheduler statuses).
+/// 管理 Block-STM v2 的执行队列和初次执行进度。
 ///
-/// This component is responsible for maintaining an ordered set of transaction indices
-/// that are ready to be processed by worker threads. It also tracks overall progress
-/// related to transaction scheduling and initial execution phases.
+/// 该组件保存当前可由 worker 执行的交易 index 集合，并暴露与调度进度相关的水位。它不直接修改
+/// 交易状态；交易是否真的能从队列中执行，仍由 `ExecutionStatuses::start_executing()` 在状态锁下确认。
 pub(crate) struct ExecutionQueueManager {
-    /// Tracks the highest transaction index `i` such that all transactions `0..i`
-    /// have completed their first incarnation (i.e., executed at least once).
-    /// This is crucial for BlockSTMv2's optimization where the first re-execution of
-    /// a transaction `j` is deferred until `executed_once_max_idx >= j`. This ensures
-    /// that `j` re-executes with the benefit of the initial speculative writes from all
-    /// preceding transactions.
+    /// 已完成初次执行的连续前缀上界。
+    ///
+    /// 当该值为 `i` 时，表示 `0..i` 的交易都至少执行过一次。v2 会推迟交易 `j` 的第一次重执行，
+    /// 直到 `executed_once_max_idx >= j`，确保它可以基于所有更低 index 的初始推测写做更有信息量的执行。
+    /// `Relaxed` 足够：它只是调度水位，交易是否真的执行过仍通过每笔交易的状态锁确认。
     executed_once_max_idx: CachePadded<AtomicU32>,
-    /// Stores the minimum transaction index that has not yet been popped from the
-    /// `execution_queue`. This serves as an upper bound for transactions that have not
-    /// been executed yet and provides an indication of scheduling progress.
+    /// 尚未从 `execution_queue` 弹出过的最小交易 index。
+    ///
+    /// 这是“从未调度过”区间的下界，用于估算模块发布后需要冷校验的最大范围。
+    /// `Relaxed` 只提供冷校验范围的保守上界，不发布模块或交易输出数据。
     min_never_scheduled_idx: CachePadded<AtomicU32>,
-    /// Holds the indices of transactions currently scheduled for execution.
-    /// Using a `BTreeSet` ensures that transactions are generally processed in an
-    /// order (ascending by index by default when popping via `pop_first()`), which is
-    /// beneficial for reducing execution conflicts.
-    /// TODO(BlockSTMv2): Alternative implementations for performance (e.g. packed ints,
-    /// intervals w. locks, CachePadded<ConcurrentQueue<TxnIndex>>).
+    /// 当前已调度但尚未被 worker 抢走的交易 index 集合。
+    ///
+    /// `BTreeSet::pop_first()` 倾向按升序分发，通常能减少冲突。TODO(BlockSTMv2)：评估更高性能的
+    /// 表示方式，例如 packed ints、带锁区间或 `CachePadded<ConcurrentQueue<TxnIndex>>`。
     execution_queue: Mutex<BTreeSet<TxnIndex>>,
 }
 
@@ -391,6 +306,7 @@ impl ExecutionQueueManager {
     fn pop_next(&self) -> Option<TxnIndex> {
         let ret = self.execution_queue.lock().pop_first();
         if let Some(idx) = ret {
+            // 该水位只给冷校验选择上界；真实交易状态仍由 `ExecutionStatuses` 确认。
             self.min_never_scheduled_idx
                 .fetch_max(idx + 1, Ordering::Relaxed);
         }
@@ -398,16 +314,15 @@ impl ExecutionQueueManager {
     }
 
     fn min_never_scheduled_idx(&self) -> TxnIndex {
+        // 冷校验只需要保守读取从未调度区间上界，`Relaxed` 不参与模块内容或输出数据同步。
         self.min_never_scheduled_idx.load(Ordering::Relaxed)
     }
 
-    // Note: the method must be performed while holding the idx-th status lock.
+    // 必须在持有第 `txn_idx` 个交易状态锁时调用，避免队列更新与 stall 状态切换交错。
     pub(crate) fn add_to_schedule(&self, is_first_reexecution: bool, txn_idx: TxnIndex) {
-        // In BlockSTMv2 algorithm, first re-execution gets a special scheduling treatment.
-        // it is deferred until all previous transactions are executed at least once,
-        // which is to ensure that all those transactions have produced their speculative
-        // writes and the information can be used for intelligent scheduling. Note that
-        // for the same reason, incarnation 0 (first execution) is never terminated early.
+        // Block-STM v2 对第一次重执行做特殊处理：必须等所有更低 index 至少执行过一次。
+        // 这样可以利用它们已经产生的初始推测写来减少盲目重执行；同理，incarnation 0 不会被早停 abort。
+        // `executed_once_max_idx` 的 `Relaxed` 读取只控制是否现在入队；若读到旧值，后续水位推进会再次入队。
         if !is_first_reexecution || self.executed_once_max_idx.load(Ordering::Relaxed) >= txn_idx {
             self.execution_queue.lock().insert(txn_idx);
         }
@@ -418,7 +333,7 @@ impl ExecutionQueueManager {
     }
 }
 
-// Testing interfaces for ExecutionQueueManager.
+// `ExecutionQueueManager` 的测试辅助接口。
 impl ExecutionQueueManager {
     #[cfg(test)]
     pub(crate) fn new_for_test(executed_once_max_idx: u32) -> Self {
@@ -439,118 +354,100 @@ impl ExecutionQueueManager {
     }
 }
 
-/// Represents the different kinds of tasks that a worker thread can receive from [SchedulerV2].
-///
-/// This enum defines the instructions passed from [SchedulerV2::next_task] to an executor
-/// (worker thread) to direct its activity.
+/// worker 可从 `SchedulerV2` 接收的任务类型。
 #[derive(PartialEq, Debug)]
 pub(crate) enum TaskKind<'a> {
-    /// Instructs the worker to execute a specific `(TxnIndex, Incarnation)` of a transaction.
-    /// The incarnation number starts at 0 for the first execution attempt and increments
-    /// with each subsequent re-execution (after an abort).
+    /// 执行指定交易版本。incarnation 从 `0` 开始，每次 abort 后重执行都会递增。
     Execute(TxnIndex, Incarnation),
-    /// Instructs the worker to perform post-commit processing for a given `TxnIndex`.
-    /// This task is dispatched after a transaction has been successfully committed and its
-    /// sequential client-side commit hook has been performed. The post-commit processing
-    /// itself is assumed to be parallelizable and typically involves finalization or cleanup steps.
+    /// 对已完成顺序 commit hook 的交易执行可并行 post-commit 收尾。
     PostCommitProcessing(TxnIndex),
-    /// The module ids for which validation is required for txns in [from_idx_incl, to_idx_excl).
+    /// 对指定交易版本做模块读集冷校验，集合中是需要验证可见性的 `ModuleId`。
     ModuleValidation(TxnIndex, Incarnation, &'a BTreeSet<ModuleId>),
-    /// Signals that no specific task (like `Execute` or `PostCommitProcessing`) is immediately
-    /// available from the scheduler. The worker should typically call [SchedulerV2::next_task]
-    /// again soon, possibly after a brief pause or yielding, to check for new work.
+    /// 当前没有立即可做的任务，worker 应让出或稍后再次调用 `next_task()`。
     NextTask,
-    /// Signals that all transactions have been processed and committed, and the scheduler
-    /// has no more work. The worker thread receiving this task can terminate.
+    /// 调度器已经没有更多工作，worker 可以结束。
     Done,
 }
 
-/// Flags representing the commit status of a transaction, used by [SchedulerV2].
+/// 单笔交易在顺序 commit hook 阶段的状态标记。
 ///
-/// These constant flag values are stored in [SchedulerV2::committed_marker] for each txn
-/// to track its progress through the final stages of the commit process.
-///
-/// The typical lifecycle is: `NotCommitted` -> `CommitStarted` -> `Committed`.
+/// 典型生命周期为 `NotCommitted -> CommitStarted -> Committed`。该标记只追踪 commit hook
+/// 与 post-commit 派发阶段，不代表 VM 输出写入多版本结构的时间点。
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq)]
 enum CommitMarkerFlag {
-    /// Default state: The transaction has not yet been committed, nor has its
-    /// sequential commit hook been dispatched.
+    /// 初始状态：尚未派发顺序 commit hook。
     NotCommitted = 0,
-    /// The transaction has been identified as the next to commit, and its sequential
-    /// commit hook has been dispatched (obtained via [SchedulerV2::start_commit]).
-    /// The system is now waiting for [SchedulerV2::end_commit] to be called for this transaction.
+    /// 已通过 `start_commit()` 派发顺序 commit hook，等待调用方执行完后调用 `end_commit()`。
     CommitStarted = 1,
-    /// The transaction's sequential commit hook has been successfully performed (indicated
-    /// by a call to [SchedulerV2::end_commit]), and it is now fully committed from the
-    /// scheduler's perspective. Its `PostCommitProcessing` task can now be scheduled.
+    /// 顺序 commit hook 已完成；从调度器视角可派发 post-commit 任务。
     Committed = 2,
 }
 
-/// Result of [SchedulerV2::start_commit], distinguishing why no transaction was returned.
+/// `SchedulerV2::start_commit()` 的返回结果，用于区分没有返回交易的原因。
 #[derive(Debug)]
 pub(crate) enum CommitResult {
-    /// A transaction is ready to commit.
+    /// 有交易已经准备好进入顺序 commit hook。
     Ready(TxnIndex, Incarnation),
-    /// No transaction to commit because cold validation is blocking the next one.
+    /// 下一笔交易被未完成的冷校验阻塞。
     BlockedByValidation,
-    /// No transaction to commit for other reasons (not executed yet, halted, done).
+    /// 其他原因导致当前没有可提交交易，例如尚未执行、已停止或已完成。
     None,
 }
 
 pub(crate) struct SchedulerV2 {
-    /// Total number of transactions in the block. This is immutable after scheduler creation.
+    /// 块内交易总数，创建后不可变。
     num_txns: TxnIndex,
-    /// The number of worker threads that will be processing tasks from this scheduler. Immutable.
+    /// 处理该调度器任务的 worker 数量，创建后不可变。
     #[allow(dead_code)]
     num_workers: u32,
 
-    /// Manages the `ExecutionStatus` for each transaction, which includes its current
-    /// scheduling state, incarnation number, stall count, and dependency shortcut flag.
-    /// Also embeds the [ExecutionQueueManager] for queuing transactions.
+    /// 每笔交易调度状态的事实来源。
+    ///
+    /// 内部维护当前 scheduling state、incarnation、stall 计数和依赖 shortcut 标志，并嵌入
+    /// `ExecutionQueueManager` 来管理可执行队列。
     txn_statuses: ExecutionStatuses,
 
-    /// For each transaction `i`, `aborted_dependencies[i]` stores a list of transactions
-    /// `j > i` that were previously aborted by `i` (due to `i`'s writes).
-    /// This information is used to propagate stalls: if `i` is stalled or aborted,
-    /// a stall signal is propagated to these dependent transactions `j`.
-    /// Each [AbortedDependencies] instance is protected by a `Mutex`.
+    /// 每个交易 index 的下游 abort 依赖集合。
+    ///
+    /// `aborted_dependencies[i]` 保存曾因 `i` 的写而被 abort 的 `j > i`。当 `i` 自身 stall 或
+    /// 解除 stall 时，这些依赖会递归传播。每个元素由独立 `Mutex` 保护。
     aborted_dependencies: Vec<CachePadded<Mutex<AbortedDependencies>>>,
 
-    /// The index of the next transaction that is eligible to have its sequential commit hook
-    /// dispatched. This is incremented atomically as transactions are committed in order.
+    /// 下一笔可尝试派发顺序 commit hook 的交易 index。
+    ///
+    /// 只在持有 `queueing_commits_lock` 的 commit 协调路径推进；原子类型用于跨 worker 读取水位。
+    /// 水位读写使用 `Relaxed`，因为顺序正确性来自 commit hook 锁和 per-txn marker 协议。
     next_to_commit_idx: CachePadded<AtomicU32>,
-    /// Flag that becomes true when all transactions in the block have completed their
-    /// post-commit processing, signaling that execution is finished.
+    /// 所有交易完成 post-commit 后置为 true，表示调度器整体完成。
     is_done: CachePadded<AtomicBool>,
-    /// Flag that becomes true if the scheduler is explicitly halted (e.g., due to an error
-    /// or a timeout). This signals workers to stop processing tasks.
+    /// 显式停止标记，通常由错误、截断或上层停止条件触发。
     is_halted: CachePadded<AtomicBool>,
 
-    /// Manages any uncommon validation requirements necessary before txns can be committed.
-    /// For example, when a txn publishes a module, higher txns must have their module
-    /// accesses validated since the reads are not covered by the normal (push) validation.
+    /// 提交前必须处理的低频冷校验要求。
+    ///
+    /// 典型场景是某笔交易发布模块：更高 index 交易的模块读取不走普通 push validation，
+    /// 因此需要额外确认它们的 module read set 仍然有效。
     cold_validation_requirements: CachePadded<ColdValidationRequirements<ModuleId>>,
 
-    /// An armed lock used to serialize access to the critical section where sequential commit
-    /// hooks are dispatched ([SchedulerV2::start_commit]). It helps manage contention with
-    /// the arming mechanism.
+    /// 串行化顺序 commit hook 派发的 armed lock。
+    ///
+    /// 它只保护 `start_commit()`/`end_commit()` 所在的调度临界区，不保护 VM 输出或 post-commit 队列。
     queueing_commits_lock: CachePadded<ArmedLock>,
-    /// A concurrent queue holding the indices of transactions that have been committed and
-    /// are ready for their parallel post-commit processing phase.
+    /// 已提交且等待并行 post-commit 处理的交易 index 队列。
     post_commit_processing_queue: CachePadded<ConcurrentQueue<TxnIndex>>,
-    /// For each txn `i`, `committed_marker[i]` stores its [CommitMarkerFlag], indicating
-    /// its current stage in the commit process (NotCommitted, CommitStarted, Committed).
+    /// 每笔交易的 commit hook 阶段标记。
+    ///
+    /// marker 只在 commit hook 协议中区分阶段，`Relaxed` 读写不发布 VM 输出；提交顺序由
+    /// `queueing_commits_lock` 和 `next_to_commit_idx` 的临界区保证。
     committed_marker: Vec<CachePadded<AtomicU8>>,
 }
 
 impl SchedulerV2 {
-    /// Creates a new [SchedulerV2] instance.
+    /// 创建新的 `SchedulerV2`。
     ///
-    /// Initializes all internal structures based on the total number of transactions
-    /// (`num_txns`) in the block and the number of worker threads (`num_workers`).
-    ///
-    /// Panics if `num_txns` is 0 or `num_workers` is 0.
+    /// `num_txns` 和 `num_workers` 都必须大于 0；空块应在上层提前返回。构造函数只初始化调度状态，
+    /// 不启动 worker，也不持有交易输入或 VM 输出。
     pub(crate) fn new(num_txns: TxnIndex, num_workers: u32) -> Self {
         assert!(num_txns > 0, "No scheduler needed for 0 transactions");
         assert!(num_workers > 0, "Scheduler requires at least 1 worker");
@@ -578,49 +475,33 @@ impl SchedulerV2 {
         }
     }
 
-    /// Attempts to acquire the `queueing_commits_lock` in a non-blocking way.
+    /// 非阻塞尝试获取顺序 commit hook 协调锁。
     ///
-    /// Workers should call this to gain exclusive access to the critical section for
-    /// dispatching sequential commit hooks. If the lock is acquired (`true`), the worker
-    /// should proceed to call [SchedulerV2::start_commit] repeatedly, and then ensure
-    /// [SchedulerV2::commit_hooks_unlock] is called.
-    ///
-    /// Returns `true` if the lock was acquired, `false` otherwise.
+    /// 返回 `true` 后，worker 可以循环调用 `start_commit()` 派发顺序 commit hook；离开该临界区时必须
+    /// 调用 `commit_hooks_unlock()`，以便重新 armed 或释放其他 worker。
     pub(crate) fn commit_hooks_try_lock(&self) -> bool {
         self.queueing_commits_lock.try_lock()
     }
 
-    /// Attempts to get the next transaction index that is ready to be committed. This method
-    /// MUST be called only while holding the `queueing_commits_lock` (acquired via
-    /// [SchedulerV2::commit_hooks_try_lock]). The worker can then perform a critical section
-    /// consisting of any logic for committing a txn that needs to occur sequentially.
-    /// The completion of this sequential commit hook logic must be followed by a call to
-    /// [SchedulerV2::end_commit].
+    /// 取得下一笔可进入顺序 commit hook 的交易。
     ///
-    /// The method checks the following conditions:
-    /// 1. The scheduler is not halted.
-    /// 2. `next_to_commit_idx` is less than `num_txns` (i.e., there are transactions remaining).
-    /// 3. The transaction at `next_to_commit_idx` has its status as `Executed` (verified by
-    ///    [ExecutionStatuses::is_executed]).
+    /// # 调用约束
     ///
-    /// If all conditions are met:
-    /// - The `committed_marker` for `next_to_commit_idx` is updated from `NotCommitted` to
-    ///   `CommitStarted`. Panics if the marker was not `NotCommitted`.
-    /// - `next_to_commit_idx` is atomically incremented.
-    /// - Returns `Ok(Some((txn_idx, incarnation)))` for the transaction to be committed.
+    /// 只能在持有 `queueing_commits_lock` 时调用。返回 `CommitResult::Ready` 后，调用方负责执行
+    /// 需要串行化的 commit hook，并立即调用 `end_commit()` 完成该 index。
     ///
-    /// If conditions are not met it returns `Ok(None)` or an `Err` for invariant violations.
+    /// # 状态检查
     ///
-    /// An important invariant check: Before attempting to dispatch transaction `i`, it verifies
-    /// that transaction `i-1` has its `committed_marker` as `Committed`. This ensures strict
-    /// sequential processing of commit hooks.
+    /// 该函数要求调度器未停止、`next_to_commit_idx < num_txns`、目标交易状态为 `Executed`、
+    /// 前一交易 marker 已经是 `Committed`，并且目标交易没有被未完成冷校验阻塞。通过后会把当前
+    /// marker 从 `NotCommitted` 切到 `CommitStarted`，再推进 `next_to_commit_idx`。
     pub(crate) fn start_commit(&self) -> Result<CommitResult, PanicError> {
-        // Relaxed ordering due to armed lock acq-rel.
+        // 正确性由 armed lock 的 Acquire/Release 边界提供；这里的 Relaxed 只读取水位。
         let next_to_commit_idx = self.next_to_commit_idx.load(Ordering::Relaxed);
         assert!(next_to_commit_idx <= self.num_txns);
 
         if self.is_halted() || next_to_commit_idx == self.num_txns {
-            // All sequential commit hooks are already dispatched.
+            // 已停止或所有顺序 commit hook 都已派发。
             return Ok(CommitResult::None);
         }
 
@@ -628,30 +509,22 @@ impl SchedulerV2 {
         if self.txn_statuses.is_executed(next_to_commit_idx) {
             self.commit_marker_invariant_check(next_to_commit_idx)?;
 
-            // All prior transactions are committed and the latest incarnation of the transaction
-            // at next_to_commit_idx has finished but has not been aborted. If any of its reads was
-            // incorrect, it would have been invalidated by the respective transaction's last
-            // (committed) (re-)execution, and led to an abort in the corresponding finish execution
-            // (which, inductively, must occur before the transaction is committed). Hence, it
-            // must also be safe to commit the current transaction.
+            // 所有更低 index 已提交，当前最新 incarnation 已执行且未被 abort。如果它读取的值不正确，
+            // 对应更低 index 的最后一次已提交重执行会在 `finish_execution()` 中 invalidation 并导致 abort；
+            // 归纳地说，这必须发生在当前交易可提交之前。因此普通读集已安全。
             //
-            // The only exception is if there are unsatisfied cold validation requirements,
-            // blocking the commit. These may not yet be scheduled for validation, or deferred
-            // until after the txn finished execution, whereby deferral happens before txn status
-            // becomes Executed, while validation and unblocking happens after.
+            // 唯一例外是未满足的冷校验：它可能还未被调度，也可能在目标交易执行中被延迟到执行结束后处理。
+            // 延迟发生在状态变为 `Executed` 之前，真正校验和解除阻塞发生在之后。
             if self
                 .cold_validation_requirements
                 .is_commit_blocked(next_to_commit_idx, incarnation)
             {
-                // May not commit a txn with an unsatisfied validation requirement. This will be
-                // more rare than !is_executed in the common case, hence the order of checks.
+                // 不能提交仍有未满足冷校验的交易。常见路径下该情况比 `!is_executed` 更少，因此放在后面检查。
                 return Ok(CommitResult::BlockedByValidation);
             }
-            // The check might have passed after the validation requirement has been fulfilled.
-            // Yet, if validation failed, the status would be aborted before removing the block,
-            // which would increase the incarnation number. It is also important to note that
-            // blocking happens during sequential commit hook, while holding the lock (which is
-            // also held here), hence before the call of this method.
+            // 冷校验检查可能在要求刚满足后通过；若校验失败，状态会先被 abort 并递增 incarnation，
+            // 再解除阻塞。阻塞发生于持有同一 commit hook 锁的顺序路径中，因此这里重新读取 incarnation
+            // 可防止旧版本继续提交。
             if incarnation != self.txn_statuses.incarnation(next_to_commit_idx) {
                 return Ok(CommitResult::None);
             }
@@ -660,6 +533,7 @@ impl SchedulerV2 {
                 .committed_marker
                 .get(next_to_commit_idx as usize)
                 .is_some_and(|marker| {
+                    // marker 是 commit hook 临界区内的阶段标记；`Relaxed` 不发布交易输出。
                     marker.swap(CommitMarkerFlag::CommitStarted as u8, Ordering::Relaxed)
                         != CommitMarkerFlag::NotCommitted as u8
                 })
@@ -670,9 +544,8 @@ impl SchedulerV2 {
                 )));
             }
 
-            // TODO(BlockSTMv2): fetch_add as a RMW instruction causes a barrier even with
-            // Relaxed ordering. The read is only used to check an invariant, so we can
-            // eventually change to just a relaxed write.
+            // TODO(BlockSTMv2)：`fetch_add` 即使用 Relaxed 也是 RMW 屏障。这里旧值只用于不变量检查，
+            // 后续可考虑改成普通 Relaxed 写。
             let prev_idx = self.next_to_commit_idx.fetch_add(1, Ordering::Relaxed);
             if prev_idx != next_to_commit_idx {
                 return Err(code_invariant_error(format!(
@@ -690,20 +563,11 @@ impl SchedulerV2 {
         Ok(CommitResult::None)
     }
 
-    /// Called by a worker after it has successfully executed sequential commit hook logic
-    /// for 'txn_idx' in the critical section following [SchedulerV2::start_commit].
+    /// 顺序 commit hook 成功执行后调用。
     ///
-    /// This method performs two main actions:
-    /// 1. Updates the `committed_marker` for `txn_idx` from `CommitStarted` to `Committed`.
-    ///    Panics if the previous marker was not `CommitStarted`.
-    /// 2. Pushes `txn_idx` to the `post_commit_processing_queue`, making it available for
-    ///    a `PostCommitProcessing` task to be dispatched by [SchedulerV2::next_task].
-    ///    Panics if the queue push fails (e.g., if the queue is full, which shouldn't happen
-    ///    given it's bounded by `num_txns`).
-    ///
-    /// It is crucial that `txn_idx` was previously obtained from a successful call to
-    /// [SchedulerV2::start_commit], and that the `queueing_commits_lock` was held
-    /// by the worker during the execution of the commit hook and this call.
+    /// 调用方必须刚从 `start_commit()` 获得同一个 `txn_idx`，并且仍处于 commit hook 协调临界区。
+    /// 本函数把 marker 从 `CommitStarted` 切到 `Committed`，再把 index 放入 post-commit 队列。
+    /// 队列容量为 `num_txns`，正常情况下 push 不应失败。
     pub(crate) fn end_commit(&self, txn_idx: TxnIndex) -> Result<(), PanicError> {
         let prev_marker = self.committed_marker[txn_idx as usize].load(Ordering::Relaxed);
         if prev_marker != CommitMarkerFlag::CommitStarted as u8 {
@@ -714,7 +578,7 @@ impl SchedulerV2 {
                 CommitMarkerFlag::CommitStarted as u8
             )));
         }
-        // Allows next sequential commit hook to be processed.
+        // Relaxed 足够：commit hook 锁串行化顺序，marker 只作为同一协议下的阶段标记。
         self.committed_marker[txn_idx as usize]
             .store(CommitMarkerFlag::Committed as u8, Ordering::Relaxed);
 
@@ -729,15 +593,10 @@ impl SchedulerV2 {
         Ok(())
     }
 
-    /// Unlocks the `queueing_commits_lock`.
+    /// 释放顺序 commit hook 协调锁。
     ///
-    /// This method must be called by a worker after it has finished attempting to acquire
-    /// and process sequential commit hooks (i.e., after its loop calling
-    /// [SchedulerV2::start_commit] and [SchedulerV2::end_commit] is done.
-    ///
-    /// If the next transaction to commit (`next_to_commit_idx`) is ready (i.e., executed
-    /// and not halted), this method will "arm" the lock, signifying that new commit work
-    /// might be available.
+    /// 如果下一笔交易已经执行且调度器未停止，释放前会重新 `arm()`，提示其他 worker 仍可能有 commit
+    /// 工作可做；否则只解锁。
     pub(crate) fn commit_hooks_unlock(&self) {
         let next_to_commit_idx = self.next_to_commit_idx.load(Ordering::Relaxed);
         if next_to_commit_idx < self.num_txns
@@ -750,24 +609,15 @@ impl SchedulerV2 {
         self.queueing_commits_lock.unlock();
     }
 
-    /// Checks if the `post_commit_processing_queue` is empty.
-    ///
-    /// Returns `true` if there are no transactions awaiting post-commit processing,
-    /// `false` otherwise.
+    /// 检查 post-commit 队列是否为空。
     pub(crate) fn post_commit_processing_queue_is_empty(&self) -> bool {
         self.post_commit_processing_queue.is_empty()
     }
 
-    /// Returns the minimum transaction index that has not yet been scheduled (i.e.,
-    /// popped from the `execution_queue` by [ExecutionQueueManager::pop_next]).
+    /// 返回尚未被初次调度的最小交易 index。
     ///
-    /// This provides an indication of how far along the scheduler is in dispatching
-    /// initial execution tasks.
-    ///
-    /// The value is retrieved from [ExecutionQueueManager::min_never_scheduled_idx].
-    ///
-    /// Returns `Err(PanicError)` if the value read is inconsistent (e.g., greater
-    /// than `num_txns`).
+    /// 该值来自 `ExecutionQueueManager::min_never_scheduled_idx()`，用于冷校验区间上界。
+    /// 如果读取值超过 `num_txns`，说明调度状态损坏并返回 `PanicError`。
     pub(crate) fn min_never_scheduled_idx(&self) -> Result<TxnIndex, PanicError> {
         let ret = self
             .txn_statuses
@@ -782,30 +632,18 @@ impl SchedulerV2 {
         Ok(ret)
     }
 
-    /// Fetches the next task for a worker thread.
+    /// 为 worker 获取下一项任务。
     ///
-    /// This is the primary method workers call to get work from the scheduler.
-    /// The scheduler prioritizes tasks as follows:
-    /// 1.  **`Done`**: If [SchedulerV2::is_done] is true, it returns `TaskKind::Done`.
-    /// 2.  **`PostCommitProcessing`**: Attempts to pop a `txn_idx` from the
-    ///     `post_commit_processing_queue`. If successful, returns
-    ///     `TaskKind::PostCommitProcessing(txn_idx)`. If this was the last transaction
-    ///     (`num_txns - 1`), it also sets `is_done` to true.
-    /// 3.  **`Done` (if halted)**: If the `post_commit_processing_queue` is empty and
-    ///     [SchedulerV2::is_halted] is true, returns `TaskKind::Done`.
-    /// 4.  **`Execute`**: Attempts to pop a `txn_idx` from the main `execution_queue` via
-    ///     [ExecutionQueueManager::pop_next] (accessed through `txn_statuses`). If successful,
-    ///     it then calls [SchedulerV2::start_executing] to mark the transaction as `Executing`
-    ///     and get its current incarnation. If [SchedulerV2::start_executing] returns
-    ///     `Some(incarnation)`, it returns `TaskKind::Execute(txn_idx, incarnation)`. If
-    ///     [SchedulerV2::start_executing] returns `None`, it returns `TaskKind::NextTask`.
-    /// 5.  **`NextTask`**: If none of the above yield a task (e.g., queues are empty, no work
-    ///     to start), it returns `TaskKind::NextTask`, indicating the worker should try again.
+    /// 优先级为：
+    /// 1. 若 `is_done` 已发布，返回 `Done`。
+    /// 2. 若当前 worker 是冷校验 dedicated worker，优先处理达到阈值的模块冷校验。
+    /// 3. 优先消费 post-commit 队列，确保已提交交易的可并行收尾尽快完成；最后一笔 post-commit
+    ///    被弹出时设置 `is_done`。
+    /// 4. 若队列为空且已 halt，返回 `Done`。
+    /// 5. 从执行队列弹出 index，并在 `ExecutionStatuses` 中尝试切到 `Executing`。
+    /// 6. 没有任务时返回 `NextTask`。
     ///
-    /// Returns `Err(PanicError)` if an invariant is violated (e.g., commit queue closed).
-    ///
-    /// TODO: take worker ID, dedicate some workers to scan high priority tasks (can use armed lock).
-    /// We can also have different versions (e.g. for testing) of next_task.
+    /// TODO：让接口显式接收 worker ID 后，可指定部分 worker 扫描高优先级任务，或提供测试专用版本。
     pub(crate) fn next_task(&self, worker_id: u32) -> Result<TaskKind<'_>, PanicError> {
         if self.is_done() {
             return Ok(TaskKind::Done);
@@ -835,15 +673,11 @@ impl SchedulerV2 {
         Ok(TaskKind::NextTask)
     }
 
-    /// Checks invariants and prepares the scheduler state for executing a block epilogue txn at
-    /// block_epilogue_idx. If block_epilogue_idx is not the last txn, then the block must have
-    /// been cut, and the status must be adjusted to execute the next incarnation. In particular,
-    /// the status may not be 'Executing' (PanicError returned), as even speculative execution
-    /// when the block is halted must record the execution result and notify the scheduler (or
-    /// else the speculative outputs can't be cleaned up from the shared data structures).
+    /// 为 block epilogue 交易准备调度状态。
     ///
-    /// Otherwise, the status must be converted to 'Executing', possibly after aborting a previous
-    /// 'Executed' incarnation.
+    /// 如果 `block_epilogue_idx != num_txns`，说明块已经被截断，epilogue 需要在某个前缀位置重新执行。
+    /// 此时目标状态不能仍是 `Executing`：即使块已 halt，推测执行也必须先记录执行结果并通知调度器，
+    /// 否则共享多版本结构中的输出无法清理。正常情况下会把状态切到可执行的新 incarnation。
     pub(crate) fn prepare_for_block_epilogue(
         &self,
         block_epilogue_idx: TxnIndex,
@@ -856,38 +690,17 @@ impl SchedulerV2 {
         }
     }
 
-    /// Finalizes the execution of a transaction and processes its outcomes.
+    /// 完成一笔交易执行并处理由其输出引起的调度后果。
     ///
-    /// This method is called by a worker after it has finished executing a transaction
-    /// (identified by `abort_manager.owner_txn_idx` and `abort_manager.owner_incarnation`).
-    /// The `abort_manager` contains information about transactions that were invalidated
-    /// (i.e., need to be aborted) due to the writes of the just-executed transaction.
-    ///
-    /// Key actions performed:
-    /// 1.  **Extracts Data**: Takes ownership of the `invalidated_set` from the `abort_manager`.
-    /// 2.  **Record Aborted Dependencies**: If the executed `incarnation > 0`, records the
-    ///     transactions that were successfully aborted (from `invalidated_set`) as aborted
-    ///     dependencies of `txn_idx`. This is skipped for incarnation 0 as the initial writes
-    ///     might cause invalidations very different from the subsequent re-executions.
-    /// 3.  **Finish Aborts**: For each transaction in `invalidated_set` for which `start_abort`
-    ///     was successful (i.e., `Some(incarnation)` was stored by [AbortManager]), calls
-    ///     [ExecutionStatuses::finish_abort] to complete the abort process. These transactions
-    ///     are added to a `stall_propagation_queue`.
-    /// 4.  **Finish Own Execution**: Calls [ExecutionStatuses::finish_execution]
-    ///     to update the status of the just-executed transaction (e.g., to `Executed` or to
-    ///     `PendingScheduling` if it was aborted concurrently). If this call indicates the
-    ///     transaction is now `Executed` (returns true), `txn_idx` is also added to the
-    ///     `stall_propagation_queue`.
-    /// 5.  **Arm Commit Lock**: If the transaction is now `Executed` and it's either transaction 0
-    ///     or the preceding transaction (`txn_idx - 1`) is no longer `NotCommitted`, it arms
-    ///     the `queueing_commits_lock`, implying that `txn_idx` might be ready for commit.
-    /// 6.  **Update `executed_once_max_idx`**: If `incarnation == 0`, calls
-    ///     [SchedulerV2::try_increase_executed_once_max_idx].
-    /// 7.  **Propagate Stalls/Unstalls**: Calls [SchedulerV2::propagate] to recursively
-    ///     process stall/unstall signals based on the status changes of transactions in the
-    ///     `stall_propagation_queue`.
-    ///
-    /// Returns `Err(PanicError)` if any underlying status update fails.
+    /// `abort_manager` 按值传入，表示本函数取得 invalidation 集合的唯一所有权。收尾步骤包括：
+    /// 1. 消费 `AbortManager` 中的 invalidated set。
+    /// 2. 对 `incarnation > 0` 的执行，记录本次成功 abort 的下游依赖，用于后续 stall 传播；
+    ///    incarnation 0 的初始写可能与后续稳定写差异很大，因此不记录。
+    /// 3. 对 `start_abort()` 已成功的下游交易调用 `finish_abort()`，并加入 stall 传播队列。
+    /// 4. 调用 `ExecutionStatuses::finish_execution()` 完成 owner 交易自身状态转移。
+    /// 5. 若 owner 已可提交，并且前一交易不再是 `NotCommitted`，则 armed commit hook 锁。
+    /// 6. incarnation 0 完成后推进 `executed_once_max_idx`，释放被延迟的第一次重执行。
+    /// 7. 根据状态变化递归传播 stall/unstall。
     pub(crate) fn finish_execution<'a>(
         &'a self,
         abort_manager: AbortManager<'a>,
@@ -895,15 +708,14 @@ impl SchedulerV2 {
         let (txn_idx, incarnation, invalidated_set) = abort_manager.take();
 
         if txn_idx == self.num_txns {
-            // Must be the block epilogue txn.
+            // `num_txns` 位置只可能是额外的 block epilogue 交易，不参与普通调度队列。
             return Ok(None);
         }
 
         if incarnation > 0 {
-            // Record aborted dependencies. Only recording for incarnations > 0 is in line with the
-            // optimistic value validation principle of Block-STMv2. 0-th incarnation might invalidate
-            // due to the first write, but later incarnations could make the same writes - in which case
-            // there is no need to record (and stall, etc) the corresponding dependency.
+            // 只记录非初次执行的 abort 依赖，符合 v2 的 optimistic value validation 思路：
+            // 初次写可能造成大量一次性 invalidation，而后续 incarnation 可能写回相同路径，此时记录
+            // stall 会带来多余保守性。
             self.aborted_dependencies[txn_idx as usize]
                 .lock()
                 .record_dependencies(invalidated_set.keys().copied());
@@ -927,10 +739,8 @@ impl SchedulerV2 {
                 || self.committed_marker[txn_idx as usize - 1].load(Ordering::Relaxed)
                     != CommitMarkerFlag::NotCommitted as u8
             {
-                // If the committed marker is NOT_COMMITTED by the time the last execution of a
-                // transaction finishes, then considering the lowest such index, arming will occur
-                // either because txn_idx = 0 (base case), or after the marker is set, in the
-                // commits_hooks_unlock method (which checks the executed status).
+                // 若前一交易 marker 仍是 `NotCommitted`，最低的这类 index 会在以下两种情况下 armed：
+                // `txn_idx = 0` 的基本情形，或前一 marker 更新后由 `commit_hooks_unlock()` 检查执行状态。
                 self.queueing_commits_lock.arm();
             }
         }
@@ -939,38 +749,26 @@ impl SchedulerV2 {
             self.try_increase_executed_once_max_idx(txn_idx);
         }
 
-        // Handle recursive propagation of add / remove stall.
+        // 递归处理 add/remove stall 的传播队列。
         self.propagate(stall_propagation_queue)?;
 
         Ok(maybe_module_validation_requirements)
     }
 
-    /// Sets the scheduler to a halted state.
+    /// 把调度器置为 halted 状态。
     ///
-    /// This is an atomic operation. Once halted, [SchedulerV2::is_halted] will return `true`,
-    /// and [SchedulerV2::next_task] will start returning `TaskKind::Done` once the
-    /// `post_commit_processing_queue` is empty.
-    /// This is typically used to signal an abnormal termination or a need to stop processing
-    /// transactions beyond a certain index.
-    ///
-    /// Returns `true` if this call actually changed the state from not-halted to halted,
-    /// `false` if it was already halted.
+    /// 该操作使用 `SeqCst`，让所有 worker 以统一顺序观察 halt。halt 后不再分发新的执行任务；
+    /// 已进入 post-commit 队列的任务仍会被消费，队列为空后 `next_task()` 返回 `Done`。
+    /// 返回值表示本次调用是否真正完成了从未停止到停止的状态切换。
     pub(crate) fn halt(&self) -> bool {
-        // TODO(BlockSTMv2): Notify waiting workers when supported.
+        // TODO(BlockSTMv2)：支持等待 worker 后，需要在这里通知等待者。
         !self.is_halted.swap(true, Ordering::SeqCst)
     }
 
-    /// Checks if the scheduler is globally halted or if a specific transaction incarnation
-    /// has been aborted.
+    /// 检查全局 halt 或指定交易 incarnation 是否已开始 abort。
     ///
-    /// This is used by workers during transaction execution to determine if they should
-    /// stop processing early.
-    ///
-    /// - Returns `true` if [SchedulerV2::is_halted] is true.
-    /// - If not globally halted and `incarnation == 0`, returns `false` (0-th incarnation
-    ///   is never aborted early to ensure its speculative writes are produced).
-    /// - Otherwise (not halted, `incarnation > 0`), returns the result of
-    ///   [ExecutionStatuses::already_started_abort].
+    /// worker 在执行中轮询该函数以决定是否提前停止当前 incarnation。incarnation 0 即使已经被
+    /// invalidation，也不会因为 abort 提前中断；它必须产生初始推测写，供后续智能调度和第一次重执行参考。
     #[inline]
     pub(crate) fn is_halted_or_aborted(&self, txn_idx: TxnIndex, incarnation: Incarnation) -> bool {
         if self.is_halted() {
@@ -978,8 +776,7 @@ impl SchedulerV2 {
         }
 
         if incarnation == 0 {
-            // Never interrupt the 0-th incarnation due to an early abort to get the first output
-            // estimation (even if it is based on invalidated reads).
+            // 第 0 次执行不能因早期 abort 中断，因为系统需要它的初始输出估计，即使该输出基于已失效读。
             return false;
         }
 
@@ -987,23 +784,16 @@ impl SchedulerV2 {
             .already_started_abort(txn_idx, incarnation)
     }
 
-    // An interface for a particular transaction to be aborted directly, without abort manager.
-    // Abort manager is used with finish_execution API, which is a part of push invalidation
-    // flow and a core logic of BlockSTMv2. The direct_abort API below is targeted for other
-    // scenarios in which direct access to the abort functionality is helpful.
+    // 直接 abort 某个交易版本，不经过 `AbortManager`。
     //
-    // This is currently used in three scenarios:
-    // (1) when processing dependencies (if the heuristics determines the txn is better to be
-    // speculatively aborted, e.g. since it is low priority and likely to be invalidated.
-    // Since the status must be Executing, we do not bother with propagating add / remove stall.
-    // TODO(BlockSTMv2): Consider adding this functionality.
-    // (2) when re-executing a txn during commit, i.e. due to a delayed field invalidation or
-    // for applying certain outputs of module publishing txn to the shared data structures.
-    // In this case, the caller needs to re-execute the txn itself, and start_next_incarnation
-    // parameter is set to true. This ensures the status was Executed, and atomically turns into
-    // Executing bypassing PendingScheduling to make sure it is not assigned to a different worker
-    // by the scheduler / QueueingCommitManager.
-    // (3) The module validation pass can cause invalidation, which requires aborting.
+    // `AbortManager` 绑定在 `finish_execution()` 的 push invalidation 主路径上；这里提供给其他
+    // 需要直接访问 abort 功能的场景：
+    // 1. 处理依赖时，启发式认为某交易优先级低且很可能再次失效，可直接 speculative abort。
+    //    此时状态必须是 `Executing`，当前不传播 add/remove stall。TODO(BlockSTMv2)：评估是否补齐传播。
+    // 2. commit 期间重执行交易，例如 delayed field invalidation，或为了把模块发布交易的部分输出应用到
+    //    共享结构。调用方会自己执行下一 incarnation，因此 `start_next_incarnation = true` 会要求状态为
+    //    `Executed`，并原子切到 `Executing`，绕过 `PendingScheduling`，防止 scheduler 把任务交给其他 worker。
+    // 3. 模块冷校验失败也会触发 invalidation，需要直接 abort。
     pub(crate) fn direct_abort(
         &self,
         txn_idx: TxnIndex,
@@ -1060,7 +850,10 @@ impl SchedulerV2 {
         )
     }
 
-    /// Called from the executor when validation requirement has been fulfilled.
+    /// executor 完成某项冷校验要求后调用。
+    ///
+    /// `was_deferred` 表示该要求曾挂在正在执行的交易上；这种情况下完成信号走 deferred 状态数组，
+    /// 否则必须紧跟一次 `get_validation_requirement_to_process()` 返回的普通处理任务。
     pub(crate) fn finish_cold_validation_requirement(
         &self,
         worker_id: u32,
@@ -1079,10 +872,10 @@ impl SchedulerV2 {
     }
 }
 
-/// Private interfaces
+/// `SchedulerV2` 的内部辅助接口。
 impl SchedulerV2 {
-    // TODO(BlockSTMv2): Tests for SchedulerV2 handling of cold validation requirements.
-    // (currently covered by cold validation tests & proptests).
+    // TODO(BlockSTMv2)：为 scheduler 层冷校验集成补充专门测试；当前主要由 cold validation 测试和
+    // proptest 覆盖。
     fn handle_cold_validation_requirements(
         &self,
         worker_id: u32,
@@ -1094,6 +887,7 @@ impl SchedulerV2 {
             return Ok(None);
         }
 
+        // 这里的 `next_commit` 只用于调整冷校验处理优先级；提交正确性仍由 `start_commit()` 的锁内检查保证。
         let next_commit = self.next_to_commit_idx.load(Ordering::Relaxed);
         let threshold = next_commit + self.num_workers as TxnIndex * 3 + 4;
         if let Some((
@@ -1107,12 +901,9 @@ impl SchedulerV2 {
             .cold_validation_requirements
             .get_validation_requirement_to_process(
                 worker_id,
-                // Heuristic formula for when the cold validation requirement should be
-                // processed, based on the distance from the last committed index, and
-                // increasing linearly with the number of workers. If a requirement is for
-                // a txn with an index higher than the computed threshold, then the worker
-                // prioritizes other tasks, with additional benefit that when an incarnation
-                // aborts, its requirements become outdated and no need to be processed.
+                // 冷校验处理阈值是启发式：距离最后提交 index 越近优先级越高，阈值随 worker 数量线性扩大。
+                // 若某要求对应的交易 index 高于阈值，worker 先处理其他任务；如果该 incarnation 之后被 abort，
+                // 对应要求会自然过期，避免浪费校验。
                 threshold,
                 &self.txn_statuses,
             )?
@@ -1125,8 +916,7 @@ impl SchedulerV2 {
                 )?;
 
                 if defer_outcome == Some(false) {
-                    // defer call did not succeed because the incarnation had finished execution.
-                    // Ask the caller (the dedicated worker) to process the requirements normally.
+                    // defer 失败是因为 incarnation 已完成执行；让 dedicated worker 立即按普通任务处理。
                     return Ok(Some(TaskKind::ModuleValidation(
                         txn_idx,
                         incarnation,
@@ -1139,12 +929,11 @@ impl SchedulerV2 {
                         worker_id,
                         txn_idx,
                         incarnation,
-                        // When the defer call was not successful because the requirements were no
-                        // longer relevant, validation_still_needed parameter must be passed as false.
+                        // 若 defer 未成功是因为要求已经过期，`validation_still_needed` 必须传 false。
                         defer_outcome == Some(true),
                     )?;
             } else {
-                // Cheap check for whether the requirement is already outdated.
+                // 便宜检查：若目标 incarnation 已开始 abort，该冷校验要求已经过期。
                 if self
                     .txn_statuses
                     .already_started_abort(txn_idx, incarnation)
@@ -1163,11 +952,9 @@ impl SchedulerV2 {
         Ok(None)
     }
 
-    // Called when considering committing a txn. At this point, the commit hooks lock is held by
-    // the caller, and the marker here should be 'COMMITTED'. NOT_COMMITTED means the previous
-    // call to [SchedulerV2::start_commit] that increased the index did not set the status,
-    // while PENDING_COMMIT_HOOK would imply the caller never made the end_commit call
-    // (should only happen in error scenarios).
+    // 尝试提交交易前的 marker 不变量检查。调用方已持有 commit hook 锁；前一个 index 的 marker
+    // 必须是 `Committed`。`NotCommitted` 表示之前推进 index 后未设置状态；`CommitStarted`
+    // 表示调用方漏掉 `end_commit()`，只应出现在错误路径。
     fn commit_marker_invariant_check(
         &self,
         next_to_commit_idx: TxnIndex,
@@ -1189,6 +976,8 @@ impl SchedulerV2 {
         match self.post_commit_processing_queue.pop() {
             Ok(txn_idx) => {
                 if txn_idx == self.num_txns - 1 {
+                    // 最后一笔 post-commit 被领取后，所有后置任务都已分发完成。`SeqCst` 与读取端
+                    // `Acquire` 配合，让 worker 以一致顺序观察完成状态。
                     self.is_done.store(true, Ordering::SeqCst);
                 }
                 Ok(Some(txn_idx))
@@ -1200,105 +989,62 @@ impl SchedulerV2 {
         }
     }
 
-    /// Propagates stall or unstall signals recursively through the dependency graph.
+    /// 通过 abort 依赖图递归传播 stall 或 unstall。
     ///
-    /// This method processes a `stall_propagation_queue` containing transaction indices
-    /// whose states might have changed (e.g., executed, aborted, stalled, unstalled).
-    /// For each `task_idx` popped from the queue:
-    /// 1. It acquires a lock on `self.aborted_dependencies[task_idx]`.
-    /// 2. It checks the current status of `task_idx` using `txn_statuses`:
-    ///    - If `task_idx` is [ExecutionStatuses::shortcut_executed_and_not_stalled]
-    ///      (meaning executed and not currently considered stalled by `ExecutionStatuses`),
-    ///      it calls [AbortedDependencies::remove_stall] on its [AbortedDependencies].
-    ///      This, in turn, might add more indices (dependencies of `task_idx` that
-    ///      were unstalled) to the `stall_propagation_queue`.
-    ///    - Otherwise (if `task_idx` is not executed or is stalled), it calls
-    ///      [AbortedDependencies::add_stall] on its [AbortedDependencies]. This might
-    ///      add more indices (dependencies of `task_idx` that were stalled) to the
-    ///      `stall_propagation_queue`.
+    /// 队列中保存状态可能变化的交易 index。每次弹出最小 index，先锁住它的
+    /// `aborted_dependencies`，再根据 `ExecutionStatuses` 当前状态决定：
+    /// - 若该交易已执行且未 stall，则对它的下游依赖传播 `remove_stall()`。
+    /// - 否则传播 `add_stall()`。
     ///
-    /// The process continues until the `stall_propagation_queue` is empty.
-    /// This mechanism ensures that stall states are consistently propagated based on the
-    /// most up-to-date status of transactions.
+    /// 每个交易只依赖更高 index，队列按升序处理，因此递归传播会终止。
     fn propagate(&self, mut stall_propagation_queue: BTreeSet<usize>) -> Result<(), PanicError> {
-        // Dependencies of each transaction always have higher indices than the transaction itself.
-        // This means that the stall propagation queue is always processed in ascending order of
-        // transaction indices, and that the processing loop is guaranteed to terminate.
+        // 每笔交易的依赖者总是更高 index；升序处理传播队列可避免回到更低 index 形成循环。
         while let Some(task_idx) = stall_propagation_queue.pop_first() {
-            // Make sure the conditions are checked under dependency lock.
+            // 在依赖锁内检查状态并传播，避免依赖集合移动与状态判断错位。
             let mut aborted_deps_guard = self.aborted_dependencies[task_idx].lock();
 
-            // Checks the current status to determine whether to propagate add / remove stall,
-            // calling which only affects its currently not_stalled (or stalled) dependencies.
-            // Allows to store indices in propagation queue (not add or remove commands) & avoids
-            // handling corner cases such as merging commands (as propagation process is not atomic).
+            // 队列只保存 index，而不是 add/remove 命令；每次根据最新状态重新判断传播方向。
+            // 这样可以避免非原子传播过程中合并相反命令的复杂边界。
             if self
                 .txn_statuses
                 .shortcut_executed_and_not_stalled(task_idx)
             {
-                // Still makes sense to propagate remove_stall.
+                // 当前交易已经可作为稳定依赖，传播解除 stall。
                 aborted_deps_guard
                     .remove_stall(&self.txn_statuses, &mut stall_propagation_queue)?;
             } else {
-                // Not executed or stalled - still makes sense to propagate add_stall.
+                // 当前交易尚不稳定或自身仍 stalled，传播 add stall。
                 aborted_deps_guard.add_stall(&self.txn_statuses, &mut stall_propagation_queue)?;
             }
         }
         Ok(())
     }
 
-    /// Initiates the abort process for a specific transaction incarnation via `ExecutionStatuses`.
+    /// 通过 `ExecutionStatuses` 启动指定交易 incarnation 的 abort。
     ///
-    /// This is a wrapper around [ExecutionStatuses::start_abort]. If the abort is successfully
-    /// initiated (i.e., [ExecutionStatuses::start_abort] returns `Ok(true)`):
-    /// - Increments the `SPECULATIVE_ABORT_COUNT` counter.
-    /// - Clears any speculative transaction logs for the `txn_idx` (as its current execution
-    ///   attempt is being aborted).
-    ///
-    /// Returns the result of [ExecutionStatuses::start_abort].
+    /// 这里只封装状态机调用；指标和 speculative log 清理由调用链的更外层执行器负责。
     fn start_abort(&self, txn_idx: TxnIndex, incarnation: Incarnation) -> Result<bool, PanicError> {
         self.txn_statuses.start_abort(txn_idx, incarnation)
     }
 
-    /// Initiates the execution of a transaction via `ExecutionStatuses`.
+    /// 通过 `ExecutionStatuses` 尝试把交易切到 `Executing`。
     ///
-    /// This is a direct wrapper around [ExecutionStatuses::start_executing]. It attempts to
-    /// transition the transaction at `txn_idx` to the `Executing` state.
-    ///
-    /// Returns `Ok(Some(incarnation))` if successful, `Ok(None)` if the transaction
-    /// was not in a state to start execution (e.g., not `PendingScheduling`), or
-    /// `Err(PanicError)` if an error occurs within `ExecutionStatuses`.
+    /// 成功返回当前 incarnation；返回 `None` 表示该交易已不处于可执行调度状态。
     fn start_executing(&self, txn_idx: TxnIndex) -> Result<Option<Incarnation>, PanicError> {
         self.txn_statuses.start_executing(txn_idx)
     }
 
-    /// Attempts to advance the `executed_once_max_idx` watermark.
+    /// 尝试推进 `executed_once_max_idx` 初次执行水位。
     ///
-    /// This watermark tracks the highest contiguous transaction index `i` such that all
-    /// transactions `0..i` have been executed at least once.
-    ///
-    /// This method is typically called when a transaction `txn_idx` finishes its 0-th incarnation.
-    /// If `executed_once_max_idx` is currently equal to `txn_idx`, it means `txn_idx` might
-    /// be the transaction completing a contiguous block of first-time executions.
-    /// The method then iterates from `txn_idx` upwards, checking `[ExecutionStatuses::ever_executed]`
-    /// for each subsequent transaction `idx`. For each `idx` that has been executed at least once:
-    /// - `executed_once_max_idx` is updated to `idx + 1`.
-    /// - If `idx` is found to be [ExecutionStatuses::pending_scheduling_and_not_stalled], it is
-    ///   re-added to the `execution_queue`. This handles cases where a transaction `idx` might
-    ///   have been scheduled for re-execution (e.g., its first re-execution) but was deferred
-    ///   because `executed_once_max_idx` was less than `idx`. Now that the watermark is advancing
-    ///   past `idx`, it can be truly scheduled.
-    /// The iteration stops when an `idx` is encountered that has not `ever_executed` or when
-    /// `num_txns` is reached.
+    /// 当交易 `txn_idx` 的 incarnation 0 完成时调用。如果当前水位正好等于 `txn_idx`，说明它可能补齐了
+    /// 一个连续前缀；函数会向后扫描所有已经 `ever_executed` 的交易，并把被第一次重执行延迟的
+    /// `pending_scheduling_and_not_stalled` 交易重新加入执行队列。
     fn try_increase_executed_once_max_idx(&self, txn_idx: TxnIndex) {
         let execution_queue_manager = self.txn_statuses.get_execution_queue_manager();
-        // Synchronization is provided by the ordering of [SchedulerV2::finish_execution]
-        // updating the transaction inner status (under lock), and the ever_executed
-        // check below, which also acquires the lock. In particular, ordering is as follows:
-        // (a) finish_execution(idx) with idx lock -> executed_idx == txn_idx check
-        // (b) increment executed_idx to txn_idx -> ever_executed check under lock
-        // Note that (classic flags principle), in case when ever_executed check fails,
-        // executed_idx == txn_idx check is guaranteed to succeed.
+        // 同步依赖状态锁，而不是下面的 Relaxed 原子本身：
+        // 1. `finish_execution(idx)` 在 idx 状态锁下写入内部状态。
+        // 2. 这里检查 `executed_once_max_idx == txn_idx` 后，递增水位并在状态锁下调用 `ever_executed()`。
+        // 经典 flag 原则：如果 `ever_executed()` 失败，后续完成该 index 的线程仍会看到水位等于自己。
         if execution_queue_manager
             .executed_once_max_idx
             .load(Ordering::Relaxed)
@@ -1306,24 +1052,17 @@ impl SchedulerV2 {
         {
             let mut idx = txn_idx;
             while idx < self.num_txns && self.txn_statuses.ever_executed(idx) {
-                // A successful check of ever_executed holds idx-th status lock and follows an
-                // increment of executed_once_max_idx to idx in the prior loop iteration.
+                // 成功的 `ever_executed()` 检查持有第 idx 个状态锁，并且发生在上一轮把水位推进到 idx 之后。
                 execution_queue_manager
                     .executed_once_max_idx
                     .store(idx + 1, Ordering::Relaxed);
 
-                // Note: for first re-execution, [ExecutionQueueManager::add_to_schedule] adds
-                // an index to the execution queue only once executed_once_max_idx >= idx.
-                // We need to ensure that re-execution is not missed due to a concurrency
-                // race where after the index is added to the execution queue below, it gets
-                // removed by [ExecutionStatuses::add_stall] but not re-added due to the
-                // aforementioned check after [ExecutionStatuses::remove_stall]. This holds
-                // because stall can only remove idx from the execution queue while holding
-                // the idx-th status lock, which would have to be after ever_executed, and
-                // the corresponding remove_stall would hence acquire the same lock even later,
-                // and hence be guaranteed to observe executed_once_max_idx >= idx.
-
-                // TODO(BlockSTMv2): Audit / should we keep ever_executed lock instead of re-acquiring.
+                // 第一次重执行只有在 `executed_once_max_idx >= idx` 时才会入队。这里必须保证不会出现：
+                // 我们刚把 idx 入队，随后 `add_stall()` 在状态锁下移除它，而对应 `remove_stall()` 又因为
+                // 旧水位判断没有重新入队。该竞态不会发生，因为 stall/remove_stall 都必须晚于本次
+                // `ever_executed()` 的状态锁，并会观察到已经推进的水位。
+                //
+                // TODO(BlockSTMv2)：审计是否应保持 `ever_executed` 的锁，而不是重新获取。
                 if self.txn_statuses.pending_scheduling_and_not_stalled(idx) {
                     execution_queue_manager.execution_queue.lock().insert(idx);
                 }
@@ -1334,10 +1073,12 @@ impl SchedulerV2 {
     }
 
     fn is_done(&self) -> bool {
+        // 与 `pop_post_commit_task()` 中的 `SeqCst` store 配合；看到 true 后 worker 不再拉取任务。
         self.is_done.load(Ordering::Acquire)
     }
 
     fn is_halted(&self) -> bool {
+        // 与 `halt()` 的 `SeqCst` swap 配合；看到 true 后 worker 停止分发新的执行任务。
         self.is_halted.load(Ordering::Acquire)
     }
 }
@@ -1349,7 +1090,7 @@ mod tests {
     use claims::{assert_err, assert_none, assert_ok, assert_ok_eq, assert_some_eq};
 
     impl CommitResult {
-        /// Returns the (txn_idx, incarnation) if Ready, None otherwise.
+        /// 如果结果是 `Ready`，返回 `(txn_idx, incarnation)`；否则返回 `None`。
         pub(crate) fn ready(self) -> Option<(TxnIndex, Incarnation)> {
             match self {
                 CommitResult::Ready(txn_idx, incarnation) => Some((txn_idx, incarnation)),
@@ -1362,7 +1103,7 @@ mod tests {
     use std::cmp::min;
     use test_case::test_case;
 
-    // Helper function to invalidate all transactions after a given index
+    // 测试辅助函数：把指定 index 之后的所有交易标记为 invalidated。
     fn invalidate_after_index(
         abort_manager: &mut AbortManager,
         invalidated_set: &mut BTreeSet<(TxnIndex, Incarnation)>,
@@ -1400,12 +1141,12 @@ mod tests {
     fn stall_aborted_dependencies() {
         let mut stall_propagation_queue = BTreeSet::new();
 
-        // num_txns is 6.
+        // `num_txns` 为 6。
         let statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(6), vec![
                 ExecutionStatus::new(),
                 ExecutionStatus::new(),
-                // Statuses for txn_idx 2, 3, 4 have incarnation > 0 and different inner status.
+                // `txn_idx` 为 2、3、4 的状态都使用非 0 incarnation，并覆盖不同内部状态。
                 ExecutionStatus::new_for_test(
                     StatusWithIncarnation::new_for_test(SchedulingStatus::PendingScheduling, 1),
                     0,
@@ -1421,7 +1162,7 @@ mod tests {
                     StatusWithIncarnation::new_for_test(SchedulingStatus::Executed, 1),
                     0,
                 ),
-                // Status for txn 5 is already stalled.
+                // 交易 5 的状态已经处于 stalled。
                 ExecutionStatus::new_for_test(
                     StatusWithIncarnation::new_for_test(SchedulingStatus::PendingScheduling, 1),
                     1,
@@ -1435,26 +1176,25 @@ mod tests {
         assert_ok!(deps.add_stall(&statuses, &mut stall_propagation_queue));
         assert!(deps.is_stalled);
         deps.not_stalled_deps.insert(0);
-        // Err because of incarnation 0.
+        // incarnation 0 不应被该路径 stall，因此返回错误。
         assert_err!(deps.add_stall(&statuses, &mut stall_propagation_queue));
-        // From now on, mark 0 as already stalled.
+        // 后续把 0 视为已 stalled，避免该错误分支影响其余断言。
         assert!(deps.stalled_deps.insert(0));
         assert!(deps.not_stalled_deps.remove(&0));
 
-        // Successful stall when status requires execution must remove 2 from execution
-        // queue, while different status or unsuccessful stall should not.
+        // 当状态需要执行且 stall 成功时，交易 2 必须从执行队列移除；其他状态或失败 stall 不应移除。
         manager.execution_queue.lock().clear();
         manager.execution_queue.lock().append(&mut (2..6).collect());
         deps.not_stalled_deps.append(&mut (2..6).collect());
         assert_ok!(deps.add_stall(&statuses, &mut stall_propagation_queue));
 
-        // Check the results: execution queue, propagation_queue, deps.stalled & not_stalled.
+        // 检查执行队列、传播队列以及 stalled/not_stalled 集合。
         assert_eq!(manager.execution_queue.lock().len(), 3);
         for i in 3..6 {
             assert!(manager.execution_queue.lock().contains(&i));
         }
 
-        // 5 is not in the propagation queue because it was already stalled.
+        // 交易 5 已经 stalled，因此不会再次进入传播队列。
         assert_eq!(stall_propagation_queue.len(), 3);
         for i in 2..5 {
             assert!(stall_propagation_queue.contains(&i));
@@ -1472,7 +1212,7 @@ mod tests {
     fn remove_stall_aborted_dependencies() {
         let mut stall_propagation_queue = BTreeSet::new();
 
-        // num_txns is 8.
+        // `num_txns` 为 8。
         let mut statuses =
             ExecutionStatuses::new_for_test(ExecutionQueueManager::new_for_test(6), vec![
                 ExecutionStatus::new_for_test(
@@ -1480,9 +1220,8 @@ mod tests {
                     0,
                 ),
                 ExecutionStatus::new(),
-                // For the next 3 statuses, executed_once_max_idx will be >= their
-                // indices. Only 4 should be add to execution queue, as 2 and 3 do
-                // not require execution. All should be added to propagation queue.
+                // 接下来 3 个状态的 index 都不超过 `executed_once_max_idx`。只有 4 需要重新入执行队列，
+                // 因为 2 和 3 不需要执行；三者都应进入传播队列。
                 ExecutionStatus::new_for_test(
                     StatusWithIncarnation::new_for_test(
                         SchedulingStatus::Executing(BTreeSet::new()),
@@ -1498,8 +1237,7 @@ mod tests {
                     StatusWithIncarnation::new_for_test(SchedulingStatus::PendingScheduling, 1),
                     1,
                 ),
-                // For below statuses, executed_once_max_idx will be < their indices:
-                // we will test is_first_incarnation behavior.
+                // 下面的状态 index 大于 `executed_once_max_idx`，用于测试第一次重执行的延迟行为。
                 ExecutionStatus::new_for_test(
                     StatusWithIncarnation::new_for_test(SchedulingStatus::PendingScheduling, 1),
                     1,
@@ -1508,8 +1246,7 @@ mod tests {
                     StatusWithIncarnation::new_for_test(SchedulingStatus::PendingScheduling, 2),
                     1,
                 ),
-                // Should not be added to the queues, as num_stalls = 2 (status
-                // remains stalled after call).
+                // `num_stalls = 2`，解除一次后仍然 stalled，因此不应加入任何队列。
                 ExecutionStatus::new_for_test(
                     StatusWithIncarnation::new_for_test(SchedulingStatus::PendingScheduling, 2),
                     2,
@@ -1522,19 +1259,19 @@ mod tests {
         assert_ok!(deps.remove_stall(&statuses, &mut stall_propagation_queue));
         assert!(!deps.is_stalled);
         deps.stalled_deps.insert(0);
-        // Removing stall should fail because num_stalls = 0.
+        // `num_stalls = 0` 时解除 stall 应失败。
         assert_err!(deps.remove_stall(&statuses, &mut stall_propagation_queue));
         *statuses.get_status_mut(0) = ExecutionStatus::new_for_test(
             StatusWithIncarnation::new_for_test(SchedulingStatus::PendingScheduling, 0),
             1,
         );
-        // Removing stall should fail because incarnation = 0.
+        // incarnation 0 不能走该解除路径。
         assert_err!(deps.remove_stall(&statuses, &mut stall_propagation_queue));
 
         let manager = &statuses.get_execution_queue_manager();
         manager.executed_once_max_idx.store(4, Ordering::Relaxed);
 
-        // From now on, ignore status for index 0 (mark as not_stalled):
+        // 后续忽略 index 0，把它标记成 not_stalled。
         assert!(deps.not_stalled_deps.insert(0));
         assert!(deps.stalled_deps.remove(&0));
 
@@ -1542,7 +1279,7 @@ mod tests {
         deps.stalled_deps.append(&mut (2..8).collect());
         assert_ok!(deps.remove_stall(&statuses, &mut stall_propagation_queue,));
 
-        // Check the results: scheduling queue, propagation_queue, deps.stalled & not_stalled.
+        // 检查调度队列、传播队列以及 stalled/not_stalled 集合。
         assert_eq!(manager.execution_queue.lock().len(), 2);
         for i in [4, 6].iter() {
             assert!(manager.execution_queue.lock().contains(i));
@@ -1573,15 +1310,13 @@ mod tests {
         scheduler.propagate(BTreeSet::from(test_indices)).unwrap();
         for idx in test_indices {
             assert!(scheduler.aborted_dependencies[idx].lock().is_stalled);
-            // Propagate does not call stall for the status itself, only
-            // propagates to aborted dependencies based on the status (assumption
-            // being the status is already updated, e.g. due to propagation).
+            // `propagate()` 不会修改起点自身状态，只会基于当前已更新状态向 abort 依赖传播。
             assert!(!scheduler.txn_statuses.get_status(idx as u32).is_stalled());
         }
 
         scheduler.aborted_dependencies[0].lock().is_stalled = false;
 
-        // Add 4 as dependency of 2 and get its stall removed.
+        // 把 4 记录为 2 的依赖，并验证解除 stall 能传播到它。
         scheduler.aborted_dependencies[2]
             .lock()
             .stalled_deps
@@ -1590,7 +1325,7 @@ mod tests {
         assert_some_eq!(scheduler.start_executing(4).unwrap(), 0);
         assert_ok!(scheduler.txn_statuses.finish_execution(2, 0));
         assert_ok!(scheduler.txn_statuses.finish_execution(4, 0));
-        // Propagate starts at 2 (does not call remove stall), but will call remove on 4.
+        // 从 2 开始传播时不会对 2 自身 remove stall，但会对 4 调用 remove。
         assert_ok_eq!(scheduler.txn_statuses.add_stall(4), true);
         assert!(scheduler.txn_statuses.get_status(4).is_stalled());
         scheduler.propagate(BTreeSet::from([2])).unwrap();
@@ -1658,44 +1393,43 @@ mod tests {
         let scheduler = SchedulerV2::new(10, 1);
         let mut abort_manager = AbortManager::new(2, 0, &scheduler);
 
-        // Check initial state - no invalidations should be recorded
+        // 初始状态下不应记录任何 invalidation。
         assert!(abort_manager.invalidated_dependencies.is_empty());
 
         let scenario = FailScenario::setup();
         assert!(fail::has_failpoints());
 
-        // Test invalidating lower version (error), start_abort (not called) via failpoint.
+        // 通过 failpoint 验证低版本 invalidation 会报错，且不会调用 `start_abort()`。
         fail::cfg("abort-manager-start-abort-none", "panic").unwrap();
         assert_err!(abort_manager.invalidate(1, 0));
         assert_err!(abort_manager.invalidate(2, 0)); // same version
         assert_err!(abort_manager.invalidate(0, 0));
 
-        // Test case where start_abort returns None (simulating false)
+        // 模拟 `start_abort()` 返回 None 的情况。
         fail::cfg("abort-manager-start-abort-none", "return").unwrap();
         assert_ok!(abort_manager.invalidate(3, 0));
         assert_some_eq!(abort_manager.invalidated_dependencies.get(&3), &None);
         fail::remove("abort-manager-start-abort-none");
-        // Make sure None can get replaced with an incarnation.
+        // 确认之前的 None 可被后续成功 abort 的 incarnation 替换。
         fail::cfg("abort-manager-start-abort-some", "return").unwrap();
         assert_ok!(abort_manager.invalidate(3, 2));
         assert_some_eq!(abort_manager.invalidated_dependencies.get(&3), &Some(2));
 
-        // Test case where start_abort returns Some(incarnation).
+        // 模拟 `start_abort()` 成功返回 incarnation。
         assert_ok!(abort_manager.invalidate(4, 0));
         assert_some_eq!(abort_manager.invalidated_dependencies.get(&4), &Some(0));
 
-        // Test occupied entry with Some value - error if lower incarnation start_aborted.
+        // 已有 Some 值时，再尝试更高 incarnation 应触发不变量错误。
         fail::cfg("abort-manager-start-abort-some", "panic").unwrap();
         assert_err!(abort_manager.invalidate(4, 1));
         assert_some_eq!(abort_manager.invalidated_dependencies.get(&4), &Some(0));
 
-        // Test invalidating with equal incarnation as stored - should be ignored.
-        // Configure failpoint to panic but it shouldn't be called since incarnation matches.
+        // 与已存 incarnation 相同的 invalidation 应被忽略；failpoint 不应被触发。
         assert_ok!(abort_manager.invalidate(4, 0));
         assert_some_eq!(abort_manager.invalidated_dependencies.get(&4), &Some(0));
         fail::remove("abort-manager-start-abort");
 
-        // Test multiple invalidations for different transactions
+        // 验证不同交易的多条 invalidation 可同时保存。
         fail::cfg("abort-manager-start-abort-some", "return").unwrap();
         assert_ok!(abort_manager.invalidate(5, 2));
         assert_ok!(abort_manager.invalidate(6, 4));
@@ -1703,8 +1437,7 @@ mod tests {
         assert_some_eq!(abort_manager.invalidated_dependencies.get(&6), &Some(4));
         fail::remove("abort-manager-start-abort-some");
 
-        // Test that invalidations are preserved after multiple calls (in different order),
-        // and that lower incarnations are ignored.
+        // 验证多次调用和不同顺序不会破坏已有记录，较低 incarnation 会被忽略。
         fail::cfg("abort-manager-start-abort-some", "panic").unwrap();
         assert_ok!(abort_manager.invalidate(5, 1));
         assert_err!(abort_manager.invalidate(5, 4));
@@ -1721,11 +1454,11 @@ mod tests {
         let scheduler = SchedulerV2::new(10, 1);
         let mut abort_manager = AbortManager::new(2, 0, &scheduler);
 
-        // Set up failpoint before running test
+        // 测试开始前配置 failpoint。
         let scenario = FailScenario::setup();
         assert!(fail::has_failpoints());
 
-        // Record some invalidations with specific failpoint configurations.
+        // 在指定 failpoint 配置下记录几条 invalidation。
         fail::cfg("abort-manager-start-abort-none", "return").unwrap();
         assert_ok!(abort_manager.invalidate(3, 0));
         fail::remove("abort-manager-start-abort-none");
@@ -1733,13 +1466,13 @@ mod tests {
         assert_ok!(abort_manager.invalidate(4, 1));
         assert_ok!(abort_manager.invalidate(5, 2));
 
-        // Verify the invalidations before taking them.
+        // 在消费 manager 前检查记录内容。
         assert_eq!(abort_manager.invalidated_dependencies.len(), 3);
         assert_some_eq!(abort_manager.invalidated_dependencies.get(&3), &None);
         assert_some_eq!(abort_manager.invalidated_dependencies.get(&4), &Some(1));
         assert_some_eq!(abort_manager.invalidated_dependencies.get(&5), &Some(2));
 
-        // Take the invalidations and verify the returned values.
+        // 消费 invalidation，并验证返回的所有权内容。
         let (owner_txn_idx, owner_incarnation, invalidations) = abort_manager.take();
 
         assert_eq!(owner_txn_idx, 2);
@@ -1760,7 +1493,7 @@ mod tests {
     #[test_case(32)]
     fn commit_and_executed_idx_simple(num_workers: u32) {
         if num_workers as usize > num_cpus::get() {
-            // Ideally, we would want:
+            // 理想情况下应使用更精细的方式按环境跳过测试：
             // https://users.rust-lang.org/t/how-to-programatically-ignore-a-unit-test/64096/5
             return;
         }
@@ -1811,10 +1544,10 @@ mod tests {
                 CommitMarkerFlag::CommitStarted as u8
             );
 
-            // Commit hook needs to complete for next one to be dispatched.
+            // 当前 commit hook 完成前，下一笔不能被派发。
             if i != num_txns - 1 {
-                // The check for commit flag is after next_to_commit_idx = num_txns
-                // check which returns Ok(None).
+                // commit flag 检查在 `next_to_commit_idx = num_txns` 的完成检查之后；
+                // 完成检查会返回 `Ok(None)`。
                 assert_err!(scheduler.start_commit());
             } else {
                 assert_none!(scheduler.start_commit().unwrap().ready());
@@ -1878,13 +1611,13 @@ mod tests {
     fn start_commit_simple() {
         let mut scheduler = SchedulerV2::new(10, 1);
 
-        // Test txn index 0.
+        // 测试交易 index 0 的基础提交流程。
         assert_eq!(scheduler.next_to_commit_idx.load(Ordering::Relaxed), 0);
         assert_none!(scheduler.start_commit().unwrap().ready());
-        // Next task should start executing (0, 0).
+        // 下一项任务应开始执行 `(0, 0)`。
         assert_ok_eq!(scheduler.next_task(0), TaskKind::Execute(0, 0));
         assert_none!(scheduler.start_commit().unwrap().ready());
-        // After execution is finished, commit hook can be dispatched.
+        // 执行完成后可以派发 commit hook。
         assert_ok!(scheduler.finish_execution(AbortManager::new(0, 0, &scheduler)));
         assert_eq!(
             scheduler.committed_marker[0].load(Ordering::Relaxed),
@@ -1898,14 +1631,14 @@ mod tests {
             CommitMarkerFlag::CommitStarted as u8
         );
 
-        // Ok(None) because txn 1 has not finished execution yet.
+        // 交易 1 尚未完成执行，因此返回 `Ok(None)`。
         assert_none!(scheduler.start_commit().unwrap().ready());
         scheduler.next_to_commit_idx.store(0, Ordering::Relaxed);
-        // But calling it again with index 0 would lead to an error.
+        // 再次用 index 0 调用会违反 marker 不变量。
         assert_err!(scheduler.start_commit());
 
         scheduler.next_to_commit_idx.store(3, Ordering::Relaxed);
-        // Execution status is checked first, so start_commit returns Ok(None).
+        // 先检查 execution 状态，因此此处 `start_commit()` 返回 `Ok(None)`。
 
         assert_none!(scheduler.start_commit().unwrap().ready());
 
@@ -1913,7 +1646,7 @@ mod tests {
             StatusWithIncarnation::new_for_test(SchedulingStatus::Executed, 5),
             1,
         );
-        // Now it is an error because the commit flag of txn 2 is not Committed.
+        // 现在 execution 状态已满足，但交易 2 的 marker 还不是 `Committed`，因此报错。
         assert_err!(scheduler.start_commit());
         scheduler.committed_marker[2].store(CommitMarkerFlag::Committed as u8, Ordering::Relaxed);
         assert!(scheduler.txn_statuses.get_status(3).is_stalled());
@@ -1921,7 +1654,7 @@ mod tests {
             scheduler.committed_marker[3].load(Ordering::Relaxed),
             CommitMarkerFlag::NotCommitted as u8
         );
-        // No longer an error, but should commit despite being currently stalled.
+        // 前一 marker 修正后不再报错；即使当前状态仍 stalled，也应允许提交已执行版本。
         assert_some_eq!(scheduler.start_commit().unwrap().ready(), (3, 5));
 
         scheduler.next_to_commit_idx.store(10, Ordering::Relaxed);
@@ -1929,18 +1662,12 @@ mod tests {
         assert_none!(scheduler.start_commit().unwrap().ready());
     }
 
-    // This test generates a DAG of dependencies, where each transaction depends on
-    // exactly one prior transaction. When the first incarnation of the transaction
-    // is executed, it checks if the dependent transaction has recorded its output.
-    // If not, then an abort hook is added to the system, triggered by any subsequent
-    // lower-indexed transaction's finish_execution (for testing purposes).
-    // The re-execution after abort will perform the same check, and is asserted to
-    // succeed due to the algorithm ensuring all prior transactions have finished
-    // the first incarnation prior to scheduling. The test utilizes next_task method,
-    // and also confirms that the block execution finishes / commits successfully.
+    // 该测试构造一个依赖 DAG：每笔交易最多依赖一个更早交易。第一次 incarnation 执行时会检查依赖交易
+    // 是否已记录输出；若尚未记录，则注册一个测试用 abort hook，由后续任意更低 index 的
+    // `finish_execution()` 触发。abort 后的重执行再次检查该条件，并断言 v2 算法会保证所有更低 index
+    // 的第一次执行都已完成。测试通过 `next_task()` 驱动完整执行，并验证块能提交或按预期停止。
     //
-    // The test is internally executed multiple times, with a different seed. Some seeds
-    // halts the scheduler before all transactions are committed.
+    // 内部会使用多个 seed 重复执行；部分 seed 会在所有交易提交前主动 halt。
     #[test_case(1)]
     #[test_case(2)]
     #[test_case(4)]
@@ -1949,12 +1676,12 @@ mod tests {
     #[test_case(32)]
     fn dependency_graph_single_reexecution(num_workers: u32) {
         if num_workers as usize > num_cpus::get() {
-            // Ideally, we would want:
+            // 理想情况下应使用更精细的方式按环境跳过测试：
             // https://users.rust-lang.org/t/how-to-programatically-ignore-a-unit-test/64096/5
             return;
         }
 
-        // TODO: Seed divisible by 8 is reserved as a basic halting test.
+        // TODO：能被 8 整除的 seed 预留为基础 halt 测试。
         for seed in 0..10000 {
             let num_txns: u32 = if seed & 7 == 0 { 1000 } else { 100 };
             let scheduler = SchedulerV2::new(num_txns, num_workers);
@@ -1992,8 +1719,8 @@ mod tests {
                                 if num_committed.fetch_add(1, Ordering::Relaxed) == num_txns / 2
                                     && seed & 7 == 0
                                 {
-                                    // Halt must occur after end_commit call (so we
-                                    // do not miss a post-processing task in next_task).
+                                    // halt 必须发生在 `end_commit()` 之后，避免 `next_task()` 漏掉
+                                    // 已入队的 post-commit 任务。
                                     scheduler.halt();
                                 }
                                 assert_eq!(
@@ -2014,7 +1741,7 @@ mod tests {
                                 let mut abort_manager =
                                     AbortManager::new(txn_idx, incarnation, &scheduler);
 
-                                // Invalidate all hooks after this transaction
+                                // 使当前交易之后的所有测试 hook 失效。
                                 invalidate_after_index(
                                     &mut abort_manager,
                                     &mut hooks.lock(),
@@ -2027,7 +1754,7 @@ mod tests {
                                     if !scheduler.txn_statuses.ever_executed(dep_idx as u32) {
                                         hooks.lock().insert((txn_idx, incarnation));
                                         if hooks_taken[dep_idx].load(Ordering::Relaxed) {
-                                            // Hook is not guaraneed to be executed - call abort itself.
+                                            // 测试 hook 不保证一定被执行，因此这里直接调用 abort。
                                             if assert_ok!(
                                                 scheduler.start_abort(txn_idx, incarnation)
                                             ) {
@@ -2091,7 +1818,7 @@ mod tests {
                     scheduler.committed_marker[i as usize].load(Ordering::Relaxed),
                     CommitMarkerFlag::Committed as u8
                 );
-                // Eventually removing stalls should propagate to all dependencies.
+                // 最终解除 stall 应传播到所有依赖。
                 assert!(!scheduler.aborted_dependencies[i as usize].lock().is_stalled);
             }
         }

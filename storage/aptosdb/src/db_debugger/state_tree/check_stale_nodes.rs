@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 检查本地 state Merkle stale node index 是否仍有应被裁剪的残留。
+//!
+//! 该命令只读取 pruner progress 和 stale index schema，输出可疑残留样本；
+//! 它不删除 stale nodes，也不推进 pruner metadata。
+
 use crate::{
     db_debugger::common::DbDir,
     schema::{
@@ -31,7 +36,7 @@ impl Cmd {
     pub fn run(self) -> Result<()> {
         let state_merkle_db = self.db_dir.open_state_merkle_db()?;
 
-        // Step 1: Read pruner progress.
+        // 第 1 步：读取本地 pruner progress，作为判断 stale index 是否泄漏的边界。
         let p1 = get_progress(
             state_merkle_db.metadata_db(),
             &DbMetadataKey::StateMerklePrunerProgress,
@@ -46,7 +51,7 @@ impl Cmd {
         println!("State Merkle Pruner progress: {p1}");
         println!("Epoch Ending State Merkle Pruner progress: {p2}");
 
-        // Step 2: Collect DB handles.
+        // 第 2 步：收集 metadata DB 和所有 state Merkle shard 的句柄。
         let num_shards = state_merkle_db.num_shards();
         let mut dbs: Vec<(String, &DB)> =
             vec![("metadata".to_string(), state_merkle_db.metadata_db())];
@@ -57,7 +62,7 @@ impl Cmd {
             ));
         }
 
-        // Step 3: Collect leaked stale node indices per DB.
+        // 第 3 步：按 DB 收集 stale_since_version 已不大于 progress 的残留索引。
         let mut regular_leaked: BTreeMap<String, Vec<StaleNodeIndex>> = BTreeMap::new();
         let mut cross_epoch_leaked: BTreeMap<String, Vec<StaleNodeIndex>> = BTreeMap::new();
 
@@ -82,7 +87,7 @@ impl Cmd {
             }
         }
 
-        // Step 4: Report.
+        // 第 4 步：只报告样本和总数，不执行修复。
         let regular_total: usize = regular_leaked.values().map(|v| v.len()).sum();
         println!(
             "\nLeaked regular stale node indices (stale_since_version <= {p1}): {regular_total}"
@@ -117,8 +122,7 @@ impl Cmd {
     }
 }
 
-/// Collects stale node index entries with `stale_since_version <= progress` in the given DB,
-/// returning at most `limit` entries.
+/// 收集给定 DB 中 `stale_since_version <= progress` 的 stale node index，最多返回 `limit` 条。
 fn collect_stale_indices<S>(db: &DB, progress: u64, limit: usize) -> Result<Vec<StaleNodeIndex>>
 where
     S: Schema<Key = StaleNodeIndex, Value = ()>,

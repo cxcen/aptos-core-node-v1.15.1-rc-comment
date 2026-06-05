@@ -6,14 +6,15 @@ use aptos_config::config::RoleType;
 use poem_openapi::Object as PoemObject;
 use serde::{Deserialize, Serialize};
 
-// The data in IndexResponse is flattened into a single JSON map to offer
-// easier parsing for clients.
+// IndexResponse 在 JSON 中展开为单层 map，方便客户端解析。
 
-/// The struct holding all data returned to the client by the
-/// index endpoint (i.e., GET "/").  Only for responding in JSON
+/// index endpoint，即 `GET "/"`，返回给客户端的 JSON 响应。
+///
+/// 该结构服务 REST JSON 输出，可包含 JSON 专用的可选字段；它不承诺与 BCS 响应保持完全相同的
+/// 兼容性边界。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, PoemObject, Serialize)]
 pub struct IndexResponse {
-    /// Chain ID of the current chain
+    /// 当前链的 Chain ID。
     pub chain_id: u8,
     pub epoch: U64,
     pub ledger_version: U64,
@@ -22,11 +23,10 @@ pub struct IndexResponse {
     pub node_role: RoleType,
     pub oldest_block_height: U64,
     pub block_height: U64,
-    // This must be optional to be backwards compatible
-    /// Git hash of the build of the API endpoint.  Can be used to determine the exact
-    /// software version used by the API endpoint.
+    // 为保持向后兼容，该字段必须是可选字段。
+    /// API endpoint 构建版本的 git hash，可用于定位 endpoint 使用的精确软件版本。
     pub git_hash: Option<String>,
-    /// Per-epoch transaction encryption key (hex-encoded)
+    /// 每个 epoch 的 transaction encryption key，采用 hex-encoded 表示。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encryption_key: Option<String>,
 }
@@ -53,12 +53,12 @@ impl IndexResponse {
     }
 }
 
-/// The struct holding all data returned to the client by the
-/// index endpoint (i.e., GET "/").  This is just for the BCS response and
-/// cannot change
+/// index endpoint，即 `GET "/"`，返回给客户端的 BCS 响应。
+///
+/// 该结构只用于 BCS 输出；字段顺序和形状属于兼容性边界，不能随 JSON 响应随意扩展。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, PoemObject, Serialize)]
 pub struct IndexResponseBcs {
-    /// Chain ID of the current chain
+    /// 当前链的 Chain ID。
     pub chain_id: u8,
     pub epoch: U64,
     pub ledger_version: U64,

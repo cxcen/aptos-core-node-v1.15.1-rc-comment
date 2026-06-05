@@ -18,8 +18,10 @@ use std::sync::Arc;
 pub struct DbStateView {
     db: Arc<dyn DbReader>,
     version: Option<Version>,
-    /// DB doesn't support returning proofs for buffered state, so only optionally verify proof.
-    /// TODO: support returning state proof for buffered state.
+    /// 可选的 state root hash 校验。
+    ///
+    /// DB 目前不能为 buffered state 返回 proof，因此这里只在指定版本可取到 proof 时做校验。
+    /// TODO: 支持为 buffered state 返回 state proof。
     maybe_verify_against_state_root_hash: Option<HashValue>,
 }
 
@@ -27,10 +29,9 @@ impl DbStateView {
     fn get(&self, key: &StateKey) -> StateViewResult<Option<(Version, StateValue)>> {
         if let Some(version) = self.version {
             if let Some(root_hash) = self.maybe_verify_against_state_root_hash {
-                // TODO(aldenhu): sample-verify proof inside DB
-                // DB doesn't support returning proofs for buffered state, so only optionally
-                // verify proof.
-                // TODO: support returning state proof for buffered state.
+                // TODO(aldenhu): 把抽样 proof 校验下沉到 DB 内部。
+                // DB 目前不能为 buffered state 返回 proof，因此这里只在可取到 proof 时校验。
+                // TODO: 支持为 buffered state 返回 state proof。
                 if let Ok((value, proof)) =
                     self.db.get_state_value_with_proof_by_version(key, version)
                 {
@@ -78,6 +79,10 @@ impl TStateView for DbStateView {
 }
 
 pub trait LatestDbStateCheckpointView {
+    /// 返回最新 state checkpoint 上的 DB 视图。
+    ///
+    /// 该视图只覆盖 checkpoint 版本，不保证能读取 checkpoint 之后尚未形成 root hash
+    /// 的最新交易状态。
     fn latest_state_checkpoint_view(&self) -> StateViewResult<DbStateView>;
 }
 
@@ -94,6 +99,9 @@ impl LatestDbStateCheckpointView for Arc<dyn DbReader> {
 }
 
 pub trait DbStateViewAtVersion {
+    /// 返回指定版本的 DB state view。
+    ///
+    /// `None` 表示 genesis 前空状态；`Some(version)` 的读取受 state pruner 边界限制。
     fn state_view_at_version(&self, version: Option<Version>) -> StateViewResult<DbStateView>;
 }
 
@@ -108,6 +116,10 @@ impl DbStateViewAtVersion for Arc<dyn DbReader> {
 }
 
 pub trait VerifiedStateViewAtVersion {
+    /// 用 `LedgerInfo` 验证指定版本交易证明后创建 state view。
+    ///
+    /// 只有当目标交易包含 state checkpoint hash 时，才能把 root hash 绑定到该 view。
+    /// 如果版本对应的数据已被 ledger/state pruner 清理，底层 reader 会返回相应错误。
     fn verified_state_view_at_version(
         &self,
         version: Option<Version>,

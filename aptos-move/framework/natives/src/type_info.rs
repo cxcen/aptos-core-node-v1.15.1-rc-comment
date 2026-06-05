@@ -39,9 +39,13 @@ fn type_of_internal(struct_tag: &StructTag) -> Result<SmallVec<[Value; 1]>, std:
 /***************************************************************************************************
  * native fun type_of
  *
- *   Returns the structs Module Address, Module Name and the Structs Name.
+ *   返回结构体类型的 module address、module name 与 struct name。
  *
- *   gas cost: base_cost + unit_cost * type_size
+ *   本 native 没有 Move 实参，只从 ty_args[0] 取得 TypeTag。若 ty_args[0] 不是 struct，
+ *   返回 Move abort；type layout/tag 转换失败则按 VM 错误传播。
+ *
+ *   gas 计费：base_cost + unit_cost * type_size。base 在生成 TypeTag 前扣除；按字符串
+ *   长度的 per-byte 费用在得到 canonical string 后扣除。
  *
  **************************************************************************************************/
 fn native_type_of(
@@ -58,8 +62,8 @@ fn native_type_of(
 
     if context.eval_gas(TYPE_INFO_TYPE_OF_PER_BYTE_IN_STR) > 0.into() {
         let type_tag_str = type_tag.to_canonical_string();
-        // Ideally, we would charge *before* the `type_to_type_tag()` and `type_tag.to_string()` calls above.
-        // But there are other limits in place that prevent this native from being called with too much work.
+        // 理想情况下应在上面的 `type_to_type_tag()` 和 `type_tag.to_string()` 前扣费；
+        // 目前另有上限约束，避免该 native 在扣费前执行过多工作。
         context
             .charge(TYPE_INFO_TYPE_OF_PER_BYTE_IN_STR * NumBytes::new(type_tag_str.len() as u64))?;
     }
@@ -80,9 +84,12 @@ fn native_type_of(
 /***************************************************************************************************
  * native fun type_name
  *
- *   Returns a string representing the TypeTag of the parameter.
+ *   返回 ty_args[0] 的 canonical TypeTag 字符串。
  *
- *   gas cost: base_cost + unit_cost * type_size
+ *   本 native 没有 Move 实参；TypeTag 转换错误按 VM 错误传播，不映射成 Move abort。
+ *
+ *   gas 计费：base_cost + unit_cost * type_size。base 在转换前扣除；per-byte 在得到
+ *   canonical string 后按字符串长度扣除。
  *
  **************************************************************************************************/
 fn native_type_name(
@@ -98,7 +105,7 @@ fn native_type_name(
     let type_tag = context.type_to_type_tag(&ty_args[0])?;
     let type_name = type_tag.to_canonical_string();
 
-    // TODO: Ideally, we would charge *before* the `type_to_type_tag()` and `type_tag.to_string()` calls above.
+    // TODO: 理想情况下应在上面的 `type_to_type_tag()` 和 `type_tag.to_string()` 前扣费。
     context.charge(TYPE_INFO_TYPE_NAME_PER_BYTE_IN_STR * NumBytes::new(type_name.len() as u64))?;
 
     Ok(smallvec![Value::struct_(Struct::pack(vec![
@@ -109,9 +116,11 @@ fn native_type_name(
 /***************************************************************************************************
  * native fun chain_id
  *
- *   Returns the chain ID
+ *   从 NativeTransactionContext 返回 chain ID。
  *
- *   gas cost: base_cost
+ *   本 native 没有 Move 实参，也没有 Move abort 分支。
+ *
+ *   gas 计费：base_cost，在读取 context 前扣除。
  *
  **************************************************************************************************/
 fn native_chain_id(

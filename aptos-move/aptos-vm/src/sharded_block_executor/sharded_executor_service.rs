@@ -57,8 +57,8 @@ impl<S: StateView + Sync + Send + 'static> ShardedExecutorService<S> {
     ) -> Self {
         let executor_thread_pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
-                // We need two extra threads for the cross-shard commit receiver and the thread
-                // that is blocked on waiting for execute block to finish.
+                // 额外预留两个线程：一个用于 cross-shard commit receiver，
+                // 一个用于阻塞等待 execute block 完成。
                 .thread_name(move |i| format!("sharded-executor-shard-{}-{}", shard_id, i))
                 .num_threads(num_threads + 2)
                 .build()
@@ -145,8 +145,7 @@ impl<S: StateView + Sync + Send + 'static> ShardedExecutorService<S> {
                 let ret = AptosVMBlockExecutorWrapper::execute_block(
                     &txn_provider,
                     aggr_overridden_state_view.as_ref(),
-                    // Since we execute blocks in parallel, we cannot share module caches, so each
-                    // thread has its own caches.
+                    // 区块并行执行时不能共享 module cache，因此每个线程使用独立 cache。
                     &AptosModuleCacheManager::new(),
                     config,
                     TransactionSliceMetadata::unknown(),
@@ -159,7 +158,7 @@ impl<S: StateView + Sync + Send + 'static> ShardedExecutorService<S> {
                         shard_id,
                         round
                     );
-                    // Send a self message to stop the cross-shard commit receiver.
+                    // 发送自消息停止当前 round 的 cross-shard commit receiver。
                     cross_shard_client_clone.send_cross_shard_msg(
                         shard_id,
                         round,
@@ -167,12 +166,12 @@ impl<S: StateView + Sync + Send + 'static> ShardedExecutorService<S> {
                     );
                 } else {
                     trace!("executed block for global shard and round {}", round);
-                    // Send a self message to stop the cross-shard commit receiver.
+                    // 发送自消息停止 global round 的 cross-shard commit receiver。
                     cross_shard_client_clone.send_global_msg(CrossShardMsg::StopMsg);
                 }
                 callback.send(ret).unwrap();
                 executor_thread_pool_clone.spawn(move || {
-                    // Explicit async drop
+                    // 显式异步 drop，避免在结果回传路径上同步释放大量交易数据。
                     drop(txn_provider);
                 });
             });

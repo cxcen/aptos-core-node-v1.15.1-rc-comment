@@ -27,6 +27,11 @@ use aptos_vm_types::{
 use derive_more::{Deref, DerefMut};
 use move_core_types::vm_status::VMStatus;
 
+/// 交易 epilogue 阶段使用的 session。
+///
+/// 成功路径继承用户主体 change set 和 module write set，失败路径只继承系统阶段 change set。
+/// finish 时会强制检查 epilogue 不新增 storage slot，避免费用/refund 计算之后又引入新的存储
+/// 创建。
 #[derive(Deref, DerefMut)]
 pub struct EpilogueSession<'r> {
     #[deref]

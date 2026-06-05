@@ -20,12 +20,22 @@ use aptos_logger::debug;
 use aptos_types::epoch_state::EpochState;
 use std::sync::Arc;
 
+/// DAG 排序规则的最小接口。
+///
+/// `DagDriver` 在收到新 certified node 或 fetch 回调后调用它。实现只基于 `DagStore`
+/// 中已验证并可达的节点推进 anchor 排序，不主动拉取缺失节点，也不修改执行状态。
 pub trait TOrderRule: Send + Sync {
     fn process_new_node(&self, node_metadata: &NodeMetadata);
 
     fn process_all(&self);
 }
 
+/// Bullshark 风格的 DAG anchor 排序器。
+///
+/// 它维护当前 epoch 内尚未排序的最小 anchor round，并通过 `AnchorElection` 决定每个
+/// anchor round 的候选 author。排序安全只来自代码中显式检查的条件：目标 anchor 必须存在、
+/// 后继轮次对该 anchor 的累计投票权满足 `ValidatorVerifier`，且被输出的节点必须从该 anchor
+/// 在当前 DAG 窗口内可达。这里不会推断缺失节点的投票，也不会替代 certificate 校验。
 pub struct OrderRule {
     epoch_state: Arc<EpochState>,
     lowest_unordered_anchor_round: Round,
@@ -46,7 +56,7 @@ impl OrderRule {
         commit_events: Option<Vec<CommitEvent>>,
     ) -> Self {
         if let Some(commit_events) = commit_events {
-            // make sure it's sorted
+            // 恢复时要求 commit event 已按 epoch/round 递增，避免 reputation 回放顺序改变 anchor 选择。
             assert!(commit_events
                 .windows(2)
                 .all(|w| (w[0].epoch(), w[0].round()) < (w[1].epoch(), w[1].round())));
@@ -73,18 +83,18 @@ impl OrderRule {
             notifier,
             dag_window_size_config,
         };
-        // re-check if anything can be ordered to recover pending anchors
+        // 启动后重新扫描 DAG，恢复 crash 前已满足投票条件但尚未送入执行流水线的 anchor。
         order_rule.process_all();
         order_rule
     }
 
-    /// Check if two rounds have the same parity
+    /// 判断两个 round 是否同奇偶；DAG anchor 隔轮推进，因此奇偶决定同一个 anchor 链。
     fn check_parity(r1: Round, r2: Round) -> bool {
         (r1 ^ r2) & 1 == 0
     }
 
-    /// Find if there's anchors that can be ordered start from `start_round` until `round`,
-    /// if so find next one until nothing can be ordered.
+    /// 从 `start_round` 到 `round` 查找可排序 anchor；每排序一个 anchor 后从新的
+    /// `lowest_unordered_anchor_round` 继续，直到没有更多 anchor 满足投票条件。
     fn check_ordering_between(&mut self, mut start_round: Round, round: Round) {
         while start_round <= round {
             if let Some(direct_anchor) =
@@ -92,7 +102,7 @@ impl OrderRule {
             {
                 let ordered_anchor = self.find_first_anchor_to_order(direct_anchor);
                 self.finalize_order(ordered_anchor);
-                // if there's any anchor being ordered, the loop continues to check if new anchor can be ordered as well.
+                // 排序会推进最低未排序 anchor，因此继续循环可一次恢复多个连续 anchor。
                 start_round = self.lowest_unordered_anchor_round;
             } else {
                 break;
@@ -100,7 +110,10 @@ impl OrderRule {
         }
     }
 
-    /// From the start round until the target_round, try to find if there's any anchor has enough votes to trigger ordering
+    /// 在目标区间内查找第一个已获得足够后继投票权的 anchor。
+    ///
+    /// `check_votes_for_node` 只使用 `DagStore` 中由子节点累加出的 weak/strong voting power；
+    /// 如果 anchor 节点不存在或投票权不足，本函数不会从网络补齐或猜测协议状态。
     fn find_first_anchor_with_enough_votes(
         &self,
         mut start_round: Round,
@@ -109,11 +122,11 @@ impl OrderRule {
         let dag_reader = self.dag.read();
         while start_round < target_round {
             let anchor_author = self.anchor_election.get_anchor(start_round);
-            // I "think" it's impossible to get ordered/committed node here but to double check
+            // 理论上最低未排序 round 之后不应命中 Ordered 节点；这里仍委托 store 检查投票权。
             if let Some(anchor_node) =
                 dag_reader.get_node_by_round_author(start_round, &anchor_author)
             {
-                // f+1 or 2f+1?
+                // 阈值由 ValidatorVerifier 对 weak/strong link 的参数决定，避免在注释中硬编码协议假设。
                 if dag_reader
                     .check_votes_for_node(anchor_node.metadata(), &self.epoch_state.verifier)
                 {
@@ -130,7 +143,9 @@ impl OrderRule {
         None
     }
 
-    /// Follow an anchor with enough votes to find the first anchor that's recursively reachable by its suffix anchor
+    /// 沿可达关系回溯，找到会被当前 suffix anchor 递归提交的最早 anchor。
+    ///
+    /// 只遍历 `NodeStatus::Unordered`，因此已经输出过的节点不会再次进入同一批 ordered nodes。
     fn find_first_anchor_to_order(
         &self,
         mut current_anchor: Arc<CertifiedNode>,
@@ -147,7 +162,7 @@ impl OrderRule {
                 Some(self.lowest_unordered_anchor_round),
                 |node_status| matches!(node_status, NodeStatus::Unordered { .. }),
             )
-            // skip the current anchor itself
+            // 跳过当前 anchor 自身，只寻找更早且同奇偶的 anchor。
             .skip(1)
             .map(|node_status| node_status.as_node())
             .find(|node| is_anchor(node.metadata()))
@@ -157,16 +172,19 @@ impl OrderRule {
         current_anchor
     }
 
-    /// Finalize the ordering with the given anchor node, update anchor election and construct blocks for execution.
+    /// 完成 anchor 排序、更新 reputation，并把可达节点拼成一个 DAG block 交给执行流水线。
+    ///
+    /// 高风险边界：本函数假定调用方已确认该 anchor 满足投票条件；这里的 `assert!` 只检查
+    /// round 奇偶和窗口计算，不重新验证 anchor certificate 或父节点签名。
     fn finalize_order(&mut self, anchor: Arc<CertifiedNode>) {
-        // Check we're in the expected instance
+        // 确认 anchor 属于当前未排序 anchor 链。
         assert!(Self::check_parity(
             self.lowest_unordered_anchor_round,
             anchor.round(),
         ));
         let lowest_round_to_reach = anchor.round().saturating_sub(self.dag_window_size_config);
 
-        // Ceil it to the closest unordered anchor round
+        // 向上取到最近的未排序 anchor round，避免把窗口外或不同奇偶链的 round 计入失败 author。
         let lowest_anchor_round = std::cmp::max(
             self.lowest_unordered_anchor_round,
             lowest_round_to_reach
@@ -222,7 +240,7 @@ impl OrderRule {
             .send_ordered_nodes(ordered_nodes, failed_authors_and_rounds);
     }
 
-    /// Check if this node can trigger anchors to be ordered
+    /// 检查新节点是否可能触发前一 anchor round 的排序。
     pub fn process_new_node(&mut self, node_metadata: &NodeMetadata) {
         let round = node_metadata.round();
 
@@ -231,18 +249,18 @@ impl OrderRule {
             node_round = round,
             "Trigger Ordering"
         );
-        // If the node comes from the proposal round in the current instance, it can't trigger any ordering
+        // 当前 proposal round 或更旧 round 的节点不能为上一 anchor 提供后继轮投票。
         if round <= self.lowest_unordered_anchor_round
             || Self::check_parity(round, self.lowest_unordered_anchor_round)
         {
             return;
         }
-        // This node's votes can trigger an anchor from previous round to be ordered.
+        // 新节点所在轮次的父链接可能为前一轮 anchor 累计足够投票权。
         let start_round = round - 1;
         self.check_ordering_between(start_round, round)
     }
 
-    /// Check the whole dag to see if anything can be ordered.
+    /// 全量扫描当前 DAG，用于启动恢复和 fetch 补齐后重新推进 pending anchor。
     pub fn process_all(&mut self) {
         let start_round = self.lowest_unordered_anchor_round;
         let round = self.dag.read().highest_round();

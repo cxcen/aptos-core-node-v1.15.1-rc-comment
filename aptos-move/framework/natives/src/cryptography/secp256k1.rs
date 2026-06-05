@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! secp256k1 ECDSA recovery native。
+//!
+//! 参数按逆序弹出：signature、recovery_id、32 字节 message hash。message、recovery id
+//! 或 64 字节 compact signature 反序列化失败是 Move invalid-argument abort；曲线恢复
+//! 失败则返回 `(empty_bytes, false)`，成功返回未压缩公钥去掉 0x04 前缀后的 64 字节
+//! x/y 坐标和 `true`。
+
 use aptos_gas_schedule::gas_params::natives::aptos_framework::*;
 use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeError,
@@ -12,8 +19,8 @@ use move_vm_types::{loaded_data::runtime_types::Type, values::Value};
 use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
-/// Abort code when deserialization fails (0x01 == INVALID_ARGUMENT)
-/// NOTE: This must match the code in the Move implementation
+/// 反序列化失败 abort code（0x01 == INVALID_ARGUMENT）。
+/// NOTE: 必须和 Move 实现中的错误码保持一致。
 pub mod abort_codes {
     pub const NFE_DESERIALIZE: u64 = 0x01_0001;
 }
@@ -38,9 +45,7 @@ fn native_ecdsa_recover(
 
     context.charge(SECP256K1_BASE)?;
 
-    // NOTE(Gas): O(1) cost
-    // (In reality, O(|msg|) deserialization cost, with |msg| < libsecp256k1_core::util::MESSAGE_SIZE
-    // which seems to be 32 bytes, so O(1) cost for all intents and purposes.)
+    // NOTE(Gas): 视为 O(1)。实际是 O(|msg|) 反序列化，但 message 固定为 32 字节。
     let msg = match libsecp256k1::Message::parse_slice(&msg) {
         Ok(msg) => msg,
         Err(_) => {
@@ -51,7 +56,7 @@ fn native_ecdsa_recover(
         },
     };
 
-    // NOTE(Gas): O(1) cost
+    // NOTE(Gas): recovery id 解析为 O(1)。
     let rid = match libsecp256k1::RecoveryId::parse(recovery_id) {
         Ok(rid) => rid,
         Err(_) => {
@@ -62,8 +67,7 @@ fn native_ecdsa_recover(
         },
     };
 
-    // NOTE(Gas): O(1) deserialization cost
-    // which seems to be 64 bytes, so O(1) cost for all intents and purposes.
+    // NOTE(Gas): compact signature 固定 64 字节，反序列化按 O(1) 计费。
     let sig = match libsecp256k1::Signature::parse_standard_slice(&signature) {
         Ok(sig) => sig,
         Err(_) => {
@@ -76,7 +80,7 @@ fn native_ecdsa_recover(
 
     context.charge(SECP256K1_ECDSA_RECOVER * NumArgs::one())?;
 
-    // NOTE(Gas): O(1) cost: a size-2 multi-scalar multiplication
+    // NOTE(Gas): O(1)，核心是 size-2 multi-scalar multiplication。
     match libsecp256k1::recover(&msg, &sig, &rid) {
         Ok(pk) => Ok(smallvec![
             Value::vector_u8(pk.serialize()[1..].to_vec()),

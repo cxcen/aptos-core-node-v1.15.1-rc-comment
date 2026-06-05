@@ -18,10 +18,12 @@ const MULTISIG_ACCOUNT_DOMAIN_SEPARATOR: &[u8] = b"aptos_framework::multisig_acc
 const STAKING_CONTRACT_DOMAIN_SEPARATOR: &[u8] = b"aptos_framework::staking_contract";
 const VESTING_POOL_DOMAIN_SEPARATOR: &[u8] = b"aptos_framework::vesting";
 
-/// A wrapper struct that gives better error messages when the account address
-/// can't be deserialized in a human readable format
+/// 包装 [`AccountAddress`]，在人类可读格式反序列化失败时提供更清晰的错误信息。
 ///
-/// TODO: Put this in the upstream AccountAddress
+/// 人类可读输入会先校验十六进制长度和 `0x` 前缀；非人类可读输入仍委托给上游
+/// [`AccountAddress`] 的二进制反序列化，以保持 BCS 编码兼容。
+///
+/// TODO: 放到上游 AccountAddress 中。
 #[derive(Clone, Copy, Hash, Ord, PartialOrd, Eq, PartialEq)]
 pub struct AccountAddressWithChecks(AccountAddress);
 
@@ -45,7 +47,7 @@ impl FromStr for AccountAddressWithChecks {
         let mut has_0x = false;
         let mut working = str.trim();
 
-        // Checks if it has a 0x at the beginning, which is okay
+        // 允许开头带 `0x`；带前缀时按 hex literal 规则解析。
         if working.starts_with("0x") {
             has_0x = true;
             working = &working[2..];
@@ -132,15 +134,14 @@ pub fn from_public_key(public_key: &Ed25519PublicKey) -> AccountAddress {
     AuthenticationKey::ed25519(public_key).account_address()
 }
 
-// Note: This is inconsistent with current types because AccountAddress is derived
-// from consensus key which is of type Ed25519PublicKey. Since AccountAddress does
-// not mean anything in a setting without remote authentication, we use the network
-// public key to generate a peer_id for the peer.
-// See this issue for potential improvements: https://github.com/aptos-labs/aptos-core/issues/3960
+// 注意：这与当前类型体系不完全一致，因为 AccountAddress 通常由共识密钥
+// Ed25519PublicKey 派生。在没有远程认证的场景下，AccountAddress 本身没有语义，
+// 因此这里使用网络公钥为 peer 生成 peer_id。
+// 后续改进见：https://github.com/aptos-labs/aptos-core/issues/3960
 pub fn from_identity_public_key(identity_public_key: x25519::PublicKey) -> AccountAddress {
     let mut array = [0u8; AccountAddress::LENGTH];
     let pubkey_slice = identity_public_key.as_slice();
-    // keep only the last 16 bytes
+    // 仅保留最后 16 字节，以匹配 AccountAddress 的固定长度编码。
     array.copy_from_slice(&pubkey_slice[x25519::PUBLIC_KEY_SIZE - AccountAddress::LENGTH..]);
     AccountAddress::new(array)
 }
@@ -245,10 +246,9 @@ pub fn create_multisig_account_address(
     create_resource_address(creator, &full_seed)
 }
 
-// Define the Hasher used for hashing AccountAddress types. In order to properly use the
-// CryptoHasher derive macro we need to have this in its own module so that it doesn't conflict
-// with the imported `AccountAddress` from move-core-types. It needs to have the same name since
-// the hash salt is calculated using the name of the type.
+// 定义用于哈希 AccountAddress 类型的 Hasher。为了正确使用 CryptoHasher derive 宏，
+// 这里必须放在独立模块中，避免与从 move-core-types 导入的 `AccountAddress` 冲突。
+// 该类型名仍需保持相同，因为哈希 salt 会根据类型名计算。
 mod hasher {
     #[derive(serde::Deserialize, aptos_crypto_derive::CryptoHasher)]
     struct AccountAddress;

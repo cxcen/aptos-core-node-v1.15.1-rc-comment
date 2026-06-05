@@ -8,8 +8,11 @@ use poem::{
     Endpoint, Middleware, Request, Result,
 };
 
-/// This middleware confirms that the Content-Length header is set and the
-/// value is within the acceptable range. It only applies to POST requests.
+/// 校验 POST 请求的 `Content-Length` 是否存在且不超过配置上限。
+///
+/// 这层限制发生在 JSON/BCS 解析之前，用来保护交易提交、模拟执行、view
+/// function 和 table item 等 POST 入口不接收无限大的请求体。它只根据 HTTP
+/// 头做接入层拒绝，不检查请求体语义，也不代表交易会被 mempool 接受。
 pub struct PostSizeLimit {
     max_size: u64,
 }
@@ -31,7 +34,7 @@ impl<E: Endpoint> Middleware<E> for PostSizeLimit {
     }
 }
 
-/// Endpoint for PostSizeLimit middleware.
+/// `PostSizeLimit` middleware 包装后的 endpoint。
 pub struct PostSizeLimitEndpoint<E> {
     inner: E,
     max_size: u64,

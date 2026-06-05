@@ -7,9 +7,10 @@ use core::fmt;
 use serde::Serialize;
 use std::cmp::{max, Ordering};
 
-/// This struct always ensures the following invariants:
-/// * count <= bytes
-/// * (count > 0 && bytes > 0) || (count == 0 && bytes == 0)
+/// 同时记录 payload 的交易数量和字节数。
+/// 该类型始终维护以下不变量：
+/// * `count <= bytes`
+/// * `(count > 0 && bytes > 0) || (count == 0 && bytes == 0)`
 #[derive(Debug, Clone, Copy, Serialize, Default)]
 pub struct PayloadTxnsSize {
     count: u64,
@@ -88,16 +89,14 @@ impl PayloadTxnsSize {
         Ok(())
     }
 
-    /// Computes a new [PayloadTxnsSize] whose size in bytes is the passed-in value and the
-    /// count is calculated proportional to bytes. If the existing PayloadTxnsSize is zero
-    /// then the new size replaces both the count and size in bytes.
+    /// 按新的字节数估算一个新的 [`PayloadTxnsSize`]。
+    /// 若当前值非零，交易数按字节比例缩放；若当前值为零，则新字节数同时作为交易数和字节数。
     pub fn compute_with_bytes(&self, new_size_in_bytes: u64) -> PayloadTxnsSize {
         let new_count = if self.bytes > 0 {
             let factor = new_size_in_bytes as f64 / self.bytes as f64;
             max((self.count as f64 * factor) as u64, 1u64)
         } else {
-            // If bytes is zero, then count is zero. In this case, set the new
-            // count to be the same as bytes.
+            // 若 bytes 为 0，则 count 也为 0；此时让新 count 与新 bytes 保持一致。
             new_size_in_bytes
         };
         PayloadTxnsSize::new_normalized(new_count, new_size_in_bytes)

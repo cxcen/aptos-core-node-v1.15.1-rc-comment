@@ -1,9 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for consensus block.
+//! 本模块定义 consensus block 的物理存储 schema。
 //!
-//! Serialized block bytes identified by block_hash.
+//! key 是 `Block::id()` 产生的 `HashValue` 原始 32 字节；value 是该 `Block` 的 BCS
+//! 序列化字节。重启恢复时，`ConsensusDB::get_data()` 会扫描本 CF 中所有未清理的 block，
+//! 但父子关系、epoch/round 合法性和对应 QC 的有效性仍由上层 block store / recovery manager
+//! 重新检查。本 schema 只保证本地字节和类型的互转，不代表 block 已经提交到 ledger。
 //! ```text
 //! |<---key---->|<---value--->|
 //! | block_hash |    block    |

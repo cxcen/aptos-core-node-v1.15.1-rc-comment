@@ -11,11 +11,11 @@ use once_cell::sync::Lazy;
 
 pub static LEDGER_COUNTER: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
-        // metric name
+        // 指标名称。
         "aptos_storage_ledger",
-        // metric description
+        // 指标描述。
         "Aptos storage ledger counters",
-        // metric labels (dimensions)
+        // 指标标签（维度）。
         &["type"]
     )
     .unwrap()
@@ -67,38 +67,39 @@ pub static TOTAL_STATE_BYTES: Lazy<IntGauge> = Lazy::new(|| {
 
 pub static PRUNER_WINDOW: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
-        // metric name
+        // 指标名称。
         "aptos_storage_prune_window",
-        // metric description
+        // 指标描述。
         "Aptos storage prune window",
-        // metric labels (dimensions)
+        // 指标标签（维度）。
         &["pruner_name",]
     )
     .unwrap()
 });
 
-/// DB pruner least readable versions
+/// DB pruner 当前允许读取的最小版本。
 pub static PRUNER_VERSIONS: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
-        // metric name
+        // 指标名称。
         "aptos_pruner_versions",
-        // metric description
+        // 指标描述。
         "Aptos pruner versions",
-        // metric labels (dimensions)
+        // 指标标签（维度）。
         &["pruner_name", "tag"]
     )
     .unwrap()
 });
 
-/// Pruner batch size. For ledger pruner, this means the number of versions to be pruned at a time.
-/// For state store pruner, this means the number of stale nodes to be pruned at a time.
+/// Pruner batch size。
+///
+/// 对 ledger pruner 表示每批裁剪的版本数；对 state store pruner 表示每批裁剪的 stale node 数量。
 pub static PRUNER_BATCH_SIZE: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
-        // metric name
+        // 指标名称。
         "pruner_batch_size",
-        // metric description
+        // 指标描述。
         "Aptos pruner batch size",
-        // metric labels (dimensions)
+        // 指标标签（维度）。
         &["pruner_name",]
     )
     .unwrap()
@@ -106,11 +107,11 @@ pub static PRUNER_BATCH_SIZE: Lazy<IntGaugeVec> = Lazy::new(|| {
 
 pub static API_LATENCY_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
-        // metric name
+        // 指标名称。
         "aptos_storage_api_latency_seconds",
-        // metric description
+        // 指标描述。
         "Aptos storage api latency in seconds",
-        // metric labels (dimensions)
+        // 指标标签（维度）。
         &["api_name", "result"],
         exponential_buckets(/*start=*/ 1e-6, /*factor=*/ 2.0, /*count=*/ 22).unwrap(),
     )
@@ -119,11 +120,11 @@ pub static API_LATENCY_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
 
 pub static OTHER_TIMERS_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
-        // metric name
+        // 指标名称。
         "aptos_storage_other_timers_seconds",
-        // metric description
+        // 指标描述。
         "Various timers below public API level.",
-        // metric labels (dimensions)
+        // 指标标签（维度）。
         &["name"],
         exponential_buckets(/*start=*/ 1e-6, /*factor=*/ 2.0, /*count=*/ 22).unwrap(),
     )
@@ -133,44 +134,45 @@ pub static OTHER_TIMERS_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
 make_thread_local_histogram_vec!(
     pub,
     NODE_CACHE_SECONDS,
-    // metric name
+    // 指标名称。
     "aptos_storage_node_cache_seconds",
-    // metric description
+    // 指标描述。
     "Latency of node cache.",
-    // metric labels (dimensions)
+    // 指标标签（维度）。
     &["tag", "name", "db_type"],
     exponential_buckets(/*start=*/ 1e-9, /*factor=*/ 2.0, /*count=*/ 30).unwrap(),
 );
 
-/// Rocksdb metrics
+/// RocksDB property 指标。
 pub static ROCKSDB_PROPERTIES: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
-        // metric name
+        // 指标名称。
         "aptos_rocksdb_properties",
-        // metric description
+        // 指标描述。
         "rocksdb integer properties",
-        // metric labels (dimensions)
+        // 指标标签（维度）。
         &["cf_name", "property_name",]
     )
     .unwrap()
 });
 
-/// Rocksdb metrics
+/// 分片 RocksDB property 指标。
 pub static ROCKSDB_SHARD_PROPERTIES: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
-        // metric name
+        // 指标名称。
         "aptos_rocksdb_shard_properties",
-        // metric description
+        // 指标描述。
         "sharded rocksdb integer properties",
-        // metric labels (dimensions)
+        // 指标标签（维度）。
         &["shard_id", "cf_name", "property_name",]
     )
     .unwrap()
 });
 
-/// Rocksdb ticker metrics (per-DB cumulative counters).
-/// Unlike properties (which are per-CF), tickers are per-DB-instance.
-/// The db_name already encodes shard info for sharded DBs (e.g. "state_kv_db_shard_0").
+/// RocksDB ticker 指标，即每个 DB 实例的累计计数器。
+///
+/// ticker 与按 CF 暴露的 property 不同，它属于 DB 实例级别；分片 DB 的 `db_name` 已经包含
+/// shard 信息，例如 `"state_kv_db_shard_0"`。
 pub static ROCKSDB_TICKERS: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "aptos_rocksdb_tickers",
@@ -180,7 +182,7 @@ pub static ROCKSDB_TICKERS: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-// Async committer gauges:
+// 异步 committer 进度指标。
 pub(crate) static LATEST_SNAPSHOT_VERSION: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_storage_latest_state_snapshot_version",
@@ -197,7 +199,7 @@ pub(crate) static LATEST_CHECKPOINT_VERSION: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-// Backup progress gauges:
+// backup 读取进度指标。
 
 pub(crate) static BACKUP_EPOCH_ENDING_EPOCH: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
@@ -288,10 +290,10 @@ pub(crate) const SHARD_NAME_BY_ID: [&str; NUM_STATE_SHARDS] = [
 make_thread_local_int_counter_vec!(
     pub,
     COUNTER,
-    // metric name
+    // 指标名称。
     "aptos_storage_counter",
-    // metric description
+    // 指标描述。
     "Various counters for Aptos DB / storage.",
-    // metric labels (dimensions)
+    // 指标标签（维度）。
     &["name"],
 );

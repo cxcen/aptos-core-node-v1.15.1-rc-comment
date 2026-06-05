@@ -38,8 +38,11 @@ use std::sync::{
 use tokio::sync::oneshot;
 
 impl PipelineBuilder {
-    /// Precondition: Block is materialized and the transactions are available locally
-    /// What it does: Decrypt encrypted transactions in the block
+    /// 前置条件：block 已 materialized，且 transactions 已在本地可用。
+    /// 作用：解密 block 中的 encrypted transactions。
+    ///
+    /// 解密阶段依赖 materialize 先拿到完整 block payload，再等待 ordering 路径提供 secret shared key。
+    /// 如果 reset/epoch change 让 key 不可用，会把 encrypted txns 标成失败或 retry，而不是阻塞后续 pipeline。
     pub(crate) async fn decrypt_encrypted_txns(
         materialize_fut: TaskFuture<MaterializeResult>,
         block: Arc<Block>,
@@ -90,8 +93,7 @@ impl PipelineBuilder {
         let (input_txns, max_txns_from_block_to_execute, block_gas_limit) = materialize_fut.await?;
         tracker.start_working();
 
-        // Single partition point: split encrypted from regular transactions once
-        // so all downstream paths receive pre-partitioned vecs.
+        // 单一分区点：只在这里把 encrypted/regular transactions 分开，后续路径都复用分区后的 vec。
         let (encrypted_txns, regular_txns): (Vec<_>, Vec<_>) = input_txns
             .into_iter()
             .partition(|txn| txn.is_encrypted_txn());
@@ -114,11 +116,10 @@ impl PipelineBuilder {
         let Some(secret_share_config) = maybe_secret_share_config else {
             let _ = derived_self_key_share_tx.send(None);
 
-            // Consensus node without secret share config (e.g. bootstrapping
-            // epoch where chunky DKG is newly enabled but hasn't completed yet).
-            // Return immediately with no decryption key to avoid a circular
-            // dependency: has_rand_txns_fut -> prepare -> decrypt (waiting for
-            // secret_shared_key_rx) -> ordering (blocked on has_rand_txns_fut).
+            // consensus 节点没有 secret share config，例如 chunky DKG 刚开启但尚未完成的
+            // bootstrap epoch。这里立即返回无 decryption key，避免形成循环依赖：
+            // has_rand_txns_fut -> prepare -> decrypt（等待 secret_shared_key_rx）
+            // -> ordering（又阻塞在 has_rand_txns_fut）。
             if !observer_enabled {
                 let failed_txns = mark_txns_failed_decryption(
                     encrypted_txns,
@@ -159,8 +160,11 @@ impl PipelineBuilder {
     }
 }
 
-/// Observer path: wait for the decryption key from the ordering path, then use
-/// pre-decrypted transactions provided by the validator.
+/// observer 路径：等待 ordering 路径提供 decryption key，然后使用 validator 提供的
+/// pre-decrypted transactions。
+///
+/// observer 不持有 secret share，不能自行生成 key share；它只接受 validator 已提供的解密结果，
+/// 并用 ordering 路径传来的 key/None 判断该结果的语义边界。
 async fn decrypt_observer_path(
     _encrypted_txns: Vec<SignedTransaction>,
     regular_txns: Vec<SignedTransaction>,
@@ -173,9 +177,8 @@ async fn decrypt_observer_path(
         .await
         .map_err(|_| anyhow!("secret_shared_key_rx dropped in observer path"))?;
 
-    // When the key is None the validator may still send failed-decryption txns
-    // (e.g. DecryptionKeyUnavailable) via V2. Accept them if present; only
-    // return an empty result when neither key nor txns are available.
+    // key 为 None 时，validator 仍可能通过 V2 发送 failed-decryption txns
+    //（例如 DecryptionKeyUnavailable）。如果存在则接受；只有 key 和 txns 都不存在时才返回空结果。
     let dec_key = maybe_key
         .map(|key| BlockTxnDecryptionKey::from_secret_shared_key(&key))
         .transpose()?;
@@ -202,8 +205,11 @@ fn block_has_epoch_end_vtxn(block: &Block) -> bool {
     })
 }
 
-/// Validator path: derive key share, prepare ciphertexts, await the shared
-/// decryption key, and decrypt all encrypted transactions.
+/// validator 路径：派生 key share、准备 ciphertexts、等待 shared decryption key，
+/// 并解密全部 encrypted transactions。
+///
+/// validator 路径会先发布自己的 key share，再等待聚合后的 secret shared key；prepare ciphertext
+/// 与等待 key 并行执行，reset 时任一 receiver 被 drop 都会让任务返回错误或失败标记。
 async fn decrypt_validator_path(
     encrypted_txns: Vec<SignedTransaction>,
     regular_txns: Vec<SignedTransaction>,
@@ -215,7 +221,7 @@ async fn decrypt_validator_path(
     max_txns_from_block_to_execute: Option<u64>,
     block_gas_limit: Option<u64>,
 ) -> TaskResult<DecryptionResult> {
-    // Short-circuit if no encrypted transactions: skip all crypto operations
+    // 没有 encrypted transactions 时短路，跳过全部 crypto 操作。
     if encrypted_txns.is_empty() {
         let _ = derived_self_key_share_tx.send(None);
         return Ok(DecryptionResult {
@@ -227,9 +233,9 @@ async fn decrypt_validator_path(
         });
     }
 
-    // Trusted setup capacity is fixed for the epoch. Once block.round() reaches
-    // num_rounds, no further encrypted txns can be decrypted in this epoch —
-    // mark them all as TrustedSetupExhausted (non-retryable in-epoch).
+    // trusted setup 容量在 epoch 内固定。block.round() 达到 num_rounds 后，
+    // 该 epoch 内不能继续解密 encrypted txns，因此全部标记为 TrustedSetupExhausted
+    //（epoch 内不可 retry）。
     let num_rounds = secret_share_config.digest_key().num_rounds();
     if block.round() >= num_rounds as u64 {
         error!(
@@ -252,9 +258,8 @@ async fn decrypt_validator_path(
         });
     }
 
-    // Decrypting txns that the VM will skip after a NewEpochEvent leaks sender
-    // intent. If the block carries an epoch-ending vtxn, mark every encrypted
-    // txn as retry without performing any crypto work.
+    // 对 VM 在 NewEpochEvent 后会跳过的 txns 做解密会泄露 sender intent。
+    // 如果 block 携带 epoch-ending vtxn，直接把每个 encrypted txn 标成 retry，不做 crypto 工作。
     if block_has_epoch_end_vtxn(block) {
         info!(
             "Block {} has epoch-ending vtxn; marking {} encrypted txns as EpochEndRetry",
@@ -290,11 +295,9 @@ async fn decrypt_validator_path(
         (encrypted_txns, Vec::new())
     };
 
-    // Cap the encrypted partition at max_txns_from_block_to_execute. The cap is
-    // applied pre-shuffle here; prepare_block later concats [decrypted, regular]
-    // and truncates at the same limit, so this is a conservative optimization:
-    // it may over-mark txns that would have survived shuffle, but it never
-    // under-decrypts, since ExecuteBlockLimitReached is a Retry status.
+    // 用 max_txns_from_block_to_execute 限制 encrypted partition。这里在 shuffle 前应用上限；
+    // prepare_block 后续会拼接 [decrypted, regular] 并用相同上限截断，因此这是保守优化：
+    // 它可能过度标记本可通过 shuffle 保留的 txns，但不会少解密，因为 ExecuteBlockLimitReached 是 Retry 状态。
     let (encrypted_txns, execute_limit_exceeded_txns) = match max_txns_from_block_to_execute {
         Some(max) if (encrypted_txns.len() as u64) > max => {
             let max = max as usize;
@@ -315,7 +318,7 @@ async fn decrypt_validator_path(
         _ => (encrypted_txns, Vec::new()),
     };
 
-    // If the cap left no encrypted txns to decrypt, short-circuit before crypto.
+    // 如果上限处理后没有 encrypted txns 需要解密，在 crypto 前短路。
     if encrypted_txns.is_empty() {
         let _ = derived_self_key_share_tx.send(None);
         let decrypted_txns = [batch_limit_exceeded_txns, execute_limit_exceeded_txns].concat();
@@ -331,7 +334,7 @@ async fn decrypt_validator_path(
     let txn_ciphertexts: Vec<Ciphertext> = encrypted_txns
         .iter()
         .map(|txn| {
-            // TODO(ibalajiarun): Avoid clone and use reference instead
+            // TODO(ibalajiarun): 避免 clone，改用 reference。
             txn.payload()
                 .as_encrypted_payload()
                 .expect("must be a encrypted txn")
@@ -340,8 +343,8 @@ async fn decrypt_validator_path(
         })
         .collect();
 
-    // TODO(ibalajiarun): Consider using commit block height to reduce trusted setup size
-    // Safe: TrustedSetupExhausted check above guarantees block.round() < num_rounds.
+    // TODO(ibalajiarun): 考虑使用 commit block height 降低 trusted setup 大小。
+    // 安全性：上面的 TrustedSetupExhausted 检查保证 block.round() < num_rounds。
     let encryption_round = block.round();
     let digest_key = secret_share_config.digest_key_arc();
     let (txn_ciphertexts, digest, proofs_promise) = tokio::task::spawn_blocking(move || {
@@ -379,8 +382,8 @@ async fn decrypt_validator_path(
         );
     }
 
-    // eval_proofs is CPU-heavy (O(n^2 log n)); spawn_blocking prevents starving the async runtime.
-    // Pipeline: eval_proofs ──→ prepare_ct ──┐
+    // eval_proofs 是 CPU 密集任务（O(n^2 log n)）；spawn_blocking 避免饿死 async runtime。
+    // Pipeline：eval_proofs ──→ prepare_ct ──┐
     //           secret_shared_key_rx ─────────┴──→ decrypt
     let digest_key = secret_share_config.digest_key_arc();
     let proofs = monitor!(
@@ -392,8 +395,7 @@ async fn decrypt_validator_path(
         .map_err(|e| anyhow!("proof computation panicked: {e}"))?
     );
 
-    // prepare_ct is expensive (parallel pairings) and doesn't need the decryption key,
-    // so run it concurrently with the remaining key wait.
+    // prepare_ct 成本高（parallel pairings）且不需要 decryption key，因此与剩余 key wait 并发运行。
     let prepare_handle = {
         let digest = digest.clone();
         let proofs = proofs.clone();
@@ -431,8 +433,8 @@ async fn decrypt_validator_path(
         )?
     );
 
-    // Handle missing decryption key gracefully instead of panicking.
-    // Mark all encrypted txns as failed-decryption so downstream can handle them.
+    // decryption key 缺失时不 panic，而是优雅处理。
+    // 把所有 encrypted txns 标记为 failed-decryption，交给下游处理。
     let Some(decryption_key) = maybe_decryption_key else {
         error!(
             "Decryption key unavailable for block {}; marking {} encrypted txns as failed",
@@ -472,7 +474,7 @@ async fn decrypt_validator_path(
         decryption_key.metadata
     );
 
-    // Final decryption pass — needs both prepared ciphertexts and the decryption key.
+    // 最终解密 pass 需要 prepared ciphertexts 和 decryption key 同时可用。
     let num_failed_decryptions = AtomicUsize::new(0);
     let decrypted_txns: Vec<_> = monitor!(
         "decryption_decrypt",
@@ -602,7 +604,7 @@ fn record_decryption_metrics(result: &DecryptionResult) {
                 DecryptionFailureReason::ClaimedEntryFunctionMismatch => entry_fun_mismatch += 1,
             },
             EncryptedPayload::Encrypted(_) => {
-                // Still in encrypted state — shouldn't happen after decryption pipeline
+                // 仍处于 encrypted state；decryption pipeline 结束后理论上不应发生。
                 failed_decryption += 1;
             },
         }

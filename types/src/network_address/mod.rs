@@ -25,70 +25,60 @@ use thiserror::Error;
 
 const MAX_DNS_NAME_SIZE: usize = 255;
 
-/// ## Overview
+/// ## 概览
 ///
-/// Aptos `NetworkAddress` is a compact, efficient, self-describing and
-/// future-proof network address represented as a stack of protocols. Essentially
-/// libp2p's [multiaddr] but using [`bcs`] to describe the binary format.
+/// Aptos `NetworkAddress` 是一种紧凑、高效、自描述且便于未来升级的网络地址，
+/// 表示为协议栈。本质上它类似 libp2p 的 [multiaddr]，但使用 [`bcs`] 描述二进制格式。
 ///
-/// Most validators will advertise a network address like:
+/// 大多数 validator 会广播如下网络地址：
 ///
 /// `/dns/example.com/tcp/6180/noise-ik/<x25519-pubkey>/handshake/1`
 ///
-/// Unpacking, the above effectively means:
+/// 展开后，上述地址含义是：
 ///
-/// 1. Resolve the DNS name "example.com" to an ip address, `addr`.
-/// 2. Open a TCP connection to `(addr, 6180)`.
-/// 3. Perform a Noise IK handshake and assume the peer's static pubkey is
-///    `<x25519-pubkey>`. After this step, we will have a secure, authenticated
-///    connection with the peer.
-/// 4. Perform a AptosNet version negotiation handshake (version 1).
+/// 1. 将 DNS 名称 "example.com" 解析为 IP 地址 `addr`。
+/// 2. 打开到 `(addr, 6180)` 的 TCP 连接。
+/// 3. 执行 Noise IK 握手，并假定对端静态公钥为 `<x25519-pubkey>`。完成后，双方获得
+///    安全且已认证的连接。
+/// 4. 执行 AptosNet 版本协商握手（version 1）。
 ///
-/// ## Self-describing, Upgradable
+/// ## 自描述与可升级
 ///
-/// One key concept behind `NetworkAddress` is that it is fully self-describing,
-/// which allows us to easily "pre-negotiate" protocols while also allowing for
-/// future upgrades. For example, it is generally unsafe to negotiate a secure
-/// transport in-band. Instead, with `NetworkAddress` we can advertise (via
-/// discovery) the specific secure transport protocol and public key that we
-/// support (and even advertise multiple incompatible versions). When a peer
-/// wishes to establish a connection with us, they already know which secure
-/// transport protocol to use; in this sense, the secure transport protocol is
-/// "pre-negotiated" by the dialier selecting which advertised protocol to use.
+/// `NetworkAddress` 的核心概念是完全自描述：它允许我们“预协商”协议，同时保留未来升级空间。
+/// 例如，通常不应在带内协商安全传输。借助 `NetworkAddress`，节点可以通过 discovery
+/// 广播自己支持的具体安全传输协议和公钥，甚至同时广播多个互不兼容的版本。对端发起连接时，
+/// 已经知道应该使用哪种安全传输协议；从这个意义上说，安全传输协议由 dialer 选择某个已广播
+/// 协议而完成“预协商”。
 ///
-/// Each network address is encoded with the length of the encoded `NetworkAddress`
-/// and then the serialized protocol slices to allow for transparent upgradeability.
-/// For example, if the current software cannot decode a `NetworkAddress` within
-/// a `Vec<NetworkAddress>` it can still decode the underlying `Vec<u8>` and
-/// retrieve the remaining `Vec<NetworkAddress>`.
+/// 每个网络地址都会先编码 `NetworkAddress` 的长度，再编码序列化后的 protocol slice，
+/// 从而支持透明升级。例如，当前软件即使无法解码 `Vec<NetworkAddress>` 中的某个
+/// `NetworkAddress`，仍可解码底层 `Vec<u8>` 并继续读取后续 `Vec<NetworkAddress>`。
 ///
-/// ## Transport
+/// ## 传输
 ///
-/// In addition, `NetworkAddress` is integrated with the AptosNet concept of a
-/// [`Transport`], which takes a `NetworkAddress` when dialing and peels off
-/// [`Protocol`]s to establish a connection and perform initial handshakes.
-/// Similarly, the [`Transport`] takes `NetworkAddress` to listen on, which tells
-/// it what protocols to expect on the socket.
+/// 此外，`NetworkAddress` 与 AptosNet 的 [`Transport`] 概念集成：拨号时
+/// [`Transport`] 接收一个 `NetworkAddress`，逐层剥离 [`Protocol`] 来建立连接并执行初始握手。
+/// 监听时，[`Transport`] 也接收 `NetworkAddress`，用来声明 socket 上预期的协议层。
 ///
-/// ## Example
+/// ## 示例
 ///
-/// An example of a serialized `NetworkAddress`:
+/// 一个序列化后的 `NetworkAddress` 示例：
 ///
 /// ```rust
-/// // human-readable format:
+/// // 人类可读格式：
 /// //
 /// //   "/ip4/10.0.0.16/tcp/80"
 /// //
-/// // serialized NetworkAddress:
+/// // 序列化后的 NetworkAddress：
 /// //
 /// //      [ 09 02 00 0a 00 00 10 05 80 00 ]
 /// //          \  \  \  \           \  \
-/// //           \  \  \  \           \  '-- u16 tcp port
-/// //            \  \  \  \           '-- uvarint protocol id for /tcp
-/// //             \  \  \  '-- u32 ipv4 address
-/// //              \  \  '-- uvarint protocol id for /ip4
-/// //               \  '-- uvarint number of protocols
-/// //                '-- length of encoded network address
+/// //           \  \  \  \           \  '-- u16 tcp 端口
+/// //            \  \  \  \           '-- /tcp 的 uvarint protocol id
+/// //             \  \  \  '-- u32 ipv4 地址
+/// //              \  \  '-- /ip4 的 uvarint protocol id
+/// //               \  '-- protocol 数量的 uvarint
+/// //                '-- 已编码 network address 的长度
 ///
 /// use aptos_types::network_address::NetworkAddress;
 /// use bcs;
@@ -107,7 +97,7 @@ const MAX_DNS_NAME_SIZE: usize = 255;
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct NetworkAddress(Vec<Protocol>);
 
-/// A single protocol in the [`NetworkAddress`] protocol stack.
+/// [`NetworkAddress`] 协议栈中的单个协议层。
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub enum Protocol {
@@ -118,37 +108,33 @@ pub enum Protocol {
     Dns6(DnsName),
     Tcp(u16),
     Memory(u16),
-    // human-readable x25519::PublicKey is lower-case hex encoded
+    // 人类可读的 x25519::PublicKey 使用小写 hex 编码。
     NoiseIK(x25519::PublicKey),
-    // TODO(philiphayes): use actual handshake::MessagingProtocolVersion. we
-    // probably need to move network wire into its own crate to avoid circular
-    // dependency b/w network and types.
+    // TODO(philiphayes): 使用真正的 handshake::MessagingProtocolVersion。为避免 network
+    // 与 types 之间的循环依赖，可能需要把 network wire 移到独立 crate。
     Handshake(u8),
 }
 
-/// A minimally parsed DNS name. We don't really do any checking other than
-/// enforcing:
+/// 最小解析的 DNS 名称。除以下约束外，不做额外校验：
 ///
-/// 1. it is not an empty string
-/// 2. it is not larger than 255 bytes
-/// 3. it does not contain any forward slash '/' characters
-/// 4. it is valid ASCII (Unicode characters are not allowed to prevent phishing attacks)
+/// 1. 不能为空字符串
+/// 2. 长度不能超过 255 字节
+/// 3. 不能包含正斜杠 '/' 字符
+/// 4. 必须是有效 ASCII（禁止 Unicode 字符以降低钓鱼攻击风险）
 ///
-/// From the [DNS name syntax RFC](https://tools.ietf.org/html/rfc2181#page-13),
-/// the standard rules are:
+/// 按 [DNS name syntax RFC](https://tools.ietf.org/html/rfc2181#page-13)，标准规则是：
 ///
-/// 1. the total size <= 255 bytes
-/// 2. each label <= 63 bytes
-/// 3. any binary string is valid
+/// 1. 总大小 <= 255 字节
+/// 2. 每个 label <= 63 字节
+/// 3. 任意二进制字符串均有效
 ///
-/// So the restrictions we're adding are (1) no '/' characters and (2) the name
-/// is a valid ASCII string. We do this because '/' characters are already our
-/// protocol delimiter and Rust's [`std::net::ToSocketAddrs`] API requires a
-/// `&str`.
+/// 因此这里额外增加的限制是：(1) 不允许 '/' 字符；(2) 名称必须是有效 ASCII 字符串。
+/// 这样做是因为 '/' 已经是协议分隔符，而 Rust 的 [`std::net::ToSocketAddrs`] API 需要
+/// `&str`。
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 pub struct DnsName(String);
 
-/// Possible errors when parsing a human-readable [`NetworkAddress`].
+/// 解析人类可读 [`NetworkAddress`] 时可能出现的错误。
 #[derive(Error, Debug)]
 pub enum ParseError {
     #[error("unknown protocol type: '{0}'")]
@@ -215,10 +201,10 @@ pub struct EmptyError;
 ////////////////////
 // NetworkAddress //
 ////////////////////
-// Network
-// Transport
-// Session - Noise
-// Presentation - Handshake
+// 网络层
+// 传输层
+// 会话层 - Noise
+// 表示层 - Handshake
 
 fn is_network_layer(p: Option<&Protocol>) -> bool {
     use Protocol::*;
@@ -230,7 +216,7 @@ fn is_network_layer(p: Option<&Protocol>) -> bool {
             | Some(Dns(_))
             | Some(Dns4(_))
             | Some(Dns6(_))
-            /* cfg!(test) is the correct value rather than true, but this doesnt propagate properly from external tests */
+            /* cfg!(test) 是正确取值，但它不会从外部测试正确传播过来。 */
             | Some(Memory(_))
     )
 }
@@ -318,10 +304,9 @@ impl NetworkAddress {
         self
     }
 
-    /// Given a base `NetworkAddress`, append production protocols and
-    /// return the modified `NetworkAddress`.
+    /// 在基础 `NetworkAddress` 后追加生产环境使用的协议层，并返回修改后的 `NetworkAddress`。
     ///
-    /// ### Example
+    /// ### 示例
     ///
     /// ```rust
     /// use aptos_crypto::{traits::ValidCryptoMaterialStringExt, x25519};
@@ -337,7 +322,7 @@ impl NetworkAddress {
     ///     "/dns/example.com/tcp/6180/noise-ik/0x080e287879c918794170e258bfaddd75acac5b3e350419044655e4983a487120/handshake/0",
     /// );
     /// ```
-    // TODO(philiphayes): use handshake version enum
+    // TODO(philiphayes): 使用 handshake version enum。
     pub fn append_prod_protos(
         self,
         network_pubkey: x25519::PublicKey,
@@ -347,23 +332,22 @@ impl NetworkAddress {
             .push(Protocol::Handshake(handshake_version))
     }
 
-    /// Check that a `NetworkAddress` looks like a typical AptosNet address with
-    /// associated protocols.
+    /// 检查 `NetworkAddress` 是否符合典型 AptosNet 地址及其关联协议层。
     ///
-    /// "typical" AptosNet addresses begin with a transport protocol:
+    /// “典型” AptosNet 地址以 transport protocol 开始：
     ///
-    /// `"/ip4/<addr>/tcp/<port>"` or
-    /// `"/ip6/<addr>/tcp/<port>"` or
-    /// `"/dns4/<domain>/tcp/<port>"` or
-    /// `"/dns6/<domain>/tcp/<port>"` or
-    /// `"/dns/<domain>/tcp/<port>"` or
+    /// `"/ip4/<addr>/tcp/<port>"`，或
+    /// `"/ip6/<addr>/tcp/<port>"`，或
+    /// `"/dns4/<domain>/tcp/<port>"`，或
+    /// `"/dns6/<domain>/tcp/<port>"`，或
+    /// `"/dns/<domain>/tcp/<port>"`，或
     /// cfg!(test) `"/memory/<port>"`
     ///
-    /// followed by transport upgrade handshake protocols:
+    /// 随后是 transport upgrade handshake protocol：
     ///
     /// `"/noise-ik/<pubkey>/handshake/<version>"`
     ///
-    /// ### Example
+    /// ### 示例
     ///
     /// ```rust
     /// use aptos_types::network_address::NetworkAddress;
@@ -377,7 +361,7 @@ impl NetworkAddress {
         parse_aptosnet_protos(self.as_slice()).is_some()
     }
 
-    /// Retrieves the IP address from the network address
+    /// 从 network address 中提取 IP 地址。
     pub fn find_ip_addr(&self) -> Option<IpAddr> {
         self.0.iter().find_map(|proto| match proto {
             Protocol::Ip4(addr) => Some(IpAddr::V4(*addr)),
@@ -386,7 +370,7 @@ impl NetworkAddress {
         })
     }
 
-    /// Retrieves the port from the network address
+    /// 从 network address 中提取端口。
     pub fn find_port(&self) -> Option<u16> {
         self.0.iter().find_map(|proto| match proto {
             Protocol::Tcp(port) => Some(*port),
@@ -394,9 +378,9 @@ impl NetworkAddress {
         })
     }
 
-    /// A temporary, hacky function to parse out the first `/noise-ik/<pubkey>` from
-    /// a `NetworkAddress`. We can remove this soon, when we move to the interim
-    /// "monolithic" transport model.
+    /// 临时函数，用于从 `NetworkAddress` 中解析第一个 `/noise-ik/<pubkey>`。
+    ///
+    /// 迁移到过渡期的 "monolithic" transport model 后即可移除。
     pub fn find_noise_proto(&self) -> Option<x25519::PublicKey> {
         self.0.iter().find_map(|proto| match proto {
             Protocol::NoiseIK(pubkey) => Some(*pubkey),
@@ -404,14 +388,14 @@ impl NetworkAddress {
         })
     }
 
-    /// A function to rotate public keys for `NoiseIK` protocols
+    /// 轮换 `NoiseIK` 协议层中的公钥。
     pub fn rotate_noise_public_key(
         &mut self,
         to_replace: &x25519::PublicKey,
         new_public_key: &x25519::PublicKey,
     ) {
         for protocol in self.0.iter_mut() {
-            // Replace the public key in any Noise protocols that match the key
+            // 替换所有匹配旧 key 的 Noise 协议公钥。
             if let Protocol::NoiseIK(public_key) = protocol {
                 if public_key == to_replace {
                     *protocol = Protocol::NoiseIK(*new_public_key);
@@ -446,14 +430,14 @@ impl FromStr for NetworkAddress {
         let mut protocols = Vec::new();
         let mut parts_iter = s.split('/');
 
-        // the first character must be '/'
+        // 首字符必须是 '/'。
         if parts_iter.next() != Some("") {
             return Err(ParseError::InvalidProtocolString);
         }
 
-        // parse all `Protocol`s
+        // 解析所有 `Protocol`。
         while let Some(protocol_type) = parts_iter.next() {
-            // Allow for trailing or duplicate '/'
+            // 允许末尾或重复的 '/'。
             if protocol_type.is_empty() {
                 continue;
             }
@@ -734,13 +718,12 @@ impl Arbitrary for DnsName {
     type Strategy = BoxedStrategy<Self>;
 
     fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
-        // generate arbitrary unicode strings
-        // + without '/'
-        // + without control characters (so we can print them easily)
-        // + between 1-255 bytes in length
+        // 生成任意 Unicode 字符串：
+        // + 不包含 '/'
+        // + 不包含控制字符，便于打印
+        // + 长度在 1 到 255 字节之间
         r"[^/\pC]{1,255}"
-            // need this filter b/c the number of unicode characters does not
-            // necessarily equal the number of bytes.
+            // 需要该 filter，因为 Unicode 字符数量不一定等于字节数。
             .prop_filter_map("string too long", |s| {
                 if s.len() > MAX_DNS_NAME_SIZE {
                     None
@@ -753,11 +736,10 @@ impl Arbitrary for DnsName {
 }
 
 /////////////
-// Parsing //
+// 解析 //
 /////////////
 
-/// parse the `&[Protocol]` into the `"/memory/<port>"` prefix and unparsed
-/// `&[Protocol]` suffix.
+/// 将 `&[Protocol]` 解析为 `"/memory/<port>"` 前缀，以及尚未解析的 `&[Protocol]` 后缀。
 pub fn parse_memory(protos: &[Protocol]) -> Option<(u16, &[Protocol])> {
     protos
         .split_first()
@@ -767,8 +749,8 @@ pub fn parse_memory(protos: &[Protocol]) -> Option<(u16, &[Protocol])> {
         })
 }
 
-/// parse the `&[Protocol]` into the `"/ip4/<addr>/tcp/<port>"` or
-/// `"/ip6/<addr>/tcp/<port>"` prefix and unparsed `&[Protocol]` suffix.
+/// 将 `&[Protocol]` 解析为 `"/ip4/<addr>/tcp/<port>"` 或
+/// `"/ip6/<addr>/tcp/<port>"` 前缀，以及尚未解析的 `&[Protocol]` 后缀。
 pub fn parse_ip_tcp(protos: &[Protocol]) -> Option<((IpAddr, u16), &[Protocol])> {
     use Protocol::*;
 
@@ -801,9 +783,9 @@ impl IpFilter {
     }
 }
 
-/// parse the `&[Protocol]` into the `"/dns/<domain>/tcp/<port>"`,
-/// `"/dns4/<domain>/tcp/<port>"`, or `"/dns6/<domain>/tcp/<port>"` prefix and
-/// unparsed `&[Protocol]` suffix.
+/// 将 `&[Protocol]` 解析为 `"/dns/<domain>/tcp/<port>"`、
+/// `"/dns4/<domain>/tcp/<port>"` 或 `"/dns6/<domain>/tcp/<port>"` 前缀，以及尚未解析的
+/// `&[Protocol]` 后缀。
 pub fn parse_dns_tcp(protos: &[Protocol]) -> Option<((IpFilter, &DnsName, u16), &[Protocol])> {
     use Protocol::*;
 
@@ -838,8 +820,8 @@ pub fn parse_tcp(protos: &[Protocol]) -> Option<((String, u16), &[Protocol])> {
     }
 }
 
-/// parse the `&[Protocol]` into the `"/noise-ik/<pubkey>"` prefix and
-/// unparsed `&[Protocol]` suffix.
+/// 将 `&[Protocol]` 解析为 `"/noise-ik/<pubkey>"` 前缀，以及尚未解析的 `&[Protocol]`
+/// 后缀。
 pub fn parse_noise_ik(protos: &[Protocol]) -> Option<(&x25519::PublicKey, &[Protocol])> {
     match protos.split_first() {
         Some((Protocol::NoiseIK(pubkey), suffix)) => Some((pubkey, suffix)),
@@ -847,8 +829,7 @@ pub fn parse_noise_ik(protos: &[Protocol]) -> Option<(&x25519::PublicKey, &[Prot
     }
 }
 
-/// parse the `&[Protocol]` into the `"/handshake/<version>"` prefix and
-/// unparsed `&[Protocol]` suffix.
+/// 从 `&[Protocol]` 中解析 `"/handshake/<version>"` 协议层。
 pub fn parse_handshake(protos: &[Protocol]) -> Option<u8> {
     match protos.last() {
         Some(Protocol::Handshake(version)) => Some(*version),
@@ -856,15 +837,15 @@ pub fn parse_handshake(protos: &[Protocol]) -> Option<u8> {
     }
 }
 
-/// parse canonical aptosnet protocols
+/// 解析 canonical AptosNet 协议栈。
 ///
-/// See: [`NetworkAddress::is_aptosnet_addr`]
+/// 参见：[`NetworkAddress::is_aptosnet_addr`]。
 fn parse_aptosnet_protos(protos: &[Protocol]) -> Option<&[Protocol]> {
-    // parse base transport layer
+    // 解析基础 transport layer。
     // ---
     // parse_ip_tcp
-    // <or> parse_dns_tcp
-    // <or> cfg!(test) parse_memory
+    // <或> parse_dns_tcp
+    // <或> cfg!(test) parse_memory
 
     let transport_suffix = parse_ip_tcp(protos)
         .map(|x| x.1)
@@ -877,22 +858,22 @@ fn parse_aptosnet_protos(protos: &[Protocol]) -> Option<&[Protocol]> {
             }
         })?;
 
-    // parse authentication layer
+    // 解析 authentication layer。
     // ---
     // parse_noise_ik
 
     let auth_suffix = parse_noise_ik(transport_suffix).map(|x| x.1)?;
 
-    // parse handshake layer
+    // 解析 handshake layer。
 
-    // also ensures there are no trailing protos after handshake
+    // 同时确保 handshake 后没有多余 protocol。
     parse_handshake(auth_suffix)?;
 
     Some(protos)
 }
 
 ///////////
-// Tests //
+// 测试 //
 ///////////
 
 #[cfg(test)]
@@ -1056,7 +1037,7 @@ mod test {
             ((IpFilter::OnlyIp6, &dns_name, 123), expected_suffix)
         );
 
-        // The first `e` in `example.com` is a unicode character and not a regular `e`!
+        // `example.com` 中第一个 `e` 是 Unicode 字符，不是普通的 `e`！
         let bad_address = "/dns6/еxample.com/tcp/123";
         assert_matches!(
             NetworkAddress::from_str(bad_address),

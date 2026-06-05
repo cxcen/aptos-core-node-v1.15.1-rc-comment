@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Quorum Store 子任务的命令分发和关闭协调。
+//!
+//! 该模块不处理 batch 内容本身，而是把 commit notification 和 shutdown 按正确顺序转发给
+//! proof coordinator、proof manager、batch generator、remote batch coordinator 和网络监听任务。
+//! 关闭顺序是安全边界：先停发送端，再停接收端，避免 shutdown 期间向已关闭 channel 继续发送消息。
+
 use crate::{
     monitor,
     quorum_store::{
@@ -63,7 +69,7 @@ impl QuorumStoreCoordinator {
                         counters::QUORUM_STORE_MSG_COUNT
                             .with_label_values(&["QSCoordinator::commit_notification"])
                             .inc();
-                        // TODO: need a callback or not?
+                        // TODO: 评估 commit notification 是否需要 callback，以便上游确认所有子任务都完成清理。
                         self.proof_coordinator_cmd_tx
                             .send(ProofCoordinatorCommand::CommitNotification(batches.clone()))
                             .await
@@ -89,12 +95,10 @@ impl QuorumStoreCoordinator {
                         counters::QUORUM_STORE_MSG_COUNT
                             .with_label_values(&["QSCoordinator::shutdown"])
                             .inc();
-                        // Note: Shutdown is done from the back of the quorum store pipeline to the
-                        // front, so senders are always shutdown before receivers. This avoids sending
-                        // messages through closed channels during shutdown.
-                        // Oneshots that send data in the reverse order of the pipeline must assume that
-                        // the receiver could be unavailable during shutdown, and resolve this without
-                        // panicking.
+                        // shutdown 按 Quorum Store pipeline 的后端到前端执行，确保发送者总是在接收者之前停止。
+                        // 这样可以避免关闭过程中继续向已关闭 channel 发送消息。
+                        // 如果某些 oneshot 的数据方向与 pipeline 相反，发送端必须接受接收者可能已关闭的情况，
+                        // 并用非 panic 的方式完成清理。
 
                         let (network_listener_shutdown_tx, network_listener_shutdown_rx) =
                             oneshot::channel();

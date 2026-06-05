@@ -6,12 +6,14 @@ use aptos_types::block_info::BlockInfo;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
-/// VoteData keeps the information about the block, and its parent.
+/// `VoteData` 记录被投票区块及其父区块的 `BlockInfo`。
+/// 它是 QC 中排序关系的核心哈希输入；本地执行结果只通过 `BlockInfo` 字段被纳入，
+/// 不携带交易输出本身。
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, CryptoHasher, BCSCryptoHash)]
 pub struct VoteData {
-    /// Contains all the block information needed for voting for the proposed round.
+    /// 被投票区块的完整 `BlockInfo`。
     proposed: BlockInfo,
-    /// Contains all the block information for the block the proposal is extending.
+    /// proposal 所扩展的父区块 `BlockInfo`。
     parent: BlockInfo,
 }
 
@@ -33,7 +35,7 @@ impl Display for VoteData {
 }
 
 impl VoteData {
-    /// Constructs a new VoteData from the block information of a proposed block and the block it extends.
+    /// 根据 proposed block 及其父区块的 `BlockInfo` 构造 `VoteData`。
     pub fn new(proposed: BlockInfo, parent: BlockInfo) -> Self {
         Self { proposed, parent }
     }
@@ -45,17 +47,17 @@ impl VoteData {
         }
     }
 
-    /// Returns block information associated to the block being extended by the proposal.
+    /// 返回 proposal 所扩展的父区块信息。
     pub fn parent(&self) -> &BlockInfo {
         &self.parent
     }
 
-    /// Returns block information associated to the block being voted on.
+    /// 返回正在被投票的区块信息。
     pub fn proposed(&self) -> &BlockInfo {
         &self.proposed
     }
 
-    /// Well-formedness checks that are independent of the current state.
+    /// 执行不依赖当前本地状态的格式检查。
     pub fn verify(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.parent.epoch() == self.proposed.epoch(),
@@ -70,16 +72,15 @@ impl VoteData {
             "Proposed happened before parent",
         );
         anyhow::ensure!(
-            // if decoupled execution is turned on, the versions are dummy values (0),
-            // but the genesis block per epoch uses the ground truth version number,
-            // so we bypass the version check here.
+            // 启用 decoupled execution 时 version 可能是占位值 0；
+            // 每个 epoch 的 genesis 区块仍使用真实 version，因此这里跳过该场景的版本检查。
             self.proposed.version() == 0 || self.parent.version() <= self.proposed.version(),
             "Proposed version is less than parent version",
         );
         Ok(())
     }
 
-    /// Is the vote for a NIL block.
+    /// 判断该投票是否针对 NIL 区块。
     pub fn is_for_nil(&self) -> bool {
         self.proposed().timestamp_usecs() == self.parent().timestamp_usecs()
     }

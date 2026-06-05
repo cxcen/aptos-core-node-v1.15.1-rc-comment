@@ -21,30 +21,35 @@ use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+/// 带读写集合提示和缓存哈希的签名验证后交易。
+///
+/// 该类型用于调度/分析阶段，不改变交易本体；读写提示可以是精确集合，也可以是保守上界。
 pub struct AnalyzedTransaction {
     transaction: SignatureVerifiedTransaction,
-    /// Set of storage locations that are read by the transaction - this doesn't include location
-    /// that are written by the transactions to avoid duplication of locations across read and write sets
-    /// This can be accurate or strictly overestimated.
+    /// 交易读取的存储位置集合；为避免读写集合重复，这里不包含同一交易写入的位置。
+    /// 该集合可以是精确结果，也可以是严格的上界估计。
     pub read_hints: Vec<StorageLocation>,
-    /// Set of storage locations that are written by the transaction. This can be accurate or strictly
-    /// overestimated.
+    /// 交易写入的存储位置集合；该集合可以是精确结果，也可以是严格的上界估计。
     pub write_hints: Vec<StorageLocation>,
-    /// A transaction is predictable if neither the read_hint or the write_hint have wildcards.
+    /// 当读写提示都不包含通配位置时，交易可被视为可预测。
     predictable_transaction: bool,
-    /// The hash of the transaction - this is cached for performance reasons.
+    /// 交易哈希；出于性能考虑在分析结果中缓存。
     hash: HashValue,
 }
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
-// TODO(skedia): Evaluate if we need to cache the HashValue for efficiency reasons.
+/// 交易分析阶段使用的存储位置描述。
+///
+/// `Specific` 可直接转为 `StateKey`；通配变体只表示一类可能访问范围，不能当作具体 state key
+/// 使用。
+// TODO(skedia): 评估是否需要为了效率缓存 HashValue。
 pub enum StorageLocation {
-    // A specific storage location denoted by an address and a struct tag.
+    // 由地址和结构体标签表示的具体存储位置。
     Specific(StateKey),
-    // Storage location denoted by a struct tag and any arbitrary address.
-    // Example read<T>(*), write<T>(*) in Move
+    // 由结构体标签和任意地址表示的存储位置。
+    // 例如 Move 中的 read<T>(*), write<T>(*).
     WildCardStruct(StructTag),
-    // Storage location denoted by a table handle and any arbitrary item in the table.
+    // 由表句柄和表内任意条目表示的存储位置。
     WildCardTable(TableHandle),
 }
 
@@ -205,8 +210,7 @@ pub fn rw_set_for_coin_transfer(
         write_hints.push(coin_store_location(receiver_address));
     }
     if !receiver_exists {
-        // If the receiver doesn't exist, we create the receiver account, so we need to write the
-        // receiver account resource.
+        // 接收方不存在时会创建接收方账户，因此也需要写入接收方账户资源。
         write_hints.push(account_resource_location(receiver_address));
     }
 
@@ -288,8 +292,7 @@ impl AnalyzedTransactionProvider for SignatureVerifiedTransaction {
         match self {
             SignatureVerifiedTransaction::Valid(txn) => txn.get_read_write_hints(),
             SignatureVerifiedTransaction::Invalid(_) => {
-                // Invalid transactions are not execute by the VM, so we don't need to provide
-                // read/write hints for them.
+                // 无效交易不会交给 VM 执行，因此不需要提供读写提示。
                 empty_rw_set()
             },
         }

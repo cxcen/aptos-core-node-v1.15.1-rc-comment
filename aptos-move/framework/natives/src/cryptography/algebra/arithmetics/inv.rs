@@ -20,6 +20,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 macro_rules! ark_inverse_internal {
     ($context:expr, $args:ident, $ark_typ:ty, $gas:expr) => {{
+        // 单参数 native：弹出被求逆元素 handle，计费后调用 arkworks inverse。
         let handle = safely_pop_arg!($args, u64) as usize;
         safe_borrow_element!($context, handle, $ark_typ, element_ptr, element);
         $context.charge($gas)?;
@@ -28,6 +29,7 @@ macro_rules! ark_inverse_internal {
                 let new_handle = store_element!($context, new_element)?;
                 Ok(smallvec![Value::bool(true), Value::u64(new_handle as u64)])
             },
+            // 不可逆元素（例如零）不是 abort，而是返回 (false, 0)。
             None => Ok(smallvec![Value::bool(false), Value::u64(0)]),
         }
     }};
@@ -38,6 +40,7 @@ pub fn inv_internal(
     ty_args: &[Type],
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
+    // 只支持域/Fq12 求逆；不支持结构返回 Move not_implemented abort。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {

@@ -19,6 +19,10 @@ use aptos_logger::info;
 use aptos_schemadb::{batch::SchemaBatch, schema::Schema, Options, DB};
 use std::{path::Path, sync::Arc, time::Instant};
 
+/// 基于 SchemaDB 的 rand 持久化后端。
+///
+/// 该 DB 独立于共识主 DB，保存随机数子协议恢复所需的 key pair 和 augmented data。写入通过
+/// `SchemaBatch` 原子提交；读取 `get_all` 会忽略单条迭代错误，只返回成功解码的条目。
 pub struct RandDb {
     db: Arc<DB>,
 }

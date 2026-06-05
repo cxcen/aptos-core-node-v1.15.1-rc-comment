@@ -14,6 +14,11 @@ use aptos_vm_types::{
 use move_binary_format::errors::PartialVMResult;
 use move_core_types::vm_status::VMStatus;
 
+/// 用户 session 完成后的 change set。
+///
+/// 用户阶段可能同时产生资源写入和 module 写入，因此这里把 `VMChangeSet` 与
+/// `ModuleWriteSet` 一起交给 change set 配置检查。对象拥有两类写集，调用 `unpack()` 后所有权
+/// 转移给 epilogue 或最终 `VMOutput`。
 #[derive(Clone)]
 pub struct UserSessionChangeSet {
     change_set: VMChangeSet,
@@ -66,6 +71,10 @@ impl ChangeSetInterface for UserSessionChangeSet {
     }
 }
 
+/// 系统 session 完成后的 change set。
+///
+/// prologue、abort hook 等系统阶段不会发布用户模块，因此只包装 `VMChangeSet`。它仍然通过同一
+/// `ChangeSetInterface` 接受大小和写操作数量检查，避免系统阶段绕过 change set 限制。
 #[derive(Clone)]
 pub struct SystemSessionChangeSet {
     change_set: VMChangeSet,

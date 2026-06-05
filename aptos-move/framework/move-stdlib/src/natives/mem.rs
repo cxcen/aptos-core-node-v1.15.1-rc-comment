@@ -1,7 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Implementation of native functions for memory manipulation.
+//! memory 操作 native。
+//!
+//! `swap<T>` 从尾部弹出两个 `Reference`，扣固定 gas 后交换引用指向的 VM value。
+//! 正常返回空 `SmallVec`；引用类型/借用规则错误由 VM value 层返回错误。
 
 use aptos_gas_schedule::gas_params::natives::move_stdlib::MEM_SWAP_BASE;
 use aptos_native_interface::{
@@ -15,7 +18,7 @@ use move_vm_types::{
 use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
-/// The feature is not enabled.
+/// feature 未启用。
 pub const EFEATURE_NOT_ENABLED: u64 = 1;
 
 /***************************************************************************************************

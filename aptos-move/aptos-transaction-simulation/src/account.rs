@@ -1,8 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Test infrastructure for modeling Aptos accounts.
-//! Ported from the old `e2e-tests` crate.
+//! Aptos 账号模拟基础设施。
+//!
+//! 这些类型用于在本地构造账号、签名交易和初始化状态 write set。它们不会自动把账号提交到真实
+//! AptosDB；调用方必须显式把 `AccountData::to_writeset()` 应用到某个 simulation store。
 
 use aptos_crypto::ed25519::*;
 use aptos_keygen::KeyGen;
@@ -29,7 +31,7 @@ use aptos_vm_genesis::GENESIS_KEYPAIR;
 use move_core_types::move_resource::MoveStructType;
 use proptest::prelude::*;
 
-// TTL is 86400s. Initial time was set to 0.
+// 默认过期时间保留为测试友好的大值；session 初始链上时间为 0。
 const DEFAULT_EXPIRATION_TIME: u64 = 4_000_000;
 
 /***************************************************************************************************
@@ -80,44 +82,43 @@ impl AccountPublicKey {
  * Account
  *
  **************************************************************************************************/
-/// Details about a Aptos account.
+/// 本地模拟中的 Aptos 账号。
 ///
-/// Tests will typically create a set of `Account` instances to run transactions on. This type
-/// encodes the logic to operate on and verify operations on any Aptos account.
+/// 测试和 simulation 通常先创建一组 `Account`，再用它们构造签名交易。该结构只保存本地密钥和地址；
+/// 账号资源、余额和序列号需要通过 [`AccountData`] 写入状态 store。
 ///
-/// TODO: This is pleistocene-age code must be brought up to speed, since our accounts are not just Ed25519-based.
+/// TODO: 这段历史测试代码仍以 Ed25519 私钥为中心；keyless 等 `AnyPublicKey` 账号需要更清晰的密钥模型。
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Account {
     addr: AccountAddress,
-    /// The current private key for this account.
-    /// TODO: Refactor appropriately since, for example, when `pubkey` is of type
-    /// `AccountPublicKey::AnyPublicKey::Keyless`, this `privkey` field will be undefined.
+    /// 当前账号用于签名的 Ed25519 私钥。
+    ///
+    /// TODO: 当 `pubkey` 是 keyless 等 `AnyPublicKey` 变体时，这个字段没有真实含义，应重构为
+    /// 与认证方式匹配的 signer 抽象。
     pub privkey: Ed25519PrivateKey,
-    /// The current public key for this account.
+    /// 当前账号的公钥或通用公钥包装。
     pub pubkey: AccountPublicKey,
 }
 
 impl Account {
-    /// Creates a new account in memory.
+    /// 在内存中创建一个新账号。
     ///
-    /// The account returned by this constructor is a purely logical entity, meaning that it does
-    /// not automatically get added to the Aptos store. To add an account to the store, use
-    /// [`AccountData`] instances with
-    /// [`FakeExecutor::add_account_data`][crate::executor::FakeExecutor::add_account_data].
-    /// This function returns distinct values upon every call.
+    /// 返回值只是逻辑账号，不会自动写入 Aptos 状态。要让 VM 读取到账号资源，需要构造
+    /// [`AccountData`] 并把其 write set 应用到 simulation store。每次调用都会生成不同密钥。
     pub fn new() -> Self {
         let (privkey, pubkey) = KeyGen::from_os_rng().generate_ed25519_keypair();
         Self::with_keypair(privkey, pubkey)
     }
 
-    /// Creates a new account in memory given a random seed.
+    /// 使用指定随机源在内存中创建账号，适合需要可复现密钥的测试。
     pub fn new_from_seed(seed: &mut KeyGen) -> Self {
         let (privkey, pubkey) = seed.generate_ed25519_keypair();
         Self::with_keypair(privkey, pubkey)
     }
 
-    /// Creates an account with a specific address
-    /// TODO: Currently stores a dummy SK/PK pair.
+    /// 使用指定地址创建逻辑账号。
+    ///
+    /// TODO: 当前仍生成一组占位 Ed25519 私钥/公钥；地址和密钥不一定匹配。
     pub fn new_from_addr(addr: AccountAddress, pubkey: AccountPublicKey) -> Self {
         let (privkey, _) = KeyGen::from_os_rng().generate_ed25519_keypair();
         Self {
@@ -139,10 +140,9 @@ impl Account {
         }
     }
 
-    /// Creates a new account with the given keypair.
+    /// 使用给定 Ed25519 keypair 创建账号。
     ///
-    /// Like with [`Account::new`], the account returned by this constructor is a purely logical
-    /// entity.
+    /// 与 [`Account::new`] 一样，返回值只是本地逻辑账号，不会自动写入状态。
     pub fn with_keypair(privkey: Ed25519PrivateKey, pubkey: Ed25519PublicKey) -> Self {
         let addr = aptos_types::account_address::from_public_key(&pubkey);
         Account {
@@ -152,10 +152,9 @@ impl Account {
         }
     }
 
-    /// Creates a new account with the given addr and key pair
+    /// 使用指定地址和 keypair 创建 validator 账号模型。
     ///
-    /// Like with [`Account::new`], the account returned by this constructor is a purely logical
-    /// entity.
+    /// 地址由调用方给出，因此可用于模拟 genesis 或 validator 配置中已有的账号。
     pub fn new_validator(
         addr: AccountAddress,
         privkey: Ed25519PrivateKey,
@@ -168,10 +167,10 @@ impl Account {
         }
     }
 
-    /// Creates a new account in memory representing an account created in the genesis transaction.
+    /// 创建一个代表 genesis 交易中已有账号的本地账号。
     ///
-    /// The address will be `address`, which should be an address for a genesis account and
-    /// the account will use [`GENESIS_KEYPAIR`][static@@GENESIS_KEYPAIR] as its keypair.
+    /// 地址由调用方传入，密钥使用固定的 [`GENESIS_KEYPAIR`][static@@GENESIS_KEYPAIR]，方便测试中
+    /// 对 genesis 账号签名。
     pub fn new_genesis_account(address: AccountAddress) -> Self {
         Account {
             addr: address,
@@ -180,33 +179,33 @@ impl Account {
         }
     }
 
-    /// Creates a new account representing the aptos root account in memory.
+    /// 创建代表测试 aptos root 的本地账号。
     ///
-    /// The address will be [`aptos_test_root_address`][account_config::aptos_test_root_address], and
-    /// the account will use [`GENESIS_KEYPAIR`][static@GENESIS_KEYPAIR] as its keypair.
+    /// 地址为 [`aptos_test_root_address`][account_config::aptos_test_root_address]，密钥使用固定
+    /// [`GENESIS_KEYPAIR`][static@GENESIS_KEYPAIR]。
     pub fn new_aptos_root() -> Self {
         Self::new_genesis_account(account_config::aptos_test_root_address())
     }
 
-    /// Returns the address of the account. This is a hash of the public key the account was created
-    /// with.
+    /// 返回账号地址。
     ///
-    /// The address does not change if the account's [keys are rotated][Account::rotate_key].
+    /// 对普通 Ed25519 账号，地址通常来自初始公钥哈希；后续 [rotate key][Account::rotate_key]
+    /// 不会改变这里保存的地址。
     pub fn address(&self) -> &AccountAddress {
         &self.addr
     }
 
-    /// Returns the AccessPath that describes the Account resource instance.
+    /// 返回账号 `Account` resource 的 `AccessPath`。
     ///
-    /// Use this to retrieve or publish the Account blob.
+    /// 可用于构造旧式 resource 状态键或写入账号资源 blob。
     pub fn make_account_access_path(&self) -> AccessPath {
         AccessPath::resource_access_path(self.addr, AccountResource::struct_tag())
             .expect("access path in test")
     }
 
-    /// Returns the AccessPath that describes the Account's CoinStore resource instance.
+    /// 返回账号 legacy `CoinStore` resource 的 `AccessPath`。
     ///
-    /// Use this to retrieve or publish the Account CoinStore blob.
+    /// 只适用于 legacy coin store 路径；fungible store 使用 resource group。
     pub fn make_coin_store_access_path(&self) -> AccessPath {
         AccessPath::resource_access_path(
             self.addr,
@@ -215,15 +214,18 @@ impl Account {
         .expect("access path in  test")
     }
 
-    /// Changes the keys for this account to the provided ones.
+    /// 更新本地账号用于后续签名的密钥。
+    ///
+    /// 该操作不会自动修改链上 authentication key；如果需要模拟 key rotation，还必须执行相应交易
+    /// 或手工 patch 账号资源。
     pub fn rotate_key(&mut self, privkey: Ed25519PrivateKey, pubkey: Ed25519PublicKey) {
         self.privkey = privkey;
         self.pubkey = AccountPublicKey::Ed25519(pubkey);
     }
 
-    /// Computes the authentication key for this account, as stored on the chain.
+    /// 计算该账号应写入链上资源的 authentication key。
     ///
-    /// This is the same as the account's address if the keys have never been rotated.
+    /// 从未 rotate key 的普通账号通常满足 auth key 与地址派生关系一致。
     pub fn auth_key(&self) -> Vec<u8> {
         match &self.pubkey {
             AccountPublicKey::Ed25519(pk) => AuthenticationKey::ed25519(pk),
@@ -248,8 +250,7 @@ impl Arbitrary for Account {
     type Strategy = fn() -> Account;
 
     fn arbitrary_with(_params: ()) -> Self::Strategy {
-        // Provide Account::new as the canonical strategy. This means that no shrinking will happen,
-        // but that's fine as accounts have nothing to shrink inside them anyway.
+        // 使用 `Account::new` 作为 canonical strategy；账号内部没有适合 shrink 的结构。
         Account::new as Self::Strategy
     }
 }
@@ -413,7 +414,7 @@ impl TransactionBuilder {
  * CoinStore resource representation
  *
  **************************************************************************************************/
-/// Struct that represents an account CoinStore resource for tests.
+/// 测试和 simulation 中的 legacy `CoinStore` resource 表示。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CoinStore {
     coin: u64,
@@ -423,7 +424,7 @@ pub struct CoinStore {
 }
 
 impl CoinStore {
-    /// Create a new CoinStore
+    /// 创建 legacy `CoinStore` 模型。
     pub fn new(coin: u64, deposit_events: EventHandle, withdraw_events: EventHandle) -> Self {
         Self {
             coin,
@@ -433,12 +434,12 @@ impl CoinStore {
         }
     }
 
-    /// Retrieve the balance inside of this
+    /// 返回该 legacy store 中的余额。
     pub fn coin(&self) -> u64 {
         self.coin
     }
 
-    /// Returns the Move Value for the account's CoinStore
+    /// 将 legacy `CoinStore` 编码为链上 resource blob。
     pub fn to_bytes(&self) -> Vec<u8> {
         let coin_store = CoinStoreResource::<AptosCoinType>::new(
             self.coin,
@@ -450,7 +451,7 @@ impl CoinStore {
     }
 }
 
-/// Struct that represents an account FungibleStore resource for tests.
+/// 测试和 simulation 中 primary fungible store resource group 的简化表示。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FungibleStore {
     pub owner: AccountAddress,
@@ -477,7 +478,7 @@ impl FungibleStore {
         }
     }
 
-    /// Retrieve the balance inside of this
+    /// 返回 fungible store 余额。
     pub fn balance(&self) -> u64 {
         self.balance
     }
@@ -525,9 +526,9 @@ impl FungibleStore {
  * Account resource representation
  *
  **************************************************************************************************/
-/// Represents an account along with initial state about it.
+/// 账号及其初始链上状态的本地描述。
 ///
-/// `AccountData` captures the initial state needed to create accounts for tests.
+/// `AccountData` 可以转为 write set，用于把账号资源、余额资源和事件 handle 写入 simulation store。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccountData {
     account: Account,
@@ -543,9 +544,9 @@ fn new_event_handle(count: u64, address: AccountAddress) -> EventHandle {
 }
 
 impl AccountData {
-    /// Creates a new `AccountData` with a new account.
+    /// 使用随机新账号创建 `AccountData`。
     ///
-    /// This constructor is non-deterministic and should not be used against golden file.
+    /// 该构造器非确定性，不适合生成 golden file。
     pub fn new(balance: u64, sequence_number: u64) -> Self {
         Self::with_account(Account::new(), balance, sequence_number, true, false)
     }
@@ -554,9 +555,9 @@ impl AccountData {
         self.sequence_number += 1;
     }
 
-    /// Creates a new `AccountData` with a new account.
+    /// 用指定随机源创建新账号对应的 `AccountData`。
     ///
-    /// Most tests will want to use this constructor.
+    /// 多数需要可复现账号的测试应使用该构造器。
     pub fn new_from_seed(seed: &mut KeyGen, balance: u64, sequence_number: u64) -> Self {
         Self::with_account(
             Account::new_from_seed(seed),
@@ -567,7 +568,7 @@ impl AccountData {
         )
     }
 
-    /// Creates a new `AccountData` with the provided account.
+    /// 使用已有账号创建 `AccountData`。
     pub fn with_account(
         account: Account,
         balance: u64,
@@ -587,7 +588,7 @@ impl AccountData {
         }
     }
 
-    /// Creates a new `AccountData` with the provided account.
+    /// 使用给定 keypair 创建账号及其 `AccountData`。
     pub fn with_keypair(
         privkey: Ed25519PrivateKey,
         pubkey: Ed25519PublicKey,
@@ -598,7 +599,7 @@ impl AccountData {
         Self::with_account(account, balance, sequence_number, false, false)
     }
 
-    /// Creates a new `AccountData` with custom parameters.
+    /// 使用自定义 event count 和 legacy coin store 创建 `AccountData`。
     pub fn with_account_and_event_counts(
         account: Account,
         balance: u64,
@@ -621,7 +622,7 @@ impl AccountData {
         }
     }
 
-    /// Creates a new `AccountData` with custom parameters.
+    /// 使用 primary fungible store 创建 `AccountData`。
     pub fn with_account_and_fungible_store(
         account: Account,
         fungible_balance: u64,
@@ -645,12 +646,12 @@ impl AccountData {
         }
     }
 
-    /// Changes the keys for this account to the provided ones.
+    /// 更新本地账号密钥。
     pub fn rotate_key(&mut self, privkey: Ed25519PrivateKey, pubkey: Ed25519PublicKey) {
         self.account.rotate_key(privkey, pubkey)
     }
 
-    /// Creates and returns the top-level resources to be published under the account
+    /// 创建账号顶层 `AccountResource` 的 BCS blob。
     pub fn to_bytes(&self) -> Vec<u8> {
         let account = AccountResource::new(
             self.sequence_number,
@@ -661,22 +662,23 @@ impl AccountData {
         bcs::to_bytes(&account).unwrap()
     }
 
-    /// Returns the AccessPath that describes the Account resource instance.
+    /// 返回账号 `Account` resource 的 `AccessPath`。
     ///
-    /// Use this to retrieve or publish the Account blob.
+    /// 可用于旧式 resource 读写。
     pub fn make_account_access_path(&self) -> AccessPath {
         self.account.make_account_access_path()
     }
 
-    /// Returns the AccessPath that describes the Account's CoinStore resource instance.
+    /// 返回账号 legacy `CoinStore` resource 的 `AccessPath`。
     ///
-    /// Use this to retrieve or publish the Account's CoinStore blob.
+    /// 可用于旧式 `CoinStore` 读写。
     pub fn make_coin_store_access_path(&self) -> AccessPath {
         self.account.make_coin_store_access_path()
     }
 
-    /// Creates a writeset that contains the account data and can be patched to the storage
-    /// directly.
+    /// 创建包含账号初始状态的 write set，可直接应用到 simulation store。
+    ///
+    /// 该 write set 是测试/模拟用补丁，不经过 VM prologue、事件生成或 gas 计费。
     pub fn to_writeset(&self) -> WriteSet {
         let mut write_set = vec![(
             StateKey::resource_typed::<AccountResource>(self.address()).unwrap(),
@@ -706,25 +708,24 @@ impl AccountData {
         WriteSetMut::new(write_set).freeze().unwrap()
     }
 
-    /// Returns the address of the account. This is a hash of the public key the account was created
-    /// with.
+    /// 返回账号地址。
     ///
-    /// The address does not change if the account's [keys are rotated][AccountData::rotate_key].
+    /// 本地 rotate key 不会改变该地址。
     pub fn address(&self) -> &AccountAddress {
         self.account.address()
     }
 
-    /// Returns the underlying [`Account`] instance.
+    /// 返回底层 [`Account`]。
     pub fn account(&self) -> &Account {
         &self.account
     }
 
-    /// Converts this data into an `Account` instance.
+    /// 消耗 `AccountData` 并取出底层 [`Account`]。
     pub fn into_account(self) -> Account {
         self.account
     }
 
-    /// Returns the initial balance.
+    /// 返回 legacy coin store 初始余额。
     pub fn coin_balance(&self) -> Option<u64> {
         self.coin_store.as_ref().map(CoinStore::coin)
     }
@@ -733,29 +734,28 @@ impl AccountData {
         self.fungible_store.as_ref().map(FungibleStore::balance)
     }
 
-    /// Returns the initial sequence number.
+    /// 返回初始序列号。
     pub fn sequence_number(&self) -> u64 {
         self.sequence_number
     }
 
-    /// Returns the initial sent events count.
+    /// 返回 legacy withdraw event handle 的初始计数。
     pub fn sent_events_count(&self) -> u64 {
         self.coin_store.as_ref().unwrap().withdraw_events.count()
     }
 
-    /// Returns the initial received events count.
+    /// 返回 legacy deposit event handle 的初始计数。
     pub fn received_events_count(&self) -> u64 {
         self.coin_store.as_ref().unwrap().deposit_events.count()
     }
 }
 
-// Utilities for proptest
+// proptest 辅助构造器。
 impl AccountData {
-    /// Returns a [`Strategy`] that creates `AccountData` instances.
+    /// 返回生成 `AccountData` 的 [`Strategy`]。
     pub fn strategy(balance_strategy: impl Strategy<Value = u64>) -> impl Strategy<Value = Self> {
-        // Pick sequence numbers and event counts in a smaller range so that valid transactions can
-        // be generated.
-        // XXX should we also test edge cases around large sequence numbers?
+        // 序列号和 event count 取较小范围，便于生成有效交易。
+        // XXX 是否也应覆盖极大序列号的边界情况？
         let sequence_strategy = 0u64..(1 << 32);
 
         (any::<Account>(), balance_strategy, sequence_strategy).prop_map(

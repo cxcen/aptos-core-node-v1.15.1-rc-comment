@@ -1,7 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Objects used by/related to shared mempool
+//! shared mempool 运行时使用的控制消息、同步状态和共享依赖。
+//!
+//! 本模块只定义数据结构，不直接执行网络 IO 或 VM 校验。`coordinator`、`tasks` 和
+//! `network` 模块会持有这些类型，并通过 channel、锁和 future wakeup 在 API、mempool、
+//! Quorum Store 与网络任务之间传递所有权。
 use crate::{
     core_mempool::{CoreMempool, TimelineId},
     network::{MempoolNetworkInterface, MempoolSyncMsg},
@@ -46,7 +50,16 @@ use tokio::runtime::Handle;
 pub type MempoolSenderBucket = u8;
 pub type TimelineIndexIdentifier = u8;
 
-/// Struct that owns all dependencies required by shared mempool routines.
+/// shared mempool 后台任务运行所需依赖的聚合对象。
+///
+/// 该结构被多个异步任务 clone 后共享使用，因此字段的所有权语义很重要：
+///
+/// - `mempool` 是唯一的核心交易池状态，外层 `Mutex` 串行保护所有索引更新。
+/// - `validator` 会在 reconfiguration 后替换内部校验器，使用 `RwLock` 允许读多写少。
+/// - `network_interface` 拥有发送端和网络事件入口，负责把本地状态映射到远端 peer。
+/// - `subscribers` 是尽力而为通知，发送失败只表示接收方已退出，不回滚交易池状态。
+/// - `broadcast_within_validator_network` 由链上配置切换，用来协调传统 shared mempool
+///   广播和 Quorum Store batch 路径。
 #[derive(Clone)]
 pub(crate) struct SharedMempool<NetworkClient, TransactionValidator> {
     pub mempool: Arc<Mutex<CoreMempool>>,
@@ -58,7 +71,10 @@ pub(crate) struct SharedMempool<NetworkClient, TransactionValidator> {
     pub broadcast_within_validator_network: Arc<RwLock<bool>>,
     pub use_case_history: Arc<Mutex<UseCaseHistory>>,
     pub transaction_filter_config: TransactionFilterConfig,
-    /// Per-peer inbound rate limiters. Only used when inbound rate limiting is configured.
+    /// 按 peer 维护的入站限流器。
+    ///
+    /// 只有启用入站限流配置时才参与校验。限流器放在 `DashMap` 中，避免所有 peer 共享
+    /// 一个大锁；限流失败只拒绝当前入站请求，不改变已经进入 `CoreMempool` 的交易。
     pub inbound_peer_rate_limiters: Arc<DashMap<PeerNetworkId, TokenBucket>>,
 }
 
@@ -98,12 +114,11 @@ impl<
     }
 
     pub fn broadcast_within_validator_network(&self) -> bool {
-        // This value will be changed true -> false via onchain config when quorum store is enabled.
-        // On the transition from true -> false, all transactions in mempool will be eligible for
-        // at least one of mempool broadcast or quorum store batch.
-        // A transition from false -> true is unexpected -- it would only be triggered if quorum
-        // store needs an emergency rollback. In this case, some transactions may not be propagated,
-        // they will neither go through a mempool broadcast or quorum store batch.
+        // Quorum Store 启用时，链上配置会把该值从 `true` 切到 `false`。
+        // `true -> false` 的切换是正常路径：池内交易至少会被传统 mempool 广播或
+        // Quorum Store batch 覆盖一次。`false -> true` 只应出现在 Quorum Store
+        // 紧急回滚场景；此时已经跳过传统广播、又尚未进入 batch 的交易可能不会被重新传播，
+        // 因而该状态不能被当作无损切换。
         *self.broadcast_within_validator_network.read()
     }
 }
@@ -125,9 +140,14 @@ pub(crate) fn notify_subscribers(
     }
 }
 
-/// A future that represents a scheduled mempool txn broadcast
+/// 一个等待到指定时间后触发的 mempool 广播 future。
+///
+/// `ScheduledBroadcast` 不拥有交易，也不会直接修改 peer 状态；它只把“到点可以尝试
+/// 广播”的信号交还给 coordinator。内部 sleep task 通过 `waker` 唤醒当前 poller，
+/// 因此 future 被 drop 只会丢弃这次唤醒机会，不会把交易标记为已广播，也不会回滚
+/// `CoreMempool` 中的任何状态。
 pub(crate) struct ScheduledBroadcast {
-    /// Time of scheduled broadcast
+    /// 计划触发广播的本地单调时间。
     deadline: Instant,
     peer: PeerNetworkId,
     backoff: bool,
@@ -162,7 +182,8 @@ impl ScheduledBroadcast {
 impl Future for ScheduledBroadcast {
     type Output = (PeerNetworkId, bool);
 
-    // (peer, whether this broadcast was scheduled as a backoff broadcast)
+    // 返回值为目标 peer 以及本次是否按 backoff 节奏调度。调用方用该布尔值判断是否
+    // 可以解除 peer 的 backoff 状态，而不是用它表示广播已经成功发送。
 
     fn poll(self: Pin<&mut Self>, context: &mut Context) -> Poll<Self::Output> {
         if Instant::now() < self.deadline {
@@ -177,26 +198,30 @@ impl Future for ScheduledBroadcast {
     }
 }
 
-/// Message sent from QuorumStore to Mempool.
+/// Quorum Store 发送给 mempool 的请求。
+///
+/// 请求通过 oneshot 返回结果，所有权在发送时从 consensus/Quorum Store 任务转移到
+/// mempool coordinator。接收方如果已经关闭，发送错误只表示该 epoch 的管道结束，
+/// 不能推断交易已经提交或被拒绝。
 pub enum QuorumStoreRequest {
     GetBatchRequest(
-        // max batch size
+        // batch 中允许返回的最大交易数量。
         u64,
-        // max byte size
+        // batch 中允许返回的最大序列化字节数。
         u64,
-        // return non full
+        // 是否允许返回未填满数量或字节上限的 batch。
         bool,
-        // transactions to exclude from the requested batch
+        // 调用方已经拉取但尚未提交的交易，mempool 需要在本次候选集中排除它们。
         BTreeMap<TransactionSummary, TransactionInProgress>,
-        // callback to respond to
+        // 用于把 batch 或错误返回给 Quorum Store 的一次性回调。
         oneshot::Sender<Result<QuorumStoreResponse>>,
     ),
-    // TODO: Do we use it in the real QS as well?
-    /// Notifications about *rejected* committed txns.
+    // TODO：确认真实 Quorum Store 路径是否仍需要该拒绝通知。
+    /// 已提交区块中被执行层拒绝的交易通知。
     RejectNotification(
-        // rejected transactions from consensus
+        // consensus 传回的拒绝交易摘要。
         Vec<RejectedTransactionSummary>,
-        // callback to respond to
+        // 用于确认通知处理完成的一次性回调。
         oneshot::Sender<Result<QuorumStoreResponse>>,
     ),
 }
@@ -230,10 +255,10 @@ impl fmt::Display for QuorumStoreRequest {
     }
 }
 
-/// Response sent from mempool to consensus.
+/// mempool 返回给 consensus 或 Quorum Store 的响应。
 #[derive(Debug)]
 pub enum QuorumStoreResponse {
-    /// Block to submit to consensus
+    /// 可供 Quorum Store 打包或共识提案使用的候选交易。
     GetBatchResponse(Vec<SignedTransaction>),
     CommitResponse(),
 }
@@ -243,21 +268,22 @@ pub type SubmissionStatus = (MempoolStatus, Option<DiscardedVMStatus>);
 pub type SubmissionStatusBundle = (SignedTransaction, SubmissionStatus);
 
 pub enum MempoolClientRequest {
-    /// Submits a transaction to the mempool and returns its submission status
+    /// 向 mempool 提交一笔交易，并通过 oneshot 返回接收、拒绝或 VM discard 状态。
     SubmitTransaction(SignedTransaction, oneshot::Sender<Result<SubmissionStatus>>),
-    /// Retrieves a signed transaction from the mempool using its hash
+    /// 按交易 hash 查询仍停留在 mempool 中的签名交易。
     GetTransactionByHash(HashValue, oneshot::Sender<Option<SignedTransaction>>),
-    /// Retrieves all addresses with transactions in the mempool's parking lot and
-    /// the number of transactions for each address
+    /// 查询 parking lot 中存在阻塞交易的账户地址及每个账户的交易数量。
     GetAddressesFromParkingLot(oneshot::Sender<Vec<(AccountAddress, u64)>>),
 }
 
 pub type MempoolClientSender = mpsc::Sender<MempoolClientRequest>;
 pub type MempoolEventsReceiver = mpsc::Receiver<MempoolClientRequest>;
 
-/// State of last sync with peer:
-/// `timeline_id` is position in log of ready transactions
-/// `is_alive` - is connection healthy
+/// 与单个 peer 最近一次 mempool 同步的状态。
+///
+/// `timelines` 记录每个 sender bucket 在多条 timeline 中已经发送到远端的位置。
+/// `broadcast_info` 记录已发送未确认、需要重试和 backoff 状态。该结构只描述本地对
+/// peer 的广播进度；连接是否仍然可用由外层网络状态更新决定。
 #[derive(Clone, Debug)]
 pub(crate) struct PeerSyncState {
     pub timelines: HashMap<MempoolSenderBucket, MultiBucketTimelineIndexIds>,
@@ -279,7 +305,8 @@ impl PeerSyncState {
         }
     }
 
-    // TODO: Need to be updated
+    // TODO：这里仍沿用 message id 中的区间信息更新 timeline，后续需要与多 bucket
+    // timeline 的真实推进规则重新校准。
     pub(crate) fn update(&mut self, message_id: &MempoolMessageId) {
         let decoded_message = message_id.decode();
         for (sender, batch_id) in decoded_message {
@@ -331,15 +358,17 @@ impl From<Vec<u64>> for MultiBucketTimelineIndexIds {
     }
 }
 
-// MempoolMessageId is used to identify a mempool message (set of transactions) sent to a peer.
-// Each tuple (a, b) indicates a range of the timeline index IDs read from the core mempool
-// timeline index that produced the txns in this message.
-// Each tuple (a, b) is encoded as follows:
-// The first byte of a, b indicates the sender bucket (hash of the sender address).
-// Each sender bucket is further subdivided into timelines (One timeline per range of txn fees).
-// A timeline is a queue of transactions.
-// The second byte of a, b indicates the index of the timeline inside the sender bucket.
-// The remaining bytes of a, b indicate the start and end pointers inside the timeline.
+// `MempoolMessageId` 标识一次发送给 peer 的 mempool 消息，也就是一组交易对应的
+// timeline 区间。每个 `(a, b)` 表示从核心 mempool timeline 读取出的起止位置。
+//
+// 编码约定如下：
+// - 第一个字节表示 sender bucket，也就是 sender address hash 后的桶。
+// - 每个 sender bucket 再按费用区间拆成多条 timeline。
+// - 第二个字节表示 bucket 内的 timeline index。
+// - 剩余字节表示该 timeline 内的 start/end 指针。
+//
+// 该 id 同时用于 ACK、retry 和 pending broadcast 对齐，因此比较和解码逻辑必须保持
+// 总序稳定，否则发送方可能无法判断哪个区间已经被远端确认。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct MempoolMessageId(pub Vec<(u64, u64)>);
 
@@ -381,7 +410,7 @@ impl MempoolMessageId {
         for (start, end) in self.0.iter() {
             let sender_bucket = (start >> 56) as MempoolSenderBucket;
             let timeline_index_identifier = ((start >> 48) & 0xFF) as TimelineIndexIdentifier;
-            // Remove the leading two bytes that indicates the sender bucket.
+            // 去掉前两个编码字节，保留 timeline 内部的指针区间。
             let start = start & 0x0000FFFFFFFFFFFF;
             let end = end & 0x0000FFFFFFFFFFFF;
             result
@@ -399,7 +428,8 @@ impl PartialOrd for MempoolMessageId {
     }
 }
 
-// Note: in rev order to check significant pairs first (right -> left)
+// 按反向顺序比较可以先检查更高优先级的区间对，保证 `BTreeMap` 中 pending/retry
+// message 的顺序与广播推进逻辑一致。
 impl Ord for MempoolMessageId {
     fn cmp(&self, other: &MempoolMessageId) -> std::cmp::Ordering {
         for (&self_pair, &other_pair) in self.0.iter().rev().zip(other.0.iter().rev()) {
@@ -408,7 +438,7 @@ impl Ord for MempoolMessageId {
                 return ordering;
             }
         }
-        // If all compared elements are equal, compare by length for total ordering
+        // 内容完全相同的前缀仍需要按长度比较，确保 `Ord` 是总序。
         self.0.len().cmp(&other.0.len())
     }
 }
@@ -456,7 +486,7 @@ mod test {
         let right = MempoolMessageId(vec![(2 | sender, 5), (1 | sender, 4), (2, 3)]);
         assert!(right > left);
 
-        // Test different length vectors (total ordering requirement)
+        // 长度不同但前缀相同的向量也必须有稳定顺序，以满足总序要求。
         let left = MempoolMessageId(vec![(0, 0)]);
         let right = MempoolMessageId(vec![(0, 0), (0, 0)]);
         assert!(left < right);
@@ -471,14 +501,18 @@ mod test {
     }
 }
 
-/// Txn broadcast-related info for a given remote peer.
+/// 单个远端 peer 的交易广播进度。
+///
+/// 该结构只跟踪发送侧视角：消息是否已发出、是否收到 retry ACK、以及是否处于
+/// backoff 模式。它不表示远端已经把交易加入 mempool，也不表示本地交易仍然未提交；
+/// 发送前会再次与最新 mempool 状态对齐，避免继续追踪已提交交易。
 #[derive(Clone, Debug)]
 pub struct BroadcastInfo {
-    // Sent broadcasts that have not yet received an ack.
+    // 已发送但尚未收到 ACK 的广播消息，值为发送时间，用于判断超时重发。
     pub sent_messages: BTreeMap<MempoolMessageId, SystemTime>,
-    // Broadcasts that have received a retry ack and are pending a resend.
+    // 远端明确要求稍后重试的消息。
     pub retry_messages: BTreeSet<MempoolMessageId>,
-    // Whether broadcasting to this peer is in backoff mode, e.g. broadcasting at longer intervals.
+    // 该 peer 是否处于 backoff 模式；开启后只接受按 backoff 调度的广播来解除状态。
     pub backoff_mode: bool,
 }
 

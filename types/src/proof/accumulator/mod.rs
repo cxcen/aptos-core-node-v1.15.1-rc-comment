@@ -1,14 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module implements an in-memory Merkle Accumulator that is similar to what we use in
-//! storage. This accumulator will only store a small portion of the tree -- for any subtree that
-//! is full, we store only the root. Also we only store the frozen nodes, therefore this structure
-//! will always store up to `Log(n)` number of nodes, where `n` is the total number of leaves in
-//! the tree.
+//! 与 storage 使用方式相近的内存 Merkle Accumulator 实现。
 //!
-//! This accumulator is immutable once constructed. If we append new leaves to the tree we will
-//! obtain a new accumulator instance and the old one remains unchanged.
+//! 该 accumulator 只保存树的一小部分：对任意已满子树只保存 root，同时只保存 frozen 节点。
+//! 因此该结构最多保存 `Log(n)` 个节点，其中 `n` 是树中 leaf 总数。
+//!
+//! accumulator 构造后不可变。追加新 leaf 会得到新的 accumulator 实例，旧实例保持不变。
 
 #[cfg(test)]
 mod accumulator_test;
@@ -29,12 +27,12 @@ use aptos_crypto::{
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 
-/// The Accumulator implementation.
+/// 内存 Merkle Accumulator。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InMemoryAccumulator<H> {
-    /// Represents the roots of all the full subtrees from left to right in this accumulator. For
-    /// example, if we have the following accumulator, this vector will have two hashes that
-    /// correspond to `X` and `e`.
+    /// 当前 accumulator 中所有 full subtree 的 root，从左到右排列。
+    ///
+    /// 例如下方 accumulator 中，该向量会包含分别对应 `X` 和 `e` 的两个哈希。
     /// ```text
     ///                 root
     ///                /    \
@@ -49,10 +47,10 @@ pub struct InMemoryAccumulator<H> {
     /// ```
     pub frozen_subtree_roots: Vec<HashValue>,
 
-    /// The total number of leaves in this accumulator.
+    /// accumulator 中 leaf 总数。
     pub num_leaves: LeafCount,
 
-    /// The root hash of this accumulator.
+    /// accumulator 的 root hash。
     pub root_hash: HashValue,
 
     phantom: PhantomData<H>,
@@ -62,8 +60,9 @@ impl<H> InMemoryAccumulator<H>
 where
     H: CryptoHasher,
 {
-    /// Constructs a new accumulator with roots of existing frozen subtrees. Returns error if the
-    /// number of frozen subtree roots does not match the number of leaves.
+    /// 使用既有 frozen subtree root 构造 accumulator。
+    ///
+    /// 若 frozen subtree root 数量与 leaf 数不匹配，则返回错误。
     pub fn new(frozen_subtree_roots: Vec<HashValue>, num_leaves: LeafCount) -> Result<Self> {
         ensure!(
             frozen_subtree_roots.len() == num_leaves.count_ones() as usize,
@@ -96,14 +95,14 @@ where
         }
     }
 
-    /// Constructs a new accumulator with given leaves.
+    /// 使用给定 leaf 构造新的 accumulator。
     pub fn from_leaves(leaves: &[HashValue]) -> Self {
         Self::default().append(leaves)
     }
 
-    /// Appends a list of new leaves to an existing accumulator. Since the accumulator is
-    /// immutable, the existing one remains unchanged and a new one representing the result is
-    /// returned.
+    /// 向既有 accumulator 追加一组新 leaf。
+    ///
+    /// accumulator 不可变，因此原实例保持不变，函数返回表示追加结果的新实例。
     pub fn append(&self, leaves: &[HashValue]) -> Self {
         let mut frozen_subtree_roots = self.frozen_subtree_roots.clone();
         let mut num_leaves = self.num_leaves;
@@ -117,16 +116,17 @@ where
         )
     }
 
-    /// Appends one leaf. This will update `frozen_subtree_roots` to store new frozen root nodes
-    /// and remove old nodes if they are now part of a larger frozen subtree.
+    /// 追加单个 leaf。
+    ///
+    /// 该操作会更新 `frozen_subtree_roots`，保存新的 frozen root；若旧 root 已成为更大 frozen subtree
+    /// 的一部分，则将其移除。
     fn append_one(
         frozen_subtree_roots: &mut Vec<HashValue>,
         num_existing_leaves: LeafCount,
         leaf: HashValue,
     ) {
-        // For example, this accumulator originally had N = 7 leaves. Appending a leaf is like
-        // adding one to this number N: 0b0111 + 1 = 0b1000. Every time we carry a bit to the left
-        // we merge the rightmost two subtrees and compute their parent.
+        // 例如 accumulator 原本有 N = 7 个 leaf。追加 leaf 等价于对 N 加一：
+        // 0b0111 + 1 = 0b1000。每次向左进位时，都合并最右两个子树并计算父节点。
         // ```text
         //       A
         //     /   \
@@ -136,11 +136,10 @@ where
         // o   o   o   o   o   o   o
         // ```
 
-        // First just append the leaf.
+        // 先直接追加 leaf。
         frozen_subtree_roots.push(leaf);
 
-        // Next, merge the last two subtrees into one. If `num_existing_leaves` has N trailing
-        // ones, the carry will happen N times.
+        // 然后把最后两个子树合并为一个。如果 `num_existing_leaves` 有 N 个尾随 1，进位会发生 N 次。
         let num_trailing_ones = (!num_existing_leaves).trailing_zeros();
 
         for _i in 0..num_trailing_ones {
@@ -151,13 +150,12 @@ where
         }
     }
 
-    /// Appends a list of new subtrees to the existing accumulator. This is similar to
-    /// [`append`](InMemoryAccumulator::append) except that the new leaves themselves are not known and
-    /// they are represented by `subtrees`. As an example, given the following accumulator that
-    /// currently has 10 leaves, the frozen subtree roots and the new subtrees are annotated below.
-    /// Note that in this case `subtrees[0]` represents two new leaves `A` and `B`, `subtrees[1]`
-    /// represents four new leaves `C`, `D`, `E` and `F`, `subtrees[2]` represents four new leaves
-    /// `G`, `H`, `I` and `J`, and the last `subtrees[3]` represents one new leaf `K`.
+    /// 向既有 accumulator 追加一组新子树。
+    ///
+    /// 该方法类似 [`append`](InMemoryAccumulator::append)，但调用方不知道新 leaf 本身，只知道由
+    /// `subtrees` 表示的子树根。下面示例中 accumulator 当前有 10 个 leaf，并标出了 frozen subtree
+    /// roots 和新子树：`subtrees[0]` 表示新 leaf `A`、`B`，`subtrees[1]` 表示 `C`、`D`、`E`、`F`，
+    /// `subtrees[2]` 表示 `G`、`H`、`I`、`J`，`subtrees[3]` 表示一个新 leaf `K`。
     ///
     /// ```text
     ///                                                                           new_root
@@ -214,14 +212,12 @@ where
         let mut remaining_new_leaves = num_new_leaves;
         let mut subtree_iter = subtrees.iter();
 
-        // Check if we want to combine a new subtree with the rightmost frozen subtree. To do that
-        // this new subtree needs to represent `rightmost_frozen_subtree_size` leaves, so we need
-        // to have at least this many new leaves remaining.
+        // 判断是否要把新子树与最右 frozen subtree 合并。为此，新子树需要表示
+        // `rightmost_frozen_subtree_size` 个 leaf，因此剩余新 leaf 至少要有这么多。
         let mut rightmost_frozen_subtree_size = 1 << current_num_leaves.trailing_zeros();
         while remaining_new_leaves >= rightmost_frozen_subtree_size {
-            // Note that after combining the rightmost frozen subtree of size X with a new subtree,
-            // we obtain a subtree of size 2X. If there was already a frozen subtree of size 2X, we
-            // need to carry this process further.
+            // 最右 frozen subtree 大小为 X，与新子树合并后得到大小为 2X 的子树。
+            // 如果原本已经有大小为 2X 的 frozen subtree，还需要继续进位合并。
             let mut mask = rightmost_frozen_subtree_size;
             let mut current_hash = *subtree_iter
                 .next()
@@ -240,16 +236,15 @@ where
             rightmost_frozen_subtree_size = mask;
         }
 
-        // Now all the new subtrees are smaller than the rightmost frozen subtree. We just append
-        // all of them. Note that if the number of new subtrees does not actually match the number
-        // of new leaves, `Self::new` below will raise an error.
+        // 此时所有新子树都小于最右 frozen subtree，直接全部追加即可。
+        // 若新子树数量与新 leaf 数实际不匹配，下面的 `Self::new` 会返回错误。
         current_num_leaves += remaining_new_leaves;
         current_subtree_roots.extend(subtree_iter);
 
         Self::new(current_subtree_roots, current_num_leaves)
     }
 
-    /// Returns the root hash of the accumulator.
+    /// 返回 accumulator root hash。
     pub fn root_hash(&self) -> HashValue {
         self.root_hash
     }
@@ -262,8 +257,7 @@ where
         }
     }
 
-    /// Computes the root hash of an accumulator given the frozen subtree roots and the number of
-    /// leaves in this accumulator.
+    /// 根据 frozen subtree roots 和 leaf 数计算 accumulator root hash。
     fn compute_root_hash(frozen_subtree_roots: &[HashValue], num_leaves: LeafCount) -> HashValue {
         match frozen_subtree_roots.len() {
             0 => return *ACCUMULATOR_PLACEHOLDER_HASH,
@@ -271,8 +265,7 @@ where
             _ => (),
         }
 
-        // The trailing zeros do not matter since anything below the lowest frozen subtree is
-        // already represented by the subtree roots.
+        // 尾随 0 不影响结果，因为最低 frozen subtree 以下内容已经由子树 root 表示。
         let mut bitmap = num_leaves >> num_leaves.trailing_zeros();
         let mut current_hash = *ACCUMULATOR_PLACEHOLDER_HASH;
         let mut frozen_subtree_iter = frozen_subtree_roots.iter().rev();
@@ -295,23 +288,23 @@ where
         current_hash
     }
 
-    /// Returns the set of frozen subtree roots in this accumulator
+    /// 返回该 accumulator 中的 frozen subtree roots。
     pub fn frozen_subtree_roots(&self) -> &Vec<HashValue> {
         &self.frozen_subtree_roots
     }
 
-    /// Returns the total number of leaves in this accumulator.
+    /// 返回 accumulator 中 leaf 总数。
     pub fn num_leaves(&self) -> LeafCount {
         self.num_leaves
     }
 
-    /// Returns true if this accumulator is empty and has no leaves.
+    /// 若 accumulator 为空且没有 leaf，则返回 true。
     pub fn is_empty(&self) -> bool {
         self.num_leaves == 0
     }
 }
 
-// #[derive(..)] doesn't seem to work b/c of the PhantomData :(
+// 由于 `PhantomData`，`#[derive(..)]` 在这里无法按需工作。
 impl<H> std::cmp::Eq for InMemoryAccumulator<H> {}
 impl<H> std::cmp::PartialEq for InMemoryAccumulator<H> {
     fn eq(&self, other: &Self) -> bool {

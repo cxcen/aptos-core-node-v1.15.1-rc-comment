@@ -10,6 +10,9 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// 旧版 token collections 资源的 Rust 表示。
+///
+/// 字段中的 handle 保持链上 BCS 布局，用于兼容 API/indexer 对 token v1 资源的读取。
 pub struct CollectionsResource {
     collection_data: Table,
     token_data: Table,

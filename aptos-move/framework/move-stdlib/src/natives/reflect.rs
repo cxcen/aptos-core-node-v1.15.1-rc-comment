@@ -1,7 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Implementation of native functions for reflection.
+//! reflection native。
+//!
+//! `native_resolve` 接收 address、module name、function name 和一个函数类型参数，
+//! 先扣 base gas，再把 Move `String` 转成 `Identifier` 并调用 loader resolver。
+//! 解析成功返回 `Result::Ok(closure)`，普通解析失败返回 `Result::Err(code)`；type arg
+//! 数量或 String 结构不符合 native ABI 时才是 invariant violation。
 
 use crate::natives::result;
 use aptos_gas_schedule::gas_params::natives::aptos_framework::REFLECT_RESOLVE_BASE;
@@ -28,10 +33,10 @@ fn native_resolve(
     ty_args: &[Type],
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
-    // Charge base cost before anything else.
+    // 在解析参数和 loader 查找前先扣 base gas。
     context.charge(REFLECT_RESOLVE_BASE)?;
 
-    // Process arguments
+    // 处理类型参数和普通参数；普通参数按尾部逆序弹出。
     debug_assert!(ty_args.len() == 1);
     let Some(fun_ty) = ty_args.first() else {
         return Err(SafeNativeError::InvariantViolation(
@@ -49,14 +54,13 @@ fn native_resolve(
     let addr = safely_pop_arg!(args, AccountAddress);
     let mod_id = ModuleId::new(addr, mod_name);
 
-    // Resolve function and return closure. Notice the loader context function
-    // takes care of gas metering and type checking.
+    // loader context 负责 resolve 过程中的额外计费和类型检查；成功时返回无捕获 closure。
     match context
         .loader_context()
         .resolve_function(&mod_id, &fun_name, fun_ty)?
     {
         Ok(fun) => {
-            // Return as a closure with no captured arguments
+            // 返回无捕获参数的 closure。
             Ok(smallvec![result::ok_result(Value::closure(
                 fun,
                 iter::empty()
@@ -66,7 +70,7 @@ fn native_resolve(
     }
 }
 
-/// Extract Identifier from a move value of type &String
+/// 从 Move `&String` 值中提取 `Identifier`；非法 UTF-8/标识符返回 None。
 fn identifier_from_string(v: Value) -> SafeNativeResult<Option<Identifier>> {
     let bytes = v
         .value_as::<StructRef>()

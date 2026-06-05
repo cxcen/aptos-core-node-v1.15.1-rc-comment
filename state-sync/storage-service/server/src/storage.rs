@@ -35,17 +35,20 @@ use aptos_types::{
 use serde::Serialize;
 use std::{cmp::min, sync::Arc, time::Instant};
 
-/// The interface into local storage (e.g., the Aptos DB) used by the storage
-/// server to handle client requests and responses.
+/// storage server 访问本地存储的抽象接口。
+///
+/// 实现方通常包装 AptosDB。接口返回的数据必须带足够 proof 供远端验证，同时允许因为响应大小、
+/// chunk 上限或读取时间限制返回少于请求闭区间的条目；调用方需要根据返回条目数继续补请求。
 pub trait StorageReaderInterface: Clone + Send + 'static {
-    /// Returns a data summary of the underlying storage state.
+    /// 返回本地存储当前可服务数据范围的 summary。
+    ///
+    /// summary 会反映 pruner 后的最低版本、最高 synced ledger info、epoch ending 范围和 state 范围。
     fn get_data_summary(&self) -> aptos_storage_service_types::Result<DataSummary, Error>;
 
-    /// Returns a list of transactions with a proof relative to the
-    /// `proof_version`. The transaction list is expected to start at
-    /// `start_version` and end at `end_version` (inclusive). In some cases,
-    /// less transactions may be returned (e.g., due to network or chunk
-    /// limits). If `include_events` is true, events are also returned.
+    /// 返回相对 `proof_version` 的 transactions 和 proof。
+    ///
+    /// 请求范围是闭区间 `[start_version, end_version]`。实现可以因为网络 frame、chunk 上限或读取耗时
+    /// 返回较短前缀；如果 `include_events` 为 true，响应还会包含对应 events。
     fn get_transactions_with_proof(
         &self,
         proof_version: u64,
@@ -54,23 +57,19 @@ pub trait StorageReaderInterface: Clone + Send + 'static {
         include_events: bool,
     ) -> aptos_storage_service_types::Result<TransactionDataWithProofResponse, Error>;
 
-    /// Returns a list of epoch ending ledger infos, starting at `start_epoch`
-    /// and ending at the `expected_end_epoch` (inclusive). For example, if
-    /// `start_epoch` is 0 and `end_epoch` is 1, this will return 2 epoch
-    /// ending ledger infos (ending epoch 0 and 1, respectively).  In some
-    /// cases, less ledger infos may be returned (e.g., due to network or
-    /// chunk limits).
+    /// 返回 epoch ending ledger infos。
+    ///
+    /// 请求范围是闭区间 `[start_epoch, expected_end_epoch]`。例如 `0..=1` 会返回结束 epoch 0 和 1
+    /// 的两个 ledger infos。响应可能因大小或 chunk 限制只返回前缀。
     fn get_epoch_ending_ledger_infos(
         &self,
         start_epoch: u64,
         expected_end_epoch: u64,
     ) -> aptos_storage_service_types::Result<EpochChangeProof, Error>;
 
-    /// Returns a list of transaction outputs with a proof relative to the
-    /// `proof_version`. The transaction output list is expected to start at
-    /// `start_version` and end at `end_version` (inclusive). In some cases,
-    /// less transaction outputs may be returned (e.g., due to network or
-    /// chunk limits).
+    /// 返回相对 `proof_version` 的 transaction outputs 和 proof。
+    ///
+    /// 请求范围是闭区间 `[start_version, end_version]`，响应可被大小、chunk 或读取时间限制截断。
     fn get_transaction_outputs_with_proof(
         &self,
         proof_version: u64,
@@ -78,12 +77,10 @@ pub trait StorageReaderInterface: Clone + Send + 'static {
         end_version: u64,
     ) -> aptos_storage_service_types::Result<TransactionDataWithProofResponse, Error>;
 
-    /// Returns a list of transaction or outputs with a proof relative to the
-    /// `proof_version`. The data list is expected to start at `start_version`
-    /// and end at `end_version` (inclusive). In some cases, less data may be
-    /// returned (e.g., due to network or chunk limits). If `include_events`
-    /// is true, events are also returned. `max_num_output_reductions` specifies
-    /// how many output reductions can occur before transactions are returned.
+    /// 返回 transactions 或 outputs，并附带相对 `proof_version` 的 proof。
+    ///
+    /// 请求范围是闭区间 `[start_version, end_version]`。实现会优先尝试 outputs；如果 outputs 因截断
+    /// 多次缩减到配置阈值以下，则回退为 transactions。`include_events` 仅对 transactions 响应生效。
     fn get_transactions_or_outputs_with_proof(
         &self,
         proof_version: u64,
@@ -93,20 +90,21 @@ pub trait StorageReaderInterface: Clone + Send + 'static {
         max_num_output_reductions: u64,
     ) -> aptos_storage_service_types::Result<TransactionDataWithProofResponse, Error>;
 
-    /// Returns transaction data with a proof for the given request
+    /// 根据 v2 transaction data request 返回带 proof 的交易数据。
+    ///
+    /// request 内部决定返回 transactions、outputs 或二者择一的响应形态。
     fn get_transaction_data_with_proof(
         &self,
         transaction_data_with_proof_request: &GetTransactionDataWithProofRequest,
     ) -> aptos_storage_service_types::Result<TransactionDataWithProofResponse, Error>;
 
-    /// Returns the number of states in the state tree at the specified version.
+    /// 返回指定 version 的 state tree 中 state 数量。
     fn get_number_of_states(&self, version: u64)
         -> aptos_storage_service_types::Result<u64, Error>;
 
-    /// Returns a chunk holding a list of state values starting at the
-    /// specified `start_index` and ending at `end_index` (inclusive). In
-    /// some cases, less state values may be returned (e.g., due to network
-    /// or chunk limits).
+    /// 返回指定 version 下 state values 的 chunk 和 proof。
+    ///
+    /// index 范围是闭区间 `[start_index, end_index]`。响应可能因为网络 frame 或 chunk 上限返回较短前缀。
     fn get_state_value_chunk_with_proof(
         &self,
         version: u64,
@@ -115,12 +113,19 @@ pub trait StorageReaderInterface: Clone + Send + 'static {
     ) -> aptos_storage_service_types::Result<StateValueChunkWithProof, Error>;
 }
 
-/// The underlying implementation of the StorageReaderInterface, used by the
-/// storage server.
+/// storage server 使用的 `StorageReaderInterface` 实现。
+///
+/// 该类型持有 storage config、底层 `DbReader` 和时间源。所有实际 DB 调用通过 `TimedStorageReader`
+/// 包装，以便记录读取耗时并支持按响应大小/读取时间截断。
 #[derive(Clone)]
 pub struct StorageReader {
+    /// storage service 配置，包含 chunk 上限、frame 大小和读取时间上限。
     config: StorageServiceConfig,
+
+    /// 底层数据库 reader。
     storage: Arc<dyn DbReader>,
+
+    /// 时间源，用于大小/时间感知 chunking。
     time_service: TimeService,
 }
 
@@ -130,7 +135,7 @@ impl StorageReader {
         storage: Arc<dyn DbReader>,
         time_service: TimeService,
     ) -> Self {
-        // Create a timed storage reader
+        // 用 timed wrapper 包装 DB reader，统一记录所有 storage read 延迟。
         let storage = Arc::new(TimedStorageReader::new(storage));
 
         Self {
@@ -140,9 +145,11 @@ impl StorageReader {
         }
     }
 
-    /// Returns the state values range held in the database (lowest to highest).
-    /// Note: it is currently assumed that if a node contains a transaction at a
-    /// version, V, the node also contains all state values at V.
+    /// 返回数据库当前持有的 state values 版本范围。
+    ///
+    /// 如果 state merkle pruner 未启用，则 state 范围与 transaction 范围相同。启用后，最低 state
+    /// version 由 latest version 和 epoch snapshot prune window 推导。这里隐含假设：节点持有某个
+    /// version 的 transaction 时，也持有该 version 的完整 state values。
     fn fetch_state_values_range(
         &self,
         latest_version: Version,
@@ -155,7 +162,7 @@ impl StorageReader {
         let pruning_window = self.storage.get_epoch_snapshot_prune_window()?;
 
         if latest_version > pruning_window as Version {
-            // lowest_state_version = latest_version - pruning_window + 1;
+            // 最低 state version = latest_version - pruning_window + 1。
             let mut lowest_state_version = latest_version
                 .checked_sub(pruning_window as Version)
                 .ok_or_else(|| {
@@ -165,17 +172,19 @@ impl StorageReader {
                 Error::UnexpectedErrorEncountered("Lowest state version has overflown!".into())
             })?;
 
-            // Create the state range
+            // 构造 pruner 后仍可服务的 state version 闭区间。
             let state_range = CompleteDataRange::new(lowest_state_version, latest_version)
                 .map_err(|error| Error::UnexpectedErrorEncountered(error.to_string()))?;
             return Ok(Some(state_range));
         }
 
-        // No pruning has occurred. Return the transactions range.
+        // 尚未发生 state pruning，直接复用 transaction range。
         Ok(*transactions_range)
     }
 
-    /// Returns the transaction range held in the database (lowest to highest).
+    /// 返回数据库当前持有的 transaction version 范围。
+    ///
+    /// 最低版本来自 transaction pruner 记录；没有任何 transaction 时返回 `None`。
     fn fetch_transaction_range(
         &self,
         latest_version: Version,
@@ -191,7 +200,9 @@ impl StorageReader {
         }
     }
 
-    /// Returns the transaction output range held in the database (lowest to highest).
+    /// 返回数据库当前持有的 transaction output version 范围。
+    ///
+    /// 最低版本来自 write set/output pruner 记录；没有 output 时返回 `None`。
     fn fetch_transaction_output_range(
         &self,
         latest_version: Version,
@@ -206,7 +217,9 @@ impl StorageReader {
         }
     }
 
-    /// Returns an epoch ending ledger info response (bound by the max response size in bytes)
+    /// 返回受最大响应字节数限制的 epoch ending ledger info 响应。
+    ///
+    /// 新实现使用 iterator 逐项读取，并同时受最大 item 数、序列化大小和读取时间限制。
     fn get_epoch_ending_ledger_infos_by_size(
         &self,
         start_epoch: u64,
@@ -214,12 +227,12 @@ impl StorageReader {
         max_response_size: u64,
         use_size_and_time_aware_chunking: bool,
     ) -> Result<EpochChangeProof, Error> {
-        // Calculate the number of ledger infos to fetch
+        // 先按请求闭区间和配置 chunk 上限计算最多尝试读取的 ledger info 数。
         let expected_num_ledger_infos = inclusive_range_len(start_epoch, expected_end_epoch)?;
         let max_num_ledger_infos = self.config.max_epoch_chunk_size;
         let num_ledger_infos_to_fetch = min(expected_num_ledger_infos, max_num_ledger_infos);
 
-        // If size and time-aware chunking are disabled, use the legacy implementation
+        // 未启用大小/时间感知 chunking 时，走旧的递归截断逻辑。
         if !use_size_and_time_aware_chunking {
             return self.get_epoch_ending_ledger_infos_by_size_legacy(
                 start_epoch,
@@ -229,22 +242,21 @@ impl StorageReader {
             );
         }
 
-        // Calculate the end epoch for storage. This is required because the DbReader
-        // interface returns the epochs up to: `end_epoch - 1`. However, we wish to
-        // fetch epoch endings up to expected_end_epoch (inclusive).
+        // `DbReader` 的 end epoch 是开区间上界，而 storage service request 使用闭区间。
+        // 因此读取 `start_epoch..end_epoch` 才能覆盖 `expected_end_epoch`。
         let end_epoch = start_epoch
             .checked_add(num_ledger_infos_to_fetch)
             .ok_or_else(|| Error::UnexpectedErrorEncountered("End epoch has overflown!".into()))?;
 
-        // Get the epoch ending ledger info iterator
+        // iterator 按 epoch 顺序返回 ledger infos。
         let mut epoch_ending_ledger_info_iterator = self
             .storage
             .get_epoch_ending_ledger_info_iterator(start_epoch, end_epoch)?;
 
-        // Initialize the fetched epoch ending ledger infos
+        // 保存已成功读取并允许放入响应的 ledger infos。
         let mut epoch_ending_ledger_infos = vec![];
 
-        // Create a response progress tracker
+        // tracker 同时跟踪 item 数、累计序列化大小和 storage read 时间。
         let mut response_progress_tracker = ResponseDataProgressTracker::new(
             num_ledger_infos_to_fetch,
             max_response_size,
@@ -252,29 +264,30 @@ impl StorageReader {
             self.time_service.clone(),
         );
 
-        // Fetch as many epoch ending ledger infos as possible
+        // 在未达到任何截断条件前持续读取。
         while !response_progress_tracker.is_response_complete() {
             match epoch_ending_ledger_info_iterator.next() {
                 Some(Ok(epoch_ending_ledger_info)) => {
-                    // Calculate the number of serialized bytes for the epoch ending ledger info
+                    // 先估算单项序列化大小，避免响应超过网络 frame。
                     let num_serialized_bytes = get_num_serialized_bytes(&epoch_ending_ledger_info)
                         .map_err(|error| Error::UnexpectedErrorEncountered(error.to_string()))?;
 
-                    // Add the ledger info to the list
+                    // tracker 允许该项后再加入响应列表。
                     if response_progress_tracker
                         .data_items_fits_in_response(true, num_serialized_bytes)
                     {
                         epoch_ending_ledger_infos.push(epoch_ending_ledger_info);
                         response_progress_tracker.add_data_item(num_serialized_bytes);
                     } else {
-                        break; // Cannot add any more data items
+                        // 当前项会导致响应超限，停止继续读取。
+                        break;
                     }
                 },
                 Some(Err(error)) => {
                     return Err(Error::StorageErrorEncountered(error.to_string()));
                 },
                 None => {
-                    // Log a warning that the iterator did not contain all the expected data
+                    // iterator 提前结束说明底层存储没有返回预期范围的完整数据。
                     warn!(
                         "The epoch ending ledger info iterator is missing data! \
                         Start epoch: {:?}, expected end epoch: {:?}, num ledger infos to fetch: {:?}",
@@ -285,18 +298,19 @@ impl StorageReader {
             }
         }
 
-        // Create the epoch change proof
+        // 用实际返回前缀创建 epoch change proof。
         let epoch_change_proof = EpochChangeProof::new(epoch_ending_ledger_infos, false);
 
-        // Update the data truncation metrics
+        // 如果响应因大小、时间或 item 上限被截断，则记录指标。
         response_progress_tracker
             .update_data_truncation_metrics(DataResponse::get_epoch_ending_ledger_info_label());
 
         Ok(epoch_change_proof)
     }
 
-    /// Returns an epoch ending ledger info response (bound by the max response size in bytes).
-    /// This is the legacy implementation (that does not use size and time-aware chunking).
+    /// 返回受最大响应字节数限制的 epoch ending ledger info 响应。
+    ///
+    /// 这是旧实现：先按 item 数读取整段，再检测序列化大小；超限时递归减半请求范围。
     fn get_epoch_ending_ledger_infos_by_size_legacy(
         &self,
         start_epoch: u64,
@@ -305,8 +319,7 @@ impl StorageReader {
         max_response_size: u64,
     ) -> Result<EpochChangeProof, Error> {
         while num_ledger_infos_to_fetch >= 1 {
-            // The DbReader interface returns the epochs up to: `end_epoch - 1`.
-            // However, we wish to fetch epoch endings up to end_epoch (inclusive).
+            // `DbReader` 使用开区间上界；这里把闭区间终点转换为 `end_epoch + 1`。
             let end_epoch = start_epoch
                 .checked_add(num_ledger_infos_to_fetch)
                 .ok_or_else(|| {
@@ -316,10 +329,11 @@ impl StorageReader {
                 .storage
                 .get_epoch_ending_ledger_infos(start_epoch, end_epoch)?;
             if num_ledger_infos_to_fetch == 1 {
-                return Ok(epoch_change_proof); // We cannot return less than a single item
+                // 至少返回一个 item，即使它单独超出目标 frame 大小。
+                return Ok(epoch_change_proof);
             }
 
-            // Attempt to divide up the request if it overflows the message size
+            // 如果序列化后超过 frame 上限，则减半范围重试。
             let (overflow_frame, num_bytes) =
                 check_overflow_network_frame(&epoch_change_proof, max_response_size)?;
             if !overflow_frame {
@@ -332,7 +346,8 @@ impl StorageReader {
                 let new_num_ledger_infos_to_fetch = num_ledger_infos_to_fetch / 2;
                 debug!("The request for {:?} ledger infos was too large (num bytes: {:?}, limit: {:?}). Retrying with {:?}.",
                     num_ledger_infos_to_fetch, num_bytes, max_response_size, new_num_ledger_infos_to_fetch);
-                num_ledger_infos_to_fetch = new_num_ledger_infos_to_fetch; // Try again with half the amount of data
+                // 用一半 item 数重试，逐步找到能放入 frame 的最大前缀。
+                num_ledger_infos_to_fetch = new_num_ledger_infos_to_fetch;
             }
         }
 
@@ -343,7 +358,10 @@ impl StorageReader {
         )))
     }
 
-    /// Returns a transaction with proof response (bound by the max response size in bytes)
+    /// 返回受最大响应字节数限制的 transaction proof 响应。
+    ///
+    /// 新实现用多个 DB iterator 同步推进 transactions、infos、events 和 auxiliary infos；
+    /// 任一截断条件触发后，用已经读取的连续前缀构造 proof。
     fn get_transactions_with_proof_by_size(
         &self,
         proof_version: u64,
@@ -353,12 +371,12 @@ impl StorageReader {
         max_response_size: u64,
         use_size_and_time_aware_chunking: bool,
     ) -> Result<TransactionDataWithProofResponse, Error> {
-        // Calculate the number of transactions to fetch
+        // 按请求闭区间和配置 chunk 上限计算本轮最多读取的交易数。
         let expected_num_transactions = inclusive_range_len(start_version, end_version)?;
         let max_num_transactions = self.config.max_transaction_chunk_size;
         let num_transactions_to_fetch = min(expected_num_transactions, max_num_transactions);
 
-        // If size and time-aware chunking are disabled, use the legacy implementation
+        // 未启用大小/时间感知 chunking 时，走旧的递归截断实现。
         if !use_size_and_time_aware_chunking {
             return self.get_transactions_with_proof_by_size_legacy(
                 proof_version,
@@ -370,7 +388,7 @@ impl StorageReader {
             );
         }
 
-        // Get the iterators for the transaction, info, events and persisted auxiliary infos
+        // 获取并行 iterator，保证每个 version 的 transaction/info/events/auxiliary info 一起推进。
         let transaction_iterator = self
             .storage
             .get_transaction_iterator(start_version, num_transactions_to_fetch)?;
@@ -381,7 +399,7 @@ impl StorageReader {
             self.storage
                 .get_events_iterator(start_version, num_transactions_to_fetch)?
         } else {
-            // If events are not included, create a fake iterator (they will be dropped anyway)
+            // 不请求 events 时使用空 events iterator，保持 multizip 的 version 对齐。
             Box::new(std::iter::repeat_n(
                 Ok(vec![]),
                 num_transactions_to_fetch as usize,
@@ -400,13 +418,13 @@ impl StorageReader {
             persisted_auxiliary_info_iterator,
         ));
 
-        // Initialize the fetched data items
+        // 分别缓存已允许加入响应的各类数据。
         let mut transactions = vec![];
         let mut transaction_infos = vec![];
         let mut transaction_events = vec![];
         let mut persisted_auxiliary_infos = vec![];
 
-        // Create a response progress tracker
+        // tracker 控制 item 数、序列化大小和读取耗时。
         let mut response_progress_tracker = ResponseDataProgressTracker::new(
             num_transactions_to_fetch,
             max_response_size,
@@ -414,11 +432,11 @@ impl StorageReader {
             self.time_service.clone(),
         );
 
-        // Fetch as many transactions as possible
+        // 按 version 顺序尽可能读取连续 transaction 前缀。
         while !response_progress_tracker.is_response_complete() {
             match multizip_iterator.next() {
                 Some((Ok(transaction), Ok(info), Ok(events), Ok(persisted_auxiliary_info))) => {
-                    // Calculate the number of serialized bytes for the data items
+                    // 当前 version 的所有数据都要计入响应大小。
                     let num_transaction_bytes = get_num_serialized_bytes(&transaction)
                         .map_err(|error| Error::UnexpectedErrorEncountered(error.to_string()))?;
                     let num_info_bytes = get_num_serialized_bytes(&info)
@@ -430,7 +448,7 @@ impl StorageReader {
                             Error::UnexpectedErrorEncountered(error.to_string())
                         })?;
 
-                    // Add the data items to the lists
+                    // 只有完整一组数据能放入响应时才加入列表，保持各列表长度一致。
                     let total_serialized_bytes = num_transaction_bytes
                         + num_info_bytes
                         + num_events_bytes
@@ -445,7 +463,8 @@ impl StorageReader {
 
                         response_progress_tracker.add_data_item(total_serialized_bytes);
                     } else {
-                        break; // Cannot add any more data items
+                        // 再加入会超过截断条件，停止读取。
+                        break;
                     }
                 },
                 Some((Err(error), _, _, _))
@@ -455,7 +474,7 @@ impl StorageReader {
                     return Err(Error::StorageErrorEncountered(error.to_string()));
                 },
                 None => {
-                    // Log a warning that the iterators did not contain all the expected data
+                    // iterator 提前结束说明底层存储缺少预期 version 范围的数据。
                     warn!(
                         "The iterators for transactions, transaction infos, events and \
                         persisted auxiliary infos are missing data! Start version: {:?}, \
@@ -470,7 +489,7 @@ impl StorageReader {
             }
         }
 
-        // Create the transaction info list with proof
+        // 为实际返回的连续 transaction 前缀生成 accumulator range proof。
         let accumulator_range_proof = self.storage.get_transaction_accumulator_range_proof(
             start_version,
             transactions.len() as u64,
@@ -479,7 +498,7 @@ impl StorageReader {
         let info_list_with_proof =
             TransactionInfoListWithProof::new(accumulator_range_proof, transaction_infos);
 
-        // Create the transaction list with proof
+        // 根据请求决定是否携带 events。
         let transaction_events = if include_events {
             Some(transaction_events)
         } else {
@@ -492,11 +511,11 @@ impl StorageReader {
             info_list_with_proof,
         );
 
-        // Update the data truncation metrics
+        // 响应被截断时记录原因。
         response_progress_tracker
             .update_data_truncation_metrics(DataResponse::get_transactions_with_proof_v2_label());
 
-        // Create the transaction data with proof response
+        // v2 响应会附带 persisted auxiliary infos。
         let transaction_list_with_proof_v2 =
             TransactionListWithProofV2::new(TransactionListWithAuxiliaryInfos::new(
                 transaction_list_with_proof,
@@ -510,8 +529,9 @@ impl StorageReader {
         Ok(response)
     }
 
-    /// Returns a transaction with proof response (bound by the max response size in bytes).
-    /// This is the legacy implementation (that does not use size and time-aware chunking).
+    /// 返回受最大响应字节数限制的 transaction proof 响应。
+    ///
+    /// 旧实现先调用 DB 读取完整候选 chunk，再在超出 frame 时把 item 数减半重试。
     fn get_transactions_with_proof_by_size_legacy(
         &self,
         proof_version: u64,
@@ -534,10 +554,11 @@ impl StorageReader {
                 transaction_output_list_with_proof: None,
             };
             if num_transactions_to_fetch == 1 {
-                return Ok(response); // We cannot return less than a single item
+                // 至少返回一个 item，即使它单独超出目标 frame 大小。
+                return Ok(response);
             }
 
-            // Attempt to divide up the request if it overflows the message size
+            // 如果响应超过 frame 上限，则减半范围重试。
             let (overflow_frame, num_bytes) =
                 check_overflow_network_frame(&response, max_response_size)?;
             if !overflow_frame {
@@ -550,7 +571,8 @@ impl StorageReader {
                 let new_num_transactions_to_fetch = num_transactions_to_fetch / 2;
                 debug!("The request for {:?} transactions was too large (num bytes: {:?}, limit: {:?}). Retrying with {:?}.",
                     num_transactions_to_fetch, num_bytes, max_response_size, new_num_transactions_to_fetch);
-                num_transactions_to_fetch = new_num_transactions_to_fetch; // Try again with half the amount of data
+                // 用一半 item 数重试。
+                num_transactions_to_fetch = new_num_transactions_to_fetch;
             }
         }
 
@@ -562,7 +584,10 @@ impl StorageReader {
         )))
     }
 
-    /// Returns a transaction output with proof response (bound by the max response size in bytes)
+    /// 返回受最大响应字节数限制的 transaction output proof 响应。
+    ///
+    /// 新实现逐 version 读取 transaction、info、write set、events 和 persisted auxiliary infos，
+    /// 然后在内存中组装 `TransactionOutput`。
     fn get_transaction_outputs_with_proof_by_size(
         &self,
         proof_version: u64,
@@ -572,12 +597,12 @@ impl StorageReader {
         is_transaction_or_output_request: bool,
         use_size_and_time_aware_chunking: bool,
     ) -> Result<TransactionDataWithProofResponse, Error> {
-        // Calculate the number of transaction outputs to fetch
+        // 按请求闭区间和配置 chunk 上限计算本轮最多读取的 output 数。
         let expected_num_outputs = inclusive_range_len(start_version, end_version)?;
         let max_num_outputs = self.config.max_transaction_output_chunk_size;
         let num_outputs_to_fetch = min(expected_num_outputs, max_num_outputs);
 
-        // If size and time-aware chunking are disabled, use the legacy implementation
+        // 未启用大小/时间感知 chunking 时使用旧实现。
         if !use_size_and_time_aware_chunking {
             return self.get_transaction_outputs_with_proof_by_size_legacy(
                 proof_version,
@@ -588,8 +613,7 @@ impl StorageReader {
             );
         }
 
-        // Get the iterators for the transaction, info, write set, events,
-        // auxiliary data and persisted auxiliary infos.
+        // 获取构造 output 所需的并行 iterator；所有 iterator 必须按同一 version 顺序推进。
         let transaction_iterator = self
             .storage
             .get_transaction_iterator(start_version, num_outputs_to_fetch)?;
@@ -613,12 +637,12 @@ impl StorageReader {
             persisted_auxiliary_info_iterator,
         ));
 
-        // Initialize the fetched data items
+        // 保存已允许加入响应的 output 相关数据。
         let mut transactions_and_outputs = vec![];
         let mut transaction_infos = vec![];
         let mut persisted_auxiliary_infos = vec![];
 
-        // Create a response progress tracker
+        // tracker 控制 item 数、序列化大小和读取耗时。
         let mut response_progress_tracker = ResponseDataProgressTracker::new(
             num_outputs_to_fetch,
             max_response_size,
@@ -626,7 +650,7 @@ impl StorageReader {
             self.time_service.clone(),
         );
 
-        // Fetch as many transaction outputs as possible
+        // 按 version 顺序尽可能读取连续 output 前缀。
         while !response_progress_tracker.is_response_complete() {
             match multizip_iterator.next() {
                 Some((
@@ -636,16 +660,17 @@ impl StorageReader {
                     Ok(events),
                     Ok(persisted_auxiliary_info),
                 )) => {
-                    // Create the transaction output
+                    // 由 write set、events 和 execution info 组装 transaction output。
                     let output = TransactionOutput::new(
                         write_set,
                         events,
                         info.gas_used(),
                         info.status().clone().into(),
-                        TransactionAuxiliaryData::None, // Auxiliary data is no longer supported
+                        // auxiliary data 已不再由该响应承载。
+                        TransactionAuxiliaryData::None,
                     );
 
-                    // Calculate the number of serialized bytes for the data items
+                    // 当前 version 的 transaction、info、output 和 auxiliary info 都计入响应大小。
                     let num_transaction_bytes = get_num_serialized_bytes(&transaction)
                         .map_err(|error| Error::UnexpectedErrorEncountered(error.to_string()))?;
                     let num_info_bytes = get_num_serialized_bytes(&info)
@@ -657,7 +682,7 @@ impl StorageReader {
                             Error::UnexpectedErrorEncountered(error.to_string())
                         })?;
 
-                    // Add the data items to the lists
+                    // 只有完整一组数据可放入响应时才加入列表。
                     let total_serialized_bytes = num_transaction_bytes
                         + num_info_bytes
                         + num_output_bytes
@@ -672,7 +697,8 @@ impl StorageReader {
 
                         response_progress_tracker.add_data_item(total_serialized_bytes);
                     } else {
-                        break; // Cannot add any more data items
+                        // 再加入会超过截断条件，停止读取。
+                        break;
                     }
                 },
                 Some((Err(error), _, _, _, _))
@@ -683,7 +709,7 @@ impl StorageReader {
                     return Err(Error::StorageErrorEncountered(error.to_string()));
                 },
                 None => {
-                    // Log a warning that the iterators did not contain all the expected data
+                    // iterator 提前结束说明底层存储缺少预期 version 范围的数据。
                     warn!(
                         "The iterators for transactions, transaction infos, write sets, events, \
                         auxiliary data and persisted auxiliary infos are missing data! Start version: {:?}, \
@@ -695,10 +721,11 @@ impl StorageReader {
             }
         }
 
-        // Create the transaction output list with proof
+        // 为实际返回的连续 output 前缀生成 proof；没有 output 时使用空 proof。
         let num_fetched_outputs = transactions_and_outputs.len();
         let accumulator_range_proof = if num_fetched_outputs == 0 {
-            AccumulatorRangeProof::new_empty() // Return an empty proof if no outputs were fetched
+            // 未读取到 output 时返回空 proof。
+            AccumulatorRangeProof::new_empty()
         } else {
             self.storage.get_transaction_accumulator_range_proof(
                 start_version,
@@ -714,12 +741,12 @@ impl StorageReader {
             transaction_info_list_with_proof,
         );
 
-        // Update the data truncation metrics
+        // 响应被截断时记录原因。
         response_progress_tracker.update_data_truncation_metrics(
             DataResponse::get_transaction_outputs_with_proof_v2_label(),
         );
 
-        // Create the transaction data with proof response
+        // v2 output 响应会附带 persisted auxiliary infos。
         let output_list_with_proof_v2 =
             TransactionOutputListWithProofV2::new(TransactionOutputListWithAuxiliaryInfos::new(
                 transaction_output_list_with_proof,
@@ -734,8 +761,9 @@ impl StorageReader {
         Ok(response)
     }
 
-    /// Returns a transaction output with proof response (bound by the max response size in bytes).
-    /// This is the legacy implementation (that does not use size and time-aware chunking).
+    /// 返回受最大响应字节数限制的 transaction output proof 响应。
+    ///
+    /// 旧实现读取完整候选 chunk 后检查 frame 大小，超限则把 item 数减半重试。
     fn get_transaction_outputs_with_proof_by_size_legacy(
         &self,
         proof_version: u64,
@@ -756,10 +784,11 @@ impl StorageReader {
                 transaction_output_list_with_proof: Some(output_list_with_proof),
             };
             if num_outputs_to_fetch == 1 {
-                return Ok(response); // We cannot return less than a single item
+                // 至少返回一个 item，即使它单独超出目标 frame 大小。
+                return Ok(response);
             }
 
-            // Attempt to divide up the request if it overflows the message size
+            // 如果响应超过 frame 上限，则减半范围重试。
             let (overflow_frame, num_bytes) =
                 check_overflow_network_frame(&response, max_response_size)?;
             if !overflow_frame {
@@ -772,7 +801,8 @@ impl StorageReader {
                 let new_num_outputs_to_fetch = num_outputs_to_fetch / 2;
                 debug!("The request for {:?} outputs was too large (num bytes: {:?}, limit: {:?}). Retrying with {:?}.",
                     num_outputs_to_fetch, num_bytes, max_response_size, new_num_outputs_to_fetch);
-                num_outputs_to_fetch = new_num_outputs_to_fetch; // Try again with half the amount of data
+                // 用一半 item 数重试。
+                num_outputs_to_fetch = new_num_outputs_to_fetch;
             }
         }
 
@@ -783,7 +813,10 @@ impl StorageReader {
         )))
     }
 
-    /// Returns a transaction or output with proof response (bound by the max response size in bytes)
+    /// 返回受最大响应字节数限制的 transactions-or-outputs 响应。
+    ///
+    /// 新实现先尝试 outputs，因为 outputs 通常更小；如果 outputs 被截断导致未满足原请求，
+    /// 则回退为 transactions，避免客户端拿到过短的 output 前缀后还需要额外 round trip。
     fn get_transactions_or_outputs_with_proof_by_size(
         &self,
         proof_version: u64,
@@ -794,12 +827,12 @@ impl StorageReader {
         max_response_size: u64,
         use_size_and_time_aware_chunking: bool,
     ) -> Result<TransactionDataWithProofResponse, Error> {
-        // Calculate the number of transaction outputs to fetch
+        // 计算本次 outputs 尝试的目标数量。
         let expected_num_outputs = inclusive_range_len(start_version, end_version)?;
         let max_num_outputs = self.config.max_transaction_output_chunk_size;
         let num_outputs_to_fetch = min(expected_num_outputs, max_num_outputs);
 
-        // If size and time-aware chunking are disabled, use the legacy implementation
+        // 未启用大小/时间感知 chunking 时使用旧实现的多轮 output 缩减策略。
         if !use_size_and_time_aware_chunking {
             return self.get_transactions_or_outputs_with_proof_by_size_legacy(
                 proof_version,
@@ -812,24 +845,25 @@ impl StorageReader {
             );
         }
 
-        // Fetch the transaction outputs with proof
+        // 先尝试 output 响应。
         let response = self.get_transaction_outputs_with_proof_by_size(
             proof_version,
             start_version,
             end_version,
             max_response_size,
-            true, // This is a transaction or output request
+            // transactions-or-outputs 请求允许 output 响应返回 0 项后回退为 transactions。
+            true,
             use_size_and_time_aware_chunking,
         )?;
 
-        // If the request was fully satisfied (all items were fetched), return the response
+        // output 响应完整覆盖请求前缀时，直接返回 output。
         if let Some(output_list_with_proof) = response.transaction_output_list_with_proof.as_ref() {
             if num_outputs_to_fetch == output_list_with_proof.get_num_outputs() as u64 {
                 return Ok(response);
             }
         }
 
-        // Otherwise, return as many transactions as possible
+        // output 被截断时，改返回尽可能多的 transactions。
         self.get_transactions_with_proof_by_size(
             proof_version,
             start_version,
@@ -840,8 +874,9 @@ impl StorageReader {
         )
     }
 
-    /// Returns a transaction or output with proof response (bound by the max response size in bytes).
-    /// This is the legacy implementation (that does not use size and time-aware chunking).
+    /// 返回受最大响应字节数限制的 transactions-or-outputs 响应。
+    ///
+    /// 旧实现会多次缩减 output 请求数量；超过允许缩减次数后回退为 transactions。
     fn get_transactions_or_outputs_with_proof_by_size_legacy(
         &self,
         proof_version: u64,
@@ -871,7 +906,8 @@ impl StorageReader {
             if !overflow_frame {
                 return Ok(response);
             } else if num_outputs_to_fetch == 1 {
-                break; // We cannot return less than a single item. Fallback to transactions
+                // output 无法再缩减，回退为 transactions。
+                break;
             } else {
                 metrics::increment_chunk_truncation_counter(
                     metrics::TRUNCATION_FOR_SIZE,
@@ -880,12 +916,13 @@ impl StorageReader {
                 let new_num_outputs_to_fetch = num_outputs_to_fetch / 2;
                 debug!("The request for {:?} outputs was too large (num bytes: {:?}, limit: {:?}). Current number of data reductions: {:?}",
                     num_outputs_to_fetch, num_bytes, max_response_size, num_output_reductions);
-                num_outputs_to_fetch = new_num_outputs_to_fetch; // Try again with half the amount of data
+                // 用一半 output 数重试。
+                num_outputs_to_fetch = new_num_outputs_to_fetch;
                 num_output_reductions += 1;
             }
         }
 
-        // Return transactions only
+        // output 多轮缩减仍无法满足时，只返回 transactions。
         self.get_transactions_with_proof_by_size(
             proof_version,
             start_version,
@@ -896,7 +933,9 @@ impl StorageReader {
         )
     }
 
-    /// Returns a state value chunk with proof response (bound by the max response size in bytes)
+    /// 返回受最大响应字节数限制的 state value chunk proof 响应。
+    ///
+    /// 新实现逐 state value 读取，并在达到 item 数、序列化大小或读取时间限制时截断。
     fn get_state_value_chunk_with_proof_by_size(
         &self,
         version: u64,
@@ -905,12 +944,12 @@ impl StorageReader {
         max_response_size: u64,
         use_size_and_time_aware_chunking: bool,
     ) -> Result<StateValueChunkWithProof, Error> {
-        // Calculate the number of state values to fetch
+        // 按请求闭区间和配置 chunk 上限计算最多读取的 state value 数。
         let expected_num_state_values = inclusive_range_len(start_index, end_index)?;
         let max_num_state_values = self.config.max_state_chunk_size;
         let num_state_values_to_fetch = min(expected_num_state_values, max_num_state_values);
 
-        // If size and time-aware chunking are disabled, use the legacy implementation
+        // 未启用大小/时间感知 chunking 时使用旧实现。
         if !use_size_and_time_aware_chunking {
             return self.get_state_value_chunk_with_proof_by_size_legacy(
                 version,
@@ -921,17 +960,17 @@ impl StorageReader {
             );
         }
 
-        // Get the state value chunk iterator
+        // iterator 从 start index 开始按 state key 顺序读取指定数量。
         let mut state_value_iterator = self.storage.get_state_value_chunk_iter(
             version,
             start_index as usize,
             num_state_values_to_fetch as usize,
         )?;
 
-        // Initialize the fetched state values
+        // 保存已允许加入响应的 state key/value。
         let mut state_values = vec![];
 
-        // Create a response progress tracker
+        // tracker 控制 item 数、序列化大小和读取耗时。
         let mut response_progress_tracker = ResponseDataProgressTracker::new(
             num_state_values_to_fetch,
             max_response_size,
@@ -939,29 +978,30 @@ impl StorageReader {
             self.time_service.clone(),
         );
 
-        // Fetch as many state values as possible
+        // 尽可能读取连续 state value 前缀。
         while !response_progress_tracker.is_response_complete() {
             match state_value_iterator.next() {
                 Some(Ok(state_value)) => {
-                    // Calculate the number of serialized bytes for the state value
+                    // 先估算单个 state value 的序列化大小。
                     let num_serialized_bytes = get_num_serialized_bytes(&state_value)
                         .map_err(|error| Error::UnexpectedErrorEncountered(error.to_string()))?;
 
-                    // Add the state value to the list
+                    // tracker 允许该项后再加入响应列表。
                     if response_progress_tracker
                         .data_items_fits_in_response(true, num_serialized_bytes)
                     {
                         state_values.push(state_value);
                         response_progress_tracker.add_data_item(num_serialized_bytes);
                     } else {
-                        break; // Cannot add any more data items
+                        // 再加入会超过截断条件，停止读取。
+                        break;
                     }
                 },
                 Some(Err(error)) => {
                     return Err(Error::StorageErrorEncountered(error.to_string()));
                 },
                 None => {
-                    // Log a warning that the iterator did not contain all the expected data
+                    // iterator 提前结束说明底层存储未返回预期 index 范围。
                     warn!(
                         "The state value iterator is missing data! Version: {:?}, \
                         start index: {:?}, end index: {:?}, num state values to fetch: {:?}",
@@ -972,22 +1012,23 @@ impl StorageReader {
             }
         }
 
-        // Create the state value chunk with proof
+        // 为实际返回的 state value 前缀生成 proof。
         let state_value_chunk_with_proof = self.storage.get_state_value_chunk_proof(
             version,
             start_index as usize,
             state_values,
         )?;
 
-        // Update the data truncation metrics
+        // 响应被截断时记录原因。
         response_progress_tracker
             .update_data_truncation_metrics(DataResponse::get_state_value_chunk_with_proof_label());
 
         Ok(state_value_chunk_with_proof)
     }
 
-    /// Returns a state value chunk with proof response (bound by the max response size in bytes).
-    /// This is the legacy implementation (that does not use size and time-aware chunking).
+    /// 返回受最大响应字节数限制的 state value chunk proof 响应。
+    ///
+    /// 旧实现读取完整候选 chunk 后检查 frame 大小，超限则把 item 数减半重试。
     fn get_state_value_chunk_with_proof_by_size_legacy(
         &self,
         version: u64,
@@ -1003,10 +1044,11 @@ impl StorageReader {
                 num_state_values_to_fetch as usize,
             )?;
             if num_state_values_to_fetch == 1 {
-                return Ok(state_value_chunk_with_proof); // We cannot return less than a single item
+                // 至少返回一个 item，即使它单独超出目标 frame 大小。
+                return Ok(state_value_chunk_with_proof);
             }
 
-            // Attempt to divide up the request if it overflows the message size
+            // 如果响应超过 frame 上限，则减半范围重试。
             let (overflow_frame, num_bytes) =
                 check_overflow_network_frame(&state_value_chunk_with_proof, max_response_size)?;
             if !overflow_frame {
@@ -1020,7 +1062,8 @@ impl StorageReader {
                 let new_num_state_values_to_fetch = num_state_values_to_fetch / 2;
                 debug!("The request for {:?} state values was too large (num bytes: {:?}, limit: {:?}). Retrying with {:?}.",
                     num_state_values_to_fetch, num_bytes, max_response_size, new_num_state_values_to_fetch);
-                num_state_values_to_fetch = new_num_state_values_to_fetch; // Try again with half the amount of data
+                // 用一半 item 数重试。
+                num_state_values_to_fetch = new_num_state_values_to_fetch;
             }
         }
 
@@ -1034,10 +1077,10 @@ impl StorageReader {
 
 impl StorageReaderInterface for StorageReader {
     fn get_data_summary(&self) -> aptos_storage_service_types::Result<DataSummary, Error> {
-        // Fetch the latest ledger info
+        // 最新 ledger info 决定本节点广告的最高同步版本和 epoch。
         let latest_ledger_info_with_sigs = self.storage.get_latest_ledger_info()?;
 
-        // Fetch the epoch ending ledger info range
+        // 计算可服务的 epoch ending ledger info 范围。
         let latest_ledger_info = latest_ledger_info_with_sigs.ledger_info();
         let epoch_ending_ledger_infos = if latest_ledger_info.ends_epoch() {
             let highest_ending_epoch = latest_ledger_info.epoch();
@@ -1049,18 +1092,19 @@ impl StorageReaderInterface for StorageReader {
                 })?;
             Some(CompleteDataRange::from_genesis(highest_ending_epoch))
         } else {
-            None // We haven't seen an epoch change yet
+            // 尚未发生 epoch change。
+            None
         };
 
-        // Fetch the transaction and transaction output ranges
+        // 读取 pruner 后仍可服务的 transaction/output 范围。
         let latest_version = latest_ledger_info.version();
         let transactions = self.fetch_transaction_range(latest_version)?;
         let transaction_outputs = self.fetch_transaction_output_range(latest_version)?;
 
-        // Fetch the state values range
+        // state 范围可能受 state merkle pruner 影响。
         let states = self.fetch_state_values_range(latest_version, &transactions)?;
 
-        // Return the relevant data summary
+        // summary 会被 data client 和 request moderator 用于可服务性判断。
         let data_summary = DataSummary {
             synced_ledger_info: Some(latest_ledger_info_with_sigs),
             epoch_ending_ledger_infos,
@@ -1141,21 +1185,21 @@ impl StorageReaderInterface for StorageReader {
         &self,
         transaction_data_with_proof_request: &GetTransactionDataWithProofRequest,
     ) -> aptos_storage_service_types::Result<TransactionDataWithProofResponse, Error> {
-        // Extract the data versions from the request
+        // 从 v2 请求中提取 proof 和数据版本闭区间。
         let proof_version = transaction_data_with_proof_request.proof_version;
         let start_version = transaction_data_with_proof_request.start_version;
         let end_version = transaction_data_with_proof_request.end_version;
 
-        // Calculate the max response size to use
+        // 客户端请求的响应大小上限不能超过本地配置上限。
         let max_response_bytes = min(
             transaction_data_with_proof_request.max_response_bytes,
             self.config.max_network_chunk_bytes_v2,
         );
 
-        // Fetch the transaction data based on the request type
+        // 根据请求类型选择 transactions、outputs 或二者择一的读取路径。
         match transaction_data_with_proof_request.transaction_data_request_type {
             TransactionDataRequestType::TransactionData(request) => {
-                // Get the transaction list with proof
+                // 返回 transactions with proof。
                 self.get_transactions_with_proof_by_size(
                     proof_version,
                     start_version,
@@ -1166,7 +1210,7 @@ impl StorageReaderInterface for StorageReader {
                 )
             },
             TransactionDataRequestType::TransactionOutputData => {
-                // Get the transaction output list with proof
+                // 返回 transaction outputs with proof。
                 self.get_transaction_outputs_with_proof_by_size(
                     proof_version,
                     start_version,
@@ -1177,13 +1221,14 @@ impl StorageReaderInterface for StorageReader {
                 )
             },
             TransactionDataRequestType::TransactionOrOutputData(request) => {
-                // Get the transaction or output list with proof
+                // 优先尝试 outputs；如果无法完整满足，则回退为 transactions。
                 self.get_transactions_or_outputs_with_proof_by_size(
                     proof_version,
                     start_version,
                     end_version,
                     request.include_events,
-                    0, // Fetch all outputs, or return transactions
+                    // v2 请求要求 outputs 完整，否则返回 transactions。
+                    0,
                     max_response_bytes,
                     self.config.enable_size_and_time_aware_chunking,
                 )
@@ -1215,7 +1260,9 @@ impl StorageReaderInterface for StorageReader {
     }
 }
 
-// A simple macro that wraps each storage read call with a timer
+// 用计时器包装每个 storage read 调用的宏。
+//
+// 宏只改变错误包装和指标记录，不改变底层 `DbReader` 的读取语义；所有读取仍同步执行。
 macro_rules! timed_read {
     ($(
         $(#[$($attr:meta)*])*
@@ -1240,9 +1287,12 @@ macro_rules! timed_read {
     };
 }
 
-/// A simple wrapper around a DbReader that implements and
-/// times the required interface calls.
+/// 对 `DbReader` 的计时包装。
+///
+/// storage service 通过该 wrapper 记录 DB read latency。wrapper 不缓存数据，也不改变所有权或
+/// iterator 生命周期；返回的 iterator 仍直接来自底层 storage。
 pub struct TimedStorageReader {
+    /// 被包装的底层 DB reader。
     storage: Arc<dyn DbReader>,
 }
 
@@ -1353,15 +1403,30 @@ impl DbReader for TimedStorageReader {
     );
 }
 
-/// A simple struct to track the progress of data fetching operations for each response
+/// 单个响应构造过程的进度跟踪器。
+///
+/// storage service 用它同时限制返回 item 数、累计序列化大小和读取耗时。这样可以避免单个 peer 请求
+/// 产生过大的网络 frame，或在 DB 上占用过长时间。
 pub struct ResponseDataProgressTracker {
+    /// 本次最多尝试读取的 item 数。
     num_items_to_fetch: u64,
+
+    /// 响应允许的最大序列化大小。
     max_response_size: u64,
+
+    /// 单个响应构造允许等待 storage read 的最长时间。
     max_storage_read_wait_time_ms: u64,
+
+    /// 时间源，用于测试中控制读取耗时。
     time_service: TimeService,
 
+    /// 已加入响应的 item 数。
     num_items_fetched: u64,
+
+    /// 已加入响应数据的累计序列化大小。
     serialized_data_size: u64,
+
+    /// 本次响应构造开始读取 storage 的时间。
     storage_read_start_time: Instant,
 }
 
@@ -1384,25 +1449,26 @@ impl ResponseDataProgressTracker {
         }
     }
 
-    /// Adds a data item to the response, updating the number of items
-    /// fetched and the cumulative serialized data size.
+    /// 记录一个 data item 已加入响应。
+    ///
+    /// 调用方必须先通过 `data_items_fits_in_response()` 判断该 item 可以加入；本函数只更新计数。
     pub fn add_data_item(&mut self, serialized_data_size: u64) {
         self.num_items_fetched += 1;
         self.serialized_data_size += serialized_data_size;
     }
 
-    /// Returns true iff the given data item fits in the response
-    /// (i.e., it does not overflow the maximum response size).
+    /// 判断给定 data item 是否还能放入当前响应。
     ///
-    /// Note: If `always_allow_first_item` is true, the first item is
-    /// always allowed (even if it overflows the maximum response size).
+    /// `always_allow_first_item` 为 true 时，第一个 item 总是允许加入，即使它单独超过最大响应大小。
+    /// 这样可以保证请求至少能前进一个 item，避免超大单项导致无限重试。
     pub fn data_items_fits_in_response(
         &self,
         always_allow_first_item: bool,
         serialized_data_size: u64,
     ) -> bool {
         if always_allow_first_item && self.num_items_fetched == 0 {
-            true // We always include at least one item
+            // 至少包含一个 item，保证客户端可以继续推进。
+            true
         } else {
             let new_serialized_data_size = self
                 .serialized_data_size
@@ -1411,29 +1477,28 @@ impl ResponseDataProgressTracker {
         }
     }
 
-    /// Checks if the response is complete based on the number of items fetched, the
-    /// cumulative serialized data size, and the cumulative storage read duration.
+    /// 根据 item 数、累计序列化大小和读取耗时判断响应是否应停止追加数据。
     pub fn is_response_complete(&self) -> bool {
-        // If we have fetched all the items, the response is complete
+        // 已读取到本次目标 item 数，响应完成。
         if self.num_items_fetched >= self.num_items_to_fetch {
             return true;
         }
 
-        // If the serialized data size exceeds the maximum, the response is complete
+        // 累计响应大小达到上限，停止追加。
         if self.serialized_data_size >= self.max_response_size {
             return true;
         }
 
-        // If the storage read duration exceeds the maximum, the response is complete
+        // storage 读取耗时超过上限，停止追加。
         if self.overflowed_storage_read_duration() {
             return true;
         }
 
-        // Otherwise, the response is not yet complete
+        // 仍可继续读取。
         false
     }
 
-    /// Checks if the storage read duration has overflowed the maximum wait time
+    /// 判断 storage read 已用时间是否超过最大等待时间。
     fn overflowed_storage_read_duration(&self) -> bool {
         let time_now = self.time_service.now();
         let time_elapsed_ms = time_now
@@ -1443,14 +1508,14 @@ impl ResponseDataProgressTracker {
         time_elapsed_ms >= self.max_storage_read_wait_time_ms
     }
 
-    /// Updates the truncation logs and metrics if the data was truncated
+    /// 如果响应被截断，则更新日志和指标。
     fn update_data_truncation_metrics(&self, data_response_label: &str) {
-        // Only update the metrics if the data was truncated
+        // 完整读取目标 item 数时无需记录截断。
         if self.num_items_fetched >= self.num_items_to_fetch {
             return;
         }
 
-        // Update the metrics based on the truncation reason
+        // 根据实际触发的截断原因选择指标 label。
         let truncation_reason = if self.overflowed_storage_read_duration() {
             debug!(
                 "Truncated data response for {:?} by time, after fetching {:?} out of {:?} \
@@ -1480,10 +1545,11 @@ impl ResponseDataProgressTracker {
     }
 }
 
-/// Calculate `(start..=end).len()`. Returns an error if `end < start` or
-/// `end == u64::MAX`.
+/// 计算闭区间 `(start..=end)` 的长度。
+///
+/// `end < start` 或 `end == u64::MAX` 会导致无效范围或加一溢出，因此返回请求错误。
 fn inclusive_range_len(start: u64, end: u64) -> aptos_storage_service_types::Result<u64, Error> {
-    // len = end - start + 1
+    // len = end - start + 1。
     let len = end.checked_sub(start).ok_or_else(|| {
         Error::InvalidRequest(format!("end ({}) must be >= start ({})", end, start))
     })?;
@@ -1493,9 +1559,9 @@ fn inclusive_range_len(start: u64, end: u64) -> aptos_storage_service_types::Res
     Ok(len)
 }
 
-/// Serializes the given data and returns true iff the data will overflow
-/// the maximum network frame size. Also returns the number of serialized
-/// bytes for logging purposes.
+/// 序列化数据并判断是否会超过最大网络 frame 大小。
+///
+/// 同时返回序列化字节数，供截断日志记录。该 helper 用于旧实现的“先读取再检测”路径。
 fn check_overflow_network_frame<T: ?Sized + Serialize>(
     data: &T,
     max_network_frame_bytes: u64,
@@ -1507,7 +1573,9 @@ fn check_overflow_network_frame<T: ?Sized + Serialize>(
     Ok((overflow_frame, num_serialized_bytes))
 }
 
-/// Serializes the given data and returns the number of serialized bytes
+/// 返回给定数据的 BCS 序列化字节数。
+///
+/// 新的大小感知 chunking 在真正构造响应前用它估算每个 item 的大小。
 fn get_num_serialized_bytes<T: ?Sized + Serialize>(
     data: &T,
 ) -> aptos_storage_service_types::Result<u64, Error> {

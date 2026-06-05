@@ -12,7 +12,9 @@ use move_core_types::{
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
-/// A Rust representation of TypeInfo.
+/// `0x1::type_info::TypeInfo` Move 资源的 Rust 表示。
+///
+/// 三个字段共同构成 Move type tag 的稳定字节表示；API/indexer 依赖这些字节还原模块名和结构体名。
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TypeInfoResource {
     pub account_address: AccountAddress,

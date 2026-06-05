@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Clone, Debug, Deserialize, Error, PartialEq, Eq, Serialize)]
-/// Different reasons for proposal rejection
+/// SafetyRules 拒绝请求或签名动作的具体原因。
 pub enum Error {
     #[error("Provided epoch, {0}, does not match expected epoch, {1}")]
     IncorrectEpoch(u64, u64),
@@ -79,11 +79,8 @@ impl From<aptos_secure_storage::Error> for Error {
     fn from(error: aptos_secure_storage::Error) -> Self {
         match error {
             aptos_secure_storage::Error::PermissionDenied => {
-                // If a storage error is thrown that indicates a permission failure, we
-                // want to panic immediately to alert an operator that something has gone
-                // wrong. For example, this error is thrown when a storage (e.g., vault)
-                // token has expired, so it makes sense to fail fast and require a token
-                // renewal!
+                // 权限类存储错误通常表示运行环境已失去访问密钥材料的能力。
+                // 例如 vault token 过期时会走到这里；立即 panic 可以让 operator 看到故障并更新凭证。
                 panic!(
                     "A permission error was thrown: {:?}. Maybe the storage token needs to be renewed?",
                     error

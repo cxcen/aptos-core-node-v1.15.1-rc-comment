@@ -58,7 +58,7 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> ModuleCodeBuilder for LatestVi
         self.get_raw_base_value(&constructed_key)
             .map_err(|err| err.finish(Location::Undefined))?
             .map(|mut state_value| {
-                // TODO: remove this once framework on mainnet is using the new option module
+                // TODO: 主网 framework 全量切到新版 option module 后移除该覆盖路径。
                 if let Some(bytes) = self
                     .runtime_environment()
                     .get_module_bytes_override(key.address(), key.name())
@@ -106,10 +106,9 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> ModuleCache for LatestView<'_,
     ) -> VMResult<Arc<ModuleCode<Self::Deserialized, Self::Verified, Self::Extension>>> {
         match &self.latest_view {
             ViewState::Sync(state) => {
-                // For parallel execution, if we insert a verified module, we might need to also
-                // update module cache in captured reads so that they also store the verified code.
-                // If we do not do that, reads to module cache will end up reading "old" code that
-                // is stored in captured reads and is not verified.
+                // 并行执行中插入 verified module 时，也要同步 captured reads 里的模块缓存读。
+                // 否则当前交易后续从 captured reads 命中时可能拿到旧的未验证 code，导致同一个
+                // incarnation 内的读取视图不一致。
                 let module = state.versioned_map.module_cache().insert_verified_module(
                     key.clone(),
                     verified_code,
@@ -152,12 +151,12 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> ModuleCache for LatestView<'_,
     {
         match &self.latest_view {
             ViewState::Sync(state) => {
-                // Check the transaction-level cache with already read modules first.
+                // 先查交易级 captured reads，保证同一 incarnation 对模块读取保持一致。
                 if let CacheRead::Hit(read) = state.captured_reads.borrow().get_module_read(key) {
                     return Ok(read);
                 }
 
-                // Otherwise, it is a miss. Check global cache.
+                // captured reads 未命中时再查全局 cache；全局命中会被记录下来，供校验阶段确认。
                 if let Some(module) = self.global_module_cache.get(key) {
                     state
                         .captured_reads
@@ -166,7 +165,7 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> ModuleCache for LatestView<'_,
                     return Ok(Some((module, Self::Version::default())));
                 }
 
-                // If not global cache, check per-block cache.
+                // 全局 cache 未命中或被覆盖后，回落到 per-block cache/底层状态构建模块。
                 let _timer = GLOBAL_MODULE_CACHE_MISS_SECONDS.start_timer();
                 let read = state
                     .versioned_map
@@ -216,9 +215,8 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> AptosModuleStorage for LatestV
             .get_module_or_build_with(&(address, module_name), self)
             .map_err(|err| err.to_partial())?;
 
-        // In order to test the module cache with combinatorial tests, we embed the version
-        // information into the state value metadata (execute_transaction has access via
-        // AptosModuleStorage trait only).
+        // 组合测试只能通过 AptosModuleStorage 访问 execute_transaction，因此把版本信息嵌入
+        // state value metadata，用来观察模块缓存命中的版本来源。
         #[cfg(test)]
         fail_point!("module_test", |_| {
             Ok(result.clone().map(|(_, version)| {
@@ -234,7 +232,7 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> AptosModuleStorage for LatestV
 #[delegate_to_methods]
 #[delegate(ScriptCache, target_ref = "as_script_cache")]
 impl<T: Transaction, S: TStateView<Key = T::Key>> LatestView<'_, T, S> {
-    /// Returns the script cache.
+    /// 返回脚本 cache；脚本不参与模块发布覆盖语义，直接委托给当前 view 的底层 cache。
     fn as_script_cache(
         &self,
     ) -> &dyn ScriptCache<Key = [u8; 32], Deserialized = CompiledScript, Verified = Script> {
@@ -244,7 +242,10 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> LatestView<'_, T, S> {
         }
     }
 
-    /// Returns the module cache.
+    /// 返回当前执行 view 使用的模块 cache。
+    ///
+    /// 并行路径使用 MVHashMap 内的 per-block cache，顺序路径使用 `UnsyncMap`；两者都与全局
+    /// hot cache 分层配合，避免模块发布污染其他交易的读取视图。
     fn as_module_cache(
         &self,
     ) -> &dyn ModuleCache<

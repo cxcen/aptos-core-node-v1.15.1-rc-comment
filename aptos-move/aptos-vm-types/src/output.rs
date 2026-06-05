@@ -26,10 +26,12 @@ use move_vm_runtime::execution_tracing::Trace;
 use move_vm_types::delayed_values::delayed_field_id::DelayedFieldID;
 use std::{collections::BTreeMap, mem};
 
-/// Output produced by the VM after executing a transaction.
+/// VM 执行单笔交易后产生的内部输出。
 ///
-/// **WARNING**: This type should only be used inside the VM. For storage backends,
-/// use `TransactionOutput`.
+/// **WARNING**: 该类型只应该在 VM/executor 内部流转。它仍可能持有尚未物化的
+/// aggregator deltas、delayed field 变化、resource group 写入以及单独的 module write set。
+/// storage 后端只能消费 `TransactionOutput`，因为那一层要求所有写入都已经转换成有序的
+/// concrete `WriteOp` 和 events。
 #[derive(Derivative)]
 #[derivative(Debug, Clone, Eq, PartialEq)]
 pub struct VMOutput {
@@ -37,8 +39,10 @@ pub struct VMOutput {
     module_write_set: ModuleWriteSet,
     fee_statement: FeeStatement,
     status: TransactionStatus,
-    /// Trace of the user transaction payload execution in Move VM. Trace is always created as
-    /// empty, and users have to set it manually after execution.
+    /// Move VM 对用户交易 payload 的执行 trace。
+    ///
+    /// `VMOutput` 创建时总是持有空 trace；真正的 trace 由执行器在 Move VM 执行完成后显式写入。
+    /// 转换成 storage 输出前必须先取走 trace，否则 trace 的所有权会意外跨过 VM/storage 边界。
     #[derivative(PartialEq = "ignore", Debug = "ignore")]
     trace: Trace,
 }
@@ -107,20 +111,25 @@ impl VMOutput {
         &self.status
     }
 
-    /// Sets the trace for this output. Should only be called once to replace the default empty
-    /// trace with one recorded by the Move VM.
+    /// 为该输出设置 trace。
     ///
-    /// Panics if current putput stores non-empty trace.
+    /// 该方法只应调用一次，用 Move VM 记录的 trace 替换默认空 trace。若当前输出已经持有非空
+    /// trace，则说明 trace 所有权被重复写入，会触发 panic。
     pub fn set_trace(&mut self, trace: Trace) {
         let old = mem::replace(&mut self.trace, trace);
         assert!(old.is_empty());
     }
 
-    /// Extracts the trace from the output, for subsequent replay.
+    /// 从输出中取走 trace，供后续 replay 使用。
     pub fn take_trace(&mut self) -> Trace {
         mem::take(&mut self.trace)
     }
 
+    /// 估算已经物化后的输出大小。
+    ///
+    /// 统计口径是 storage 层最终会看到的 state key、write bytes 和 event bytes。尚未物化的
+    /// delayed field/resource group 写入通过各自记录的 materialized size 计入，删除操作没有
+    /// value bytes。
     pub fn materialized_size(&self) -> u64 {
         let mut size = 0;
         for (state_key, write_size) in self
@@ -137,6 +146,10 @@ impl VMOutput {
         size
     }
 
+    /// 迭代当前已经是 concrete `WriteOp` 的写集合。
+    ///
+    /// `None` 表示该 `StateKey` 对应的 VM 内部写入仍是 delayed field/resource group 等抽象形式，
+    /// 不能直接交给 storage；module writes 已经独立存放在 `ModuleWriteSet` 中，并在这里追加到资源写入之后。
     pub fn concrete_write_set_iter(&self) -> impl Iterator<Item = (&StateKey, Option<&WriteOp>)> {
         self.change_set.concrete_write_set_iter().chain(
             self.module_write_set
@@ -146,20 +159,20 @@ impl VMOutput {
         )
     }
 
-    /// Materializes delta sets.
-    /// Guarantees that if deltas are materialized successfully, the output
-    /// has an empty delta set.
-    /// TODO `[agg_v2](cleanup)` Consolidate materialization paths. See either:
-    /// - if we can/should move try_materialize_aggregator_v1_delta_set into
-    ///   executor.rs
-    /// - move all materialization (including delayed fields) into change_set
+    /// 物化 delta sets。
+    ///
+    /// 成功返回后，Aggregator V1 delta set 必须为空；若交易状态是 discarded，则不会应用任何 delta。
+    /// delayed field 的物化由 block executor 提供 patch 后走另一条路径，因此这里不会把 delayed
+    /// field 变化写回资源。
+    /// TODO `[agg_v2](cleanup)` 统一物化路径，可评估：
+    /// - 是否把 `try_materialize_aggregator_v1_delta_set` 移到 `executor.rs`；
+    /// - 或者把所有物化逻辑（包括 delayed fields）都收敛到 `change_set`。
     pub fn try_materialize(
         &mut self,
         resolver: &impl AggregatorV1Resolver,
     ) -> anyhow::Result<(), VMStatus> {
-        // First, check if output of transaction should be discarded or delta
-        // change set is empty. In both cases, we do not need to apply any
-        // deltas and can return immediately.
+        // 先处理丢弃边界：discarded 交易的输出不会提交到 storage；若 delta 和 delayed field 集合
+        // 都为空，也没有需要在 executor/storage 边界前补齐的内容。
         if self.status().is_discarded()
             || (self.aggregator_v1_delta_set().is_empty()
                 && self.delayed_field_change_set().is_empty())
@@ -173,7 +186,7 @@ impl VMOutput {
         Ok(())
     }
 
-    /// Same as `try_materialize` but also constructs `TransactionOutput`.
+    /// 与 `try_materialize` 相同，但随后构造 storage 层可消费的 `TransactionOutput`。
     pub fn try_materialize_into_transaction_output(
         mut self,
         resolver: &impl AggregatorV1Resolver,
@@ -187,7 +200,10 @@ impl VMOutput {
         })
     }
 
-    /// Constructs `TransactionOutput`, without doing `try_materialize`.
+    /// 在不额外物化 delta/delayed field 的情况下构造 `TransactionOutput`。
+    ///
+    /// 调用方必须已经保证 `VMChangeSet` 中只剩 concrete resource writes、module writes、
+    /// aggregator writes 和 events；否则转换会返回 code invariant error，而不是把 VM 内部抽象泄露给 storage。
     pub fn into_transaction_output(self) -> Result<TransactionOutput, PanicError> {
         let Self {
             change_set,
@@ -198,8 +214,8 @@ impl VMOutput {
         } = self;
 
         // INVARIANT:
-        //   When converting to transaction output, trace is either irrelevant or has already been
-        //   extracted.
+        //   转换成 `TransactionOutput` 时，trace 要么与提交无关，要么已经由调用方取走。
+        //   storage 输出不拥有执行 trace。
         if !trace.is_empty() {
             return Err(PanicError::CodeInvariantError(
                 "Non-empty trace found when converting to transaction output".to_string(),
@@ -218,15 +234,19 @@ impl VMOutput {
         ))
     }
 
-    /// Updates the VMChangeSet based on the input aggregator v1 deltas, patched resource write set,
-    /// patched events, and generates TransactionOutput
+    /// 使用 executor 已物化的 Aggregator V1 writes、patched resource writes 和 patched events 更新
+    /// `VMChangeSet`，随后生成 `TransactionOutput`。
+    ///
+    /// 这条路径用于 block executor 已经在并行执行上下文里处理 delayed fields/resource groups 的情况。
+    /// 所有 patch 都必须与原 VM 输出中的 key、数量和 materialized size 对齐；不一致表示 VM/executor
+    /// 分层约定被破坏，会返回 invariant error。
     pub fn into_transaction_output_with_materialized_write_set(
         mut self,
         materialized_aggregator_v1_deltas: Vec<(StateKey, WriteOp)>,
         patched_resource_write_set: Vec<(StateKey, WriteOp)>,
         patched_events: Vec<ContractEvent>,
     ) -> Result<TransactionOutput, PanicError> {
-        // materialize aggregator V1 deltas into writes
+        // 将 Aggregator V1 deltas 物化为 writes；key 集合必须与原 delta set 完全一致。
         if materialized_aggregator_v1_deltas.len() != self.aggregator_v1_delta_set().len() {
             return Err(code_invariant_error(
                 "Different number of materialized deltas and deltas in the output.",
@@ -245,12 +265,13 @@ impl VMOutput {
         // TODO[agg_v2](cleanup) move all drains to happen when getting what to materialize.
         let _ = self.change_set.drain_aggregator_v1_delta_set();
 
-        // materialize delayed fields into resource writes
+        // 将 delayed fields 物化回资源 writes。patch 后的字节大小不能改变预先记录的
+        // materialized size，否则 storage pricing 和并行验证会失去一致口径。
         self.change_set
             .extend_resource_write_set(patched_resource_write_set.into_iter())?;
         let _ = self.change_set.drain_delayed_field_change_set();
 
-        // materialize delayed fields into events
+        // 将 event 中的 delayed fields 物化为最终 `ContractEvent`；顺序和数量保持 Move session 输出顺序。
         if patched_events.len() != self.events().len() {
             return Err(code_invariant_error(
                 "Different number of events and patched events in the output.",

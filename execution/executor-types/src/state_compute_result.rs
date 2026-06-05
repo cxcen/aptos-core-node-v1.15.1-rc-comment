@@ -18,14 +18,16 @@ use aptos_types::{
 };
 use std::sync::Arc;
 
-/// A structure that summarizes the result of the execution needed for consensus to agree on.
-/// The execution is responsible for generating the ID of the new state, which is returned in the
-/// result.
+/// 共识需要达成一致的执行结果摘要。
 ///
-/// Not every transaction in the payload succeeds: the returned vector keeps the boolean status
-/// of success / failure of the transactions.
-/// Note that the specific details of compute_status are opaque to StateMachineReplication,
-/// which is going to simply pass the results between StateComputer and PayloadClient.
+/// `StateComputeResult` 把执行链路拆出的三类输出重新组合起来：
+/// - `execution_output`：VM/Block-STM 产生的交易输出、状态读写、reconfig 信息和可提交交易。
+/// - `state_checkpoint_output`：基于执行输出计算出的状态 checkpoint/root 信息。
+/// - `ledger_update_output`：transaction accumulator、`TransactionInfo` 与提交证明所需数据。
+///
+/// 注意，并非 payload 中的每笔交易都会成功进入提交集合。失败、丢弃和 retry 的状态由
+/// `execution_output` 保留；StateMachineReplication 不解释这些 VM 细节，只把结果在
+/// `StateComputer` 与 payload/client 边界之间传递。
 #[derive(Clone, Debug)]
 pub struct StateComputeResult {
     pub execution_output: ExecutionOutput,
@@ -56,9 +58,10 @@ impl StateComputeResult {
         }
     }
 
-    /// generate a new dummy state compute result with a given root hash.
-    /// this function is used in RandomComputeResultStateComputer to assert that the compute
-    /// function is really called.
+    /// 构造带指定 root hash 的占位执行结果。
+    ///
+    /// 该函数主要用于 `RandomComputeResultStateComputer` 等测试替身，用 root hash 变化断言
+    /// compute 路径确实被调用。它不代表真实 VM 输出，也不能用于提交存储。
     pub fn new_dummy_with_root_hash(root_hash: HashValue) -> Self {
         Self {
             execution_output: ExecutionOutput::new_dummy(),
@@ -67,10 +70,11 @@ impl StateComputeResult {
         }
     }
 
-    /// generate a new dummy state compute result with ACCUMULATOR_PLACEHOLDER_HASH as the root hash.
-    /// this function is used in ordering_state_computer as a dummy state compute result,
-    /// where the real compute result is generated after ordering_state_computer.commit pushes
-    /// the blocks and the finality proof to the execution phase.
+    /// 构造使用 `ACCUMULATOR_PLACEHOLDER_HASH` 的占位执行结果。
+    ///
+    /// `ordering_state_computer` 会在排序阶段先返回这个 dummy 值；真实执行结果要等
+    /// `ordering_state_computer.commit` 把 blocks 与 finality proof 推入 execution phase
+    /// 后才生成。因此该值只用于流水线占位，不能被解释为已经完成的状态计算。
     pub fn new_dummy() -> Self {
         Self::new_dummy_with_root_hash(*ACCUMULATOR_PLACEHOLDER_HASH)
     }
@@ -156,6 +160,9 @@ impl StateComputeResult {
     }
 
     pub fn as_chunk_to_commit(&self) -> ChunkToCommit<'_> {
+        // `ChunkToCommit` 只借用本结构内部的交易、输出、状态和摘要切片，调用方必须保证
+        // `StateComputeResult` 在整个数据库提交过程中仍然存活。这里不复制大对象，避免把
+        // state sync/consensus 的提交路径变成额外的内存热点。
         ChunkToCommit {
             first_version: self.ledger_update_output.first_version(),
             transactions: &self.execution_output.to_commit.transactions,

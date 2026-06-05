@@ -11,31 +11,29 @@ use futures::{
 use std::{pin::Pin, time::Duration};
 use tokio::{runtime::Handle, time::sleep};
 
-/// Time service is an abstraction for operations that depend on time
-/// It supports implementations that can simulated time or depend on actual time
-/// We can use simulated time in tests so tests can run faster and be more stable.
-/// see SimulatedTime for implementation that tests should use
-/// Time service also supports opportunities for future optimizations
-/// For example instead of scheduling O(N) tasks in TaskExecutor we could have more optimal code
-/// that only keeps single task in TaskExecutor
+/// 依赖时间的操作抽象。
+///
+/// 实现可以绑定真实时钟，也可以在测试中使用模拟时间，让测试更快且更稳定。
+/// 该抽象也为未来优化留出空间，例如用单个调度任务管理多个 timeout，
+/// 而不是在 executor 中维护 O(N) 个定时任务。
 #[async_trait]
 pub trait TimeService: Send + Sync {
-    /// Sends message to given sender after timeout, returns a handle that could use to cancel the task.
+    /// timeout 后向指定 sender 发送消息，并返回可取消该任务的句柄。
     fn run_after(&self, timeout: Duration, task: Box<dyn ScheduledTask>) -> AbortHandle;
 
-    /// Retrieve the current time stamp as a Duration (assuming it is on or after the UNIX_EPOCH)
+    /// 返回当前时间戳；假设时间不早于 UNIX_EPOCH。
     fn get_current_timestamp(&self) -> Duration;
 
-    /// Makes a future that will sleep for given Duration
-    /// This function guarantees that get_current_timestamp will increase at least by
-    /// given duration, e.g.
-    /// X = time_service::get_current_timestamp();
-    /// time_service::sleep(Y).await;
-    /// Z = time_service::get_current_timestamp();
-    /// assert(Z >= X + Y)
+    /// 构造睡眠指定时长的 future。
+    ///
+    /// 该函数保证 `get_current_timestamp()` 至少前进给定时长，例如：
+    /// `X = time_service::get_current_timestamp();`
+    /// `time_service::sleep(Y).await;`
+    /// `Z = time_service::get_current_timestamp();`
+    /// `assert(Z >= X + Y)`
     async fn sleep(&self, t: Duration);
 
-    /// Wait until the Duration t since UNIX_EPOCH pass at least 1ms.
+    /// 等到自 UNIX_EPOCH 起的时间至少超过 `t` 1ms。
     async fn wait_until(&self, t: Duration) {
         while let Some(mut wait_duration) = t.checked_sub(self.get_current_timestamp()) {
             wait_duration += Duration::from_millis(1);
@@ -45,14 +43,14 @@ pub trait TimeService: Send + Sync {
     }
 }
 
-/// This trait represents abstract task that can be submitted to TimeService::run_after
+/// 可提交给 `TimeService::run_after` 的抽象任务。
 pub trait ScheduledTask: Send {
-    /// TimeService::run_after will run this method when time expires
-    /// It is expected that this function is lightweight and does not take long time to complete
+    /// 时间到期后由 `TimeService::run_after` 调用。
+    /// 该函数应保持轻量，避免长时间占用定时器任务。
     fn run(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
-/// This tasks send message to given Sender
+/// 向指定 Sender 发送消息的定时任务。
 pub struct SendTask<T>
 where
     T: Send + 'static,
@@ -65,7 +63,7 @@ impl<T> SendTask<T>
 where
     T: Send + 'static,
 {
-    /// Makes new SendTask for given sender and message and wraps it to Box
+    /// 为指定 sender/message 创建 `SendTask` 并装箱。
     pub fn make(sender: aptos_channels::Sender<T>, message: T) -> Box<dyn ScheduledTask> {
         Box::new(SendTask {
             sender: Some(sender),
@@ -96,14 +94,14 @@ where
     }
 }
 
-/// TimeService implementation that uses actual clock to schedule tasks
+/// 使用真实时钟调度任务的 `TimeService` 实现。
 pub struct ClockTimeService {
     executor: Handle,
 }
 
 impl ClockTimeService {
-    /// Creates new TimeService that runs tasks based on actual clock
-    /// It needs executor to schedule internal tasks that facilitates it's work
+    /// 创建基于真实时钟运行任务的 `TimeService`。
+    /// 需要 executor 来调度内部辅助任务。
     pub fn new(executor: Handle) -> ClockTimeService {
         ClockTimeService { executor }
     }
@@ -144,10 +142,10 @@ async fn test_time_service_abort() {
     let handle1 = time_service.run_after(Duration::from_millis(100), task1);
     let handle2 = time_service.run_after(Duration::from_millis(200), task2);
     handle1.abort();
-    // task 1 is aborted
+    // task 1 被取消。
     assert_eq!(rx.next().await, Some(2));
     drop(tx);
     assert_eq!(rx.next().await, None);
-    // abort an already finished task is no-op
+    // 取消已完成任务是 no-op。
     handle2.abort();
 }

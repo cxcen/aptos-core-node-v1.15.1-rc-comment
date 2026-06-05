@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token 模块 `MintTokenEvent` legacy 事件的 Rust 表示。
 pub struct MintTokenEvent {
     id: TokenDataId,
     amount: u64,

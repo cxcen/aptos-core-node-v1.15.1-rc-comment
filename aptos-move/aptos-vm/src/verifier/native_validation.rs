@@ -8,7 +8,9 @@ use move_binary_format::{
 };
 use move_core_types::vm_status::StatusCode;
 
-/// Validate that only system address can publish new non-entry natives.
+/// 校验只有系统地址可以发布新的非 entry native 函数。
+///
+/// 用户模块不能通过发布 native 函数绕过 VM 执行边界；该检查只拒绝非法模块，不安装 native。
 pub(crate) fn validate_module_natives(modules: &[CompiledModule]) -> VMResult<()> {
     for module in modules {
         let module_address = module.self_addr();

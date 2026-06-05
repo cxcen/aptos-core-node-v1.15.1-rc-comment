@@ -5,6 +5,13 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Move stdlib native 注册入口。
+//!
+//! stdlib native 通过 `SafeNativeBuilder` 注册到 `move_std_addr`。这里显式关闭
+//! incremental gas charging，让各 native 自己按输入长度、layout 构造、序列化或
+//! VM value 操作扣 gas。正常返回仍使用 `SmallVec<[Value; 1]>`；Move 级输入失败
+//! 走 abort，VM value/layout 不变量破坏走 `InvariantViolation`。
+
 pub mod bcs;
 pub mod cmp;
 pub mod hash;

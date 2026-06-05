@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 单个 block 的 consensus 执行 pipeline 构建器。
+//!
+//! 本模块把 ordered block 拆成一组带依赖关系的共享 future：materialize、decrypt、prepare、randomness、
+//! execute、ledger update、pre-commit、commit ledger 和 post commit。每个 future 通过 oneshot/channel
+//! 接收外部证明或随机数；reset 时 `PipelinedBlock` 持有的 abort handle 会取消尚未完成的阶段，并等待已进入
+//! 存储/执行临界区的任务退出。
+
 use crate::{
     block_preparer::BlockPreparer,
     block_storage::tracing::{observe_block, BlockStage},
@@ -76,10 +83,11 @@ static SIG_VERIFY_POOL: Lazy<Arc<rayon::ThreadPool>> = Lazy::new(|| {
     )
 });
 
-/// Status to help synchornize the pipeline and sync_manager
-/// It is used to track the round of the block that could be pre-committed and sync manager decides
-/// whether to enter state sync or not and pause pre-commit during state sync to avoid race condition
-/// that state sync starts but pre-commit runs over the target.
+/// 用于协调 pipeline pre-commit 与 sync manager 的状态。
+///
+/// 该状态记录已经允许 pre-commit 推进到的最高 round，并支持在 state sync 期间暂停 pre-commit。
+/// 暂停的目的不是取消已提交数据，而是避免 sync manager 决定进入 state sync 后，pipeline 又把目标 round 之后的
+/// block 预写入存储，造成同一条存储时间线被两条路径同时推进。
 pub struct PreCommitStatus {
     round: Round,
     paused: bool,
@@ -116,19 +124,20 @@ impl PreCommitStatus {
     }
 }
 
-/// The pipeline builder is responsible for constructing the pipeline structure for a block.
-/// Each phase is represented as a shared future, takes in other futures as pre-condition.
-/// Future returns a TaskResult<T>, which error can be either a user error or task error (e.g. cancellation).
+/// 为一个 block 构造 pipeline 结构。
 ///
-/// Currently, the pipeline phases and their dependencies are:
+/// 每个阶段都是 shared future，并把其他 future 作为前置条件。future 返回 `TaskResult<T>`；
+/// 错误可能来自业务处理，也可能来自任务取消、join error 或上游阶段传播的错误。
 ///
-///   External inputs (via PipelineInputTx channels):
+/// 当前阶段及依赖如下：
+///
+///   外部输入（通过 `PipelineInputTx` channel）：
 ///     qc, rand, order_vote, order_proof, commit_proof, secret_shared_key
 ///
-///   Critical path:
+///   关键路径：
 ///     qc -> materialize -> decrypt -> prepare -> has_rand_txns -> rand_check -> execute -> ledger_update -> pre_commit -> commit_ledger
 ///
-///   Side/parallel paths:
+///   旁路/并行路径：
 ///     decrypt + secret_shared_key       -> (internal: produces secret_sharing_derive_self)
 ///     has_rand_txns + rand              -> rand_check
 ///     parent observer_publish + decrypt + order_proof -> observer_publish
@@ -317,8 +326,9 @@ impl PipelineBuilder {
         self.pre_commit_status.clone()
     }
 
-    /// Drops the cached module view and releases the state view inside it. Must be called when the
-    /// pipeline is being torn down.
+    /// 清空缓存的 module view，并释放其中持有的 state view。
+    ///
+    /// pipeline 被 reset 或 epoch 结束时必须调用，避免缓存继续引用旧 block 的 speculative state view。
     pub fn clear_module_cache(&self) {
         *self.module_cache.lock() = None;
     }
@@ -706,8 +716,9 @@ impl PipelineBuilder {
         (all_fut, tx, abort_handles)
     }
 
-    /// Precondition: Block is inserted into block tree (all ancestors are available)
-    /// What it does: Wait for all data becomes available and verify transaction signatures
+    /// 前置条件：block 已插入 block tree，且所有祖先可用。
+    ///
+    /// 等待 QC 和 payload 数据可用，并执行交易签名校验前的 block materialization。
     async fn materialize(
         preparer: Arc<BlockPreparer>,
         block: Arc<Block>,
@@ -726,7 +737,7 @@ impl PipelineBuilder {
             }
         }
         .shared();
-        // the loop can only be abort by the caller
+        // 该循环只由调用方 abort handle 终止；普通错误会短暂等待后重试，直到 block 数据可 materialize。
         let result = loop {
             match preparer.materialize_block(&block, qc_rx.clone()).await {
                 Ok(input_txns) => break input_txns,
@@ -783,8 +794,9 @@ impl PipelineBuilder {
         Ok((Arc::new(sig_verified_txns), block_gas_limit, decryption_key))
     }
 
-    /// Precondition: 1. prepare finishes, 2. parent block's execution phase finishes
-    /// What it does: scans block transactions to determine if any require randomness
+    /// 前置条件：`prepare` 完成，且父 block 的执行阶段完成。
+    ///
+    /// 扫描 block 中交易，判断是否需要等待 randomness。依赖父执行完成是为了用正确父状态读取 module metadata。
     async fn rand_txns_check(
         prepare_fut: TaskFuture<PrepareResult>,
         parent_block_execute_fut: TaskFuture<ExecuteResult>,
@@ -802,8 +814,8 @@ impl PipelineBuilder {
         if !is_randomness_enabled {
             return Ok(false);
         }
-        // When rand_check is disabled (e.g. rolling deployment), report all blocks as
-        // needing randomness so aggregation always runs and produces real randomness.
+        // rand check 关闭时（例如滚动部署阶段）把所有 block 都报告为需要 randomness。
+        // 这样聚合路径仍会运行并生成真实 randomness，避免不同版本节点对是否等待 randomness 做出不同决定。
         if !rand_check_enabled {
             return Ok(true);
         }
@@ -813,12 +825,12 @@ impl PipelineBuilder {
             .map_err(anyhow::Error::from)?;
 
         let mut need_randomness = false;
-        // scope to drop the lock, compiler seems not able to figure out manual drop with async point
+        // 用作用域显式释放 module cache 锁；这里后面存在 async 点，编译器无法可靠推断手动 drop 的生命周期。
         {
             let mut cache_guard = module_cache.lock();
             if let Some(cache_mut) = cache_guard.as_mut() {
-                // flush the cache if the execution state view is not linear
-                // in case of speculative executing a forked block
+                // 如果执行 state view 不是线性前进，需要刷新 cache。
+                // 推测执行 fork block 时，旧 module cache 可能指向另一个父状态。
                 let previous_state_view = cache_mut.state_view_id();
                 let expected_state_view = StateViewId::BlockExecution {
                     block_id: grand_parent_id,
@@ -841,8 +853,7 @@ impl PipelineBuilder {
                     if let Ok(TransactionExecutableRef::EntryFunction(entry_fn)) =
                         txn.executable_ref()
                     {
-                        // use the deserialized API to avoid cloning the metadata
-                        // should migrate once we move metadata into the extension and avoid cloning
+                        // 使用反序列化 API 避免克隆 module metadata；后续 metadata 移入 extension 后可进一步简化。
                         if let Ok(Some(module)) = cache_ref.unmetered_get_deserialized_module(
                             entry_fn.module().address(),
                             entry_fn.module().name(),
@@ -878,8 +889,9 @@ impl PipelineBuilder {
         Ok(need_randomness)
     }
 
-    /// Precondition: rand_txns_check finishes
-    /// What it does: waits for randomness if the block requires it
+    /// 前置条件：`rand_txns_check` 完成。
+    ///
+    /// 如果 block 需要 randomness，则等待 rand manager 通过 oneshot 提供随机数；否则立即返回 `None`。
     async fn wait_for_rand(
         has_rand_txns_fut: TaskFuture<bool>,
         rand_rx: oneshot::Receiver<Option<Randomness>>,
@@ -898,8 +910,10 @@ impl PipelineBuilder {
         Ok((Some(maybe_rand), need_randomness))
     }
 
-    /// Precondition: 1. prepare finishes, 2. parent block's phase finishes 3. randomness is available
-    /// What it does: Execute all transactions in block executor
+    /// 前置条件：`prepare` 完成、父 block 执行完成，且所需 randomness 已可用。
+    ///
+    /// 构造 block metadata、validator transactions、用户交易和 auxiliary info，然后交给 block executor 执行并更新
+    /// speculative state。
     async fn execute(
         prepare_fut: TaskFuture<PrepareResult>,
         parent_block_execute_fut: TaskFuture<ExecuteResult>,
@@ -928,7 +942,7 @@ impl PipelineBuilder {
                 Err(anyhow!("Disabling only randomness is not supported yet"))?
             },
             (None, None) => {
-                // if randomness is disabled, the metadata skips DKG and triggers immediate reconfiguration
+                // randomness 关闭时，metadata 会跳过 DKG 并触发立即 reconfiguration。
                 block.new_block_metadata(&validator).into()
             },
         };
@@ -1021,7 +1035,7 @@ impl PipelineBuilder {
                 )))
             })?;
         if let Some(ordered_block) = ordered_block {
-            // Consensus publishers cache decrypted txns for serialization; observers receive them already set.
+            // consensus publisher 为序列化缓存 decrypted txns；observer 收到的 block 已经带有该字段。
             if !observer_enabled {
                 ordered_block.set_decrypted_txns(decrypted_txns);
             }
@@ -1046,7 +1060,7 @@ impl PipelineBuilder {
                             ordered_blocks_for_observer.block_ids(),
                         )))
                     })?;
-            // Only send if this block is the last block in the blocks
+            // 只有当前 block 是 ordered blocks 的最后一个时才发布，避免同一组 ordered blocks 被重复发送。
             let message = ConsensusObserverMessage::new_ordered_block_message(
                 ordered_blocks,
                 order_proof.ledger_info().clone(),
@@ -1057,9 +1071,10 @@ impl PipelineBuilder {
         Ok(())
     }
 
-    /// Precondition: 1. execute finishes, 2. parent block's phase finishes
-    /// What it does: Generate state compute result from the execution, it's split from execution for more parallelism
-    /// It carries block timestamp from epoch-ending block to all suffix block
+    /// 前置条件：`execute` 完成，且父 block 的 ledger update 完成。
+    ///
+    /// 从执行器生成 `StateComputeResult`。该阶段从 execute 中拆出以增加并行度，并把 epoch-ending block 的 timestamp
+    /// 传递给后续 suffix block，维持 reconfiguration 后 `block.timestamp == state.timestamp` 的不变量。
     async fn ledger_update(
         rand_check: TaskFuture<RandResult>,
         execute_fut: TaskFuture<ExecuteResult>,
@@ -1088,7 +1103,7 @@ impl PipelineBuilder {
             } else {
                 prev_epoch_end_timestamp
             };
-        // check for randomness consistency
+        // 检查 randomness 一致性：未声明需要 randomness 的 block 不应产生 randomness 事件。
         let (_, need_randomness) = rand_check.await?;
         if !need_randomness {
             let mut label = "consistent";
@@ -1109,9 +1124,9 @@ impl PipelineBuilder {
         Ok((result, execution_time, epoch_end_timestamp))
     }
 
-    /// Precondition: ledger update finishes
-    /// What it does: For now this is mainly to notify mempool about failed transactions
-    /// This is off critical path
+    /// 前置条件：`ledger_update` 完成。
+    ///
+    /// 当前主要用于把执行失败的用户交易通知 mempool；该阶段不在 commit 关键路径上。
     async fn post_ledger_update(
         prepare_fut: TaskFuture<PrepareResult>,
         ledger_update_fut: TaskFuture<LedgerUpdateResult>,
@@ -1124,10 +1139,9 @@ impl PipelineBuilder {
 
         tracker.start_working();
         let compute_status = compute_result.compute_status_for_input_txns();
-        // the length of compute_status is user_txns.len() + num_vtxns + 1 due to having blockmetadata
+        // `compute_status` 长度包含 block metadata、validator txns 和 user txns，因此比 `user_txns` 多前缀项。
         if user_txns.len() >= compute_status.len() {
-            // reconfiguration suffix blocks don't have any transactions
-            // otherwise, this is an error
+            // reconfiguration suffix block 没有交易；其他情况下长度不匹配就是异常。
             if !compute_status.is_empty() {
                 error!(
                         "Expected compute_status length and actual compute_status length mismatch! user_txns len: {}, compute_status len: {}, has_reconfiguration: {}",
@@ -1138,7 +1152,7 @@ impl PipelineBuilder {
             }
         } else {
             let user_txn_status = &compute_status[compute_status.len() - user_txns.len()..];
-            // todo: avoid clone
+            // TODO: 避免克隆用户交易，直接向 mempool 通知必要摘要。
             let txns: Vec<SignedTransaction> = user_txns
                 .iter()
                 .map(|txn| {
@@ -1149,7 +1163,7 @@ impl PipelineBuilder {
                 .cloned()
                 .collect();
 
-            // notify mempool about failed transaction
+            // 将执行 discard 的交易通知 mempool，以便释放池内状态。
             if let Err(e) = mempool_notifier
                 .notify_failed_txn(&txns, user_txn_status)
                 .await
@@ -1162,8 +1176,10 @@ impl PipelineBuilder {
         Ok(())
     }
 
-    /// Precondition: 1. ledger update finishes, 2. order vote or order proof or commit proof is received
-    /// What it does: Sign the commit vote with execution result and broadcast, it needs to update the timestamp for reconfig suffix blocks
+    /// 前置条件：`ledger_update` 完成，并收到 order vote、order proof 或 commit proof 之一。
+    ///
+    /// 用执行结果签署 commit vote 并广播。对于 reconfiguration suffix block，需要用 epoch-ending timestamp
+    /// 更新 block info，保持链上状态时间戳一致。
     async fn sign_and_broadcast_commit_vote(
         ledger_update_fut: TaskFuture<LedgerUpdateResult>,
         order_vote_rx: oneshot::Receiver<()>,
@@ -1218,9 +1234,10 @@ impl PipelineBuilder {
         Ok(commit_vote)
     }
 
-    /// Precondition: 1. ledger update finishes, 2. parent block's phase finishes 2. order proof is received
-    /// What it does: pre-write result to storage even commit proof is not yet available
-    /// For epoch ending block, wait until commit proof is available
+    /// 前置条件：`ledger_update` 完成、父 block pre-commit 完成，并收到 order proof。
+    ///
+    /// 在 commit proof 尚未到达前把执行结果预写入存储。对于 epoch-ending block 或 pre-commit 被 state sync 暂停时，
+    /// 必须等 commit proof 到达后再预写，避免与 state sync 并发推进同一存储时间线。
     async fn pre_commit(
         ledger_update_fut: TaskFuture<LedgerUpdateResult>,
         parent_block_pre_commit_fut: TaskFuture<PreCommitResult>,
@@ -1239,8 +1256,8 @@ impl PipelineBuilder {
         let wait_for_proof = {
             let mut status_guard = pre_commit_status.lock();
             let wait_for_proof = compute_result.has_reconfiguration() || !status_guard.is_active();
-            // it's a bit ugly here, but we want to make the check and update atomic in the pre_commit case
-            // to avoid race that check returns active, sync manager pauses pre_commit and round gets updated
+            // 这里需要把 active 检查和 round 更新放在同一把锁下。
+            // 否则 sync manager 可能在检查之后暂停 pre-commit，同时本阶段又更新 round，造成进入 state sync 的判断竞态。
             if !wait_for_proof {
                 status_guard.update_round(block.round());
             }
@@ -1261,7 +1278,7 @@ impl PipelineBuilder {
         })
         .await
         .expect("spawn blocking failed")?;
-        // Record PreCommit tracing stage after storage pre-write completes.
+        // 存储预写完成后再记录 `PreCommit` tracing 阶段。
         {
             let store = aptos_transaction_tracing::store::TransactionTraceStore::global();
             if store.is_enabled() {
@@ -1274,8 +1291,9 @@ impl PipelineBuilder {
         Ok(compute_result)
     }
 
-    /// Precondition: 1. pre-commit finishes, 2. parent block's phase finishes 3. commit proof is available
-    /// What it does: Commit the ledger info to storage, this makes the data visible for clients
+    /// 前置条件：`pre_commit` 完成、父 block commit 完成，并收到 commit proof。
+    ///
+    /// 将 ledger info 提交到存储，使数据对客户端和后续同步路径可见。
     async fn commit_ledger(
         pre_commit_fut: TaskFuture<PreCommitResult>,
         commit_proof_fut: TaskFuture<LedgerInfoWithSignatures>,
@@ -1288,7 +1306,7 @@ impl PipelineBuilder {
         pre_commit_fut.await?;
         let ledger_info_with_sigs = commit_proof_fut.await?;
 
-        // it's committed as prefix
+        // 如果 commit proof 提交的是更后面的 block，则当前 block 只是作为前缀一起提交，不需要重复 commit ledger。
         if ledger_info_with_sigs.commit_info().id() != block.id() {
             return Ok(None);
         }
@@ -1303,7 +1321,7 @@ impl PipelineBuilder {
         })
         .await
         .expect("spawn blocking failed")?;
-        // Record Committed tracing stage after ledger commit completes.
+        // ledger commit 完成后再记录 `Committed` tracing 阶段。
         {
             let store = aptos_transaction_tracing::store::TransactionTraceStore::global();
             if store.is_enabled() {
@@ -1316,8 +1334,9 @@ impl PipelineBuilder {
         Ok(Some(ledger_info_with_sigs))
     }
 
-    /// Precondition: 1. commit ledger finishes, 2. parent block's phase finishes 3. post pre commit finishes
-    /// What it does: Update counters for the block, and notify block tree about the commit
+    /// 前置条件：`commit_ledger` 完成、父 block post commit 完成，且 state sync 通知已处理。
+    ///
+    /// 更新 block 和 compute result 指标，通知 payload manager，并通过回调让 block tree 处理 commit。
     async fn post_commit_ledger(
         pre_commit_fut: TaskFuture<PreCommitResult>,
         order_proof_fut: TaskFuture<WrappedLedgerInfo>,
@@ -1352,9 +1371,10 @@ impl PipelineBuilder {
         Ok(())
     }
 
-    /// Precondition: 1. commit ledger finishes or fallback to state sync happens, 2. parent block's phase finishes
-    /// What it does: Notify state synchronizer and payload manager about committed transactions
-    /// This is off critical path
+    /// 前置条件：`pre_commit` 完成，且父 block 的 state sync 通知完成。
+    ///
+    /// 把即将提交的交易和可订阅事件通知 state synchronizer。该阶段不在提交关键路径上；即使 ledger commit
+    /// 被 reset 中止，也要尽量完成对已 pre-commit 交易的通知，再进入 state sync。
     async fn notify_state_sync(
         pre_commit_fut: TaskFuture<PreCommitResult>,
         commit_ledger_fut: TaskFuture<CommitLedgerResult>,
@@ -1365,9 +1385,8 @@ impl PipelineBuilder {
         let mut tracker = Tracker::start_waiting("notify_state_sync", &block);
         let compute_result = pre_commit_fut.await?;
         parent_notify_state_sync_fut.await?;
-        // if commit ledger is aborted, it's typically an abort caused by reset to fall back to state sync
-        // we want to finish notifying already pre-committed txns before go into state sync
-        // so only return if there's internal error from commit ledger
+        // `commit_ledger` 被 abort 通常表示 reset 后回退到 state sync。
+        // 已 pre-commit 的交易仍应先通知 state sync；只有内部错误才向上传播并停止该阶段。
         if let Err(e @ TaskError::InternalError(_)) = commit_ledger_fut.await {
             return Err(TaskError::PropagatedError(Box::new(e)));
         }

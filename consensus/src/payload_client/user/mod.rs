@@ -10,8 +10,10 @@ use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
 
-/// Clients can pull information about transactions from the mempool and return
-/// the retrieved information as a `Payload`.
+/// 用户交易 payload client。
+///
+/// 实现方可以从 mempool 或 Quorum Store 拉取交易可用性信息，并将结果包装成
+/// consensus `Payload`。这里不拥有交易存储，只负责为 proposer 构造候选 payload。
 #[async_trait::async_trait]
 pub trait UserPayloadClient: Send + Sync {
     async fn pull(
@@ -20,7 +22,7 @@ pub trait UserPayloadClient: Send + Sync {
     ) -> anyhow::Result<Payload, QuorumStoreError>;
 }
 
-/// A dummy user payload client that pull hardcoded txns one by one.
+/// 测试用 client：逐个返回预设交易。
 #[cfg(test)]
 pub struct DummyClient {
     pub(crate) txns: Vec<SignedTransaction>,

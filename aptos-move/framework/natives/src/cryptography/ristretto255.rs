@@ -13,10 +13,10 @@ use move_vm_runtime::native_functions::NativeFunction;
 use move_vm_types::values::{Reference, StructRef, Value};
 use std::collections::VecDeque;
 
-/// The size of a serialized scalar, in bytes.
+/// 序列化标量的字节数。
 pub(crate) const SCALAR_NUM_BYTES: usize = 32;
 
-/// The size of a serialized compressed Ristretto point, in bytes.
+/// 序列化压缩 Ristretto 点的字节数。
 pub(crate) const COMPRESSED_POINT_NUM_BYTES: usize = 32;
 
 pub fn make_all(
@@ -69,7 +69,7 @@ pub fn make_all(
             ristretto255_point::native_basepoint_double_mul,
         ),
         (
-            // NOTE: This was supposed to be more clearly named with *_sha2_512_*.
+            // 注意：这个 native 名称本应更明确地带上 *_sha2_512_*。
             "new_point_from_sha512_internal",
             ristretto255_point::native_new_point_from_sha512,
         ),
@@ -93,7 +93,7 @@ pub fn make_all(
             "scalar_invert_internal",
             ristretto255_scalar::native_scalar_invert,
         ),
-        // NOTE: This was supposed to be more clearly named with *_sha2_512_*.
+        // 注意：这个 native 名称本应更明确地带上 *_sha2_512_*。
         (
             "scalar_from_sha512_internal",
             ristretto255_scalar::native_scalar_from_sha512,
@@ -135,7 +135,10 @@ pub fn make_all(
     builder.make_named_natives(natives)
 }
 
-/// Pops a 32 byte slice off the argument stack.
+/// 从 native 参数栈弹出一个 32 字节 `vector<u8>`。
+///
+/// Move 包装层应先检查长度；如果这里仍然不是 32 字节，说明 native ABI 或调用约定被破坏，
+/// 因此返回 invariant violation，而不是用户可捕获的 Move abort。
 pub fn pop_32_byte_slice(arguments: &mut VecDeque<Value>) -> SafeNativeResult<[u8; 32]> {
     let bytes = safely_pop_arg!(arguments, Vec<u8>);
 
@@ -144,7 +147,9 @@ pub fn pop_32_byte_slice(arguments: &mut VecDeque<Value>) -> SafeNativeResult<[u
     })
 }
 
-/// Pops a 64 byte slice off the argument stack.
+/// 从 native 参数栈弹出一个 64 字节 `vector<u8>`。
+///
+/// 长度不为 64 字节表示调用方未满足 native 前置条件，按 invariant violation 处理。
 pub fn pop_64_byte_slice(arguments: &mut VecDeque<Value>) -> SafeNativeResult<[u8; 64]> {
     let bytes = safely_pop_arg!(arguments, Vec<u8>);
 
@@ -153,14 +158,16 @@ pub fn pop_64_byte_slice(arguments: &mut VecDeque<Value>) -> SafeNativeResult<[u
     })
 }
 
-/// Pops a Scalar off the argument stack when the argument was a `vector<u8>`.
+/// 当 Move 实参是 `vector<u8>` 时，从 native 参数栈弹出并解析成规范编码的标量。
+///
+/// `VecDeque` 的弹出顺序与 Move 实参顺序相反；调用方必须按 native 内部的 `pop` 顺序读代码。
 pub fn pop_scalar_from_bytes(arguments: &mut VecDeque<Value>) -> SafeNativeResult<Scalar> {
     let bytes = safely_pop_arg!(arguments, Vec<u8>);
 
     scalar_from_valid_bytes(bytes)
 }
 
-/// Pops a Scalars off the argument stack when the argument was a `vector<vector<u8>>`.
+/// 当 Move 实参是 `vector<vector<u8>>` 时，从 native 参数栈弹出并逐个解析规范编码标量。
 pub fn pop_scalars_from_bytes(arguments: &mut VecDeque<Value>) -> SafeNativeResult<Vec<Scalar>> {
     let bytes = safely_pop_vec_arg!(arguments, Vec<u8>);
 
@@ -170,10 +177,13 @@ pub fn pop_scalars_from_bytes(arguments: &mut VecDeque<Value>) -> SafeNativeResu
         .collect::<SafeNativeResult<Vec<_>>>()
 }
 
-/// The 'data' field inside a Move Scalar struct is at index 0.
+/// Move `Scalar` 结构体中的 `data` 字段位于第 0 个字段。
 const DATA_FIELD_INDEX: usize = 0;
 
-/// Get a curve25519-dalek Scalar struct from a Move Scalar struct.
+/// 从 Move `Scalar` 结构体取出 curve25519-dalek `Scalar`。
+///
+/// Move 层维护的 `Scalar` 必须只包含 32 字节规范编码；字段布局或字节长度错误是
+/// native/Move 包装层的不变式错误。
 pub fn scalar_from_struct(move_scalar: Value) -> SafeNativeResult<Scalar> {
     let move_struct = move_scalar.value_as::<StructRef>()?;
 
@@ -186,16 +196,17 @@ pub fn scalar_from_struct(move_scalar: Value) -> SafeNativeResult<Scalar> {
     scalar_from_valid_bytes(scalar_bytes)
 }
 
-/// Constructs a curve25519-dalek Scalar from a sequence of bytes which are assumed to
-/// canonically-encode it. Callers who are not sure of the canonicity of the encoding MUST call
-/// Scalar::is_canonical() after on the returned Scalar.
+/// 从已经假定为规范编码的字节构造 curve25519-dalek `Scalar`。
+///
+/// 这里使用 `Scalar::from_bits` 后立刻断言 `is_canonical()`；它不是公开的“尝试解析”接口。
+/// 如果调用方不能证明输入已规范编码，必须先走 `native_scalar_is_canonical` 或等价检查。
 pub fn scalar_from_valid_bytes(bytes: Vec<u8>) -> SafeNativeResult<Scalar> {
-    // A Move Scalar's length should be exactly 32 bytes
+    // Move `Scalar` 的长度必须恰好是 32 字节；否则表示 native 不变式被破坏。
     let slice = <[u8; 32]>::try_from(bytes).map_err(|_| {
         SafeNativeError::InvariantViolation(PartialVMError::new(StatusCode::INTERNAL_TYPE_ERROR))
     })?;
 
-    // NOTE: This will clear the high bit of 'slice'
+    // 注意：`from_bits` 会清除 `slice` 的最高位，所以下面的规范性断言不能省略。
     let s = Scalar::from_bits(slice);
 
     safely_assert_eq!(s.is_canonical(), true);

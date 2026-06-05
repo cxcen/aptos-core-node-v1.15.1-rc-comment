@@ -29,9 +29,11 @@ use move_vm_types::{
     views::{TypeView, ValueView},
 };
 
-/// The official gas meter used inside the Aptos VM.
-/// It maintains an internal gas counter, measured in internal gas units, and carries an environment
-/// consisting all the gas parameters, which it can lookup when performing gas calculations.
+/// Aptos VM 内部使用的标准 gas meter。
+///
+/// meter 本身主要负责把 Move VM 的回调映射到具体 gas parameter；余额、分类计数、out-of-gas 和
+/// limit reached 的语义由底层 `GasAlgebra` 维护。内部扣费单位是 `InternalGas`，对外展示余额时
+/// 再转换为外部 `GasUnit`。
 pub struct StandardGasMeter<A> {
     algebra: A,
 }
@@ -61,12 +63,10 @@ where
         _name: &IdentStr,
         size: NumBytes,
     ) -> PartialVMResult<()> {
-        // Modules under special addresses are considered system modules that should always
-        // be loaded, and are therefore excluded from gas charging.
+        // special address 下的 module 被视为系统 module，执行时总是允许加载，因此不收 dependency gas。
         //
-        // TODO: 0xA550C18 is a legacy system address we used, but it is currently not covered by
-        //       `.is_special()`. We should double check if this address still needs special
-        //       treatment.
+        // TODO: 0xA550C18 是历史系统地址，目前不在 `.is_special()` 覆盖范围内；需要确认是否仍需
+        //       特殊处理。
         if self.feature_version() >= 15 && !addr.is_special() {
             self.algebra
                 .charge_execution(DEPENDENCY_PER_MODULE + DEPENDENCY_PER_BYTE * size)?;
@@ -219,7 +219,7 @@ where
         amount: InternalGas,
         _ret_vals: Option<impl ExactSizeIterator<Item = impl ValueView>>,
     ) -> PartialVMResult<()> {
-        // TODO(Gas): Is this correct???
+        // TODO(Gas): 目前 native 总成本计入 execution gas；需要确认是否存在应拆分到 IO 的 native。
         self.algebra.charge_execution(amount)
     }
 
@@ -231,7 +231,7 @@ where
         val: Option<impl ValueView>,
         bytes_loaded: NumBytes,
     ) -> PartialVMResult<()> {
-        // TODO(Gas): check if this is correct.
+        // TODO(Gas): 旧 legacy 版本要求资源不存在时 loaded bytes 为 0，这里保留 invariant 检查。
         if self.feature_version() <= 8 && val.is_none() && bytes_loaded != 0.into() {
             return Err(PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR).with_message("in legacy versions, number of bytes loaded must be zero when the resource does not exist ".to_string()));
         }
@@ -665,7 +665,7 @@ where
         stack_size: AbstractValueSize,
         heap_size: AbstractValueSize,
     ) -> PartialVMResult<()> {
-        // Note(Gas): this makes a deep copy so we need to charge for the full value size
+        // Note(Gas): `copy_loc` 会深拷贝值，因此需要按 stack + heap 的完整 abstract value size 扣费。
         self.algebra
             .charge_execution(COPY_LOC_BASE + COPY_LOC_PER_ABS_VAL_UNIT * (stack_size + heap_size))
     }

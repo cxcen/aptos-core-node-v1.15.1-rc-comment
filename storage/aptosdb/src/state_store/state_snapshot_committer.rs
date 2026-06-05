@@ -1,7 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file defines the state snapshot committer running in background thread within StateStore.
+//! 本文件定义 `StateStore` 内部后台运行的 state snapshot committer。
+//!
+//! 它从 `BufferedState` 接收 checkpoint，计算 global/hot state 的 JMT 批次，再把可落盘批次交给
+//! `StateMerkleBatchCommitter`。这两级线程把 CPU 密集的 merklize 与 RocksDB 写入分开，同时保持
+//! snapshot 版本顺序和 root hash 一致性。
 
 use crate::{
     metrics::OTHER_TIMERS_SECONDS,
@@ -40,7 +44,7 @@ use std::{
     thread::JoinHandle,
 };
 
-/// Payload sent to the state snapshot committer thread.
+/// 发送给 state snapshot committer 线程的载荷。
 pub(crate) struct SnapshotToCommit {
     pub snapshot: StateWithSummary,
     pub hot_state_updates: [HotStateShardUpdates; NUM_STATE_SHARDS],
@@ -48,7 +52,7 @@ pub(crate) struct SnapshotToCommit {
 
 pub(crate) struct StateSnapshotCommitter {
     state_db: Arc<StateDb>,
-    /// Last snapshot merklized and sent for persistence, not guaranteed to have committed already.
+    /// 上一个已完成 merklize 并发送给持久化线程的 snapshot；不保证已经写入 RocksDB。
     last_snapshot: StateWithSummary,
     state_snapshot_commit_receiver: Receiver<CommitMessage<SnapshotToCommit>>,
     state_merkle_batch_commit_sender: SyncSender<CommitMessage<StateMerkleCommit>>,
@@ -64,11 +68,12 @@ impl StateSnapshotCommitter {
         last_snapshot: StateWithSummary,
         persisted_state: PersistedState,
     ) -> Self {
-        // Note: This is to ensure we cache nodes in memory from previous batches before they get committed to DB.
+        // 该约束保证上一批生成但尚未落盘的 node 仍留在 `VersionedNodeCache` 中，下一批 merklize
+        // 可以命中这些节点，而不会过早驱逐到只按 nibble path 查找的 LRU。
         const_assert!(
             StateSnapshotCommitter::CHANNEL_SIZE < VersionedNodeCache::NUM_VERSIONS_TO_CACHE
         );
-        // Rendezvous channel
+        // 零容量 rendezvous channel：merklize 线程必须与落盘线程交接，避免批次在内存中无限堆积。
         let (state_merkle_batch_commit_sender, state_merkle_batch_commit_receiver) =
             mpsc::sync_channel(Self::CHANNEL_SIZE);
         let arc_state_db = Arc::clone(&state_db);
@@ -110,7 +115,7 @@ impl StateSnapshotCommitter {
                         .map(|(v, _e)| v);
                     let min_version = self.last_snapshot.next_version();
 
-                    // Element format: (key_hash, Option<(value_hash, key)>)
+                    // 元素格式为 `(key_hash, Option<(value_hash, key)>)`；`None` 表示删除/冷却。
                     let all_updates: Vec<_> = snapshot
                         .make_delta(&self.last_snapshot)
                         .shards
@@ -139,9 +144,8 @@ impl StateSnapshotCommitter {
                         })
                         .collect();
 
-                    // TODO(HotState): for now we use `is_descendant_of` to determine if hot state
-                    // summary is computed at all. When it's not enabled everything is
-                    // `SparseMerkleTree::new_empty()`.
+                    // TODO(HotState): 暂时用 `is_descendant_of` 判断 hot state summary 是否启用。
+                    // 未启用时两边都是 `SparseMerkleTree::new_empty()`。
                     let hot_state_merkle_batch_opt = if snapshot
                         .summary()
                         .hot_state_summary
@@ -161,7 +165,7 @@ impl StateSnapshotCommitter {
                             .0
                         })
                     } else {
-                        // TODO(HotState): this means that the relevant code path isn't enabled yet.
+                        // TODO(HotState): 走到这里说明相关 hot state JMT 路径尚未启用。
                         None
                     };
                     let (state_merkle_batch, leaf_count) = Self::merklize(
@@ -185,6 +189,9 @@ impl StateSnapshotCommitter {
                         );
                     }
 
+                    // merklize 阶段已经生成下一批相对于当前 snapshot 的 delta；先移动
+                    // `last_snapshot`，让后续收到的 snapshot 继续基于最新已交给落盘线程的版本计算。
+                    // 真正对 reader 可见仍由 `StateMerkleBatchCommitter` 在 RocksDB 写入成功后发布。
                     self.last_snapshot = snapshot.clone();
 
                     self.state_merkle_batch_commit_sender

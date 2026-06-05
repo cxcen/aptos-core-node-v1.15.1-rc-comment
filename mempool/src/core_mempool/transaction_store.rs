@@ -33,11 +33,14 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// Estimated per-txn overhead of indexes. Needs to be updated if additional indexes are added.
-pub const TXN_INDEX_ESTIMATED_BYTES: usize = size_of::<crate::core_mempool::index::OrderedQueueKey>() // priority_index
-    + size_of::<crate::core_mempool::index::TTLOrderingKey>() * 2 // expiration_time_index + system_ttl_index
-    + (size_of::<u64>() * 3 + size_of::<AccountAddress>()) // timeline_index
-    + (size_of::<HashValue>() + size_of::<u64>() + size_of::<AccountAddress>()); // hash_index
+/// 单笔交易在各个索引中的估算额外内存开销。
+///
+/// 该值用于容量估算，不是精确 allocator 统计。新增或删除索引时必须同步更新，否则
+/// `capacity_bytes` 判断会偏离真实内存压力。
+pub const TXN_INDEX_ESTIMATED_BYTES: usize = size_of::<crate::core_mempool::index::OrderedQueueKey>() // `priority_index`
+    + size_of::<crate::core_mempool::index::TTLOrderingKey>() * 2 // `expiration_time_index` + `system_ttl_index`
+    + (size_of::<u64>() * 3 + size_of::<AccountAddress>()) // `timeline_index`
+    + (size_of::<HashValue>() + size_of::<u64>() + size_of::<AccountAddress>()); // `hash_index`
 
 pub fn sender_bucket(
     address: &AccountAddress,
@@ -46,56 +49,53 @@ pub fn sender_bucket(
     address.as_ref()[address.as_ref().len() - 1] as MempoolSenderBucket % num_sender_buckets
 }
 
-/// TransactionStore is in-memory storage for all transactions in mempool.
+/// mempool 中所有交易的内存存储和索引集合。
+///
+/// `TransactionStore` 不自带锁，调用方必须在外层 `CoreMempool` 锁保护下修改它。每笔
+/// 交易以 `AccountAddress + ReplayProtector` 作为主键，同时被多个索引用于共识拉取、
+/// shared mempool 广播、TTL 清理、parking lot 和 hash 查询。任何插入、删除或状态切换
+/// 都必须同步维护所有相关索引，否则会出现广播已删除交易或共识拉取不可执行交易。
 pub struct TransactionStore {
-    // main DS
+    // 主存储：按账户聚合交易。其他索引只保存指针或键，最终交易内容以这里为准。
     pub(crate) transactions: HashMap<AccountAddress, AccountTransactions>,
 
-    // Sequence numbers for accounts with transactions
+    // 含 sequence number 交易账户的当前链上序列号缓存，用于判断 ready/parking 状态。
     pub(crate) account_sequence_numbers: HashMap<AccountAddress, u64>,
 
-    // indexes
+    // 以下索引由同一把 core mempool 锁保护，不能脱离主存储单独并发修改。
 
-    // Transactions in this index are "ready" for broadcast to consensus, i.e., quorum store
-    // can pull these transactions and create batches.
+    // 已 ready 且可供 consensus/Quorum Store 拉取的交易队列。
     pub(crate) priority_index: PriorityIndex,
-    // TTLIndex based on client-specified expiration time
+    // 按客户端指定 expiration time 排序的 TTL 索引。
     expiration_time_index: TTLIndex,
-    // TTLIndex based on system expiration time
-    // we keep it separate from `expiration_time_index` so Mempool can't be clogged
-    //  by old transactions even if it hasn't received commit callbacks for a while
+    // 按节点本地 system TTL 排序的 TTL 索引。它独立于客户端过期时间，即使长时间没有
+    // commit callback，也能防止旧交易永久占满 mempool。
     system_ttl_index: TTLIndex,
-    // Transactions in this index are "ready" for broadcast to shared mempool, i.e., other nodes in the network.
-    // In order to support load balancing the shared mempool broadcasts, we divide the transactions in to buckets
-    // based on the sender address of the transaction.
-    // For each sender bucket, we maintain a timeline per txn fee range.
+    // 已 ready 且可广播给其他 mempool 的交易 timeline。按 sender bucket 和费用区间拆分，
+    // 让 fullnode 可以对不同 upstream peer 做负载均衡和 failover。
     timeline_index: HashMap<MempoolSenderBucket, MultiBucketTimelineIndex>,
-    // We divide the senders into buckets and maintain a separate set of timelines for each sender bucket.
-    // This is the number of sender buckets.
+    // sender bucket 数量。bucket 由 sender address hash 派生，决定 timeline 分片。
     num_sender_buckets: MempoolSenderBucket,
-    // Keeps track of "non-ready" txns (transactions that can't be included in next block).
-    // Orderless transactions (transactions with nonce replay protector) are always "ready", and are not
-    // stored in the parking lot.
+    // 暂不可进入下一个区块的 sequence number 交易。nonce/orderless 交易总是 ready，不会进入
+    // parking lot。
     parking_lot_index: ParkingLotIndex,
-    // Index for looking up transaction by hash.
-    // Transactions are stored by AccountAddress + replay protector.
-    // This index stores map of transaction committed hash to (AccountAddress, replay protector) pair.
-    // Using transaction commited hash because from end user's point view, a transaction should only have
-    // one valid hash.
+    // hash 查询索引：committed hash -> `(AccountAddress, ReplayProtector)`。主存储不用 hash
+    // 做键，是为了同一账户内按 replay protector 维护顺序；API 查询则需要从用户可见的
+    // committed hash 反查交易。
     hash_index: HashMap<HashValue, (AccountAddress, ReplayProtector)>,
-    // estimated size in bytes
+    // 估算内存占用，包含交易和索引开销，用于 `capacity_bytes`。
     size_bytes: usize,
 
-    // configuration
+    // 容量配置。
     capacity: usize,
     capacity_bytes: usize,
-    // Maximum number of sequence number transactions allowed in the Mempool per user
+    // 单账户允许保留的最大 sequence number 交易数。
     capacity_per_user: usize,
-    // Maximum number of orderless transactions allowed in the Mempool per user
+    // 单账户允许保留的最大 orderless/nonce 交易数。
     orderless_txn_capacity_per_user: usize,
     max_batch_bytes: u64,
 
-    // eager expiration
+    // backlog 较大时用于主动缩短客户端过期边界的配置。
     eager_expire_threshold: Option<Duration>,
     eager_expire_time: Duration,
 }
@@ -110,11 +110,11 @@ impl TransactionStore {
             );
         }
         Self {
-            // main DS
+            // 主存储和账户序列号缓存初始化为空。
             transactions: HashMap::new(),
             account_sequence_numbers: HashMap::new(),
 
-            // various indexes
+            // 各索引必须从空状态一起初始化，后续通过 insert/index_remove 统一维护。
             system_ttl_index: TTLIndex::new(Box::new(|t: &MempoolTransaction| t.expiration_time)),
             expiration_time_index: TTLIndex::new(Box::new(|t: &MempoolTransaction| {
                 Duration::from_secs(t.txn.expiration_timestamp_secs())
@@ -124,17 +124,17 @@ impl TransactionStore {
             num_sender_buckets: config.num_sender_buckets,
             parking_lot_index: ParkingLotIndex::new(),
             hash_index: HashMap::new(),
-            // estimated size in bytes
+            // 估算内存占用从 0 开始，插入和删除时按交易估算值增减。
             size_bytes: 0,
 
-            // configuration
+            // 固定容量配置来自 `MempoolConfig`，运行中不会在该结构内动态变更。
             capacity: config.capacity,
             capacity_bytes: config.capacity_bytes,
             capacity_per_user: config.capacity_per_user,
             orderless_txn_capacity_per_user: config.orderless_txn_capacity_per_user,
             max_batch_bytes: config.shared_mempool_max_batch_bytes,
 
-            // eager expiration
+            // eager expiration 只影响基于客户端 expiration 的 GC 边界。
             eager_expire_threshold: config.eager_expire_threshold_ms.map(Duration::from_millis),
             eager_expire_time: Duration::from_millis(config.eager_expire_time_ms),
         }
@@ -151,7 +151,9 @@ impl TransactionStore {
             .and_then(|txns| txns.get(&replay_protector))
     }
 
-    /// Fetch committed hash without cloning the full transaction.
+    /// 在不 clone 完整交易的情况下读取 committed hash。
+    ///
+    /// 调用方通常在删除交易前收集 trace 信息；返回值只在交易仍存在于主存储时有效。
     pub(crate) fn get_committed_hash(
         &self,
         address: &AccountAddress,
@@ -161,7 +163,10 @@ impl TransactionStore {
             .map(|txn| txn.txn.committed_hash())
     }
 
-    /// Fetch transaction by account address + replay_protector.
+    /// 按账户地址和 replay protector 读取交易副本。
+    ///
+    /// 这里 clone `SignedTransaction`，调用方获得的是只读副本，不能通过它修改 mempool
+    /// 内部索引状态。
     pub(crate) fn get(
         &self,
         address: &AccountAddress,
@@ -173,7 +178,9 @@ impl TransactionStore {
         None
     }
 
-    /// Fetch transaction by account address + replay_protector, including ranking score
+    /// 按账户地址和 replay protector 读取交易副本及 ranking score。
+    ///
+    /// ranking score 用于共识拉取和指标分桶；返回副本不会延长内部借用生命周期。
     pub(crate) fn get_with_ranking_score(
         &self,
         address: &AccountAddress,
@@ -240,12 +247,16 @@ impl TransactionStore {
         self.num_sender_buckets
     }
 
-    /// Insert transaction into TransactionStore. Performs validation checks and updates indexes.
+    /// 插入交易，并同步维护所有 mempool 索引。
+    ///
+    /// 该函数负责处理重复提交、gas price 升级、容量检查、账户上限、hash 索引、TTL 索引、
+    /// priority index、timeline index 和 parking lot。它不执行 VM 校验；调用方必须保证
+    /// 交易已经通过前置校验。返回 `Accepted` 只表示本地索引更新成功。
     pub(crate) fn insert(
         &mut self,
         txn: MempoolTransaction,
-        // For orderless transactions, account_sequence_number is None
-        // For sequence number transactions, account_sequence_number is Some(u64)
+        // orderless/nonce 交易不需要账户 sequence number；sequence number 交易必须携带
+        // 链上账户当前序列号。
         account_sequence_number: Option<u64>,
     ) -> MempoolStatus {
         let address = txn.get_sender();
@@ -258,11 +269,9 @@ impl TransactionStore {
             )
         });
 
-        // If the transaction is already in Mempool, we only allow the user to
-        // increase the gas unit price to speed up a transaction, but not the max gas.
-        //
-        // Transactions with all the same inputs (but possibly signed differently) are idempotent
-        // since the raw transaction is the same
+        // 已存在同 replay protector 的交易时，只允许提高 gas unit price 以加速；payload、
+        // expiration、max gas 等影响执行语义或费用上限的字段必须保持一致。同 raw
+        // transaction 重复提交视为幂等，即使签名编码形式不同也不新建索引项。
         if let Some(txns) = self.transactions.get_mut(&address) {
             if let Some(current_version) = txns.get_mut(&txn_replay_protector) {
                 if current_version.txn.payload() != txn.txn.payload() {
@@ -282,7 +291,7 @@ impl TransactionStore {
                             .to_string(),
                     );
                 } else if current_version.get_gas_price() < txn.get_gas_price() {
-                    // Update txn if gas unit price is a larger value than before
+                    // gas price 更高时先移除旧交易的所有索引，再用新交易重新插入。
                     if let Some(txn) = txns.remove(&txn_replay_protector) {
                         self.index_remove(&txn);
                     };
@@ -292,8 +301,8 @@ impl TransactionStore {
                         "Transaction already in mempool with a higher gas price".to_string(),
                     );
                 } else {
-                    // If the transaction is the same, it's an idempotent call
-                    // Updating signers is not supported, the previous submission must fail
+                    // 完全相同的交易是幂等提交。更新 signer 集合不受支持；若需要改变签名者，
+                    // 必须等原交易失败或过期后重新提交。
                     counters::CORE_MEMPOOL_IDEMPOTENT_TXNS.inc();
                     if let Some(acc_seq_num) = account_sequence_number {
                         self.process_ready_seq_num_based_transactions(&address, acc_seq_num);
@@ -328,7 +337,7 @@ impl TransactionStore {
 
         self.transactions.entry(address).or_default();
         if let Some(txns) = self.transactions.get_mut(&address) {
-            // capacity check
+            // 单账户容量检查区分 sequence number 和 orderless 交易，避免任一类型挤占无限空间。
             match txn_replay_protector {
                 ReplayProtector::SequenceNumber(_) => {
                     if txns.seq_num_txns_len() >= self.capacity_per_user {
@@ -353,7 +362,8 @@ impl TransactionStore {
                     }
                 },
             }
-            // insert into storage and other indexes
+            // 先写入 TTL/hash/size 等全局索引，再把交易放入主存储；ready/parking 状态随后
+            // 由 `process_ready_*` 统一计算。
             self.system_ttl_index.insert(&txn);
             self.expiration_time_index.insert(&txn);
             self.hash_index
@@ -419,9 +429,10 @@ impl TransactionStore {
         counters::core_mempool_index_size(counters::SIZE_BYTES_LABEL, self.size_bytes);
     }
 
-    /// Checks if Mempool is full.
-    /// If it's full, tries to free some space by evicting transactions from the ParkingLot.
-    /// We only evict on attempt to insert a transaction that would be ready for broadcast upon insertion.
+    /// 检查 mempool 是否已满，并在必要时尝试从 parking lot 驱逐交易腾出空间。
+    ///
+    /// 只有即将插入的交易本身会 ready 时才驱逐 parking lot，因为 ready 交易有机会马上被
+    /// consensus/Quorum Store 拉走；用不可执行交易驱逐另一个不可执行交易只会造成抖动。
     fn check_is_full_after_eviction(
         &mut self,
         txn: &MempoolTransaction,
@@ -429,7 +440,7 @@ impl TransactionStore {
     ) -> bool {
         if self.is_full() && self.check_txn_ready(txn, account_sequence_number) {
             let now = Instant::now();
-            // try to free some space in Mempool from ParkingLot by evicting non-ready txns
+            // 从 parking lot 逐笔弹出不可 ready 的交易，并同步移除所有索引。
             let mut evicted_txns = 0;
             let mut evicted_bytes = 0;
             while let Some(txn_pointer) = self.parking_lot_index.get_poppable() {
@@ -469,12 +480,11 @@ impl TransactionStore {
         self.system_ttl_index.size() >= self.capacity || self.size_bytes >= self.capacity_bytes
     }
 
-    /// Check if a transaction would be ready for broadcast in mempool upon insertion (without inserting it).
-    /// Two ways this can happen:
-    /// 1. txn sequence number == curr_sequence_number
-    /// (this handles both cases where, (1) txn is first possible txn for an account and (2) the
-    /// previous txn is committed).
-    /// 2. The txn before this is ready for broadcast but not yet committed.
+    /// 在不插入交易的前提下判断它插入后是否会 ready。
+    ///
+    /// sequence number 交易 ready 的条件有两种：自身序列号等于链上账户当前序列号，或前
+    /// 一笔同账户交易已经在 mempool 中 ready 但尚未提交。nonce/orderless 交易不依赖账户
+    /// 序列，始终可广播。
     fn check_txn_ready(
         &self,
         txn: &MempoolTransaction,
@@ -487,11 +497,11 @@ impl TransactionStore {
                 if tx_sequence_number == account_sequence_number {
                     return true;
                 } else if tx_sequence_number == 0 {
-                    // shouldn't really get here because filtering out old txn sequence numbers happens earlier in workflow
+                    // 旧 sequence number 正常应在 shared mempool 前置流程中过滤掉。
                     unreachable!("[mempool] already committed txn detected, cannot be checked for readiness upon insertion");
                 }
 
-                // check previous txn in sequence is ready
+                // 检查同账户前一笔 sequence number 交易是否已经 ready。
                 if let Some(account_txns) = self.transactions.get(&txn.get_sender()) {
                     let prev_seq_number = ReplayProtector::SequenceNumber(tx_sequence_number - 1);
                     if let Some(prev_txn) = account_txns.get(&prev_seq_number) {
@@ -503,7 +513,7 @@ impl TransactionStore {
                 false
             },
             ReplayProtector::Nonce(_) => {
-                // Nonce based transactions are always ready for broadcast
+                // nonce/orderless 交易不受账户 sequence number 约束，插入即可 ready。
                 true
             },
         }
@@ -571,8 +581,8 @@ impl TransactionStore {
 
                 self.priority_index.insert(txn);
 
-                // If timeline_state is `NonQualified`, then the transaction is never added to the timeline_index,
-                // and never broadcasted to the shared mempool.
+                // `NonQualified` 交易仍可进入 priority index 供 Quorum Store/consensus 拉取，
+                // 但不会进入 shared mempool timeline，也不会被传统广播传播。
                 let ready_for_mempool_broadcast = txn.timeline_state == TimelineState::NotReady;
                 if ready_for_mempool_broadcast {
                     self.timeline_index
@@ -600,8 +610,8 @@ impl TransactionStore {
                             .as_str(),
                     );
                 }
-                // Remove txn from parking lot after it has been promoted to
-                // priority_index / timeline_index, i.e., txn status is ready.
+                // 交易已经晋升到 ready 索引后，需要从 parking lot 删除，保持 ready 与 parked
+                // 状态互斥。
                 self.parking_lot_index.remove(txn);
 
                 return true;
@@ -610,11 +620,11 @@ impl TransactionStore {
         false
     }
 
-    /// Maintains the following invariants:
-    /// - All transactions of a given account that are sequential to the current sequence number
-    ///   should be included in both the PriorityIndex (ordering for Consensus) and
-    ///   TimelineIndex (txns for SharedMempool).
-    /// - Other txns are considered to be "non-ready" and should be added to ParkingLotIndex.
+    /// 维护同账户 sequence number 交易的 ready/parking lot 不变量。
+    ///
+    /// 从当前链上账户 sequence number 开始，连续存在的交易应进入 `PriorityIndex`，并在
+    /// timeline 允许时进入 `TimelineIndex`。出现缺口后的后续交易必须留在
+    /// `ParkingLotIndex`，直到缺口被提交或补齐。
     fn process_ready_seq_num_based_transactions(
         &mut self,
         address: &AccountAddress,
@@ -652,10 +662,8 @@ impl TransactionStore {
         address: &AccountAddress,
         account_sequence_number: u64,
     ) {
-        // Remove all previous seq number transactions for this account.
-        // This can happen if transactions are sent to multiple nodes and one of the
-        // nodes has sent the transaction to consensus but this node still has the
-        // transaction sitting in mempool.
+        // 删除该账户所有低于链上 sequence number 的旧交易。常见场景是交易被提交到其他
+        // 节点并进入共识，而本节点仍保留了同一账户的旧交易。
         if let Some(txns) = self.transactions.get_mut(address) {
             let mut active = txns.seq_num_split_off(account_sequence_number);
             let txns_for_removal = txns.clone();
@@ -679,10 +687,11 @@ impl TransactionStore {
         }
     }
 
-    /// Handles transaction commit.
-    /// For nonce based transactions, we only delete the committed transaction from the indices.
-    /// For sequence number based transactions, we also delete all transactions with sequence number <= `account_sequence_number`
-    /// and potential promotion of sequential txns to PriorityIndex/TimelineIndex.
+    /// 处理单笔交易提交。
+    ///
+    /// nonce/orderless 交易只删除精确匹配项。sequence number 交易会把账户缓存序列号推进到
+    /// 已提交交易之后，删除所有不再可执行的旧序列号，并尝试把后续连续交易从 parking lot
+    /// 晋升到 ready 索引。
     pub fn commit_transaction(
         &mut self,
         account: &AccountAddress,
@@ -750,7 +759,11 @@ impl TransactionStore {
         }
     }
 
-    /// Removes transaction from all indexes. Only call after removing from main transactions DS.
+    /// 从所有辅助索引中移除交易。
+    ///
+    /// 调用方必须先从主 `transactions` 结构移除交易，再调用本函数清理 TTL、priority、
+    /// timeline、parking lot、hash 和 size 计数。顺序反过来会导致索引短暂指向已不存在的
+    /// 主存储项。
     fn index_remove(&mut self, txn: &MempoolTransaction) {
         counters::CORE_MEMPOOL_REMOVED_TXNS.inc();
         self.system_ttl_index.remove(txn);
@@ -770,7 +783,7 @@ impl TransactionStore {
         self.hash_index.remove(&txn.get_committed_hash());
         self.size_bytes -= txn.get_estimated_bytes();
 
-        // Remove account datastructures if there are no more transactions for the account.
+        // 账户下没有剩余交易时，删除账户级主存储和 sequence number 缓存。
         let address = &txn.get_sender();
         if let Some(txns) = self.transactions.get(address) {
             if txns.len() == 0 {
@@ -782,24 +795,25 @@ impl TransactionStore {
         self.track_indices();
     }
 
-    /// Read at most `count` transactions from timeline since `timeline_id`.
-    /// This method takes into account the max number of bytes per transaction batch.
-    /// Returns block of transactions along with their transaction ready times
-    /// and new last_timeline_id.
+    /// 从指定 sender bucket 的 timeline 中读取最多 `count` 笔可广播交易。
+    ///
+    /// 读取同时受 `max_batch_bytes` 限制，返回交易及其 ready 时间，并给出新的
+    /// last timeline id。该方法不修改 peer sync state；调用方只有在网络发送成功后才应
+    /// 用返回的 timeline id 推进 peer 进度。
     pub(crate) fn read_timeline(
         &self,
         sender_bucket: MempoolSenderBucket,
         timeline_id: &MultiBucketTimelineIndexIds,
         count: usize,
         before: Option<Instant>,
-        // The priority of the receipient of the transactions
+        // 接收方在发送方视角下的优先级，用于记录 primary/failover 广播指标。
         priority_of_receiver: BroadcastPeerPriority,
     ) -> (Vec<(SignedTransaction, u64)>, MultiBucketTimelineIndexIds) {
         let mut batch = vec![];
         let mut batch_total_bytes: u64 = 0;
         let mut last_timeline_id = timeline_id.id_per_bucket.clone();
 
-        // Add as many transactions to the batch as possible
+        // 从高优先级 bucket 向低优先级 bucket 读取，直到数量或字节上限被触发。
         for (i, bucket) in self
             .timeline_index
             .get(&sender_bucket)
@@ -818,7 +832,7 @@ impl TransactionStore {
                 if let Some(txn) = self.get_mempool_txn(address, *replay_protector) {
                     let transaction_bytes = txn.txn.raw_txn_bytes_len() as u64;
                     if batch_total_bytes.saturating_add(transaction_bytes) > self.max_batch_bytes {
-                        break; // The batch is full
+                        break; // batch 已达到字节上限。
                     } else {
                         batch.push((
                             txn.txn.clone(),
@@ -880,8 +894,10 @@ impl TransactionStore {
             .collect()
     }
 
-    /// If the oldest transaction (that never entered parking lot) is larger than
-    /// eager_expire_threshold, there is significant backlog so add eager_expire_time
+    /// 在 ready backlog 明显堆积时提前推进客户端过期边界。
+    ///
+    /// 如果最老的、从未进入 parking lot 的交易年龄超过阈值，说明 ready 队列长期无法被
+    /// 共识消费。此时把 GC 时间向前推进 `eager_expire_time`，更积极地清理客户端过期交易。
     fn eager_expire_time(&self, gc_time: Duration) -> Duration {
         let eager_expire_threshold = match self.eager_expire_threshold {
             None => {
@@ -891,7 +907,7 @@ impl TransactionStore {
         };
 
         let mut oldest_insertion_time = None;
-        // Limit the worst-case linear search to 20.
+        // 限制最坏线性扫描为 20 个 TTL 项，避免 GC 前置判断本身成为长尾。
         for key in self.system_ttl_index.iter().take(20) {
             if let Some(txn) = self.get_mempool_txn(&key.address, key.replay_protector) {
                 if !txn.was_parked {
@@ -911,12 +927,12 @@ impl TransactionStore {
         gc_time
     }
 
-    /// Garbage collect old transactions.
+    /// 按 system TTL 清理旧交易。
     pub(crate) fn gc_by_system_ttl(&mut self, gc_time: Duration) {
         self.gc(gc_time, true);
     }
 
-    /// Garbage collect old transactions based on client-specified expiration time.
+    /// 按客户端 expiration time 清理旧交易。
     pub(crate) fn gc_by_expiration_time(&mut self, block_time: Duration) {
         self.gc(self.eager_expire_time(block_time), false);
     }
@@ -940,7 +956,7 @@ impl TransactionStore {
             .inc();
 
         let mut gc_txns = index.gc(now);
-        // sort the expired txns by order of replay protector per account
+        // 按账户和 replay protector 排序，便于一次 GC 中正确处理同账户后续交易降级。
         gc_txns.sort_by_key(|key| (key.address, key.replay_protector));
         let mut gc_iter = gc_txns.iter().peekable();
 
@@ -950,8 +966,8 @@ impl TransactionStore {
         };
         while let Some(key) = gc_iter.next() {
             if let Some(txns) = self.transactions.get_mut(&key.address) {
-                // If a sequence number transaction is garbage collected, then its subsequent transactions are marked as non-ready.
-                // As orderless transactions (transactions with nonce) are always ready, they are not affected by this.
+                // sequence number 交易被 GC 后，同账户后续交易失去连续前缀，必须从 ready
+                // 索引降级回 parking lot。nonce/orderless 交易始终 ready，不受该规则影响。
                 if let ReplayProtector::SequenceNumber(seq_num) = key.replay_protector {
                     let park_range_start = Bound::Excluded(seq_num);
                     let park_range_end = gc_iter
@@ -965,7 +981,7 @@ impl TransactionStore {
                                 ReplayProtector::Nonce(_) => Bound::Unbounded,
                             }
                         });
-                    // mark all following txns as non-ready, i.e. park them
+                    // 将后续 sequence number 交易标记为 non-ready，并从广播/共识 ready 索引移除。
                     for (_, t) in txns.seq_num_range_mut((park_range_start, park_range_end)) {
                         self.parking_lot_index.insert(t);
                         self.priority_index.remove(t);
@@ -1002,7 +1018,7 @@ impl TransactionStore {
                             .observe(time_delta.as_secs_f64());
                     }
 
-                    // remove txn
+                    // 删除本次过期交易的所有索引项。
                     self.index_remove(&txn);
                 }
             }

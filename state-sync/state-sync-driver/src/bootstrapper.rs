@@ -32,27 +32,30 @@ use aptos_types::{
 use futures::channel::oneshot;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-// Useful bootstrapper constants
+// bootstrapper 日志与 genesis 版本常量。
 const BOOTSTRAPPER_LOG_INTERVAL_SECS: u64 = 3;
-pub const GENESIS_TRANSACTION_VERSION: u64 = 0; // The expected version of the genesis transaction
+pub const GENESIS_TRANSACTION_VERSION: u64 = 0; // genesis 交易的固定版本。
 
-/// A simple container for verified epoch states and epoch ending ledger infos
-/// that have been fetched from the network.
+/// bootstrap 期间已经验证过的 epoch state 和 epoch ending ledger info。
+///
+/// 该结构只保存在内存中，用于把从网络获取的 epoch change proof 串成可信链，并确认本节点配置的
+/// waypoint 可以被其中某个 ledger info 验证。它不直接写存储；真正落库发生在 storage synchronizer
+/// 执行或 apply chunk 时。
 #[derive(Clone)]
 pub(crate) struct VerifiedEpochStates {
-    // If new epoch ending ledger infos have been fetched from the network
+    // 是否已经从网络拉取过新的 epoch ending ledger info。
     fetched_epoch_ending_ledger_infos: bool,
 
-    // The highest epoch ending version fetched thus far
+    // 当前已获取并验证的最高 epoch ending version。
     highest_fetched_epoch_ending_version: Version,
 
-    // The latest epoch state that has been verified by the node
+    // 节点当前信任的最新 epoch state，用于验证下一个 epoch ending ledger info。
     latest_epoch_state: EpochState,
 
-    // A map from versions to epoch ending ledger infos fetched from the network
+    // 从网络获取的 epoch ending ledger info，按版本排序，便于找下一个 epoch 边界。
     new_epoch_ending_ledger_infos: BTreeMap<Version, LedgerInfoWithSignatures>,
 
-    // If the node has successfully verified the waypoint
+    // 是否已经用可信 ledger info 验证过 waypoint。
     verified_waypoint: bool,
 }
 
@@ -67,23 +70,22 @@ impl VerifiedEpochStates {
         }
     }
 
-    /// Returns true iff the node has already fetched any new epoch
-    /// ending ledger infos from the network.
+    /// 如果已经尝试从网络获取新的 epoch ending ledger info，返回 true。
     pub fn fetched_epoch_ending_ledger_infos(&self) -> bool {
         self.fetched_epoch_ending_ledger_infos
     }
 
-    /// Sets `fetched_epoch_ending_ledger_infos` to true
+    /// 标记已经获取过 epoch ending ledger info。
     pub fn set_fetched_epoch_ending_ledger_infos(&mut self) {
         self.fetched_epoch_ending_ledger_infos = true;
     }
 
-    /// Returns true iff the node has verified the waypoint
+    /// 如果节点已经验证 waypoint，返回 true。
     pub fn verified_waypoint(&self) -> bool {
         self.verified_waypoint
     }
 
-    /// Sets `verified_waypoint` to true
+    /// 标记 waypoint 已验证。
     pub fn set_verified_waypoint(&mut self, waypoint_version: Version) {
         info!(LogSchema::new(LogEntry::Bootstrapper).message(&format!(
             "The waypoint has been verified! Waypoint version: {:?}.",
@@ -93,21 +95,23 @@ impl VerifiedEpochStates {
         self.verified_waypoint = true;
     }
 
-    /// Verifies the given epoch ending ledger info, updates our latest
-    /// trusted epoch state and attempts to verify any given waypoint.
+    /// 验证给定 epoch ending ledger info，并推进本地可信 epoch state。
+    ///
+    /// 输入必须是 epoch ending ledger info；验证成功后会把 `next_epoch_state` 作为新的信任根，
+    /// 记录该 ledger info，并尝试用它验证 waypoint。验证失败会终止当前 stream。
     pub fn update_verified_epoch_states(
         &mut self,
         epoch_ending_ledger_info: &LedgerInfoWithSignatures,
         waypoint: &Waypoint,
     ) -> Result<(), Error> {
-        // Verify the ledger info against the latest epoch state
+        // 使用当前可信 epoch state 验证 ledger info 签名和 epoch 关系。
         self.latest_epoch_state
             .verify(epoch_ending_ledger_info)
             .map_err(|error| {
                 Error::VerificationError(format!("Ledger info failed verification: {:?}", error))
             })?;
 
-        // Update the latest epoch state with the next epoch
+        // epoch ending ledger info 必须携带下一个 epoch state，作为后续验证的新信任根。
         if let Some(next_epoch_state) = epoch_ending_ledger_info.ledger_info().next_epoch_state() {
             self.highest_fetched_epoch_ending_version =
                 epoch_ending_ledger_info.ledger_info().version();
@@ -124,23 +128,26 @@ impl VerifiedEpochStates {
             ));
         }
 
-        // Check if the ledger info corresponds to the trusted waypoint
+        // 若该 ledger info 对应 waypoint 版本，则验证 waypoint。
         self.verify_waypoint(epoch_ending_ledger_info, waypoint)
     }
 
-    /// Attempts to verify the waypoint using the new epoch ending ledger info
+    /// 尝试用新的 epoch ending ledger info 验证 waypoint。
+    ///
+    /// 如果 ledger info 版本已经超过 waypoint 但仍未验证成功，说明网络提供的 epoch 链跳过了本地
+    /// 信任锚点，节点不能安全继续，因此直接 panic 阻止启动。
     fn verify_waypoint(
         &mut self,
         epoch_ending_ledger_info: &LedgerInfoWithSignatures,
         waypoint: &Waypoint,
     ) -> Result<(), Error> {
         if !self.verified_waypoint {
-            // Fetch the waypoint and ledger info versions
+            // 读取 waypoint 和 ledger info 版本，用于判断是否命中信任锚点。
             let waypoint_version = waypoint.version();
             let ledger_info = epoch_ending_ledger_info.ledger_info();
             let ledger_info_version = ledger_info.version();
 
-            // Verify we haven't missed the waypoint
+            // ledger info 版本超过 waypoint 但尚未验证，表示已经错过信任锚点。
             if ledger_info_version > waypoint_version {
                 panic!(
                     "Failed to verify the waypoint: ledger info version is too high! Waypoint version: {:?}, ledger info version: {:?}",
@@ -148,7 +155,7 @@ impl VerifiedEpochStates {
                 );
             }
 
-            // Check if we've found the ledger info corresponding to the waypoint version
+            // 命中 waypoint 版本时执行实际 waypoint 验证。
             if ledger_info_version == waypoint_version {
                 match waypoint.verify(ledger_info) {
                     Ok(()) => self.set_verified_waypoint(waypoint_version),
@@ -165,7 +172,10 @@ impl VerifiedEpochStates {
         Ok(())
     }
 
-    /// Adds an epoch ending ledger info to the new epoch ending ledger infos map
+    /// 把 epoch ending ledger info 加入按版本索引的缓存。
+    ///
+    /// 同一版本重复出现表示 peer 数据不一致或 stream 重复交付，直接返回错误，避免 bootstrap 后续
+    /// 使用不确定的 epoch 边界。
     fn insert_new_epoch_ending_ledger_info(
         &mut self,
         epoch_ending_ledger_info: LedgerInfoWithSignatures,
@@ -176,7 +186,7 @@ impl VerifiedEpochStates {
             ledger_info.epoch(), ledger_info.version(), ledger_info.ends_epoch(), Waypoint::new_epoch_boundary(ledger_info),
         )));
 
-        // Insert the version to ledger info mapping
+        // 写入版本到 ledger info 的映射；`BTreeMap` 保持版本顺序。
         let version = ledger_info.version();
         if let Some(epoch_ending_ledger_info) = self
             .new_epoch_ending_ledger_infos
@@ -193,7 +203,7 @@ impl VerifiedEpochStates {
         }
     }
 
-    /// Return all epoch ending ledger infos
+    /// 返回当前缓存的全部 epoch ending ledger info，按版本升序。
     pub fn all_epoch_ending_ledger_infos(&self) -> Vec<LedgerInfoWithSignatures> {
         self.new_epoch_ending_ledger_infos
             .values()
@@ -201,7 +211,7 @@ impl VerifiedEpochStates {
             .collect()
     }
 
-    /// Returns any epoch ending ledger info associated with the given version
+    /// 返回指定版本对应的 epoch ending ledger info。
     pub fn get_epoch_ending_ledger_info(
         &self,
         version: Version,
@@ -209,7 +219,7 @@ impl VerifiedEpochStates {
         self.new_epoch_ending_ledger_infos.get(&version).cloned()
     }
 
-    /// Returns the highest known ledger info we've fetched (if any)
+    /// 返回已经从网络获取到的最高版本 ledger info。
     pub fn get_highest_known_ledger_info(&self) -> Result<Option<LedgerInfoWithSignatures>, Error> {
         let highest_known_ledger_info = if !self.new_epoch_ending_ledger_infos.is_empty() {
             let highest_fetched_ledger_info = self
@@ -227,10 +237,9 @@ impl VerifiedEpochStates {
         Ok(highest_known_ledger_info)
     }
 
-    /// Returns the next epoch ending version after the given version (if one
-    /// exists).
+    /// 返回严格大于给定版本的下一个 epoch ending version。
     pub fn next_epoch_ending_version(&self, version: Version) -> Option<Version> {
-        // BTreeMap keys are iterated through in increasing key orders (i.e., versions)
+        // `BTreeMap` 会按 key 升序迭代，也就是按 version 升序查找。
         for (epoch_ending_version, _) in self.new_epoch_ending_ledger_infos.iter() {
             if *epoch_ending_version > version {
                 return Some(*epoch_ending_version);
@@ -240,19 +249,21 @@ impl VerifiedEpochStates {
     }
 }
 
-/// A simple container to manage data related to state value snapshot syncing
+/// state value snapshot 同步的临时状态。
+///
+/// fast sync 会先获取目标版本的 transaction output proof，再按 state value index 下载状态值。
+/// 该结构记录目标 ledger info、目标 output proof 和下一个要交给 storage synchronizer 的 state index。
 pub(crate) struct StateValueSyncer {
-    // Whether or not a state snapshot receiver has been initialized
+    // state snapshot receiver 是否已经初始化。
     initialized_state_snapshot_receiver: bool,
 
-    // The epoch ending ledger info for the version we're syncing
+    // 正在同步的目标版本对应的 epoch ending ledger info。
     ledger_info_to_sync: Option<LedgerInfoWithSignatures>,
 
-    // The next state value index to process (all state values before this have been
-    // processed -- i.e., sent to the storage synchronizer).
+    // 下一个要处理的 state value index；它之前的 state values 已经发送给 storage synchronizer。
     next_state_index_to_process: u64,
 
-    // The transaction output (inc. info and proof) for the version we're syncing
+    // 目标版本的 transaction output、transaction info 和 proof。
     transaction_output_to_sync: Option<TransactionOutputListWithProofV2>,
 }
 
@@ -266,12 +277,12 @@ impl StateValueSyncer {
         }
     }
 
-    /// Sets the ledger info to sync
+    /// 设置 fast sync 的目标 ledger info。
     pub fn set_ledger_info_to_sync(&mut self, ledger_info_to_sync: LedgerInfoWithSignatures) {
         self.ledger_info_to_sync = Some(ledger_info_to_sync);
     }
 
-    /// Sets the transaction output to sync
+    /// 设置目标版本的 transaction output proof。
     pub fn set_transaction_output_to_sync(
         &mut self,
         transaction_output_to_sync: TransactionOutputListWithProofV2,
@@ -279,48 +290,52 @@ impl StateValueSyncer {
         self.transaction_output_to_sync = Some(transaction_output_to_sync);
     }
 
-    /// Updates the next state index to process
+    /// 更新下一条待处理 state value 的 index。
     pub fn update_next_state_index_to_process(&mut self, next_state_index_to_process: u64) {
         self.next_state_index_to_process = next_state_index_to_process;
     }
 }
 
-/// A simple component that manages the bootstrapping of the node
+/// 管理节点初始 bootstrap 的组件。
+///
+/// bootstrapper 在节点进入连续同步或 consensus 接管前建立可信状态基线。不同模式会选择从 genesis
+/// 执行交易、应用 outputs，或下载 state snapshot。bootstrap 完成前，driver 不应假定本地存储已经
+/// 可供 consensus/observer 执行。
 pub struct Bootstrapper<MetadataStorage, StorageSyncer, StreamingClient> {
-    // The currently active data stream (provided by the data streaming service)
+    // 当前活跃 data stream；reset 时会向 streaming service 反馈并清空。
     active_data_stream: Option<DataStreamListener>,
 
-    // The channel used to notify a listener of successful bootstrapping
+    // 用于通知 `block_until_initialized()` 等等待方 bootstrap 完成的 oneshot sender。
     bootstrap_notifier_channel: Option<oneshot::Sender<Result<(), Error>>>,
 
-    // If the node has completed bootstrapping
+    // bootstrap 是否已经完成。
     bootstrapped: bool,
 
-    // The config of the state sync driver
+    // driver 配置快照。
     driver_configuration: DriverConfiguration,
 
-    // The storage to write metadata about the syncing progress
+    // 持久化 snapshot 同步进度等 metadata 的存储接口。
     metadata_storage: MetadataStorage,
 
-    // The handler for output fallback behaviour
+    // 执行交易失败时切换到 outputs 同步的回退控制器。
     output_fallback_handler: OutputFallbackHandler,
 
-    // The speculative state tracking the active data stream
+    // 当前 transaction/output stream 的推测状态。
     speculative_stream_state: Option<SpeculativeStreamState>,
 
-    // The component used to sync state values (if downloading states)
+    // state snapshot 模式下的状态值同步状态。
     state_value_syncer: StateValueSyncer,
 
-    // The client through which to stream data from the Aptos network
+    // 用于创建和终止网络 data stream 的客户端。
     streaming_client: StreamingClient,
 
-    // The interface to read from storage
+    // 只读存储接口，用于读取本地版本、ledger info 和 epoch state。
     storage: Arc<dyn DbReader>,
 
-    // The storage synchronizer used to update local storage
+    // 把验证后的数据写入本地存储的同步器。
     storage_synchronizer: StorageSyncer,
 
-    // The epoch states verified by this node (held in memory)
+    // 内存中已验证的 epoch state 与 epoch ending ledger info。
     verified_epoch_states: VerifiedEpochStates,
 }
 
@@ -338,7 +353,7 @@ impl<
         storage: Arc<dyn DbReader>,
         storage_synchronizer: StorageSyncer,
     ) -> Self {
-        // Load the latest epoch state from storage
+        // 从本地存储加载当前可信 epoch state，作为验证网络 ledger info 的初始信任根。
         let latest_epoch_state = utils::fetch_latest_epoch_state(storage.clone())
             .expect("Unable to fetch latest epoch state!");
         let verified_epoch_states = VerifiedEpochStates::new(latest_epoch_state);
@@ -359,17 +374,20 @@ impl<
         }
     }
 
-    /// Returns the bootstrapping mode of the node
+    /// 返回节点配置的 bootstrap 模式。
     fn get_bootstrapping_mode(&self) -> BootstrappingMode {
         self.driver_configuration.config.bootstrapping_mode
     }
 
-    /// Returns true iff the node has already completed bootstrapping
+    /// 如果节点已经完成 bootstrap，返回 true。
     pub fn is_bootstrapped(&self) -> bool {
         self.bootstrapped
     }
 
-    /// Marks bootstrapping as complete and notifies any listeners
+    /// 标记 bootstrap 完成，并通知等待者。
+    ///
+    /// 完成后会 reset active stream，并调用 `finish_chunk_executor()` 释放 executor 中 bootstrap 阶段
+    /// 的内存缓存；之后 continuous syncer 或 consensus/observer 才能接管。
     pub async fn bootstrapping_complete(&mut self) -> Result<(), Error> {
         info!(LogSchema::new(LogEntry::Bootstrapper)
             .message("The node has successfully bootstrapped!"));
@@ -377,7 +395,9 @@ impl<
         self.notify_listeners_if_bootstrapped().await
     }
 
-    /// Subscribes the specified channel to bootstrap completion notifications
+    /// 订阅 bootstrap 完成通知。
+    ///
+    /// 当前只允许一个等待者；如果 bootstrap 已经完成，该函数会立即通过 channel 返回成功。
     pub async fn subscribe_to_bootstrap_notifications(
         &mut self,
         bootstrap_notifier_channel: oneshot::Sender<Result<(), Error>>,
@@ -392,7 +412,7 @@ impl<
         self.notify_listeners_if_bootstrapped().await
     }
 
-    /// Notifies any listeners if we've now bootstrapped
+    /// 如果 bootstrap 已完成，则通知等待者并清理 bootstrap 状态。
     async fn notify_listeners_if_bootstrapped(&mut self) -> Result<(), Error> {
         if self.is_bootstrapped() {
             if let Some(notifier_channel) = self.bootstrap_notifier_channel.take() {
@@ -404,13 +424,16 @@ impl<
                 }
             }
             self.reset_active_stream(None).await?;
-            self.storage_synchronizer.finish_chunk_executor(); // The bootstrapper is now complete
+            self.storage_synchronizer.finish_chunk_executor(); // bootstrapper 已完成，释放执行器状态。
         }
 
         Ok(())
     }
 
-    /// Checks if the bootstrapper is able to make progress
+    /// 推动 bootstrap 前进一步。
+    ///
+    /// 与 continuous syncer 类似：先消费活跃 stream，再等待 storage synchronizer drain，最后才创建
+    /// 新 stream。这样避免 state snapshot、交易执行和新的网络请求交错。
     pub async fn drive_progress(
         &mut self,
         global_data_summary: &GlobalDataSummary,
@@ -422,26 +445,27 @@ impl<
         }
 
         if self.active_data_stream.is_some() {
-            // We have an active data stream. Process any notifications!
+            // 已有活跃 stream，继续处理其通知。
             self.process_active_stream_notifications().await?;
         } else if self.storage_synchronizer.pending_storage_data() {
-            // Wait for any pending data to be processed
+            // 等待 synchronizer pipeline 处理完已提交的数据块。
             sample!(
                 SampleRate::Duration(Duration::from_secs(PENDING_DATA_LOG_FREQ_SECS)),
                 info!("Waiting for the storage synchronizer to handle pending data!")
             );
         } else {
-            // Fetch a new data stream to start streaming data
+            // 无活跃 stream 且本地 pipeline 已清空，可以创建新的数据流。
             self.initialize_active_data_stream(global_data_summary)
                 .await?;
         }
 
-        // Check if we've now bootstrapped
+        // 每轮结束后检查是否已经达到 bootstrap 完成条件。
         self.notify_listeners_if_bootstrapped().await
     }
 
-    /// Returns true iff the bootstrapper should continue to fetch epoch ending
-    /// ledger infos (in order to make progress).
+    /// 如果仍需要获取 epoch ending ledger info 才能继续 bootstrap，返回 true。
+    ///
+    /// 在 waypoint 尚未验证或还没有从网络获取过 epoch 边界前，不能直接下载交易/状态数据。
     fn should_fetch_epoch_ending_ledger_infos(&self) -> bool {
         !self
             .verified_epoch_states
@@ -449,39 +473,41 @@ impl<
             || !self.verified_epoch_states.verified_waypoint()
     }
 
-    /// Initializes an active data stream so that we can begin to process notifications
+    /// 初始化 bootstrap 阶段的活跃 data stream。
+    ///
+    /// 每次建流前都会 reset chunk executor，清除上一个 stream 的推测状态。函数会先拉取并验证
+    /// epoch ending ledger info，再根据 bootstrap 模式选择 state snapshot 或交易/output 数据。
     async fn initialize_active_data_stream(
         &mut self,
         global_data_summary: &GlobalDataSummary,
     ) -> Result<(), Error> {
-        // Reset the chunk executor to flush any invalid state currently held in-memory
+        // 清空 chunk executor 内存状态，避免旧 stream 的失败执行污染新 bootstrap 流程。
         self.storage_synchronizer.reset_chunk_executor()?;
 
-        // Always fetch the new epoch ending ledger infos first
+        // bootstrap 总是先获取 epoch ending ledger info，以建立 waypoint 后的可信 epoch 链。
         if self.should_fetch_epoch_ending_ledger_infos() {
             return self
                 .fetch_epoch_ending_ledger_infos(global_data_summary)
                 .await;
         }
 
-        // Get the highest synced and known ledger info versions
+        // 读取本地最高同步版本和已知最高 ledger info。
         let highest_synced_version = utils::fetch_pre_committed_version(self.storage.clone())?;
         let highest_known_ledger_info = self.get_highest_known_ledger_info()?;
         let highest_known_ledger_version = highest_known_ledger_info.ledger_info().version();
 
-        // Check if we need to sync more data
+        // 判断是否还需要下载数据。
         if self.get_bootstrapping_mode().is_fast_sync()
             && highest_synced_version == GENESIS_TRANSACTION_VERSION
             && highest_known_ledger_version == GENESIS_TRANSACTION_VERSION
         {
-            // The node is fast syncing and an epoch change isn't
-            // advertised. We need to fast sync to genesis.
+            // fast sync 且网络未广告更高 epoch 边界时，需要同步到 genesis。
             info!(LogSchema::new(LogEntry::Bootstrapper).message(&format!(
                 "Fast syncing to genesis! Highest synced and advertised version is {}.",
                 highest_synced_version
             )));
         } else if highest_synced_version >= highest_known_ledger_version {
-            // Otherwise, if we've already synced to the highest known version, there's nothing to do
+            // 本地已达到最高已知版本，无需继续 bootstrap。
             info!(LogSchema::new(LogEntry::Bootstrapper)
                 .message(&format!("Highest synced version {} is >= highest known ledger version {}, nothing needs to be done.",
                     highest_synced_version, highest_known_ledger_version)));
@@ -496,33 +522,35 @@ impl<
             );
         );
 
-        // Bootstrap according to the mode
+        // 根据 bootstrap 模式选择 snapshot 或交易/output 同步。
         if self.get_bootstrapping_mode().is_fast_sync() {
-            // We're fast syncing
+            // fast sync 通过 state snapshot 建立初始状态。
             self.fetch_missing_state_snapshot_data(
                 highest_synced_version,
                 highest_known_ledger_info,
             )
             .await
         } else {
-            // We're transaction and/or output syncing
+            // 非 fast sync 从 genesis 起执行交易或应用 outputs。
             self.fetch_missing_transaction_data(highest_synced_version, highest_known_ledger_info)
                 .await
         }
     }
 
-    /// Fetches all missing state snapshot data in order to bootstrap the node
+    /// 拉取缺失的 state snapshot 数据来完成 fast sync bootstrap。
+    ///
+    /// 新节点从 genesis 开始时会恢复或创建 snapshot sync；已有部分状态的节点只允许在落后版本数低于
+    /// 配置阈值时跳过 snapshot，否则要求用户清空存储或切换同步模式。
     async fn fetch_missing_state_snapshot_data(
         &mut self,
         highest_synced_version: Version,
         highest_known_ledger_info: LedgerInfoWithSignatures,
     ) -> Result<(), Error> {
         if highest_synced_version == GENESIS_TRANSACTION_VERSION {
-            // We're syncing a new node. Check the progress and fetch any missing data
+            // 新节点同步：先检查之前是否已有 snapshot sync 进度。
             if let Some(target) = self.metadata_storage.previous_snapshot_sync_target()? {
                 if self.metadata_storage.is_snapshot_sync_complete(&target)? {
-                    // Fast syncing to the target is complete. Verify that the
-                    // highest synced version matches the target.
+                    // snapshot sync 已标记完成，确认本地最高版本与目标一致。
                     if target.ledger_info().version() == GENESIS_TRANSACTION_VERSION {
                         info!(LogSchema::new(LogEntry::Bootstrapper).message(&format!(
                             "The fast sync to genesis is complete! Target: {:?}",
@@ -538,16 +566,16 @@ impl<
                         )))
                     }
                 } else {
-                    // Continue snapshot syncing to the target
+                    // 继续未完成的 snapshot sync。
                     self.fetch_missing_state_values(target, true).await
                 }
             } else {
-                // No snapshot sync has started. Start a new sync for the highest known ledger info.
+                // 尚未开始 snapshot sync，使用当前最高已知 ledger info 作为新目标。
                 self.fetch_missing_state_values(highest_known_ledger_info, false)
                     .await
             }
         } else {
-            // This node has already synced some state. Ensure the node is not too far behind.
+            // 节点已有部分状态；检查与最新 snapshot 的距离是否仍允许跳过 fast sync。
             let highest_known_ledger_version = highest_known_ledger_info.ledger_info().version();
             let num_versions_behind = highest_known_ledger_version
                 .checked_sub(highest_synced_version)
@@ -559,15 +587,14 @@ impl<
                 .config
                 .num_versions_to_skip_snapshot_sync;
 
-            // Check if the node is too far behind to fast sync
+            // 落后版本数低于阈值时，可以结束 bootstrap，由 continuous syncer 或 consensus 补齐。
             if num_versions_behind < max_num_versions_behind {
                 info!(LogSchema::new(LogEntry::Bootstrapper).message(&format!(
                     "The node is only {} versions behind, will skip bootstrapping.",
                     num_versions_behind
                 )));
-                // We've already bootstrapped to an initial state snapshot. If this a fullnode, the
-                // continuous syncer will take control and get the node up-to-date. If this is a
-                // validator, consensus will take control and sync depending on how it sees fit.
+                // 本地已经有初始状态。fullnode 后续由 continuous syncer 追最新；validator 则由
+                // consensus 接管，并按需要发起 sync request。
                 self.bootstrapping_complete().await
             } else {
                 panic!("You are currently {:?} versions behind the latest snapshot version ({:?}). This is \
@@ -579,7 +606,9 @@ impl<
         }
     }
 
-    /// Attempts to fetch a data notification from the active stream
+    /// 从当前活跃 stream 拉取下一条 data notification。
+    ///
+    /// 连续超时过多会重置 stream，让下一轮 bootstrap 重新选择 peer/request。
     async fn fetch_next_data_notification(&mut self) -> Result<DataNotification, Error> {
         let max_stream_wait_time_ms = self.driver_configuration.config.max_stream_wait_time_ms;
         let max_num_stream_timeouts = self.driver_configuration.config.max_num_stream_timeouts;
@@ -590,18 +619,20 @@ impl<
         )
         .await;
         if matches!(result, Err(Error::CriticalDataStreamTimeout(_))) {
-            // If the stream has timed out too many times, we need to reset it
+            // stream 超时次数过多，终止当前 stream 并让下一轮重新建流。
             warn!("Resetting the currently active data stream due to too many timeouts!");
             self.reset_active_stream(None).await?;
         }
         result
     }
 
-    /// Processes any notifications already pending on the active stream
+    /// 处理当前 active stream 中已可用的通知。
+    ///
+    /// 单轮处理数量受配置限制，避免 bootstrap 独占 driver 主循环。
     async fn process_active_stream_notifications(&mut self) -> Result<(), Error> {
         let state_sync_driver_config = &self.driver_configuration.config;
         for _ in 0..state_sync_driver_config.max_consecutive_stream_notifications {
-            // Fetch and process any data notifications
+            // 拉取一条通知，并根据 bootstrap 阶段期望的 payload 类型处理。
             let data_notification = self.fetch_next_data_notification().await?;
             match data_notification.data_payload {
                 DataPayload::StateValuesWithProof(state_value_chunk_with_proof) => {
@@ -659,13 +690,17 @@ impl<
         Ok(())
     }
 
-    /// Fetches state values (as required to bootstrap the node)
+    /// 拉取 fast sync 所需的 state values。
+    ///
+    /// 在真正下载状态值之前，必须先获取目标版本的 transaction output proof，用其中的 state
+    /// checkpoint hash 校验 snapshot root。已有进度恢复时会重叠最后一个 state value，满足
+    /// snapshot receiver 的持久化限制。
     async fn fetch_missing_state_values(
         &mut self,
         target_ledger_info: LedgerInfoWithSignatures,
         existing_snapshot_progress: bool,
     ) -> Result<(), Error> {
-        // Initialize the target ledger info and verify it never changes
+        // 初始化目标 ledger info；一旦 snapshot sync 开始，目标不能变化，否则进度元数据失效。
         if let Some(ledger_info_to_sync) = &self.state_value_syncer.ledger_info_to_sync {
             if ledger_info_to_sync != &target_ledger_info {
                 return Err(Error::UnexpectedError(format!(
@@ -683,10 +718,10 @@ impl<
                 .set_ledger_info_to_sync(target_ledger_info.clone());
         }
 
-        // Fetch the data that we're missing
+        // 根据当前阶段拉取缺失数据：先拉目标 transaction output，再拉 state values。
         let target_ledger_info_version = target_ledger_info.ledger_info().version();
         let data_stream = if self.state_value_syncer.transaction_output_to_sync.is_none() {
-            // Fetch the transaction info first, before the states
+            // 先拉取目标版本的 transaction output proof，用来获得 state checkpoint hash。
             self.streaming_client
                 .get_all_transaction_outputs(
                     target_ledger_info_version,
@@ -695,12 +730,10 @@ impl<
                 )
                 .await?
         } else {
-            // Identify the next state index to fetch
+            // 确定下一次要拉取的 state value index。
             let next_state_index_to_process = if existing_snapshot_progress {
-                // The state snapshot receiver requires that after each reboot we
-                // rewrite the last persisted index (again!). This is a limitation
-                // of how the snapshot is persisted (i.e., in-memory sibling freezing).
-                // Thus, on each stream reset, we overlap every chunk by a single item.
+                // snapshot receiver 重启后必须重新写入最后持久化的 index，这是 sibling freezing
+                // 以内存状态维护的限制。因此每次重建 stream 都让新 chunk 与上一轮重叠一项。
                 self
                     .metadata_storage
                     .get_last_persisted_state_value_index(&target_ledger_info)
@@ -711,10 +744,10 @@ impl<
                         ))
                     })?
             } else {
-                0 // We need to start the snapshot sync from index 0
+                0 // 新 snapshot sync 必须从 index 0 开始。
             };
 
-            // Fetch the missing state values
+            // 拉取缺失的 state values。
             self.state_value_syncer
                 .update_next_state_index_to_process(next_state_index_to_process);
             self.streaming_client
@@ -729,7 +762,10 @@ impl<
         Ok(())
     }
 
-    /// Fetches all missing transaction data in order to bootstrap the node
+    /// 拉取从本地版本到下一个 epoch 边界之间缺失的交易或输出数据。
+    ///
+    /// 非 fast-sync bootstrap 从 genesis 起补齐交易历史。每次只同步到下一个已验证 epoch ending
+    /// version，确保 proof ledger info 已经在 `VerifiedEpochStates` 中建立信任链。
     async fn fetch_missing_transaction_data(
         &mut self,
         highest_synced_version: Version,
@@ -809,16 +845,18 @@ impl<
         Ok(())
     }
 
-    /// Fetches all epoch ending ledger infos (from the current epoch to the
-    /// maximum that can be found by the data streaming service).
+    /// 拉取从本地 epoch 到网络可见最高 epoch 的全部 epoch ending ledger info。
+    ///
+    /// 该阶段负责建立 waypoint 之后的 epoch 信任链；只有 waypoint 可满足且 epoch proof 验证通过，
+    /// bootstrapper 才会继续请求交易、输出或状态值。
     async fn fetch_epoch_ending_ledger_infos(
         &mut self,
         global_data_summary: &GlobalDataSummary,
     ) -> Result<(), Error> {
-        // Verify the waypoint can be satisfied
+        // 先确认网络广告的数据足以覆盖本地 waypoint。
         self.verify_waypoint_is_satisfiable(global_data_summary)?;
 
-        // Get the highest advertised epoch that has ended
+        // 获取网络广告的最高已结束 epoch。
         let highest_advertised_epoch_end = global_data_summary
             .advertised_data
             .highest_epoch_ending_ledger_info()
@@ -828,7 +866,7 @@ impl<
                 )
             })?;
 
-        // Fetch the highest epoch end known locally
+        // 获取本地当前已知的最高 epoch 结束边界。
         let highest_known_ledger_info = self.get_highest_known_ledger_info()?;
         let highest_known_ledger_info = highest_known_ledger_info.ledger_info();
         let highest_local_epoch_end = if highest_known_ledger_info.ends_epoch() {
@@ -844,7 +882,7 @@ impl<
             unreachable!("Genesis should always end the first epoch!");
         };
 
-        // Compare the highest local epoch end to the highest advertised epoch end
+        // 如果网络有更高 epoch 边界，则从下一个 epoch end 开始拉取。
         if highest_local_epoch_end < highest_advertised_epoch_end {
             info!(LogSchema::new(LogEntry::Bootstrapper).message(&format!(
                 "Found higher epoch ending ledger infos in the network! Local: {:?}, advertised: {:?}",
@@ -875,13 +913,15 @@ impl<
         Ok(())
     }
 
-    /// Verifies that connected peers have advertised data beyond our waypoint
-    /// or that our waypoint is trivially satisfiable.
+    /// 验证当前连接 peer 广告的数据足以满足本节点 waypoint。
+    ///
+    /// 如果本地存储已经同步到 waypoint 之后，直接标记已验证；否则必须看到网络广告的最高
+    /// ledger info 版本不低于 waypoint。
     fn verify_waypoint_is_satisfiable(
         &mut self,
         global_data_summary: &GlobalDataSummary,
     ) -> Result<(), Error> {
-        // If our storage has already synced beyond our waypoint, nothing needs to be checked
+        // 本地 latest ledger info 已经覆盖 waypoint 时，无需依赖网络广告。
         let latest_ledger_info = utils::fetch_latest_synced_ledger_info(self.storage.clone())?;
         let waypoint_version = self.driver_configuration.waypoint.version();
         if latest_ledger_info.ledger_info().version() >= waypoint_version {
@@ -890,7 +930,7 @@ impl<
             return Ok(());
         }
 
-        // Get the highest advertised synced ledger info version
+        // 读取网络广告的最高 synced ledger info。
         let highest_advertised_ledger_info = global_data_summary
             .advertised_data
             .highest_synced_ledger_info()
@@ -901,7 +941,7 @@ impl<
             })?;
         let highest_advertised_version = highest_advertised_ledger_info.ledger_info().version();
 
-        // Compare the highest advertised version with our waypoint
+        // 网络最高版本必须不低于 waypoint，否则无法建立信任链。
         if highest_advertised_version < waypoint_version {
             Err(Error::UnsatisfiableWaypoint(
                 format!(
@@ -914,13 +954,16 @@ impl<
         }
     }
 
-    /// Verifies the start and end indices in the given state value chunk
+    /// 校验 state value chunk 的起止 index。
+    ///
+    /// chunk 必须从 `next_state_index_to_process` 开始，并且 `raw_values` 数量必须与
+    /// `[first_index, last_index]` 闭区间一致；不匹配会终止 stream。
     async fn verify_states_values_indices(
         &mut self,
         notification_id: NotificationId,
         state_value_chunk_with_proof: &StateValueChunkWithProof,
     ) -> Result<(), Error> {
-        // Verify the payload start index is valid
+        // 校验 chunk 起始 index。
         let expected_start_index = self.state_value_syncer.next_state_index_to_process;
         if expected_start_index != state_value_chunk_with_proof.first_index {
             self.reset_active_stream(Some(NotificationAndFeedback::new(
@@ -934,7 +977,7 @@ impl<
             )));
         }
 
-        // Verify the end index and number of state values is valid
+        // 校验闭区间长度和实际 state value 数量。
         let expected_num_state_values = state_value_chunk_with_proof
             .last_index
             .checked_sub(state_value_chunk_with_proof.first_index)
@@ -958,13 +1001,16 @@ impl<
         Ok(())
     }
 
-    /// Process a single state value chunk with proof payload
+    /// 处理单个带证明的 state value chunk。
+    ///
+    /// 该路径只允许 fast sync state snapshot 阶段使用。首次收到 state values 时会初始化
+    /// state snapshot receiver；之后校验 index、root hash，再把 chunk 交给 storage synchronizer。
     async fn process_state_values_payload(
         &mut self,
         notification_id: NotificationId,
         state_value_chunk_with_proof: StateValueChunkWithProof,
     ) -> Result<(), Error> {
-        // Verify that we're expecting state value payloads
+        // 当前阶段必须正在进行 fast sync，且已经完成 epoch proof 和目标 output proof 获取。
         let bootstrapping_mode = self.get_bootstrapping_mode();
         if self.should_fetch_epoch_ending_ledger_infos() || !bootstrapping_mode.is_fast_sync() {
             self.reset_active_stream(Some(NotificationAndFeedback::new(
@@ -977,21 +1023,21 @@ impl<
             ));
         }
 
-        // Fetch the target ledger info and transaction info for bootstrapping
+        // 读取 fast sync 的目标 ledger info 和目标 transaction output proof。
         let ledger_info_to_sync = self.get_ledger_info_to_sync()?;
         let transaction_output_to_sync = self.get_transaction_output_to_sync()?;
 
-        // Initialize the state value synchronizer (if not already done)
+        // 首次处理 state values 时初始化 snapshot receiver。
         if !self.state_value_syncer.initialized_state_snapshot_receiver {
-            // Fetch all verified epoch change proofs
+            // 组装目标版本所需的已验证 epoch change proofs。
             let version_to_sync = ledger_info_to_sync.ledger_info().version();
             let epoch_change_proofs = if version_to_sync == GENESIS_TRANSACTION_VERSION {
-                vec![ledger_info_to_sync.clone()] // Sync to genesis
+                vec![ledger_info_to_sync.clone()] // 同步到 genesis。
             } else {
-                self.verified_epoch_states.all_epoch_ending_ledger_infos() // Sync beyond genesis
+                self.verified_epoch_states.all_epoch_ending_ledger_infos() // 同步到 genesis 之后。
             };
 
-            // Initialize the state value synchronizer
+            // 启动 snapshot receiver，让 storage synchronizer 接收后续 state value chunks。
             let _join_handle = self.storage_synchronizer.initialize_state_synchronizer(
                 epoch_change_proofs,
                 ledger_info_to_sync,
@@ -1000,11 +1046,11 @@ impl<
             self.state_value_syncer.initialized_state_snapshot_receiver = true;
         }
 
-        // Verify the state values payload start and end indices
+        // 校验 state value chunk 的 index 边界。
         self.verify_states_values_indices(notification_id, &state_value_chunk_with_proof)
             .await?;
 
-        // Verify the chunk root hash matches the expected root hash
+        // 校验 chunk root hash 是否等于目标 transaction info 中的 state checkpoint hash。
         let first_transaction_info = transaction_output_to_sync
             .get_output_list_with_proof()
             .proof
@@ -1030,7 +1076,7 @@ impl<
             )));
         }
 
-        // Process the state values chunk and proof
+        // 把 state value chunk 交给 storage synchronizer 保存。
         let last_state_value_index = state_value_chunk_with_proof.last_index;
         if let Err(error) = self
             .storage_synchronizer
@@ -1048,7 +1094,7 @@ impl<
             )));
         }
 
-        // Update the next state value index to process
+        // 推进下一条待处理 state value index。
         self.state_value_syncer.next_state_index_to_process =
             last_state_value_index.checked_add(1).ok_or_else(|| {
                 Error::IntegerOverflow(
@@ -1059,13 +1105,15 @@ impl<
         Ok(())
     }
 
-    /// Process a single epoch ending payload
+    /// 处理单个 epoch ending ledger info payload。
+    ///
+    /// 该 payload 只在 bootstrap 建立 epoch 信任链阶段合法；空 payload 或证明失败都会终止 stream。
     async fn process_epoch_ending_payload(
         &mut self,
         notification_id: NotificationId,
         epoch_ending_ledger_infos: Vec<LedgerInfoWithSignatures>,
     ) -> Result<(), Error> {
-        // Verify that we're expecting epoch ending ledger info payloads
+        // 当前必须仍处于获取 epoch ending ledger info 的阶段。
         if !self.should_fetch_epoch_ending_ledger_infos() {
             self.reset_active_stream(Some(NotificationAndFeedback::new(
                 notification_id,
@@ -1077,7 +1125,7 @@ impl<
             ));
         }
 
-        // Verify the payload isn't empty
+        // 空 payload 无法推进 epoch 信任链。
         if epoch_ending_ledger_infos.is_empty() {
             self.reset_active_stream(Some(NotificationAndFeedback::new(
                 notification_id,
@@ -1089,8 +1137,7 @@ impl<
             ));
         }
 
-        // Verify the epoch change proofs, update our latest epoch state and
-        // verify our waypoint.
+        // 逐个验证 epoch change proof，更新本地可信 epoch state，并尝试验证 waypoint。
         for epoch_ending_ledger_info in epoch_ending_ledger_infos {
             if let Err(error) = self.verified_epoch_states.update_verified_epoch_states(
                 &epoch_ending_ledger_info,
@@ -1105,13 +1152,15 @@ impl<
             }
         }
 
-        // TODO(joshlind): do we want to preemptively notify certain components
-        // of the new reconfigurations?
+        // TODO(joshlind): 评估是否需要在这里提前通知其他组件新的 reconfiguration。
 
         Ok(())
     }
 
-    /// Process a single transaction or transaction output data payload
+    /// 处理单个交易或交易输出 payload。
+    ///
+    /// 非 fast-sync 模式会按版本连续性和 epoch 边界验证 payload，然后执行交易或应用 outputs。
+    /// fast-sync 模式下该函数只用于获取目标版本的单个 transaction output proof。
     async fn process_transaction_or_output_payload(
         &mut self,
         notification_metadata: NotificationMetadata,
@@ -1119,7 +1168,7 @@ impl<
         transaction_outputs_with_proof: Option<TransactionOutputListWithProofV2>,
         payload_start_version: Option<Version>,
     ) -> Result<(), Error> {
-        // Verify that we're expecting transaction or output payloads
+        // 当前阶段必须允许交易/output payload。
         let bootstrapping_mode = self.get_bootstrapping_mode();
         if self.should_fetch_epoch_ending_ledger_infos()
             || (bootstrapping_mode.is_fast_sync()
@@ -1135,7 +1184,7 @@ impl<
             ));
         }
 
-        // If we're fast syncing, we expect a single transaction info
+        // fast sync 这里只期望目标版本的一条 transaction output proof，用于后续 state snapshot 验证。
         if bootstrapping_mode.is_fast_sync() {
             return self
                 .verify_transaction_info_to_sync(
@@ -1146,7 +1195,7 @@ impl<
                 .await;
         }
 
-        // Verify the payload starting version
+        // 校验 payload 起始版本是否等于 speculative stream 期望版本。
         let expected_start_version = self
             .get_speculative_stream_state()?
             .expected_next_version()?;
@@ -1158,12 +1207,12 @@ impl<
             )
             .await?;
 
-        // Get the expected proof ledger info for the payload
+        // 获取该 payload 应使用的 proof ledger info。
         let proof_ledger_info = self
             .get_speculative_stream_state()?
             .get_proof_ledger_info()?;
 
-        // Get the end of epoch ledger info if the payload ends the epoch
+        // 如果 payload 结束于 epoch 边界，取出对应 epoch ending ledger info。
         let end_of_epoch_ledger_info = self
             .get_end_of_epoch_ledger_info(
                 notification_metadata.notification_id,
@@ -1173,7 +1222,7 @@ impl<
             )
             .await?;
 
-        // Execute/apply and commit the transactions/outputs
+        // 根据 bootstrap 模式执行交易或应用 outputs，并写入 storage synchronizer pipeline。
         let num_transactions_or_outputs = match bootstrapping_mode {
             BootstrappingMode::ApplyTransactionOutputsFromGenesis => {
                 if let Some(transaction_outputs_with_proof) = transaction_outputs_with_proof {
@@ -1254,7 +1303,7 @@ impl<
         };
         let synced_version = payload_start_version
             .checked_add(num_transactions_or_outputs as u64)
-            .and_then(|version| version.checked_sub(1)) // synced_version = start + num txns/outputs - 1
+            .and_then(|version| version.checked_sub(1)) // synced_version = 起始版本 + 数量 - 1。
             .ok_or_else(|| Error::IntegerOverflow("The synced version has overflown!".into()))?;
         self.get_speculative_stream_state()?
             .update_synced_version(synced_version);
@@ -1262,15 +1311,17 @@ impl<
         Ok(())
     }
 
-    /// Verifies the payload contains the transaction info we require to
-    /// download all state values.
+    /// 校验 fast sync 所需的目标 transaction output proof。
+    ///
+    /// state snapshot 需要目标版本的 `TransactionInfo` 来取得 state checkpoint hash，因此 payload
+    /// 必须只包含目标版本的一条 output，并能被目标 ledger info 验证。
     async fn verify_transaction_info_to_sync(
         &mut self,
         notification_id: NotificationId,
         transaction_outputs_with_proof: Option<TransactionOutputListWithProofV2>,
         payload_start_version: Option<Version>,
     ) -> Result<(), Error> {
-        // Verify the payload starting version
+        // 校验 payload 起始版本必须等于目标 ledger info 版本。
         let ledger_info_to_sync = self.get_ledger_info_to_sync()?;
         let expected_start_version = ledger_info_to_sync.ledger_info().version();
         let _ = self
@@ -1281,8 +1332,7 @@ impl<
             )
             .await?;
 
-        // Verify the payload proof (the ledger info has already been verified)
-        // and save the transaction output with proof.
+        // ledger info 已经验证过；这里验证 output proof，并保存目标 output proof。
         if let Some(transaction_outputs_with_proof) = transaction_outputs_with_proof {
             if transaction_outputs_with_proof
                 .get_output_list_with_proof()
@@ -1335,7 +1385,9 @@ impl<
         Ok(())
     }
 
-    /// Verifies the first payload version matches the version we wish to sync
+    /// 校验 payload 首版本是否等于期望版本。
+    ///
+    /// 失败时终止 stream，避免 bootstrap 出现版本空洞或重复处理。
     async fn verify_payload_start_version(
         &mut self,
         notification_id: NotificationId,
@@ -1368,9 +1420,10 @@ impl<
         }
     }
 
-    /// Returns the end of epoch ledger info for the given payload. If
-    /// calculation fails, the active stream is terminated. Assumes the
-    /// `payload_start_version` exists.
+    /// 如果 payload 结束在 epoch 边界，返回对应 epoch ending ledger info。
+    ///
+    /// 该函数假设 `payload_start_version` 已经存在且通过校验。计算失败会终止当前 stream，因为
+    /// bootstrap 无法证明该 chunk 的 epoch 边界。
     async fn get_end_of_epoch_ledger_info(
         &mut self,
         notification_id: NotificationId,
@@ -1378,7 +1431,7 @@ impl<
         transaction_list_with_proof: Option<&TransactionListWithProofV2>,
         transaction_outputs_with_proof: Option<&TransactionOutputListWithProofV2>,
     ) -> Result<Option<LedgerInfoWithSignatures>, Error> {
-        // Calculate the payload end version
+        // 根据 payload 类型计算包含的版本数量。
         let num_versions = match self.get_bootstrapping_mode() {
             BootstrappingMode::ApplyTransactionOutputsFromGenesis => {
                 if let Some(transaction_outputs_with_proof) = transaction_outputs_with_proof {
@@ -1433,22 +1486,21 @@ impl<
             .and_then(|v| v.checked_sub(1))
             .ok_or_else(|| {
                 Error::IntegerOverflow("The payload end version has overflown!".into())
-            })?; // payload_end_version = payload_start_version + num_versions - 1
+            })?; // payload_end_version = 起始版本 + 数量 - 1。
 
-        // Find any epoch ending ledger info at the payload end version
+        // 如果结束版本正好是 epoch 结束点，返回已验证的 ledger info。
         Ok(self
             .verified_epoch_states
             .get_epoch_ending_ledger_info(payload_end_version))
     }
 
-    /// Returns the highest known ledger info (including the newly fetch ones)
+    /// 返回当前最高已知 ledger info，包括本地存储和刚从网络验证过的 epoch ending ledger info。
     fn get_highest_known_ledger_info(&self) -> Result<LedgerInfoWithSignatures, Error> {
-        // Fetch the highest synced ledger info from storage
+        // 先读取本地 committed ledger info。
         let mut highest_known_ledger_info =
             utils::fetch_latest_synced_ledger_info(self.storage.clone())?;
 
-        // Fetch the highest verified ledger info (from the network) and take
-        // the maximum.
+        // 再合并网络上已验证的最高 ledger info，取版本更高者。
         if let Some(verified_ledger_info) =
             self.verified_epoch_states.get_highest_known_ledger_info()?
         {
@@ -1461,13 +1513,15 @@ impl<
         Ok(highest_known_ledger_info)
     }
 
-    /// Handles the end of stream notification or an invalid payload by
-    /// terminating the stream appropriately.
+    /// 处理 stream 结束或意外 payload。
+    ///
+    /// 正常 `EndOfStream` 只重置 stream；其他 payload 类型说明 streaming service 返回了与请求不匹配
+    /// 的数据，需要返回错误并重新建流。
     async fn handle_end_of_stream_or_invalid_payload(
         &mut self,
         data_notification: DataNotification,
     ) -> Result<(), Error> {
-        // Calculate the feedback based on the notification
+        // 根据 payload 类型构造反馈。
         let notification_feedback = match data_notification.data_payload {
             DataPayload::EndOfStream => NotificationFeedback::EndOfStream,
             _ => NotificationFeedback::PayloadTypeIsIncorrect,
@@ -1475,25 +1529,25 @@ impl<
         let notification_and_feedback =
             NotificationAndFeedback::new(data_notification.notification_id, notification_feedback);
 
-        // Reset the stream
+        // 终止 stream 并清理本地 speculative state。
         self.reset_active_stream(Some(notification_and_feedback))
             .await?;
 
-        // Return an error if the payload was invalid
+        // 只有正常结束不算错误；payload 类型错误需要让 driver 记录失败。
         match data_notification.data_payload {
             DataPayload::EndOfStream => Ok(()),
             _ => Err(Error::InvalidPayload("Unexpected payload type!".into())),
         }
     }
 
-    /// Returns the speculative stream state
+    /// 返回当前 transaction/output stream 的 speculative state。
     fn get_speculative_stream_state(&mut self) -> Result<&mut SpeculativeStreamState, Error> {
         self.speculative_stream_state.as_mut().ok_or_else(|| {
             Error::UnexpectedError("Speculative stream state does not exist!".into())
         })
     }
 
-    /// Returns the ledger info to sync
+    /// 返回 fast sync 当前目标 ledger info。
     fn get_ledger_info_to_sync(&mut self) -> Result<LedgerInfoWithSignatures, Error> {
         self.state_value_syncer
             .ledger_info_to_sync
@@ -1501,7 +1555,7 @@ impl<
             .ok_or_else(|| Error::UnexpectedError("The ledger info to sync is missing!".into()))
     }
 
-    /// Returns the transaction output to sync
+    /// 返回 fast sync 当前目标 transaction output proof。
     fn get_transaction_output_to_sync(
         &mut self,
     ) -> Result<TransactionOutputListWithProofV2, Error> {
@@ -1513,16 +1567,19 @@ impl<
             })
     }
 
-    /// Handles the storage synchronizer error sent by the driver
+    /// 处理 driver 转发的 storage synchronizer 错误。
+    ///
+    /// 错误会终止当前 stream；在 `ExecuteOrApplyFromGenesis` 模式下还会切换到 outputs fallback，
+    /// 让后续 bootstrap 避开本地执行路径。
     pub async fn handle_storage_synchronizer_error(
         &mut self,
         notification_and_feedback: NotificationAndFeedback,
     ) -> Result<(), Error> {
-        // Reset the active stream
+        // 先终止当前 stream 并反馈错误 payload。
         self.reset_active_stream(Some(notification_and_feedback))
             .await?;
 
-        // Fallback to output syncing if we need to
+        // 需要时切换到 outputs fallback。
         if let BootstrappingMode::ExecuteOrApplyFromGenesis = self.get_bootstrapping_mode() {
             self.output_fallback_handler.fallback_to_outputs();
             metrics::set_gauge(
@@ -1535,7 +1592,9 @@ impl<
         Ok(())
     }
 
-    /// Resets the currently active data stream and speculative state
+    /// 重置当前 active data stream 和 speculative state。
+    ///
+    /// 提供 feedback 时会通知 streaming service 终止对应 stream；无反馈重置用于本地状态切换或关闭。
     pub async fn reset_active_stream(
         &mut self,
         notification_and_feedback: Option<NotificationAndFeedback>,
@@ -1555,19 +1614,19 @@ impl<
         Ok(())
     }
 
-    /// Returns the verified epoch states struct for testing purposes
+    /// 测试用：返回可变的 verified epoch states。
     #[cfg(test)]
     pub(crate) fn get_verified_epoch_states(&mut self) -> &mut VerifiedEpochStates {
         &mut self.verified_epoch_states
     }
 
-    /// Returns the state value syncer struct for testing purposes
+    /// 测试用：返回可变的 state value syncer。
     #[cfg(test)]
     pub(crate) fn get_state_value_syncer(&mut self) -> &mut StateValueSyncer {
         &mut self.state_value_syncer
     }
 
-    /// Manually sets the waypoint for testing purposes
+    /// 测试用：手动替换 waypoint。
     #[cfg(test)]
     pub(crate) fn set_waypoint(&mut self, waypoint: Waypoint) {
         self.driver_configuration.waypoint = waypoint;

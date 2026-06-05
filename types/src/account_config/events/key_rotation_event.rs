@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// account 模块 `KeyRotationEvent` legacy 事件的 Rust 表示。
 pub struct KeyRotationEvent {
     old_authentication_key: Vec<u8>,
     new_authentication_key: Vec<u8>,

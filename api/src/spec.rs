@@ -7,10 +7,11 @@ use poem::{
 };
 use poem_openapi::{OpenApi, OpenApiService, Webhook};
 
-/// Get the spec as JSON. We implement our own function because poem-openapi versions
-/// greater than 2.0.11 add this charset thing to the content type. This causes issues
-/// with our current Accept logic and messes up some code generators and our spec page,
-/// so we remove it.
+/// 获取 OpenAPI spec 字符串。
+///
+/// 这里保留自定义实现，是因为 poem-openapi 2.0.11 之后会在 content type 中追加
+/// `charset`，这会影响当前 `Accept` 解析逻辑、部分代码生成器和 spec 页面。
+/// 因此在返回前去掉 `; charset=utf-8`。
 pub fn get_spec<T, W>(service: &OpenApiService<T, W>, yaml: bool) -> String
 where
     T: OpenApi,
@@ -24,9 +25,9 @@ where
     spec.replace("; charset=utf-8", "")
 }
 
-/// Create an endpoint to serve the OpenAPI specification as json. We define this
-/// ourselves because we need to use our custom `get_spec` function that changes the
-/// spec to remove charset from the content type.
+/// 创建返回 JSON OpenAPI spec 的 endpoint。
+///
+/// 使用自定义 `get_spec`，确保 content type 中不会出现当前客户端不兼容的 charset。
 pub fn spec_endpoint_json<T, W>(service: &OpenApiService<T, W>) -> impl Endpoint + use<T, W>
 where
     T: OpenApi,
@@ -40,9 +41,9 @@ where
     })
 }
 
-/// Create an endpoint to serve the OpenAPI specification as yaml. We define this
-/// ourselves because we need to use our custom `get_spec` function that changes the
-/// spec to remove charset from the content type.
+/// 创建返回 YAML OpenAPI spec 的 endpoint。
+///
+/// 使用自定义 `get_spec`，确保 content type 中不会出现当前客户端不兼容的 charset。
 pub fn spec_endpoint_yaml<T, W>(service: &OpenApiService<T, W>) -> impl Endpoint + use<T, W>
 where
     T: OpenApi,

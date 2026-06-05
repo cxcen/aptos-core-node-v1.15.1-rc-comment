@@ -6,6 +6,10 @@ use aptos_config::network_id::PeerNetworkId;
 use aptos_logger::Schema;
 use serde::Serialize;
 
+/// consensus observer/publisher 统一日志 schema。
+///
+/// 字段保持可选，便于网络收发、订阅变更、fallback 和意外错误共用同一结构化日志
+/// 格式，而不把 peer、request id 或 message type 强行绑定到每一类事件。
 #[derive(Schema)]
 pub struct LogSchema<'a> {
     name: LogEntry,
@@ -37,6 +41,7 @@ impl LogSchema<'_> {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// observer 子系统的日志入口标签。
 pub enum LogEntry {
     ConsensusObserver,
     ConsensusPublisher,
@@ -47,6 +52,7 @@ pub enum LogEntry {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// observer 子系统的日志事件标签。
 pub enum LogEvent {
     InvalidRpcResponse,
     NetworkError,

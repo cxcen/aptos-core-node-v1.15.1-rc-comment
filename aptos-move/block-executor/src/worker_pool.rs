@@ -1,16 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Worker thread pool that runs BlockSTM workers on plain `std::thread`s.
+//! 在普通 `std::thread` 上运行 BlockSTM worker 的线程池。
 //!
-//! Unlike a rayon thread pool, threads here do not participate in cross-scope work stealing.
-//! BlockSTM workers can park on a `Condvar` while waiting for a transaction dependency. If the
-//! workers ran on a rayon pool, a worker waiting inside a nested `par_iter()` would actively
-//! work-steal and could pick up an inner task spawned by another worker; that inner task could then
-//! park on the v1 dependency `Condvar` waiting on the very transaction the work-stealing thread is
-//! supposed to be executing, deadlocking. Plain `std` threads are not registered with rayon, so any
-//! nested `par_iter()` runs on rayon's global pool while the worker simply blocks via OS
-//! primitives.
+//! 与 rayon 线程池不同，这里的线程不参与跨 scope work stealing。BlockSTM worker 等待交易依赖时
+//! 可能停在 `Condvar` 上。如果 worker 跑在 rayon pool 里，一个在嵌套 `par_iter()` 中等待的
+//! worker 会主动偷取其他 worker 生成的内部任务；该内部任务又可能停在 v1 依赖 `Condvar` 上，
+//! 等待原本应由偷取线程执行的交易，从而死锁。普通 `std` 线程不会注册到 rayon，因此嵌套
+//! `par_iter()` 会使用 rayon 全局池，而 BlockSTM worker 只是通过 OS 原语阻塞。
 
 use crate::counters::PAR_EXEC_POOL_SIZE;
 use aptos_logger::info;
@@ -20,9 +17,9 @@ use std::sync::{Arc, Barrier};
 type Task = Box<dyn FnOnce() + Send + 'static>;
 
 struct State {
-    // Sum of `num_tasks` across all in-flight `scope` calls.
+    // 所有正在执行的 `scope` 调用中 `num_tasks` 的总和。
     in_flight: usize,
-    // Number of worker threads we have created.
+    // 已创建的 worker 线程数量。
     spawned: usize,
 }
 
@@ -45,9 +42,10 @@ impl WorkerPool {
         }
     }
 
-    /// Run `num_tasks` invocations of `work`, each receiving its index in `0..num_tasks`. Blocks
-    /// until every invocation has either returned or panicked. If any task panics, the first
-    /// captured panic is resumed in the calling thread after every task has completed.
+    /// 运行 `num_tasks` 次 `work`，每次接收 `0..num_tasks` 范围内的索引。
+    ///
+    /// 该方法会阻塞到所有调用返回或 panic。如果任一任务 panic，会在所有任务结束后，把捕获到的
+    /// 第一个 panic 在调用线程中继续抛出。
     pub fn scope<F>(&self, num_tasks: usize, work: F)
     where
         F: Fn(usize) + Sync,
@@ -58,9 +56,9 @@ impl WorkerPool {
 
         let _decrement = self.grow_and_bump_in_flight(num_tasks);
 
-        // SAFETY: we manually extend the lifetime of `work_ref` to `'static`, in order to send it
-        // to be executed by threads. This is safe because this function blocks until every worker
-        // has finished and stopped dereferencing it, and `work` is only dropped afterwards.
+        // 安全性：这里手动把 `work_ref` 生命周期延长为 `'static`，以便发送给 worker 线程执行。
+        // 这是安全的，因为本函数会一直阻塞，直到每个 worker 都完成并停止解引用它；之后 `work`
+        // 才会被 drop。下面的 barrier 是该安全条件的一部分。
         let work_static: &'static (dyn Fn(usize) + Sync) = unsafe {
             let work_ref: &(dyn Fn(usize) + Sync) = &work;
             std::mem::transmute(work_ref)
@@ -69,8 +67,8 @@ impl WorkerPool {
         let barrier = Arc::new(Barrier::new(num_tasks + 1));
         let panic_slot = Arc::new(Mutex::new(None));
 
-        // Build every task before sending any. If `Box::new` panics mid-loop (e.g. allocator OOM),
-        // the partial `Vec` drops without anything being sent.
+        // 先构建全部任务，再发送任何任务。如果 `Box::new` 在循环中途 panic（例如分配器 OOM），
+        // 部分 `Vec` 会直接 drop，不会有任务被发送。
         let mut tasks = Vec::with_capacity(num_tasks);
         for i in 0..num_tasks {
             let barrier = Arc::clone(&barrier);
@@ -78,8 +76,8 @@ impl WorkerPool {
             tasks.push(Box::new(move || {
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work_static(i)));
-                // The path from here to `barrier.wait()` must be panic-free: a worker that skips
-                // the barrier would let the caller drop `work` while we still hold `work_static`.
+                // 从这里到 `barrier.wait()` 的路径必须不 panic：如果某个 worker 跳过 barrier，
+                // 调用方可能在我们仍持有 `work_static` 时 drop `work`。
                 if let Err(p) = result {
                     let mut slot = panic_slot.lock();
                     if slot.is_none() {
@@ -90,16 +88,15 @@ impl WorkerPool {
             }));
         }
 
-        // Infallible: `self.receiver` is held by `WorkerPool` for the lifetime of `&self`, so the
-        // channel cannot disconnect.
+        // 不会失败：`self.receiver` 在 `&self` 生命周期内由 `WorkerPool` 持有，channel 不会断开。
         for task in tasks {
             self.sender
                 .send(task)
                 .expect("WorkerPool channel disconnected (unreachable)");
         }
 
-        // Wait until EVERY worker has reached its own `barrier.wait()`, even if some of them panic,
-        // so no worker still dereferences `work_static`.
+        // 等到每个 worker 都到达自己的 `barrier.wait()`，即使其中有任务 panic；这样可保证没有
+        // worker 仍在解引用 `work_static`。
         barrier.wait();
 
         if let Some(p) = panic_slot.lock().take() {
@@ -107,8 +104,8 @@ impl WorkerPool {
         }
     }
 
-    /// Grows the pool to cover the new demand (rare) and reserves `num_tasks` worker slots.
-    /// Returns a RAII guard that rolls back the reservation on drop.
+    /// 按新需求扩容线程池（少见），并预留 `num_tasks` 个 worker 槽位。
+    /// 返回 RAII guard，在 drop 时回滚该预留。
     fn grow_and_bump_in_flight(&self, num_tasks: usize) -> InFlightDecrement<'_> {
         let mut state = self.state.lock();
         let target = state.in_flight + num_tasks;
@@ -174,7 +171,7 @@ mod tests {
             called.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(called.load(Ordering::Relaxed), 0);
-        // No worker threads spawned and in_flight stays at zero.
+        // 不应创建 worker 线程，in_flight 也保持为 0。
         assert_eq!(snapshot(&pool), (0, 0));
     }
 
@@ -209,7 +206,7 @@ mod tests {
                 done.store(true, Ordering::Release);
             }
         });
-        // The slowest task must have set `done` by the time scope returns.
+        // scope 返回时，最慢任务也必须已经设置 `done`。
         assert!(done.load(Ordering::Acquire));
     }
 
@@ -228,7 +225,7 @@ mod tests {
         let pool = WorkerPool::new();
         pool.scope(6, |_| {});
         assert_eq!(snapshot(&pool).0, 6);
-        // Smaller and equal scopes must not spawn more threads.
+        // 更小或相同规模的 scope 不应创建更多线程。
         pool.scope(3, |_| {});
         pool.scope(6, |_| {});
         assert_eq!(snapshot(&pool).0, 6);
@@ -273,8 +270,8 @@ mod tests {
 
     #[test]
     fn panic_does_not_skip_other_tasks() {
-        // Every non-panicking task must still observe its index — proving the barrier waits for
-        // them even when one task aborts.
+        // 所有没有 panic 的任务仍必须观察到自己的索引，证明即使某个任务 abort，barrier 也会等待
+        // 其他任务。
         let pool = WorkerPool::new();
         const N: usize = 6;
         let observed: Vec<AtomicBool> = (0..N).map(|_| AtomicBool::new(false)).collect();
@@ -300,7 +297,7 @@ mod tests {
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
             pool.scope(3, |_| panic!("everyone panics"));
         }));
-        // After unwinding, in_flight must be back to zero and the next scope must succeed.
+        // unwind 后 in_flight 必须回到 0，下一次 scope 必须能成功执行。
         assert_eq!(snapshot(&pool).1, 0);
         let counter = AtomicUsize::new(0);
         pool.scope(5, |_| {
@@ -311,8 +308,7 @@ mod tests {
 
     #[test]
     fn concurrent_scopes_share_a_pool() {
-        // Two threads call `scope` simultaneously; together they need 2*M workers in flight, so
-        // the pool must grow to satisfy the combined demand.
+        // 两个线程同时调用 `scope`，合计需要 2*M 个 in-flight worker；线程池必须扩容以满足总需求。
         let pool = Arc::new(WorkerPool::new());
         const M: usize = 4;
         let start = Arc::new(Barrier::new(2));
@@ -331,8 +327,8 @@ mod tests {
                         start.wait();
                         pool.scope(M, |_| {
                             entered.fetch_add(1, Ordering::Relaxed);
-                            // Hold every worker until all 2*M are running concurrently. Will hang
-                            // if the pool fails to grow past M.
+                            // 阻塞每个 worker，直到全部 2*M 个任务并发运行。如果线程池无法扩到 M
+                            // 以上，这里会挂住。
                             release.wait();
                         });
                     })
@@ -355,7 +351,7 @@ mod tests {
 
     #[test]
     fn tasks_run_in_parallel() {
-        // A `Barrier::new(N)` deadlocks unless all N tasks run concurrently.
+        // 除非全部 N 个任务并发运行，否则 `Barrier::new(N)` 会死锁。
         let pool = WorkerPool::new();
         const N: usize = 4;
         let rendezvous = Arc::new(Barrier::new(N));
@@ -395,9 +391,8 @@ mod tests {
 
     #[test]
     fn scope_passes_borrowed_state_through_unsafe_lifetime_extension() {
-        // The closure borrows a stack-local `Vec`. If `scope` returned before workers stopped
-        // touching it, this would be a use-after-free; running cleanly under Miri/ASAN is the
-        // real check, but the assertion verifies the data round-trips.
+        // 闭包借用了栈上的 `Vec`。如果 `scope` 在 worker 停止访问之前返回，就会发生
+        // use-after-free；真正的检查依赖 Miri/ASAN，断言只验证数据能正确往返。
         let pool = WorkerPool::new();
         let inputs: Vec<usize> = (0..10).map(|i| i * 7).collect();
         let outputs: Vec<AtomicUsize> = (0..inputs.len()).map(|_| AtomicUsize::new(0)).collect();
@@ -411,7 +406,7 @@ mod tests {
 
     #[test]
     fn back_to_back_scopes_share_the_same_workers() {
-        // Spawn count must be monotonic and stable when each scope's demand fits.
+        // 当每个 scope 的需求都不超过已有容量时，spawn count 必须单调且保持稳定。
         let pool = WorkerPool::new();
         pool.scope(3, |_| {});
         let after_first = snapshot(&pool).0;

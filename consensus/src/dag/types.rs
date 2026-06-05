@@ -44,7 +44,7 @@ use std::{
 #[derive(Clone, Serialize, Deserialize, CryptoHasher, Debug, PartialEq)]
 pub enum Extensions {
     Empty,
-    // Reserved for future extensions such as randomness shares
+    // 预留给未来扩展，例如 randomness shares；当前变体不携带额外协议数据。
 }
 
 impl Extensions {
@@ -91,7 +91,9 @@ impl<'a> From<&'a Node> for NodeWithoutDigest<'a> {
     }
 }
 
-/// Represents the metadata about the node, without payload and parents from Node
+/// DAG node 的轻量元数据，不包含 payload 和父节点列表。
+///
+/// 签名和 certificate 都绑定这份元数据，其中 `digest` 是完整 `Node` 内容的哈希。
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, CryptoHasher, BCSCryptoHash)]
 pub struct NodeMetadata {
     node_id: NodeId,
@@ -148,7 +150,11 @@ impl Deref for NodeMetadata {
     }
 }
 
-/// Node representation in the DAG, parents contain 2f+1 strong links (links to previous round)
+/// DAG 中的 node 表示。
+///
+/// 非首轮 node 的 parents 必须全部来自上一 round，并且 parent authors 的投票权要满足
+/// `ValidatorVerifier::check_voting_power(..., true)`。注释不额外声称固定数量阈值；
+/// 实际安全条件以 verifier 的 voting power 检查为准。
 #[derive(Clone, Serialize, Deserialize, CryptoHasher, Debug, PartialEq)]
 pub struct Node {
     metadata: NodeMetadata,
@@ -213,7 +219,7 @@ impl Node {
         }
     }
 
-    /// Calculate the node digest based on all fields in the node
+    /// 根据 node 的所有共识相关字段计算 digest，避免 payload 或 parent 被替换后仍复用元数据。
     fn calculate_digest_internal(
         epoch: u64,
         round: Round,
@@ -305,7 +311,7 @@ impl Node {
             self.author(),
             sender
         );
-        // TODO: move this check to rpc process logic to delay it as much as possible for performance
+        // TODO: 可移到 RPC 处理路径更晚阶段以减少无效消息的前置计算开销。
         ensure!(self.digest() == self.calculate_digest(), "invalid digest");
 
         let node_round = self.metadata().round();
@@ -318,7 +324,7 @@ impl Node {
         }
 
         let prev_round = node_round - 1;
-        // check if the parents' round is the node's round - 1
+        // 父节点必须全部来自上一 round，防止跨 round 边污染强链接判断。
         ensure!(
             self.parents()
                 .iter()
@@ -326,7 +332,7 @@ impl Node {
             "invalid parent round"
         );
 
-        // Verification of the certificate is delayed until we need to fetch it
+        // 父 certificate 的聚合签名校验延后到需要 fetch 时执行；这里先检查 parent author 投票权。
         ensure!(
             verifier
                 .check_voting_power(
@@ -339,7 +345,7 @@ impl Node {
             "not enough parents to satisfy voting power"
         );
 
-        // TODO: validate timestamp
+        // TODO: 还需要补充时间戳校验。
 
         Ok(())
     }
@@ -384,7 +390,9 @@ impl Display for NodeId {
     }
 }
 
-/// Quorum signatures over the node digest
+/// 对 node 元数据的 quorum 聚合签名。
+///
+/// `metadata.digest` 绑定完整 node 内容；验证时只校验签名权重，不重新读取 payload。
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct NodeCertificate {
     metadata: NodeMetadata,
@@ -559,9 +567,11 @@ impl BroadcastStatus<DAGMessage, DAGRpcResult> for Arc<SignatureBuilder> {
     type Message = Node;
     type Response = Vote;
 
-    /// Processes the [Vote]s received for a given [Node]. Once a supermajority voting power
-    /// is reached, this method sends [NodeCertificate] into a channel. It will only return
-    /// successfully when [Vote]s are received from all the peers.
+    /// 处理针对同一 `Node` 收到的 `Vote`。
+    ///
+    /// 当累计签名权重达到 verifier 要求时，聚合成 `NodeCertificate` 并通过 oneshot 交给
+    /// certified-node 广播任务；函数只有在所有 validator 都返回 vote 后才向 reliable broadcast
+    /// 报告完成。重复 vote 会覆盖同 author 签名，不会降低已达到的投票权。
     fn add(&self, peer: Author, ack: Self::Response) -> anyhow::Result<Option<Self::Aggregated>> {
         ensure!(self.metadata == ack.metadata, "Digest mismatch");
         ack.verify(peer, &self.epoch_state.verifier)?;
@@ -590,7 +600,7 @@ impl BroadcastStatus<DAGMessage, DAGRpcResult> for Arc<SignatureBuilder> {
             observe_node(self.metadata.timestamp(), NodeStage::CertAggregated);
             let certificate = NodeCertificate::new(self.metadata.clone(), aggregated_signature);
 
-            // Invariant Violation: The one-shot channel sender must exist to send the NodeCertificate
+            // 不变量：第一次达到阈值时 oneshot sender 必须仍存在，用来只发送一次 NodeCertificate。
             _ = tx
                 .take()
                 .expect("The one-shot channel sender must exist to send the NodeCertificate")
@@ -661,7 +671,7 @@ impl BroadcastStatus<DAGMessage, DAGRpcResult> for Arc<CertificateAckState> {
     }
 }
 
-/// Represents a request to fetch missing dependencies for `target`, `start_round` represents
+/// 表示为 `target` 拉取缺失依赖的请求，`start_round` 表示
 /// the first round we care about in the DAG, `exists_bitmask` is a two dimensional bitmask represents
 /// if a node exist at [start_round + index][validator_index].
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -727,8 +737,8 @@ impl RemoteFetchRequest {
     }
 }
 
-/// Represents a response to FetchRequest, `certified_nodes` are indexed by [round][validator_index]
-/// It should fill in gaps from the `exists_bitmask` according to the parents from the `target_digest` node.
+/// 表示对 FetchRequest 的响应，`certified_nodes` 以 [round][validator_index] 索引。
+/// 它应根据 `target_digest` 节点的 parents，填补 `exists_bitmask` 中的空洞。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct FetchResponse {
     epoch: u64,

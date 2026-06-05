@@ -10,6 +10,7 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// 表示 token v1 pending claims 资源的 Rust 映射。
 pub struct PendingClaimsResource {
     pending_claims: Table,
     offer_events: EventHandle,

@@ -32,12 +32,12 @@ use move_vm_types::gas::UnmeteredGasMeter;
 
 #[derive(Debug)]
 enum ExpectedFailure {
-    // Move equivalent: `errors::invalid_argument(*)`
+    // 对应 Move：`errors::invalid_argument(*)`。
     EpochNotCurrent = 0x10001,
     TranscriptDeserializationFailed = 0x10002,
     TranscriptVerificationFailed = 0x10003,
 
-    // Move equivalent: `errors::invalid_state(*)`
+    // 对应 Move：`errors::invalid_state(*)`。
     MissingResourceDKGState = 0x30001,
     MissingResourceInprogressDKGSession = 0x30002,
     MissingResourceConfiguration = 0x30003,
@@ -66,7 +66,7 @@ impl AptosVM {
         ) {
             Ok((vm_status, vm_output)) => Ok((vm_status, vm_output)),
             Err(Expected(failure)) => {
-                // Pretend we are inside Move, and expected failures are like Move aborts.
+                // 预期失败按 Move abort 呈现，保持 validator transaction 与链上 Move 错误语义一致。
                 Ok((
                     VMStatus::MoveAbort {
                         location: AbortLocation::Script,
@@ -96,12 +96,12 @@ impl AptosVM {
         let in_progress_session_state =
             in_progress.ok_or(Expected(MissingResourceInprogressDKGSession))?;
 
-        // Check epoch number.
+        // 检查 epoch，防止旧 DKG transcript 被应用到当前配置。
         if dkg_node.metadata.epoch != config_resource.epoch() {
             return Err(Expected(EpochNotCurrent));
         }
 
-        // Deserialize transcript and verify it.
+        // 反序列化 transcript 并用当前 in-progress DKG 公共参数验证。
         let pub_params = DefaultDKG::new_public_params(&in_progress_session_state.metadata);
         let transcript = bcs::from_bytes::<<DefaultDKG as DKGTrait>::Transcript>(
             dkg_node.transcript_bytes.as_slice(),
@@ -111,7 +111,7 @@ impl AptosVM {
         DefaultDKG::verify_transcript(&pub_params, &transcript)
             .map_err(|_| Expected(TranscriptVerificationFailed))?;
 
-        // All check passed, invoke VM to publish DKG result on chain.
+        // 所有安全前置条件通过后，调用 Move 函数生成发布 DKG 结果的系统交易输出。
         let mut gas_meter = UnmeteredGasMeter;
         let mut session = self.new_session(resolver, session_id, None);
         let args = vec![

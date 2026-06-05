@@ -5,7 +5,7 @@ use crate::sharded_block_executor::ExecutorShardCommand;
 use aptos_types::{state_store::StateView, transaction::TransactionOutput};
 use move_core_types::vm_status::VMStatus;
 
-// Interface to communicate from the executor shards to the block executor coordinator.
+// executor shard 向 block executor coordinator 回传命令和执行结果的接口。
 pub trait CoordinatorClient<S: StateView + Sync + Send + 'static>: Send + Sync {
     fn receive_execute_command(&self) -> ExecutorShardCommand<S>;
 

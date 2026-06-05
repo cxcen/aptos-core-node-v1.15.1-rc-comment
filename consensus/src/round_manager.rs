@@ -115,8 +115,8 @@ impl UnverifiedEvent {
         max_batch_bytes: u64,
         encrypted_enabled: bool,
     ) -> Result<VerifiedEvent, VerifyError> {
-        // Temporary: reject encrypted batches/PoS at the entry point until the
-        // feature is fully rolled out, after which these checks can be removed.
+        // 临时保护：在特性完全发布前，在入口拒绝 encrypted batches/PoS；
+        // 发布完成后这些检查可以移除。
         if !encrypted_enabled {
             self.reject_encrypted()?;
         }
@@ -315,7 +315,7 @@ impl From<ConsensusMsg> for UnverifiedEvent {
 
 #[derive(Debug)]
 pub enum VerifiedEvent {
-    // network messages
+    // 网络消息。
     ProposalMsg(Box<ProposalMsg>),
     VerifiedProposalMsg(Box<Block>),
     VoteMsg(Box<VoteMsg>),
@@ -325,9 +325,9 @@ pub enum VerifiedEvent {
     BatchMsg(Box<BatchMsg<BatchInfoExt>>),
     SignedBatchInfo(Box<SignedBatchInfoMsg<BatchInfoExt>>),
     ProofOfStoreMsg(Box<ProofOfStoreMsg<BatchInfoExt>>),
-    // local messages
+    // 本地事件。
     LocalTimeout(Round),
-    // Shutdown the NetworkListener
+    // 关闭 NetworkListener。
     Shutdown(TokioOneshot::Sender<()>),
     OptProposalMsg(Box<OptProposalMsg>),
 }
@@ -340,11 +340,11 @@ mod round_manager_tests;
 #[path = "round_manager_fuzzing.rs"]
 pub mod round_manager_fuzzing;
 
-/// Consensus SMR is working in an event based fashion: RoundManager is responsible for
-/// processing the individual events (e.g., process_new_round, process_proposal, process_vote,
-/// etc.). It is exposing the async processing functions for each event type.
-/// The caller is responsible for running the event loops and driving the execution via some
-/// executors.
+/// 事件驱动的 Consensus SMR 主循环处理器。
+///
+/// `RoundManager` 负责处理 new round、proposal、vote、timeout、sync info 等事件，
+/// 并暴露每类事件的 async 处理函数。外层 epoch manager 负责运行事件循环和 executor；
+/// 本结构只维护单个 epoch 内的投票、提案和同步状态。
 pub struct RoundManager {
     epoch_state: Arc<EpochState>,
     block_store: Arc<BlockStore>,
@@ -362,7 +362,7 @@ pub struct RoundManager {
     randomness_config: OnChainRandomnessConfig,
     jwk_consensus_config: OnChainJWKConsensusConfig,
     chunky_dkg_config: OnChainChunkyDKGConfig,
-    // Stores the order votes from all the rounds above highest_ordered_round
+    // 保存高于 highest ordered round 的 order votes。
     pending_order_votes: PendingOrderVotes,
     futures: FuturesUnordered<
         Pin<Box<dyn Future<Output = (anyhow::Result<()>, Block, Instant)> + Send>>,
@@ -393,8 +393,7 @@ impl RoundManager {
         proposal_status_tracker: Arc<dyn TPastProposalStatusTracker>,
         opt_proposal_loopback_tx: aptos_channels::UnboundedSender<OptBlockData>,
     ) -> Self {
-        // when decoupled execution is false,
-        // the counter is still static.
+        // decoupled execution 关闭时，该指标仍记录静态配置值。
         counters::OP_COUNTERS
             .gauge("sync_only")
             .set(local_config.sync_only as i64);
@@ -428,7 +427,7 @@ impl RoundManager {
         }
     }
 
-    // TODO: Evaluate if creating a block retriever is slow and cache this if needed.
+    // TODO: 评估创建 block retriever 是否足够慢；如有必要再缓存。
     fn create_block_retriever(&self, author: Author) -> BlockRetriever {
         BlockRetriever::new(
             self.network.clone(),
@@ -443,18 +442,15 @@ impl RoundManager {
         )
     }
 
-    /// Leader:
+    /// Leader 路径：
     ///
-    /// This event is triggered by a new quorum certificate at the previous round or a
-    /// timeout certificate at the previous round.  In either case, if this replica is the new
-    /// proposer for this round, it is ready to propose and guarantee that it can create a proposal
-    /// that all honest replicas can vote for.  While this method should only be invoked at most
-    /// once per round, we ensure that only at most one proposal can get generated per round to
-    /// avoid accidental equivocation of proposals.
+    /// 当前一 round 形成 QC 或 TC 时触发。若本副本是新 round proposer，则可以生成一个
+    /// 所有诚实副本都能投票的 proposal。该函数理论上每 round 至多调用一次；这里仍通过
+    /// proposal generator 保证每 round 最多生成一个 proposal，避免本地意外 equivocation。
     ///
-    /// Replica:
+    /// Replica 路径：
     ///
-    /// Do nothing
+    /// 非 proposer 只更新本地状态，不主动提案。
     async fn process_new_round_event(
         &mut self,
         new_round_event: NewRoundEvent,
@@ -507,10 +503,8 @@ impl RoundManager {
         self.proposal_status_tracker
             .push(new_round_event.reason.clone());
 
-        // Process pending opt proposal for the new round.
-        // The existence of pending optimistic proposal and being the current proposer are mutually
-        // exclusive. Note that the opt proposal is checked for valid proposer before inserting into
-        // the pending queue.
+        // 处理新 round 对应的 pending optimistic proposal。pending optimistic proposal
+        // 与“本节点是当前 proposer”互斥；插入 pending 队列前已校验 proposer 合法性。
         if let Some(opt_proposal) = self.pending_opt_proposals.remove(&new_round) {
             self.opt_proposal_loopback_tx
                 .send(opt_proposal)
@@ -518,7 +512,7 @@ impl RoundManager {
                 .expect("Sending to a self loopback unbounded channel cannot fail");
         }
 
-        // If the current proposer is the leading, try to propose a regular block if not opt proposed already
+        // 如果本节点是当前 proposer 且尚未 opt propose，则尝试生成普通 proposal。
         if is_current_proposer
             && self
                 .proposal_generator
@@ -738,7 +732,7 @@ impl RoundManager {
         proposal_generator: Arc<ProposalGenerator>,
         proposer_election: Arc<dyn ProposerElection + Send + Sync>,
     ) -> anyhow::Result<OptProposalMsg> {
-        // Proposal generator will ensure that at most one proposal is generated per round
+        // Proposal generator 会保证每个 round 最多生成一个 proposal。
 
         let proposal = proposal_generator
             .generate_opt_proposal(
@@ -758,9 +752,9 @@ impl RoundManager {
         Ok(OptProposalMsg::new(proposal, sync_info))
     }
 
-    /// Process the proposal message:
-    /// 1. ensure after processing sync info, we're at the same round as the proposal
-    /// 2. execute and decide whether to vote for the proposal
+    /// 处理普通 proposal 消息：
+    /// 1. 先处理 sync info，确保本地 round 与 proposal round 一致；
+    /// 2. 执行 proposal，并按 safety rules 判断是否投票。
     pub async fn process_proposal_msg(&mut self, proposal_msg: ProposalMsg) -> anyhow::Result<()> {
         fail_point!("consensus::process_proposal_msg", |_| {
             Err(anyhow::anyhow!("Injected error in process_proposal_msg"))
@@ -814,9 +808,9 @@ impl RoundManager {
         self.process_verified_proposal(proposal).await
     }
 
-    /// Process the optimistic proposal message:
-    /// If entered the round of opt proposal, process the opt proposal directly.
-    /// Otherwise, buffer the opt proposal and process it later when parent QC is available.
+    /// 处理 optimistic proposal 消息。
+    ///
+    /// 如果本地已经进入对应 round，直接处理；否则先缓存，等 parent QC 推进本地 round 后再处理。
     pub async fn process_opt_proposal_msg(
         &mut self,
         proposal_msg: OptProposalMsg,
@@ -857,9 +851,8 @@ impl RoundManager {
                 .await
                 .expect("Sending to a self loopback unbounded channel cannot fail");
         } else {
-            // Pre-check that proposal is from valid proposer before queuing it.
-            // This check is done after syncing up to sync info to ensure proposer
-            // election provider is up to date.
+            // 入队前先检查 proposal 来自合法 proposer。该检查必须在 sync up 之后执行，
+            // 确保 proposer election 视图已更新。
             ensure!(
                 self.proposer_election
                     .is_valid_proposer(proposal_msg.proposer(), proposal_msg.round()),
@@ -874,10 +867,10 @@ impl RoundManager {
         Ok(())
     }
 
-    /// Process the optimistic proposal:
-    /// 1. Ensure the highest quorum cert certifies the parent block of the opt block
-    /// 2. Create a regular proposal by adding QC and failed_authors to the opt block
-    /// 3. Process the proposal using exsiting logic
+    /// 处理 optimistic proposal：
+    /// 1. 确认最高 QC 认证的是 opt block 的 parent；
+    /// 2. 给 opt block 补上 QC 和 failed_authors，转换成普通 proposal；
+    /// 3. 复用普通 proposal 处理逻辑。
     async fn process_opt_proposal(&mut self, opt_block_data: OptBlockData) -> anyhow::Result<()> {
         ensure!(
             self.block_store
@@ -912,7 +905,7 @@ impl RoundManager {
         self.process_proposal(proposal).await
     }
 
-    /// Sync to the sync info sending from peer if it has newer certificates.
+    /// 如果 peer 发送的 sync info 携带更新证书，则同步本地状态。
     async fn sync_up(&mut self, sync_info: &SyncInfo, author: Author) -> anyhow::Result<()> {
         let local_sync_info = self.block_store.sync_info();
         if sync_info.has_newer_certificates(&local_sync_info) {
@@ -921,8 +914,7 @@ impl RoundManager {
                     .remote_peer(author),
                 "Local state {},\n remote state {}", local_sync_info, sync_info
             );
-            // Some information in SyncInfo is ahead of what we have locally.
-            // First verify the SyncInfo (didn't verify it in the yet).
+            // SyncInfo 中有本地尚未看到的证书；先验证 SyncInfo，再拉取缺失依赖。
             sync_info.verify(&self.epoch_state.verifier).map_err(|e| {
                 error!(
                     SecurityEvent::InvalidSyncInfoMsg,
@@ -944,13 +936,10 @@ impl RoundManager {
         }
     }
 
-    /// The function makes sure that it ensures the message_round equal to what we have locally,
-    /// brings the missing dependencies from the QC and LedgerInfo of the given sync info and
-    /// update the round_state with the certificates if succeed.
-    /// Returns Ok(true) if the sync succeeds and the round matches so we can process further.
-    /// Returns Ok(false) if the message is stale.
-    /// Returns Error in case sync mgr failed to bring the missing dependencies.
-    /// We'll try to help the remote if the SyncInfo lags behind and the flag is set.
+    /// 确保消息 round 与本地 round 对齐，并补齐 sync info 中 QC/LI 的缺失依赖。
+    ///
+    /// 返回 `Ok(true)` 表示同步成功且 round 匹配，可以继续处理消息；
+    /// 返回 `Ok(false)` 表示消息已过期；如果 sync manager 无法补齐依赖则返回错误。
     pub async fn ensure_round_and_sync_up(
         &mut self,
         message_round: Round,
@@ -972,7 +961,7 @@ impl RoundManager {
         Ok(true)
     }
 
-    /// Process the SyncInfo sent by peers to catch up to latest state.
+    /// 处理 peer 发送的 SyncInfo，用于追赶最新证书状态。
     pub async fn process_sync_info_msg(
         &mut self,
         sync_info: SyncInfo,
@@ -1020,14 +1009,11 @@ impl RoundManager {
         }
     }
 
-    /// The replica broadcasts a "timeout vote message", which includes the round signature, which
-    /// can be aggregated to a TimeoutCertificate.
-    /// The timeout vote message can be one of the following three options:
-    /// 1) In case a validator has previously voted in this round, it repeats the same vote and sign
-    /// a timeout.
-    /// 2) Otherwise vote for a NIL block and sign a timeout.
-    /// Note this function returns Err even if messages are broadcasted successfully because timeout
-    /// is considered as error. It only returns Ok(()) when the timeout is stale.
+    /// 处理本地 timeout，并广播可聚合成 TC 的 timeout vote/message。
+    ///
+    /// 高风险边界：如果本地本 round 已投过票，timeout 路径只能复用同一个 vote 并补 timeout
+    /// 签名；如果尚未投票，才可以生成 NIL block 的备份 vote。该函数在成功广播 timeout 后
+    /// 仍返回 Err，因为 timeout 被视为异常进展；只有 timeout 已过期时返回 Ok。
     pub async fn process_local_timeout(&mut self, round: Round) -> anyhow::Result<()> {
         if !self.round_state.process_local_timeout(round) {
             return Ok(());
@@ -1085,7 +1071,7 @@ impl RoundManager {
                     (vote.vote_data().is_for_nil(), vote)
                 },
                 _ => {
-                    // Didn't vote in this round yet, generate a backup vote
+                    // 本 round 尚未投票，生成 NIL block 的备份 vote。
                     let nil_block = self
                         .proposal_generator
                         .generate_nil_block(round, self.proposer_election.clone())?;
@@ -1127,7 +1113,7 @@ impl RoundManager {
         }
     }
 
-    /// This function is called only after all the dependencies of the given QC have been retrieved.
+    /// 仅在给定 QC 的全部依赖已取回后调用。
     async fn process_certificates(&mut self) -> anyhow::Result<()> {
         let sync_info = self.block_store.sync_info();
         let epoch_state = self.epoch_state.clone();
@@ -1140,12 +1126,11 @@ impl RoundManager {
         Ok(())
     }
 
-    /// This function processes a proposal for the current round:
-    /// 1. Filter if it's proposed by valid proposer.
-    /// 2. Execute and add it to a block store.
-    /// 3. Try to vote for it following the safety rules.
-    /// 4. In case a validator chooses to vote, send the vote to the representatives at the next
-    /// round.
+    /// 处理当前 round 的 proposal：
+    /// 1. 校验 proposer 合法且没有 equivocation；
+    /// 2. 检查 payload/validator txn 限制并插入 BlockStore；
+    /// 3. 按 safety rules 尝试投票；
+    /// 4. 如果本地选择投票，将 vote 发送给下一 round 代表。
     async fn process_proposal(&mut self, proposal: Block) -> anyhow::Result<()> {
         let author = proposal
             .author()
@@ -1242,8 +1227,8 @@ impl RoundManager {
             proposal,
         );
 
-        // If the proposal contains any inline transactions that need to be denied
-        // (e.g., due to filtering) drop the message and do not vote for the block.
+        // 如果 proposal 包含需要拒绝的 inline transaction（例如命中过滤规则），
+        // 直接丢弃该消息，不为该 block 投票。
         if let Err(error) = self
             .block_store
             .check_denied_inline_transactions(&proposal, &self.block_txn_filter_config)
@@ -1257,7 +1242,7 @@ impl RoundManager {
         }
 
         if !proposal.is_opt_block() {
-            // Validate that failed_authors list is correctly specified in the block.
+            // 校验 block 中 failed_authors 列表是否按 proposer election 规则正确填写。
             let expected_failed_authors = self.proposal_generator.compute_failed_authors(
                 proposal.round(),
                 proposal.quorum_cert().certified_block().round(),
@@ -1288,20 +1273,16 @@ impl RoundManager {
             observe_block(proposal.timestamp_usecs(), BlockStage::SYNCED_OPT_BLOCK);
         }
 
-        // Since processing proposal is delayed due to backpressure or payload availability, we add
-        // the block to the block store so that we don't need to fetch it from remote once we
-        // are out of the backpressure. Please note that delayed processing of proposal is not
-        // guaranteed to add the block to the block store if we don't get out of the backpressure
-        // before the timeout, so this is needed to ensure that the proposed block is added to
-        // the block store irrespective. Also, it is possible that delayed processing of proposal
-        // tries to add the same block again, which is okay as `insert_block` call
-        // is idempotent.
+        // proposal 可能因背压或 payload 不可用而延迟处理；先把 block 放入 BlockStore，
+        // 之后解除背压时无需再向远端拉取。延迟任务不保证能在 timeout 前执行到插入，
+        // 因此这里必须先插入。后续延迟任务再次插入同一 block 也安全，因为 `insert_block`
+        // 是幂等的。
         self.block_store
             .insert_block(proposal.clone())
             .await
             .context("[RoundManager] Failed to insert the block into BlockStore")?;
 
-        // Register block → traced txn hashes at proposal time (before execution).
+        // 在 proposal 阶段（执行前）记录 block 到 traced txn hashes 的映射。
         if aptos_transaction_tracing::store::TransactionTraceStore::global().is_enabled() {
             if let Some(payload) = proposal.payload() {
                 let batch_digests = extract_batch_digests(payload);
@@ -1358,8 +1339,7 @@ impl RoundManager {
 
         if self.block_store.vote_back_pressure() {
             counters::CONSENSUS_WITHOLD_VOTE_BACKPRESSURE_TRIGGERED.observe(1.0);
-            // In case of back pressure, we delay processing proposal. This is done by resending the
-            // same proposal to self after some time.
+            // 背压时延迟处理 proposal：稍后把同一个 verified proposal 重新发送给自己。
             Self::resend_verified_proposal_to_self(
                 self.block_store.clone(),
                 self.buffered_proposal_tx.clone(),
@@ -1465,13 +1445,13 @@ impl RoundManager {
         parent_vote: Vote,
         grandparent_qc: QuorumCert,
     ) -> anyhow::Result<()> {
-        // Optimistic Proposal:
-        // When receiving round r block, send optimistic proposal for round r+1 if:
-        // 0. opt proposal is enabled
-        // 1. it is the leader of the next round r+1
-        // 2. voted for round r block
-        // 3. the round r block contains QC of round r-1
-        // 4. does not propose in round r+1
+        // Optimistic Proposal：收到 round r 的 block 后，只有满足以下条件才发送
+        // round r+1 的 optimistic proposal：
+        // 0. opt proposal 已启用；
+        // 1. 本节点是下一 round r+1 的 leader；
+        // 2. 本节点已经为 round r block 投票；
+        // 3. round r block 携带 round r-1 的 QC；
+        // 4. 本节点尚未在 round r+1 普通提案。
         if !self.local_config.enable_optimistic_proposal_tx {
             return Ok(());
         };
@@ -1528,11 +1508,11 @@ impl RoundManager {
         Ok(())
     }
 
-    /// The function generates a VoteMsg for a given proposed_block:
-    /// * add the block to the block store
-    /// * then verify the voting rules
-    /// * save the updated state to consensus DB
-    /// * return a VoteMsg with the LedgerInfo to be committed in case the vote gathers QC.
+    /// 为给定 proposed block 生成 vote：
+    /// * 先把 block 加入 BlockStore；
+    /// * 再通过 safety rules 校验投票规则并签名；
+    /// * 将最新 vote 持久化到 consensus DB；
+    /// * 返回携带待提交 LedgerInfo 的 vote，供后续聚合 QC。
     async fn vote_block(&mut self, proposed_block: Block) -> anyhow::Result<Vote> {
         let block_arc = self
             .block_store
@@ -1540,7 +1520,7 @@ impl RoundManager {
             .await
             .context("[RoundManager] Failed to execute_and_insert the block")?;
 
-        // Short circuit if already voted.
+        // 本 round 已投过票时直接拒绝，避免本地双投。
         ensure!(
             self.round_state.vote_sent().is_none(),
             "[RoundManager] Already vote on this round {}",
@@ -1607,9 +1587,8 @@ impl RoundManager {
             if order_vote_round > highest_ordered_round
                 && order_vote_round < highest_ordered_round + 100
             {
-                // If it is the first order vote received for the block, verify the QC and insert along with QC.
-                // For the subsequent order votes for the same block, we don't have to verify the QC. Just inserting the
-                // order vote is enough.
+                // 第一次收到某 block 的 order vote 时，需要验证并保存随消息携带的 QC。
+                // 后续同一 block 的 order vote 复用已保存 QC，只插入 order vote 即可。
                 let vote_reception_result = if !self.pending_order_votes.exists(&li_digest) {
                     let start = Instant::now();
                     order_vote_msg
@@ -1692,7 +1671,7 @@ impl RoundManager {
         qc: Arc<QuorumCert>,
     ) -> anyhow::Result<()> {
         if let Some(proposed_block) = self.block_store.get_block(vote.vote_data().proposed().id()) {
-            // Generate an order vote with ledger_info = proposed_block
+            // 生成 ledger_info 指向 proposed_block 的 order vote。
             let order_vote = self
                 .create_order_vote(proposed_block.clone(), qc.clone())
                 .await?;
@@ -1724,17 +1703,16 @@ impl RoundManager {
         Ok(())
     }
 
-    /// Upon new vote:
-    /// 1. Ensures we're processing the vote from the same round as local round
-    /// 2. Filter out votes for rounds that should not be processed by this validator (to avoid
-    /// potential attacks).
-    /// 2. Add the vote to the pending votes and check whether it finishes a QC.
-    /// 3. Once the QC/TC successfully formed, notify the RoundState.
+    /// 收到新 vote 后：
+    /// 1. 确保 vote round 与本地 round 对齐；
+    /// 2. 过滤本 validator 不应处理的 round，避免无关 vote 消耗资源；
+    /// 3. 加入 pending votes 并检查是否形成 QC/TC；
+    /// 4. QC/TC 形成后通知 `RoundState` 推进 round。
     pub async fn process_vote_msg(&mut self, vote_msg: VoteMsg) -> anyhow::Result<()> {
         fail_point!("consensus::process_vote_msg", |_| {
             Err(anyhow::anyhow!("Injected error in process_vote_msg"))
         });
-        // Check whether this validator is a valid recipient of the vote.
+        // 检查本 validator 是否是该 vote 的合法接收者。
         if self
             .ensure_round_and_sync_up(
                 vote_msg.vote().vote_data().proposed().round(),
@@ -1751,10 +1729,10 @@ impl RoundManager {
         Ok(())
     }
 
-    /// Add a vote to the pending votes.
-    /// If a new QC / TC is formed then
-    /// 1) fetch missing dependencies if required, and then
-    /// 2) call process_certificates(), which will start a new round in return.
+    /// 将 vote 加入 pending votes。
+    ///
+    /// 如果形成新的 QC/TC，则先按需补齐缺失依赖，再调用 `process_certificates()`，
+    /// 由它触发新 round。
     async fn process_vote(&mut self, vote: &Vote) -> anyhow::Result<()> {
         let round = vote.vote_data().proposed().round();
 
@@ -1780,7 +1758,7 @@ impl RoundManager {
         }
 
         if !self.local_config.broadcast_vote && !vote.is_timeout() {
-            // Unlike timeout votes regular votes are sent to the leaders of the next round only.
+            // 普通 vote 与 timeout vote 不同：普通 vote 只发送给下一 round leader。
             let next_round = round + 1;
             ensure!(
                 self.proposer_election
@@ -1792,7 +1770,7 @@ impl RoundManager {
         }
 
         let block_id = vote.vote_data().proposed().id();
-        // Check if the block already had a QC
+        // 如果该 block 已经有 QC，不需要重复聚合 vote。
         if self
             .block_store
             .get_quorum_cert_for_block(block_id)
@@ -1829,8 +1807,8 @@ impl RoundManager {
                         qc
                     ))?;
                 if self.onchain_config.order_vote_enabled() {
-                    // This check is already done in safety rules. As printing the "failed to broadcast order vote"
-                    // in humio logs could sometimes look scary, we are doing the same check again here.
+                    // safety rules 已做过该检查。这里重复检查一次，避免在日志中出现
+                    // 看起来严重但实际可预期的 order vote 广播失败。
                     if let Some(last_sent_vote) = self.round_state.vote_sent() {
                         if let Some((two_chain_timeout, _)) = last_sent_vote.two_chain_timeout() {
                             if round <= two_chain_timeout.round() {
@@ -1838,8 +1816,8 @@ impl RoundManager {
                             }
                         }
                     }
-                    // Broadcast order vote if the QC is successfully aggregated
-                    // Even if broadcast order vote fails, the function will return Ok
+                    // QC 成功聚合后广播 order vote。即使广播失败，该函数也返回 Ok，
+                    // 因为 QC 本身已经处理完成。
                     if let Err(e) = self.broadcast_order_vote(vote, qc.clone()).await {
                         warn!(
                             "Failed to broadcast order vote for QC {:?}. Error: {:?}",
@@ -1895,7 +1873,7 @@ impl RoundManager {
                 "Injected error in process_round_timeout_msg"
             ))
         });
-        // Check whether this validator is a valid recipient of the vote.
+        // 检查本 validator 是否是该 round timeout 的合法接收者。
         if self
             .ensure_round_and_sync_up(
                 round_timeout_msg.round(),
@@ -1981,7 +1959,7 @@ impl RoundManager {
         {
             NeedFetchResult::QCAlreadyExist => Ok(()),
             NeedFetchResult::QCBlockExist => {
-                // If the block is already in the block store, but QC isn't available in the block store, insert QC.
+                // block 已在 BlockStore 中但 QC 尚未写入时，补插 QC。
                 let result = self
                     .block_store
                     .insert_quorum_cert(
@@ -1994,10 +1972,9 @@ impl RoundManager {
                 result
             },
             NeedFetchResult::NeedFetch => {
-                // If the block doesn't exist, we could ideally do sync up based on the qc.
-                // But this could trigger fetching a lot of past blocks in case the node is lagging behind.
-                // So, we just log a warning here to avoid a long sequence of block fetchs.
-                // One of the subsequence syncinfo messages will trigger the block fetch or state sync if required.
+                // block 不存在时理论上可以基于 QC 立刻 sync up；但节点落后较多时这可能触发
+                // 大量历史 block 拉取。这里仅记录告警，后续 sync info 会按需触发 block fetch
+                // 或 state sync。
                 ORDER_CERT_CREATED_WITHOUT_BLOCK_IN_BLOCK_STORE.inc();
                 sample!(
                     SampleRate::Duration(Duration::from_millis(200)),
@@ -2016,7 +1993,7 @@ impl RoundManager {
         }
     }
 
-    // Insert ordered certificate formed by aggregating order votes
+    // 插入由 order votes 聚合形成的 ordered certificate。
     async fn new_ordered_cert(
         &mut self,
         ordered_cert: WrappedLedgerInfo,
@@ -2026,7 +2003,7 @@ impl RoundManager {
         self.new_qc_from_order_vote_msg(verified_qc, preferred_peer)
             .await?;
 
-        // If the block and qc now exist in the quorum store, insert the ordered cert
+        // block 和 QC 都已在 BlockStore 中后，插入 ordered cert。
         let result = self
             .block_store
             .insert_ordered_cert(&ordered_cert)
@@ -2048,7 +2025,7 @@ impl RoundManager {
         result
     }
 
-    /// To jump start new round with the current certificates we have.
+    /// 使用当前已有证书启动初始 round。
     pub async fn init(&mut self, last_vote_sent: Option<Vote>) {
         let epoch_state = self.epoch_state.clone();
         let new_round_event = self
@@ -2063,7 +2040,7 @@ impl RoundManager {
         }
     }
 
-    /// Inspect the current consensus state.
+    /// 测试辅助：查看当前 consensus state。
     #[cfg(test)]
     pub fn consensus_state(&mut self) -> ConsensusState {
         self.safety_rules.lock().consensus_state().unwrap()
@@ -2090,7 +2067,7 @@ impl RoundManager {
         LogSchema::new(event).round(round).epoch(epoch)
     }
 
-    /// Mainloop of processing messages.
+    /// 处理消息的主循环。
     #[allow(clippy::unwrap_used)]
     pub async fn start(
         mut self,
@@ -2139,8 +2116,8 @@ impl RoundManager {
                         }
                     };
                     proposals.sort_by_key(get_round);
-                    // If the first proposal is not for the next round, we only process the last proposal.
-                    // to avoid going through block retrieval of many garbage collected rounds.
+                    // 如果最早的 proposal 不是下一 round，只处理最新 proposal，
+                    // 避免为大量已 GC 的 round 触发 block retrieval。
                     if self.round_state.current_round() + 1 < get_round(&proposals[0]) {
                         proposals = vec![proposals.pop().unwrap()];
                     }
@@ -2237,11 +2214,13 @@ impl RoundManager {
         false
     }
 
-    /// Given R1 <- B2 if R1 has the reconfiguration txn, we inject error on B2 if R1.round + 1 = B2.round
-    /// Direct suffix is checked by parent.has_reconfiguration && !parent.parent.has_reconfiguration
-    /// The error is injected by sending proposals to half of the validators to force a timeout.
+    /// 给定 `R1 <- B2`，如果 R1 含 reconfiguration txn 且 `R1.round + 1 = B2.round`，
+    /// 则在 B2 上注入错误。
     ///
-    /// It's only enabled with fault injection (failpoints feature).
+    /// 直接后缀通过 `parent.has_reconfiguration && !parent.parent.has_reconfiguration` 判断。
+    /// 注入方式是只向半数 validators 发送 proposal，迫使 timeout。
+    ///
+    /// 仅在 fault injection（failpoints feature）下启用。
     #[cfg(feature = "failpoints")]
     async fn attempt_to_inject_reconfiguration_error(
         epoch_state: Arc<EpochState>,
@@ -2273,7 +2252,7 @@ impl RoundManager {
     }
 }
 
-/// Extract (batch_digest, inclusion_type) pairs from a block payload for tracing.
+/// 从 block payload 中提取 `(batch_digest, inclusion_type)`，供 transaction tracing 使用。
 fn extract_batch_digests(
     payload: &aptos_consensus_types::common::Payload,
 ) -> Vec<(

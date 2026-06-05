@@ -1,12 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! The socket module implements the post-handshake part of the protocol.
-//! Its main type [`NoiseStream`] is returned after a successful [handshake].
-//! functions in this module enables encrypting and decrypting messages from a socket.
-//! Note that since noise is length-unaware, we have to prefix every noise message with its length
-//!
-//! [handshake]: crate::noise::handshake
+//! `NoiseStream` 在 `AsyncRead`/`AsyncWrite` 上封装 Noise 会话加解密。读侧按帧解密后暴露
+//! 明文，写侧先把明文封装为 Noise frame 再交给底层 socket。
+//! `poll_read`、`poll_write`、`poll_flush` 和 `poll_close` 必须正确传播 wake 和 EOF；一旦
+//! 解密失败或底层 IO 关闭，PeerManager 会把它视为连接终止并清理对应 sender。
 
 use aptos_crypto::{noise, x25519};
 use aptos_logger::prelude::*;
@@ -26,26 +24,25 @@ use std::{
 // ------------
 //
 
-/// A Noise stream with a remote peer.
+/// 与远端 peer 建立 Noise 会话后的加密流。
 ///
-/// Encrypts data to be written to and decrypts data that is read from the underlying socket using
-/// the noise protocol. This is done by prefixing noise payloads with a u16 (big endian) length field.
+/// 写入时把明文封装为带 u16 大端长度前缀的 Noise payload；读取时按同样帧格式取出密文并解密。
 #[derive(Debug)]
 pub struct NoiseStream<TSocket> {
-    /// the socket we write to and read from
+    /// 底层可读写 socket。
     socket: TSocket,
-    /// the noise session used to encrypt and decrypt messages
+    /// 已完成 handshake 的 Noise 会话，负责实际加解密。
     session: noise::NoiseSession,
-    /// handy buffers to write/read
+    /// 读写状态机复用的缓冲区。
     buffers: Box<NoiseBuffers>,
-    /// an enum used for progressively reading a noise payload
+    /// 渐进读取一个 Noise frame 的状态。
     read_state: ReadState,
-    /// an enum used for progressively writing a noise payload
+    /// 渐进写入一个 Noise frame 的状态。
     write_state: WriteState,
 }
 
 impl<TSocket> NoiseStream<TSocket> {
-    /// Create a NoiseStream from a socket and a noise post-handshake session
+    /// 用底层 socket 和 post-handshake Noise session 构造 NoiseStream。
     pub fn new(socket: TSocket, session: noise::NoiseSession) -> Self {
         Self {
             socket,
@@ -56,7 +53,7 @@ impl<TSocket> NoiseStream<TSocket> {
         }
     }
 
-    /// Pull out the static public key of the remote
+    /// 返回远端的静态 Noise 公钥。
     pub fn get_remote_static(&self) -> x25519::PublicKey {
         self.session.get_remote_static()
     }
@@ -67,20 +64,20 @@ impl<TSocket> NoiseStream<TSocket> {
 // ----------------
 //
 
-/// Possible read states for a [`NoiseStream`]
+/// NoiseStream 读侧状态机。
 #[derive(Debug)]
 enum ReadState {
-    /// Initial State
+    /// 初始状态，下一步读取 frame length。
     Init,
-    /// Read frame length
+    /// 正在读取两字节的大端 frame length。
     ReadFrameLen { buf: [u8; 2], offset: usize },
-    /// Read encrypted frame
+    /// 正在读取完整的加密 frame。
     ReadFrame { frame_len: u16, offset: usize },
-    /// Copy decrypted frame to provided buffer
+    /// 把解密后的 frame 分批复制到调用方提供的缓冲区。
     CopyDecryptedFrame { decrypted_len: usize, offset: usize },
-    /// End of file reached, result indicated if EOF was expected or not
+    /// 已到达 EOF；Ok 表示正常关闭，Err 表示非预期 EOF。
     Eof(Result<(), ()>),
-    /// Decryption Error
+    /// 解密失败后进入固定错误状态。
     DecryptionError(noise::NoiseError),
 }
 
@@ -109,9 +106,8 @@ where
                         offset
                     )) {
                         Ok(Some(frame_len)) => {
-                            // Empty Frame
+                            // 空 frame 不属于合法 NoiseStream payload，按非预期 EOF 处理。
                             if frame_len == 0 {
-                                // 0-length messages are not expected
                                 self.read_state = ReadState::Eof(Err(()));
                             } else {
                                 self.read_state = ReadState::ReadFrame {
@@ -204,20 +200,20 @@ where
 // ----------------
 //
 
-/// Possible write states for a [`NoiseStream`]
+/// NoiseStream 写侧状态机。
 #[derive(Debug)]
 enum WriteState {
-    /// Initial State
+    /// 初始状态，等待新的明文输入或 flush。
     Init,
-    /// Buffer provided data
+    /// 正在把调用方提供的明文复制到写缓冲区。
     BufferData { offset: usize },
-    /// Write encrypted frame to the wire
+    /// 正在把加密 frame 写到底层 socket。
     WriteEncryptedFrame { frame_len: u16, offset: usize },
-    /// Flush the underlying socket
+    /// 正在 flush 底层 socket。
     Flush,
-    /// End of file reached
+    /// 底层 socket 已无法继续写入。
     Eof,
-    /// Encryption Error
+    /// 加密失败后进入固定错误状态。
     EncryptionError(noise::NoiseError),
 }
 
@@ -267,10 +263,10 @@ where
                             .write_message_in_place(&mut self.buffers.write_buffer[..*offset])
                         {
                             Ok(authentication_tag) => {
-                                // append the authentication tag
+                                // 加密后的 payload 需要追加认证 tag。
                                 self.buffers.write_buffer[*offset..*offset + noise::AES_GCM_TAGLEN]
                                     .copy_from_slice(&authentication_tag);
-                                // calculate frame length
+                                // frame length 是明文长度加密后得到的总密文长度。
                                 let frame_len = noise::encrypted_len(*offset);
                                 let frame_len = frame_len
                                     .try_into()
@@ -300,13 +296,10 @@ where
                     frame_len,
                     ref mut offset,
                 } => {
-                    // TODO: avoid the memory copy
-                    // Create a buffer with the message len prepended to the message data
+                    // TODO: 后续改为零拷贝或复用缓冲区，避免这里的内存拷贝。
                     let frame_len_bytes = &u16::to_be_bytes(frame_len);
                     let message_bytes = &self.buffers.write_buffer[..(frame_len as usize)];
                     let message_and_len_bytes = [frame_len_bytes, message_bytes].concat();
-
-                    // Write all the data to the socket
                     match ready!(poll_write_all(
                         context,
                         Pin::new(&mut self.socket),
@@ -399,16 +392,14 @@ where
 // NoiseBuffers
 // ------------
 //
-
-// encrypted messages include a tag along with the payload.
+// 加密消息由 payload 和认证 tag 组成，因此最大可写明文长度要扣掉 Noise 额外开销。
 const MAX_WRITE_BUFFER_LENGTH: usize = noise::decrypted_len(noise::MAX_SIZE_NOISE_MSG);
 
-/// Collection of buffers used for buffering data during the various read/write states of a
-/// [`NoiseStream`]
+/// NoiseStream 读写状态机使用的缓冲区集合。
 struct NoiseBuffers {
-    /// A read buffer, used for both a received ciphertext and then for its decrypted content.
+    /// 读缓冲区先保存收到的密文，随后原地保存解密后的明文。
     read_buffer: [u8; noise::MAX_SIZE_NOISE_MSG],
-    /// A write buffer, used for both a plaintext to send, and then its encrypted version.
+    /// 写缓冲区先保存待发送明文，随后原地保存加密后的密文。
     write_buffer: [u8; noise::MAX_SIZE_NOISE_MSG],
 }
 
@@ -421,7 +412,7 @@ impl NoiseBuffers {
     }
 }
 
-/// Hand written Debug implementation in order to omit the printing of huge buffers of data
+/// 手写 Debug，避免日志中打印大块缓冲区内容。
 impl ::std::fmt::Debug for NoiseBuffers {
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         f.debug_struct("NoiseBuffers").finish()
@@ -433,7 +424,7 @@ impl ::std::fmt::Debug for NoiseBuffers {
 // ------------------------------------------------
 //
 
-/// Write an offset of a buffer to a socket, only returns Ready once done.
+/// 将 buf 从 offset 开始完整写入 socket；只有写完才返回 Ready。
 fn poll_write_all<TSocket>(
     context: &mut Context,
     mut socket: Pin<&mut TSocket>,
@@ -459,12 +450,9 @@ where
     }
 }
 
-/// Read a u16 frame length from `socket`.
+/// 从 socket 读取 u16 frame length。
 ///
-/// Can result in the following output:
-/// 1) Ok(None) => EOF; remote graceful shutdown
-/// 2) Err(UnexpectedEOF) => read 1 byte then hit EOF; remote died
-/// 3) Ok(Some(n)) => new frame of length n
+/// 返回 Ok(None) 表示远端正常关闭；UnexpectedEof 表示只读到部分长度字节；Ok(Some(n)) 表示新 frame 长度。
 fn poll_read_u16frame_len<TSocket>(
     context: &mut Context,
     socket: Pin<&mut TSocket>,
@@ -485,10 +473,9 @@ where
     }
 }
 
-/// As data can be fragmented over multiple TCP packets, poll_read_exact
-/// continuously calls poll_read on the socket until enough data is read.
-/// It is possible that this function never completes,
-/// so a timeout needs to be set on the caller side.
+/// 持续调用 poll_read，直到缓冲区读满。
+///
+/// TCP 数据可能被分片，因此该函数可能长时间 pending，调用方需要在外层设置超时。
 fn poll_read_exact<TSocket>(
     context: &mut Context,
     mut socket: Pin<&mut TSocket>,
@@ -536,7 +523,7 @@ mod test {
     use rand::SeedableRng as _;
     use std::io;
 
-    /// helper to setup two testing peers
+    /// 构造一对测试用 NoiseUpgrader 和公钥。
     fn build_peers() -> (
         (NoiseUpgrader, x25519::PublicKey),
         (NoiseUpgrader, x25519::PublicKey),
@@ -567,16 +554,15 @@ mod test {
         ((client, client_public), (server, server_public))
     }
 
-    /// helper to perform a noise handshake with two peers
+    /// 在内存 socket 上完成一对测试 peer 的 Noise handshake。
     fn perform_handshake(
         client: NoiseUpgrader,
         server_public_key: x25519::PublicKey,
         server: NoiseUpgrader,
     ) -> (NoiseStream<MemorySocket>, NoiseStream<MemorySocket>) {
-        // create an in-memory socket for testing
+        // 使用内存 socket 避免测试依赖真实网络。
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
-
-        // perform the handshake
+        // 客户端和服务端并发执行 handshake，模拟真实拨入/拨出路径。
         let server_peer_id = server.network_context.peer_id();
         let (client_session, server_session) = block_on(join(
             client.upgrade_outbound(
@@ -588,7 +574,7 @@ mod test {
             server.upgrade_inbound(listener_socket),
         ));
 
-        //
+        // 测试 helper 只需要握手后的 NoiseStream，peer role 在这里丢弃。
         let (client_session, _) = client_session.unwrap();
         let (server_session, _, _) = server_session.unwrap();
         (client_session, server_session)
@@ -596,7 +582,7 @@ mod test {
 
     #[test]
     fn simple_test() -> io::Result<()> {
-        // perform handshake with two testing peers
+        // 建立完成 handshake 的测试连接。
         let ((client, _client_public), (server, server_public)) = build_peers();
         let (mut client, mut server) = perform_handshake(client, server_public, server);
 
@@ -614,20 +600,16 @@ mod test {
         Ok(())
     }
 
-    // we used to time out when given a stream of all zeros, now we want an EOF
+    // 以前全 0 输入会导致持续读取并最终超时；现在应快速返回 EOF/错误。
     #[test]
     fn dont_read_forever() {
-        // setup fake socket
+        // 构造一个会持续返回 0 的假 socket。
         let mut fake_socket = ReadOnlyTestSocket::new(&[0u8]);
-
-        // the socket will read a continuous streams of zeros
         fake_socket.set_trailing();
-
-        // setup a NoiseStream with a dummy state
+        // 使用测试 NoiseSession，让测试只覆盖流读取状态机。
         let noise_session = noise::NoiseSession::new_for_testing();
         let mut peer = NoiseStream::new(fake_socket, noise_session);
-
-        // make sure we error and we don't continuously read
+        // 确认不会无限读取。
         block_on(async move {
             let mut buffer = [0u8; 128];
             let res = peer.read(&mut buffer).await;
@@ -637,7 +619,7 @@ mod test {
 
     #[test]
     fn interleaved_writes() {
-        // perform handshake with two testing peers
+        // 建立完成 handshake 的测试连接。
         let ((client, _client_public), (server, server_public)) = build_peers();
         let (mut client, mut server) = perform_handshake(client, server_public, server);
 
@@ -663,7 +645,7 @@ mod test {
 
     #[test]
     fn u16_max_writes() {
-        // perform handshake with two testing peers
+        // 建立完成 handshake 的测试连接。
         let ((client, _client_public), (server, server_public)) = build_peers();
         let (mut client, mut server) = perform_handshake(client, server_public, server);
 
@@ -678,17 +660,13 @@ mod test {
 
     #[test]
     fn fragmented_stream() {
-        // create an in-memory socket for testing
+        // 使用可分片读的测试 socket，覆盖 TCP 分片场景。
         let (mut dialer_socket, mut listener_socket) = ReadWriteTestSocket::new_pair();
-
-        // fragment reads
+        // 强制两端读操作分片返回。
         dialer_socket.set_fragmented_read();
         listener_socket.set_fragmented_read();
-
-        // get peers
+        // 构造测试 peer 并在分片 socket 上完成 handshake。
         let ((client, _client_public_key), (server, server_public_key)) = build_peers();
-
-        // perform the handshake
         let server_peer_id = server.network_context.peer_id();
         let (client, server) = block_on(join(
             client.upgrade_outbound(
@@ -699,12 +677,10 @@ mod test {
             ),
             server.upgrade_inbound(listener_socket),
         ));
-
-        // get session
+        // 取出握手成功后的 NoiseStream。
         let (mut client, _) = client.unwrap();
         let (mut server, _, _) = server.unwrap();
-
-        // test send and receive
+        // 验证多次写入和交错读写在分片底层流上仍能保持消息内容。
         block_on(client.write_all(b"The Name of the Wind")).unwrap();
         block_on(client.flush()).unwrap();
         block_on(client.write_all(b"The Wise Man's Fear")).unwrap();

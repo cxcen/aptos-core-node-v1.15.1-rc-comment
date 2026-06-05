@@ -24,8 +24,11 @@ use futures::{FutureExt, StreamExt};
 use futures_channel::oneshot;
 use std::{mem::Discriminant, process, sync::Arc};
 
-/// If the node can't recover corresponding blocks from local storage, RecoveryManager is responsible
-/// for processing the events carrying sync info and use the info to retrieve blocks from peers
+/// 本地 liveness storage 无法恢复完整 block 链时的兜底恢复器。
+///
+/// RecoveryManager 只处理携带 `SyncInfo` 的已验证事件，用其中的证书从 peer 拉取缺失块，
+/// 然后调用 `BlockStore::fast_forward_sync` 重建可启动的 `RecoveryData`。恢复成功后进程退出，
+/// 由外层重启节点进入正常 epoch 主循环。
 pub struct RecoveryManager {
     epoch_state: Arc<EpochState>,
     network: Arc<NetworkSender>,

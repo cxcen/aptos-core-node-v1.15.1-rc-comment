@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! proposer 在指定 round 生成 block payload 的逻辑。
+//!
+//! `ProposalGenerator` 选择要扩展的分支，向 payload client 拉取交易/Quorum Store proof，并根据链健康度、
+//! pipeline 积压和执行耗时动态降低提案大小或延迟提案。背压只影响新提案负载，不改变已经排序 block 的执行义务。
+
 use super::{
     proposal_status_tracker::TOptQSPullParamsProvider, proposer_election::ProposerElection,
 };
@@ -166,7 +171,7 @@ impl PipelineBackpressureConfig {
         block_execution_times
             .iter()
             .flat_map(|summary| {
-                // for each block, compute target (re-calibrated) block size
+                // 对每个历史 block 计算重新校准后的目标大小。
                 f(summary)
             })
             .sorted()
@@ -187,15 +192,12 @@ impl PipelineBackpressureConfig {
         }
     }
 
-    /// TODO: disable txn limit backoff and use only gas limit based backoff once execution pool is deployed.
+    /// TODO: execution pool 部署后关闭 txn 数量背压，只保留基于 gas limit 的背压。
     ///
-    /// Until then, we need to compute wanted block size to create.
-    /// Unfortunately, there is multiple layers where transactions are filtered.
-    /// After deduping/reordering logic is applied, max_txns_to_execute limits the transactions
-    /// passed to executor (`summary.payload_len` here), and then some are discarded for various
-    /// reasons, which we approximate are cheaply ignored.
-    /// For the rest, only `summary.to_commit` fraction of `summary.to_commit + summary.to_retry`
-    /// was executed. And so assuming same discard rate, we scale `summary.payload_len` with it.
+    /// 在此之前，需要根据近期执行结果估算应该生成多大的 block。交易会经过多层过滤：去重/重排后，
+    /// `max_txns_to_execute` 限制真正传给 executor 的交易数（这里的 `summary.payload_len`），其中一部分又会因
+    /// 各种原因被 discard。对剩余交易，只有 `summary.to_commit / (summary.to_commit + summary.to_retry)` 比例
+    /// 实际执行成功；因此这里假设 discard 比例稳定，并按该比例缩放 `summary.payload_len`。
     fn get_execution_block_size_backoff(
         &self,
         block_execution_times: &[ExecutionSummary],
@@ -209,8 +211,7 @@ impl PipelineBackpressureConfig {
                 config.min_calibrated_txns_per_block;
             let sizes = self.compute_lookback_blocks(block_execution_times, |summary| {
                 let execution_time_ms = summary.execution_time.as_millis();
-                // Only block above the time threshold are considered giving enough signal to support calibration
-                // so we filter out shorter locks
+                // 只有超过时间阈值的 block 才提供足够校准信号；耗时过短的 block 被过滤。
                 if execution_time_ms as u64 > lookback_config.min_block_time_ms_to_activate as u64
                     && summary.payload_len > 0
                 {
@@ -232,7 +233,7 @@ impl PipelineBackpressureConfig {
                     .compute_lookback_metric(&sizes, &lookback_config.metric)
                     .max(min_calibrated_txns_per_block);
                 PROPOSER_ESTIMATED_CALIBRATED_BLOCK_TXNS.observe(calibrated_block_size as f64);
-                // Check if calibrated block size is reduction in size, to turn on backpressure.
+                // 只有校准值小于当前上限时才启用背压，避免把正常执行结果误用为放大提案。
                 if max_block_txns > calibrated_block_size {
                     warn!(
                         block_execution_times = format!("{:?}", block_execution_times),
@@ -252,10 +253,9 @@ impl PipelineBackpressureConfig {
         })
     }
 
-    /// TODO: once execution pool is deployed, enable gas limit based backoff in execution (via onchain config).
+    /// TODO: execution pool 部署后通过链上配置在执行侧启用基于 gas limit 的背压。
     ///
-    /// Until it is enabled in execution, the printed log is useful for auditing and calibrating
-    /// the computed backoff.
+    /// 在执行侧启用之前，这里的日志用于审计和校准 proposer 计算出的背压值。
     fn get_execution_gas_limit_backoff(
         &self,
         block_execution_times: &[ExecutionSummary],
@@ -272,8 +272,7 @@ impl PipelineBackpressureConfig {
                     let execution_time_ms = summary.execution_time.as_millis() as u64;
                     let execution_time_ms =
                         execution_time_ms.saturating_sub(block_execution_overhead_ms);
-                    // Only block above the time threshold are considered giving enough signal to support calibration
-                    // so we filter out shorter locks
+                    // 只有超过时间阈值的 block 才提供足够校准信号；耗时过短的 block 被过滤。
                     if execution_time_ms > lookback_config.min_block_time_ms_to_activate as u64 {
                         if let Some(gas_used) = summary.gas_used {
                             if gas_used >= min_calibrated_block_gas_limit {
@@ -300,7 +299,7 @@ impl PipelineBackpressureConfig {
                     .compute_lookback_metric(&gas_limit_estimates, &lookback_config.metric)
                     .max(min_calibrated_block_gas_limit);
                 PROPOSER_ESTIMATED_CALIBRATED_BLOCK_GAS.observe(calibrated_gas_limit as f64);
-                // Check if calibrated block size is reduction in size, to turn on backpressure.
+                // 只有校准 gas limit 小于当前上限时才启用背压。
                 if max_block_gas_limit > calibrated_gas_limit {
                     warn!(
                         num_samples = block_execution_times.len(),
@@ -361,47 +360,42 @@ impl PipelineBackpressureConfig {
     }
 }
 
-/// ProposalGenerator is responsible for generating the proposed block on demand: it's typically
-/// used by a validator that believes it's a valid candidate for serving as a proposer at a given
-/// round.
-/// ProposalGenerator is the one choosing the branch to extend:
-/// - round is given by the caller (typically determined by RoundState).
-/// The transactions for the proposed block are delivered by PayloadClient.
+/// 按需生成提案 block。
 ///
-/// PayloadClient should be aware of the pending transactions in the branch that it is extending,
-/// such that it will filter them out to avoid transaction duplication.
+/// 通常由认为自己是某 round 合法 proposer 的 validator 调用。`ProposalGenerator` 负责选择要扩展的分支：
+/// round 由调用方提供（通常来自 `RoundState`），交易由 `PayloadClient` 拉取。`PayloadClient` 必须知道被扩展分支中
+/// 仍 pending 的交易，以便过滤它们并避免同一交易在同一分支中重复出现。
 pub struct ProposalGenerator {
-    // The account address of this validator
+    // 当前 validator 的账户地址。
     author: Author,
-    // Block store is queried both for finding the branch to extend and for generating the
-    // proposed block.
+    // 用于选择扩展分支和读取 pending ancestors 的 block store。
     block_store: Arc<dyn BlockReader + Send + Sync>,
-    // ProofOfStore manager is delivering the ProofOfStores.
+    // payload client 负责提供交易、ProofOfStore 或 direct mempool payload。
     payload_client: Arc<dyn PayloadClient>,
-    // Transaction manager is delivering the transactions.
-    // Time service to generate block timestamps
+    // 用于生成单调 block timestamp 的时间服务。
     time_service: Arc<dyn TimeService>,
-    // Max time for preparation of the proposal
+    // proposer 等待 payload client 准备提案的最长时间。
     quorum_store_poll_time: Duration,
-    // Max number of transactions (count, bytes) to be added to a proposed block.
+    // 提案中允许加入的最大交易数量和字节数。
     max_block_txns: PayloadTxnsSize,
-    // Max number of unique transactions to be added to a proposed block.
+    // 过滤重复交易后允许加入的最大唯一交易数。
     max_block_txns_after_filtering: u64,
-    // Max number of inline transactions (count, bytes) to be added to a proposed block.
+    // 提案中允许 inline 携带的最大交易数量和字节数。
     max_inline_txns: PayloadTxnsSize,
-    // Max number of failed authors to be added to a proposed block.
+    // block 中记录的最近失败 proposer 上限。
     max_failed_authors_to_store: usize,
 
-    /// If backpressure target block size is below it, update `max_txns_to_execute` instead.
-    /// Applied to execution, pipeline and chain health backpressure.
-    /// Needed as we cannot subsplit QS batches.
+    /// 背压目标小于该值时，不再降低 payload pull 上限，而是设置 `max_txns_to_execute`。
+    ///
+    /// 该规则适用于 execution、pipeline 和 chain health 背压。Quorum Store batch 不能再细分，因此需要用执行侧软上限
+    /// 表达更小的目标。
     min_max_txns_in_block_after_filtering_from_backpressure: u64,
     max_block_gas_limit: Option<u64>,
 
     pipeline_backpressure_config: PipelineBackpressureConfig,
     chain_health_backoff_config: ChainHealthBackoffConfig,
 
-    // Last round that a proposal was generated
+    // 最近一次生成提案的 round，用锁保证同一 round 不会重复提案。
     last_round_generated: Mutex<Round>,
     quorum_store_enabled: bool,
     vtxn_config: ValidatorTxnConfig,
@@ -456,7 +450,9 @@ impl ProposalGenerator {
         self.author
     }
 
-    /// Creates a NIL block proposal extending the highest certified block from the block store.
+    /// 生成扩展最高认证 block 的 NIL block。
+    ///
+    /// NIL block 不携带交易，但仍记录 failed authors，用于 leader reputation 和后续 round 的失败统计。
     pub fn generate_nil_block(
         &self,
         round: Round,
@@ -481,16 +477,15 @@ impl ProposalGenerator {
         *self.proposal_under_backpressure.lock()
     }
 
-    /// The function generates a new proposal block: the returned future is fulfilled when the
-    /// payload is delivered by the PayloadClient implementation.  At most one proposal can be
-    /// generated per round (no proposal equivocation allowed).
-    /// Errors returned by the PayloadClient implementation are propagated to the caller.
-    /// The logic for choosing the branch to extend is as follows:
-    /// 1. The function gets the highest head of a one-chain from block tree.
-    /// The new proposal must extend hqc to ensure optimistic responsiveness.
-    /// 2. The round is provided by the caller.
-    /// 3. In case a given round is not greater than the calculated parent, return an OldRound
-    /// error.
+    /// 生成新的提案 block。
+    ///
+    /// 返回 future 会在 `PayloadClient` 提供 payload 后完成。同一 round 最多只能生成一个提案，避免 proposer
+    /// equivocation。`PayloadClient` 的错误会原样向上传播。
+    ///
+    /// 分支选择逻辑：
+    /// 1. 从 block tree 取 one-chain 的最高 head；新提案必须扩展 HQC 以保持 optimistic responsiveness。
+    /// 2. round 由调用方提供。
+    /// 3. 如果给定 round 不大于计算出的 parent round，返回 old round 错误。
     pub async fn generate_proposal(
         &self,
         round: Round,
@@ -501,8 +496,7 @@ impl ProposalGenerator {
         let hqc = self.ensure_highest_quorum_cert(round)?;
 
         let (validator_txns, payload, timestamp) = if hqc.certified_block().has_reconfiguration() {
-            // Reconfiguration rule - we propose empty blocks with parents' timestamp
-            // after reconfiguration until it's committed
+            // reconfiguration 规则：reconfig block 提交前，后续只提空 block，并沿用父 block timestamp。
             (
                 vec![],
                 Payload::empty(self.quorum_store_enabled),
@@ -565,18 +559,16 @@ impl ProposalGenerator {
                 bail!("Already proposed in the round {}", round);
             }
         }
-        // One needs to hold the blocks with the references to the payloads while get_block is
-        // being executed: pending blocks vector keeps all the pending ancestors of the extended branch.
+        // 拉取 payload 期间必须持有带 payload 引用的 pending blocks；该向量保存被扩展分支上从 parent 到 root 的
+        // 所有未提交祖先。
         let mut pending_blocks = self
             .block_store
             .path_from_commit_root(parent_id)
             .ok_or_else(|| format_err!("Parent block {} already pruned", parent_id))?;
-        // Avoid txn manager long poll if the root block has txns, so that the leader can
-        // deliver the commit proof to others without delay.
+        // root block 有交易时避免 txn manager long poll，让 leader 能优先把 commit proof 尽快发给其他节点。
         pending_blocks.push(self.block_store.commit_root());
 
-        // Exclude all the pending transactions: these are all the ancestors of
-        // parent (including) up to the root (including).
+        // 排除所有 pending 交易：包括 parent 到 root（两端都包含）的祖先 payload。
         let exclude_payload: Vec<_> = pending_blocks
             .iter()
             .flat_map(|block| block.payload())
@@ -590,9 +582,7 @@ impl ProposalGenerator {
             .iter()
             .any(|block| !block.payload().is_none_or(|txns| txns.is_empty()));
 
-        // All proposed blocks in a branch are guaranteed to have increasing timestamps
-        // since their predecessor block will not be added to the BlockStore until
-        // the local time exceeds it.
+        // 同一分支中的提案 timestamp 保证递增，因为前驱 block 只有在本地时间超过其 timestamp 后才会进入 BlockStore。
         let timestamp = self.time_service.get_current_timestamp();
 
         let voting_power_ratio = proposer_election.get_voting_power_participation_ratio(round);
@@ -626,7 +616,7 @@ impl ProposalGenerator {
             })
             .reduce(PayloadTxnsSize::maximum)
             .unwrap_or_default();
-        // Use non-backpressure reduced values for computing fill_fraction
+        // fill fraction 使用未被背压降低的原始上限计算，用于衡量 pending blocks 对正常容量的占用。
         let max_fill_fraction =
             (max_pending_block_size.count() as f32 / self.max_block_txns.count() as f32).max(
                 max_pending_block_size.size_in_bytes() as f32
@@ -874,8 +864,9 @@ impl ProposalGenerator {
         Ok(hqc)
     }
 
-    /// Compute the list of consecutive proposers from the
-    /// immediately preceeding rounds that didn't produce a successful block
+    /// 计算紧邻前序 round 中连续未产出成功 block 的 proposer 列表。
+    ///
+    /// `include_cur_round` 用于 NIL block 场景，把当前失败 round 也纳入记录。结果最多保留配置的失败作者数量。
     pub fn compute_failed_authors(
         &self,
         round: Round,

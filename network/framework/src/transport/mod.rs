@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! AptosNet transport 把基础套接字逐步升级为可交给 PeerManager 的已认证连接。基础层可以是
+//! 内存传输或 TCP/proxy protocol；随后执行 Noise IK 身份认证，再交换 AptosNet handshake 以协商
+//! 消息协议版本和应用协议集合。
+//! 入站升级根据网络配置决定是否只接受可信对端；出站升级要求拨号地址中携带远端 Noise
+//! 公钥。所有升级 future 都带超时，失败路径只返回错误并关闭套接字，不产生部分可用连接。
+
 use crate::{
     logging::NetworkSchema,
     noise::{stream::NoiseStream, AntiReplayTimestamps, HandshakeAuthMode, NoiseUpgrader},
@@ -16,7 +22,7 @@ use aptos_config::{
 use aptos_crypto::x25519;
 use aptos_id_generator::{IdGenerator, U32IdGenerator};
 use aptos_logger::prelude::*;
-// Re-exposed for aptos-network-checker
+// 为 aptos-network-checker 重新导出 TCP helper 类型。
 pub use aptos_netcore::transport::tcp::{resolve_and_connect, TCPBufferCfg, TcpSocket};
 use aptos_netcore::transport::{proxy_protocol, tcp, ConnectionOrigin, Transport};
 use aptos_short_hex_str::AsShortHexStr;
@@ -36,33 +42,18 @@ use std::{collections::BTreeMap, convert::TryFrom, fmt, io, pin::Pin, sync::Arc,
 
 #[cfg(test)]
 mod test;
-
-/// A timeout for the connection to open and complete all of the upgrade steps.
 pub const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Currently supported messaging protocol version.
-/// TODO: Add ability to support more than one messaging protocol.
+/// TODO: 后续支持同时协商多个 messaging protocol version。
 pub const SUPPORTED_MESSAGING_PROTOCOL: MessagingProtocolVersion = MessagingProtocolVersion::V1;
-
-/// Global connection-id generator.
 static CONNECTION_ID_GENERATOR: ConnectionIdGenerator = ConnectionIdGenerator::new();
-
-/// tcp::Transport with Aptos-specific configuration applied.
 pub const APTOS_TCP_TRANSPORT: tcp::TcpTransport = tcp::TcpTransport {
-    // Use default options.
     ttl: None,
-    // Use TCP_NODELAY for Aptos tcp connections.
     nodelay: Some(true),
-    // Use default TCP setting, overridden by Network config
     tcp_buff_cfg: tcp::TCPBufferCfg::new(),
 };
-
-/// A trait alias for "socket-like" things.
 pub trait TSocket: AsyncRead + AsyncWrite + Send + fmt::Debug + Unpin + 'static {}
 
 impl<T> TSocket for T where T: AsyncRead + AsyncWrite + Send + fmt::Debug + Unpin + 'static {}
-
-/// Unique local identifier for a connection.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct ConnectionId(u32);
 
@@ -78,7 +69,7 @@ impl From<u32> for ConnectionId {
     }
 }
 
-/// Generator of unique ConnectionId's.
+/// 生成全局唯一的 ConnectionId。
 struct ConnectionIdGenerator {
     id_generator: U32IdGenerator,
 }
@@ -95,7 +86,7 @@ impl ConnectionIdGenerator {
     }
 }
 
-/// Metadata associated with an established and fully upgraded connection.
+/// 已建立且完成 Noise/handshake 升级的连接 metadata。
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConnectionMetadata {
     pub remote_peer_id: PeerId,
@@ -154,7 +145,7 @@ impl ConnectionMetadata {
         }
     }
 
-    /// Returns true iff the connection origin is outbound
+    /// 连接来源为 outbound 时返回 true。
     pub fn is_outbound_connection(&self) -> bool {
         self.origin == ConnectionOrigin::Outbound
     }
@@ -182,15 +173,14 @@ impl fmt::Display for ConnectionMetadata {
     }
 }
 
-/// The `Connection` struct consists of connection metadata and the actual socket for
-/// communication.
+/// 完整连接对象，包含连接 metadata 和实际用于收发数据的 socket。
 #[derive(Debug)]
 pub struct Connection<TSocket> {
     pub socket: TSocket,
     pub metadata: ConnectionMetadata,
 }
 
-/// Convenience function for adding a timeout to a Future that returns an `io::Result`.
+/// 给返回 io::Result 的 Future 加统一超时。
 async fn timeout_io<F, T>(time_service: TimeService, duration: Duration, fut: F) -> io::Result<T>
 where
     F: Future<Output = io::Result<T>>,
@@ -202,12 +192,11 @@ where
     }
 }
 
-/// Common context for performing both inbound and outbound connection upgrades.
+/// 入站和出站连接升级共享的上下文。
 pub struct UpgradeContext {
     noise: NoiseUpgrader,
     handshake_version: u8,
-    /// Wrapped in Arc so that constructing HandshakeMsg for each connection is a
-    /// cheap Arc clone instead of a deep BTreeMap clone.
+    /// 用 Arc 包装后，每条连接构造 HandshakeMsg 只需要克隆 Arc。
     supported_protocols: Arc<BTreeMap<MessagingProtocolVersion, ProtocolIdSet>>,
     chain_id: ChainId,
     network_id: NetworkId,
@@ -231,7 +220,7 @@ impl UpgradeContext {
     }
 }
 
-/// If we have proxy protocol enabled, then prepend the un-proxied address to the error.
+/// proxy protocol 开启时，把未代理地址附加到错误信息中，便于定位来源。
 fn add_pp_addr(proxy_protocol_enabled: bool, error: io::Error, addr: &NetworkAddress) -> io::Error {
     if proxy_protocol_enabled {
         io::Error::new(
@@ -243,11 +232,8 @@ fn add_pp_addr(proxy_protocol_enabled: bool, error: io::Error, addr: &NetworkAdd
     }
 }
 
-/// Upgrade an inbound connection. This means we run a Noise IK handshake for
-/// authentication and then negotiate common supported protocols. If
-/// `ctxt.noise.auth_mode` is `HandshakeAuthMode::Mutual( anti_replay_timestamps , trusted_peers )`,
-/// then we will only allow connections from peers with a pubkey in the `trusted_peers`
-/// set. Otherwise, we will allow inbound connections from any pubkey.
+/// 升级入站连接：先完成基础 socket，再执行 Noise IK 认证并协商双方共同支持的协议。
+/// Mutual 模式下只接受可信 peer 集合中的公钥；非 Mutual 模式允许任意公钥完成入站认证。
 async fn upgrade_inbound<T: TSocket>(
     ctxt: Arc<UpgradeContext>,
     fut_socket: impl Future<Output = io::Result<T>>,
@@ -256,9 +242,7 @@ async fn upgrade_inbound<T: TSocket>(
 ) -> io::Result<Connection<NoiseStream<T>>> {
     let origin = ConnectionOrigin::Inbound;
     let mut socket = fut_socket.await?;
-
-    // If we have proxy protocol enabled, process the event, otherwise skip it
-    // TODO: This would make more sense to build this in at instantiation so we don't need to put the if statement here
+    // TODO: 将 proxy protocol 处理折叠到 transport 构造阶段，避免每条入站连接重复判断。
     let addr = if proxy_protocol_enabled {
         proxy_protocol::read_header(&addr, &mut socket)
             .await
@@ -274,8 +258,7 @@ async fn upgrade_inbound<T: TSocket>(
     } else {
         addr
     };
-
-    // try authenticating via noise handshake
+    // 通过 Noise handshake 认证远端身份，并获得远端 peer id/role。
     let (mut socket, remote_peer_id, peer_role) =
         ctxt.noise.upgrade_inbound(socket).await.map_err(|err| {
             if err.should_security_log() {
@@ -295,8 +278,7 @@ async fn upgrade_inbound<T: TSocket>(
         })?;
     let remote_pubkey = socket.get_remote_static();
     let addr = addr.append_prod_protos(remote_pubkey, HANDSHAKE_VERSION);
-
-    // exchange HandshakeMsg
+    // 交换 HandshakeMsg，传递 chain/network 信息和支持的协议集合。
     let handshake_msg = HandshakeMsg {
         supported_protocols: ctxt.supported_protocols.clone(),
         chain_id: ctxt.chain_id,
@@ -305,8 +287,7 @@ async fn upgrade_inbound<T: TSocket>(
     let remote_handshake = exchange_handshake(&handshake_msg, &mut socket)
         .await
         .map_err(|err| add_pp_addr(proxy_protocol_enabled, err, &addr))?;
-
-    // try to negotiate common aptosnet version and supported application protocols
+    // 协商 AptosNet messaging version 和应用层协议集合。
     let (messaging_protocol, application_protocols) = handshake_msg
         .perform_handshake(&remote_handshake)
         .map_err(|err| {
@@ -317,8 +298,7 @@ async fn upgrade_inbound<T: TSocket>(
             );
             add_pp_addr(proxy_protocol_enabled, io::Error::other(err), &addr)
         })?;
-
-    // return successful connection
+    // 所有升级步骤成功后，才把 socket 和 metadata 组合成可用连接。
     Ok(Connection {
         socket,
         metadata: ConnectionMetadata::new(
@@ -333,8 +313,7 @@ async fn upgrade_inbound<T: TSocket>(
     })
 }
 
-/// Upgrade an outbound connection. This means we run a Noise IK handshake for
-/// authentication and then negotiate common supported protocols.
+/// 升级出站连接：使用拨号地址中的远端公钥完成 Noise IK 认证，然后协商共同协议。
 pub async fn upgrade_outbound<T: TSocket>(
     ctxt: Arc<UpgradeContext>,
     fut_socket: impl Future<Output = io::Result<T>>,
@@ -344,8 +323,7 @@ pub async fn upgrade_outbound<T: TSocket>(
 ) -> io::Result<Connection<NoiseStream<T>>> {
     let origin = ConnectionOrigin::Outbound;
     let socket = fut_socket.await?;
-
-    // noise handshake
+    // 出站 Noise handshake 会校验远端 peer id 和预期公钥。
     let (mut socket, peer_role) = ctxt
         .noise
         .upgrade_outbound(
@@ -370,19 +348,16 @@ pub async fn upgrade_outbound<T: TSocket>(
             }
             io::Error::other(err)
         })?;
-
-    // sanity check: Noise IK should always guarantee this is true
+    // Noise IK 成功时，socket 上记录的远端静态公钥应与拨号地址一致。
     debug_assert_eq!(remote_pubkey, socket.get_remote_static());
-
-    // exchange HandshakeMsg
+    // 交换 HandshakeMsg，传递 chain/network 信息和支持的协议集合。
     let handshake_msg = HandshakeMsg {
         supported_protocols: ctxt.supported_protocols.clone(),
         chain_id: ctxt.chain_id,
         network_id: ctxt.network_id,
     };
     let remote_handshake = exchange_handshake(&handshake_msg, &mut socket).await?;
-
-    // try to negotiate common aptosnet version and supported application protocols
+    // 协商 AptosNet messaging version 和应用层协议集合。
     let (messaging_protocol, application_protocols) = handshake_msg
         .perform_handshake(&remote_handshake)
         .map_err(|e| {
@@ -392,8 +367,7 @@ pub async fn upgrade_outbound<T: TSocket>(
             );
             io::Error::other(e)
         })?;
-
-    // return successful connection
+    // 所有升级步骤成功后，才把 socket 和 metadata 组合成可用连接。
     Ok(Connection {
         socket,
         metadata: ConnectionMetadata::new(
@@ -407,19 +381,9 @@ pub async fn upgrade_outbound<T: TSocket>(
         ),
     })
 }
-
-/// The common AptosNet Transport.
-///
-/// The base transport layer is pluggable, so long as it provides a reliable,
-/// ordered, connection-oriented, byte-stream abstraction (e.g., TCP). We currently
-/// use either `MemoryTransport` or `TcpTransport` as this base layer.
-///
-/// Inbound and outbound connections are first established with the `base_transport`
-/// and then negotiate a secure, authenticated transport layer (currently Noise
-/// protocol). Finally, we negotiate common supported application protocols with
-/// the `Handshake` protocol.
-// TODO(philiphayes): rework Transport trait, possibly include Upgrade trait.
-// ideas in this PR thread: https://github.com/aptos-labs/aptos-core/pull/3478#issuecomment-617385633
+/// 当前使用 `MemoryTransport` 或 `TcpTransport` 作为该基础层。
+// TODO(philiphayes): 重构 Transport trait，可能需要抽出 Upgrade trait 来表达升级阶段。
+// 相关讨论: https://github.com/aptos-labs/aptos-core/pull/3478#issuecomment-617385633
 pub struct AptosNetTransport<TTransport> {
     base_transport: TTransport,
     ctxt: Arc<UpgradeContext>,
@@ -447,7 +411,7 @@ where
         application_protocols: ProtocolIdSet,
         enable_proxy_protocol: bool,
     ) -> Self {
-        // build supported protocols
+        // 当前只发布一个 messaging protocol version，对应本节点支持的应用协议集合。
         let mut supported_protocols = BTreeMap::new();
         supported_protocols.insert(SUPPORTED_MESSAGING_PROTOCOL, application_protocols);
 
@@ -476,11 +440,7 @@ where
         use aptos_types::network_address::Protocol::*;
 
         let protos = addr.as_slice();
-
-        // parse out the base transport protocol(s), which we will just ignore
-        // and leave for the base_transport to actually parse and dial.
-        // TODO(philiphayes): protos[..X] is kinda hacky. `Transport` trait
-        // should handle this.
+        // TODO(philiphayes): `protos[..X]` 依赖地址布局细节，后续应由 `Transport` trait 负责切分。
         let (base_transport_protos, base_transport_suffix) = parse_ip_tcp(protos)
             .map(|x| (&protos[..2], x.1))
             .or_else(|| parse_dns_tcp(protos).map(|x| (&protos[..2], x.1)))
@@ -495,8 +455,7 @@ where
                     ),
                 )
             })?;
-
-        // parse out the aptosnet protocols (noise ik and handshake)
+        // 从完整拨号地址中拆出基础传输地址和 AptosNet 升级协议。
         match base_transport_suffix {
             [NoiseIK(pubkey), Handshake(version)] => {
                 let base_addr = NetworkAddress::try_from(base_transport_protos.to_vec())
@@ -514,28 +473,22 @@ where
         }
     }
 
-    /// Dial a peer at `addr`. If the `addr` is not supported or formatted correctly,
-    /// return `Err`. Otherwise, return a `Future` that resolves to `Err` if there
-    /// was some issue dialing the peer and `Ok` with a fully upgraded connection
-    /// to that peer if our dial was successful.
+    /// 拨号指定 peer。地址不受支持或格式错误时立即返回 Err；否则返回一个 future，
+    /// 成功时解析为完成所有升级步骤的连接。
     ///
-    /// ### Dialing `NetworkAddress` format
+    /// 拨号地址格式为:
     ///
-    /// We parse the dial address like:
+    /// `/<base_transport>/noise-ik/<pubkey>/handshake/<version>`
     ///
-    /// `/<base_transport>` + `/noise-ik/<pubkey>/handshake/<version>`
-    ///
-    /// If the base transport is `MemoryTransport`, then `/<base_transport>` is:
+    /// MemoryTransport 的基础地址格式:
     ///
     /// `/memory/<port>`
     ///
-    /// If the base transport is `TcpTransport`, then `/<base_transport>` is:
+    /// TcpTransport 的基础地址格式:
     ///
-    /// `/ip4/<ipaddr>/tcp/<port>` or
-    /// `/ip6/<ipaddr>/tcp/<port>` or
-    /// `/dns/<ipaddr>/tcp/<port>` or
-    /// `/dns4/<ipaddr>/tcp/<port>` or
-    /// `/dns6/<ipaddr>/tcp/<port>`
+    /// `/ip4/<ipaddr>/tcp/<port>`、`/ip6/<ipaddr>/tcp/<port>`、
+    /// `/dns/<ipaddr>/tcp/<port>`、`/dns4/<ipaddr>/tcp/<port>` 或
+    /// `/dns6/<ipaddr>/tcp/<port>`。
     pub fn dial(
         &self,
         peer_id: PeerId,
@@ -546,11 +499,8 @@ where
             + 'static
             + use<TTransport>,
     > {
-        // parse aptosnet protocols
-        // TODO(philiphayes): `Transport` trait should include parsing in `dial`?
+        // TODO(philiphayes): 评估是否把拨号地址解析收进 `Transport::dial`。
         let (base_addr, pubkey, handshake_version) = Self::parse_dial_addr(&addr)?;
-
-        // Check that the parsed handshake version from the dial addr is supported.
         if self.ctxt.handshake_version != handshake_version {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -560,31 +510,24 @@ where
                 ),
             ));
         }
-
-        // try to connect socket
+        // 先建立基础传输 socket，再把返回的 future 交给出站升级流程。
         let fut_socket = self.base_transport.dial(peer_id, base_addr)?;
-
-        // outbound dial upgrade task
+        // 出站升级 future 包含 Noise 认证、handshake 协商和连接 metadata 构造。
         let upgrade_fut = upgrade_outbound(self.ctxt.clone(), fut_socket, addr, peer_id, pubkey);
         let upgrade_fut = timeout_io(self.time_service.clone(), TRANSPORT_TIMEOUT, upgrade_fut);
         Ok(upgrade_fut)
     }
 
-    /// Listen on address `addr`. If the `addr` is not supported or formatted correctly,
-    /// return `Err`. Otherwise, return a `Stream` of fully upgraded inbound connections
-    /// and the dialer's observed network address.
+    /// 监听本地地址。地址不受支持或格式错误时返回 Err；成功时返回入站连接流和
+    /// 可被远端拨入的完整 AptosNet 地址。
     ///
-    /// ### Listening `NetworkAddress` format
-    ///
-    /// When listening, we only expect the base transport format. For example,
-    /// if the base transport is `MemoryTransport`, then we expect:
+    /// listen 地址只包含基础传输层。例如 MemoryTransport 使用:
     ///
     /// `/memory/<port>`
     ///
-    /// If the base transport is `TcpTransport`, then we expect:
+    /// TcpTransport 使用:
     ///
-    /// `/ip4/<ipaddr>/tcp/<port>` or
-    /// `/ip6/<ipaddr>/tcp/<port>`
+    /// `/ip4/<ipaddr>/tcp/<port>` 或 `/ip6/<ipaddr>/tcp/<port>`。
     pub fn listen_on(
         &self,
         addr: NetworkAddress,
@@ -603,23 +546,17 @@ where
             + use<TTransport>,
         NetworkAddress,
     )> {
-        // listen on base transport. for example, this could be a tcp socket or
-        // in-memory socket
-        //
-        // note: base transport should only accept its specific protocols
-        // (e.g., `/memory/<port>` with no trailers), so we don't need to do any
-        // parsing here.
+        // 基础传输只接受自身协议，例如 `/memory/<port>`，这里不解析 AptosNet trailer。
         let (listener, listen_addr) = self.base_transport.listen_on(addr)?;
         let listen_addr =
             listen_addr.append_prod_protos(self.identity_pubkey, self.ctxt.handshake_version);
-
-        // need to move a ctxt into stream task
+        // 这些上下文需要 move 进 listener 的 map task。
         let ctxt = self.ctxt.clone();
         let time_service = self.time_service.clone();
         let enable_proxy_protocol = self.enable_proxy_protocol;
-        // stream of inbound upgrade tasks
+        // listener 产出的每条入站 socket 都包装成独立升级 future。
         let inbounds = listener.map_ok(move |(fut_socket, addr)| {
-            // inbound upgrade task
+            // 入站升级 future 包含 proxy protocol、Noise 认证和 handshake 协商。
             let fut_upgrade = upgrade_inbound(
                 ctxt.clone(),
                 fut_socket,
@@ -633,13 +570,9 @@ where
         Ok((inbounds, listen_addr))
     }
 }
-
-// If using `AptosNetTransport` as a `Transport` trait, then all upgrade futures
-// and listening streams must be boxed, since `upgrade_inbound` and `upgrade_outbound`
-// are async fns (and therefore unnamed types).
 //
-// TODO(philiphayes): We can change these `Pin<Box<dyn Future<..>>> to `impl Future<..>`
-// when/if this rust feature is stabilized: https://github.com/rust-lang/rust/issues/63063
+// TODO(philiphayes): 相关 Rust feature 稳定后，可把这些 `Pin<Box<dyn Future<..>>>`
+// 改成 `impl Future<..>` 以减少 boxed future；跟踪: https://github.com/rust-lang/rust/issues/63063
 
 impl<TTransport: Transport> Transport for AptosNetTransport<TTransport>
 where

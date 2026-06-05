@@ -7,7 +7,7 @@ pub use move_core_types::gas_algebra::*;
  * Units & Quantities
  *
  **************************************************************************************************/
-/// Unit of abstract value size -- a conceptual measurement of the memory space a Move value occupies.
+/// 抽象值大小单位，用来按 Move 值的结构复杂度计量内存/复制成本，不等同于真实堆字节数。
 pub enum AbstractValueUnit {}
 
 pub type AbstractValueSize = GasQuantity<AbstractValueUnit>;
@@ -16,13 +16,13 @@ pub type InternalGasPerAbstractValueUnit = GasQuantity<UnitDiv<InternalGasUnit, 
 
 pub type AbstractValueSizePerArg = GasQuantity<UnitDiv<AbstractValueUnit, Arg>>;
 
-/// Unit of (external) gas.
+/// 外部 gas 单位，即交易提交者在 `max_gas_amount` 中看到和支付的单位。
 pub enum GasUnit {}
 
-/// Unit of the Aptos network's native coin.
+/// Aptos 网络原生币的主单位。
 pub enum APT {}
 
-/// Alternative unit of the Aptos network's native coin. 1 Octa = 10^-8 Aptos coins.
+/// Aptos 网络原生币的最小常用计价单位；1 Octa = 10^-8 APT。
 pub enum Octa {}
 
 pub type Gas = GasQuantity<GasUnit>;
@@ -33,7 +33,7 @@ pub type Fee = GasQuantity<Octa>;
 
 pub type FeePerGasUnit = GasQuantity<UnitDiv<Octa, GasUnit>>;
 
-/// Unit of storage slot
+/// storage slot 数量单位，用于长期存储费用和写入限制。
 pub enum Slot {}
 
 pub type NumSlots = GasQuantity<Slot>;
@@ -42,7 +42,7 @@ pub type FeePerSlot = GasQuantity<UnitDiv<Octa, Slot>>;
 
 pub type FeePerByte = GasQuantity<UnitDiv<Octa, Byte>>;
 
-/// Unit of module
+/// module 数量单位，用于 dependency gas 和 dependency limit。
 pub enum Module {}
 
 pub type NumModules = GasQuantity<Module>;

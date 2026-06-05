@@ -23,6 +23,7 @@ pub fn double_internal(
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(1, ty_args.len());
+    // 曲线群的 double 是加法群倍点；GT 的 double 在乘法群语义下是 Fq12 square。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {

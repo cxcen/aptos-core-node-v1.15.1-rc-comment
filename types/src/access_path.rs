@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Suppose we have the following data structure in a smart contract:
+//! 假设智能合约中有如下数据结构：
 //! ```move
 //! struct B {
 //!   Map<String, String> mymap;
@@ -20,22 +20,26 @@
 //! C c;
 //! ```
 //!
-//! and the data belongs to Alice. Then an access to `a.b.mymap` would be translated to an access
-//! to an entry in key-value store whose key is `<Alice>/a/b/mymap`. In the same way, the access to
-//! `c.mylist` would need to query `<Alice>/c/mylist`.
+//! 且这些数据属于 Alice。那么对 `a.b.mymap` 的访问可以类比为访问键值存储中 key 为
+//! `<Alice>/a/b/mymap` 的条目；同理，对 `c.mylist` 的访问可以类比为查询
+//! `<Alice>/c/mylist`。
 //!
-//! So an account stores its data in a directory structure, for example:
+//! 因此，一个账户的数据可以理解为按目录结构组织，例如：
 //! ```text
 //!   <Alice>/balance:   10
 //!   <Alice>/a/b/mymap: {"Bob" => "abcd", "Carol" => "efgh"}
 //!   <Alice>/a/myint:   20
 //!   <Alice>/c/mylist:  [3, 5, 7, 9]
 //! ```
-//! If someone needs to query the map above and find out what value associated with "Bob" is,
-//! `address` will be set to Alice and `path` will be set to `/a/b/mymap/Bob`.
+//! 如果需要查询上面的 map 并找出 "Bob" 对应的值，`address` 会设为 Alice，
+//! `path` 可以理解为 `/a/b/mymap/Bob`。
 //!
-//! On the other hand, if you want to query only `<Alice>/a/*`, `address` will be set to Alice and
-//! `path` will be set to `/a` and use the `get_prefix()` method from statedb
+//! 另一方面，如果只想查询 `<Alice>/a/*`，`address` 会设为 Alice，`path` 可以理解为
+//! `/a`，并通过 statedb 的 `get_prefix()` 方法做前缀查询。
+//!
+//! 当前 `AccessPath::path` 的稳定边界不是文本目录，而是 BCS 序列化后的 [`Path`]：
+//! 资源路径携带 [`StructTag`]，模块路径携带 [`ModuleId`]。构造和解析时必须通过本文件的
+//! helper 或 BCS 反序列化保持与存储层兼容，不能把上面的目录示例当作真实编码格式。
 
 use crate::{
     account_address::AccountAddress,
@@ -113,8 +117,10 @@ impl AccessPath {
         Ok(r)
     }
 
-    /// Convert Accesses into a byte offset which would be used by the storage layer to resolve
-    /// where fields are stored.
+    /// 将资源访问转换为存储层可解析的字节路径，用于定位字段所在位置。
+    ///
+    /// `type_` 会作为 [`StructTag`] 写入 BCS 编码的 [`Path::Resource`]，因此调用方不应
+    /// 手工拼接 `path` 字节。
     pub fn resource_access_path(address: AccountAddress, type_: StructTag) -> Result<AccessPath> {
         Ok(AccessPath {
             address,
@@ -126,8 +132,10 @@ impl AccessPath {
         bcs::to_bytes(&Path::ResourceGroup(tag)).expect("Unexpected serialization error")
     }
 
-    /// Convert Accesses into a byte offset which would be used by the storage layer to resolve
-    /// where fields are stored.
+    /// 将资源组访问转换为存储层可解析的字节路径，用于定位字段所在位置。
+    ///
+    /// `type_` 会作为 [`StructTag`] 写入 BCS 编码的 [`Path::ResourceGroup`]，与普通资源
+    /// 路径共享提取 [`StructTag`] 的边界。
     pub fn resource_group_access_path(address: AccountAddress, type_: StructTag) -> AccessPath {
         AccessPath {
             address,
@@ -145,13 +153,15 @@ impl AccessPath {
         AccessPath { address, path }
     }
 
-    /// Extract the structured resource or module `Path` from `self`
+    /// 从 `self` 中提取结构化资源或模块 [`Path`]。
     pub fn get_path(&self) -> Path {
         bcs::from_bytes::<Path>(&self.path).expect("Unexpected serialization error")
     }
 
-    /// Extract a StructTag from `self`. Returns Some if this is a resource access
-    /// path and None otherwise
+    /// 从 `self` 中提取 [`StructTag`]。
+    ///
+    /// 只有资源或资源组访问路径会返回 [`Some`]；模块访问路径承载 [`ModuleId`]，因此返回
+    /// [`None`]。
     pub fn get_struct_tag(&self) -> Option<StructTag> {
         match self.get_path() {
             Path::Resource(s) => Some(s),
@@ -160,7 +170,7 @@ impl AccessPath {
         }
     }
 
-    /// Extracts a [ModuleId]. Returns [None] if this is not a module access.
+    /// 提取 [`ModuleId`]。如果该路径不是模块访问，则返回 [`None`]。
     pub fn try_get_module_id(&self) -> Option<ModuleId> {
         match self.get_path() {
             Path::Code(module_id) => Some(module_id),

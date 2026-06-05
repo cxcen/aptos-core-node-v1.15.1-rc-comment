@@ -3,22 +3,22 @@
 
 use move_core_types::account_address::AccountAddress;
 
-/// Represents the transaction index context for the monotonically increasing counter.
+/// 表示单调递增计数器使用的交易索引上下文。
 #[derive(Debug, Clone, Copy)]
 pub enum TransactionIndexKind {
-    /// Actual block/chunk execution (PersistedAuxiliaryInfo::V1).
-    /// The reserved byte in the counter will be 0.
+    /// 实际区块或 chunk 执行（PersistedAuxiliaryInfo::V1）。
+    /// 计数器中的保留字节为 0。
     BlockExecution { transaction_index: u32 },
-    /// Validation or simulation (PersistedAuxiliaryInfo::TimestampNotYetAssignedV1).
-    /// The reserved byte in the counter will be 1.
+    /// 验证或模拟执行（PersistedAuxiliaryInfo::TimestampNotYetAssignedV1）。
+    /// 计数器中的保留字节为 1。
     ValidationOrSimulation { transaction_index: u32 },
-    /// Not available (PersistedAuxiliaryInfo::None).
-    /// Calling the monotonically increasing counter native function
-    /// will abort with ETRANSACTION_INDEX_NOT_AVAILABLE.
+    /// 不可用（PersistedAuxiliaryInfo::None）。
+    /// 调用单调递增计数器 native 函数会以 ETRANSACTION_INDEX_NOT_AVAILABLE 中止。
     NotAvailable,
 }
 
 #[derive(Debug)]
+/// 传给用户交易执行上下文 native/API 的交易元数据。
 pub struct UserTransactionContext {
     sender: AccountAddress,
     secondary_signers: Vec<AccountAddress>,
@@ -28,7 +28,7 @@ pub struct UserTransactionContext {
     chain_id: u8,
     entry_function_payload: Option<EntryFunctionPayload>,
     multisig_payload: Option<MultisigPayload>,
-    /// The transaction index context for the monotonically increasing counter.
+    /// 单调递增计数器使用的交易索引上下文。
     transaction_index_kind: TransactionIndexKind,
     is_encrypted_txn: bool,
 }
@@ -102,6 +102,7 @@ impl UserTransactionContext {
 }
 
 #[derive(Debug, Clone)]
+/// 用户交易入口函数载荷的轻量上下文表示。
 pub struct EntryFunctionPayload {
     pub account_address: AccountAddress,
     pub module_name: String,
@@ -128,6 +129,7 @@ impl EntryFunctionPayload {
 }
 
 #[derive(Debug, Clone)]
+/// 多签载荷的轻量上下文表示。
 pub struct MultisigPayload {
     pub multisig_address: AccountAddress,
     pub entry_function_payload: Option<EntryFunctionPayload>,

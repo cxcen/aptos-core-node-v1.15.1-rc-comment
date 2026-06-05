@@ -5,6 +5,13 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! BCS 相关 native。
+//!
+//! `to_bytes<T>(&T)` 和 serialized size 系列从尾部弹出引用参数，通过 VM context 构造
+//! type layout，并使用 `ValueSerDeContext` 序列化。layout/序列化失败按 Move 侧
+//! `NFE_BCS_SERIALIZATION_FAILURE` abort；lazy loading 模式下 layout 构造错误直接传播，
+//! 避免把依赖限制和 out-of-gas 叠加成错误类别不清的二次扣费。
+
 use aptos_gas_schedule::gas_params::natives::move_stdlib::*;
 use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeError,
@@ -50,7 +57,7 @@ pub fn create_option_u64(enum_option_enabled: bool, value: Option<u64>) -> Value
  *             will be charged.
  *
  **************************************************************************************************/
-/// Rust implementation of Move's `native public fun to_bytes<T>(&T): vector<u8>`
+/// Move `native public fun to_bytes<T>(&T): vector<u8>` 的 Rust 实现。
 fn native_to_bytes(
     context: &mut SafeNativeContext,
     ty_args: &[Type],
@@ -63,16 +70,12 @@ fn native_to_bytes(
     let arg_type = &ty_args[0];
 
     let layout = if context.get_feature_flags().is_lazy_loading_enabled() {
-        // With lazy loading, propagate the error directly. This is because errors here are likely
-        // from metering, so we should not remap them in any way. Note that makes it possible to
-        // fail on constructing a very deep / large layout and not be charged, but this is already
-        // the case for regular execution, so we keep it simple. Also, charging more gas after
-        // out-of-gas failure in layout construction does not make any sense.
+        // lazy loading 下 layout 错误多半来自 metering/依赖限制，直接传播，避免重映射。
+        // 这意味着很深/很大的 layout 构造失败可能不会额外扣失败 gas；普通执行也已有
+        // 类似语义，并且 out-of-gas 后继续扣 gas 没有意义。
         //
-        // Example:
-        //   - Constructing layout runs into dependency limit.
-        //   - We cannot do `context.charge(BCS_TO_BYTES_FAILURE)?;` because then we can end up in
-        //     the state where out of gas and dependency limit are hit at the same time.
+        // 例：layout 构造撞到依赖限制；若再执行 `context.charge(BCS_TO_BYTES_FAILURE)?`，
+        // 可能同时命中 out-of-gas 和依赖限制。
         context.type_to_type_layout(arg_type)?
     } else {
         match context.type_to_type_layout(arg_type) {
@@ -84,8 +87,7 @@ fn native_to_bytes(
         }
     };
 
-    // TODO(#14175): Reading the reference performs a deep copy, and we can
-    //               implement it in a more efficient way.
+    // TODO(#14175): 读取引用会深拷贝，后续可实现更高效的序列化路径。
     let val = ref_to_val.read_ref()?;
 
     let function_value_extension = context.function_value_extension();
@@ -112,8 +114,7 @@ fn native_to_bytes(
  *
  *   gas cost: size_of(output)
  *
- *   If the getting the type layout or serialization results in error, a special failure
- *   cost is charged.
+ *   如果获取 type layout 或序列化失败，会额外扣 failure cost。
  *
  **************************************************************************************************/
 fn native_serialized_size(
@@ -134,7 +135,7 @@ fn native_serialized_size(
         Err(_) => {
             context.charge(BCS_SERIALIZED_SIZE_FAILURE)?;
 
-            // Re-use the same abort code as bcs::to_bytes.
+            // 与 bcs::to_bytes 复用同一个 abort code。
             return Err(SafeNativeError::abort(NFE_BCS_SERIALIZATION_FAILURE));
         },
     };
@@ -148,8 +149,7 @@ fn serialized_size_impl(
     reference: Reference,
     ty: &Type,
 ) -> PartialVMResult<usize> {
-    // TODO(#14175): Reading the reference performs a deep copy, and we can
-    //               implement it in a more efficient way.
+    // TODO(#14175): 读取引用会深拷贝，后续可实现更高效的 size 计算路径。
     let value = reference.read_ref()?;
     let ty_layout = context.type_to_type_layout(ty)?;
 
@@ -187,7 +187,7 @@ fn native_constant_serialized_size(
         Err(_) => {
             context.charge(BCS_SERIALIZED_SIZE_FAILURE)?;
 
-            // Re-use the same abort code as bcs::to_bytes.
+            // 与 bcs::to_bytes 复用同一个 abort code。
             return Err(SafeNativeError::abort(NFE_BCS_SERIALIZATION_FAILURE));
         },
     };

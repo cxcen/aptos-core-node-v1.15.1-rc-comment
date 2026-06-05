@@ -14,6 +14,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token_transfers 模块 `CancelOffer` 事件的 Rust 表示。
 pub struct CancelOffer {
     account: AccountAddress,
     to_address: AccountAddress,

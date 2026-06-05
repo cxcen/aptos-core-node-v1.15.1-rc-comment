@@ -14,6 +14,11 @@ use aptos_types::{
 };
 use derive_more::{Deref, DerefMut};
 
+/// 同一个版本上的状态内容和状态摘要。
+///
+/// `State` 承载执行和读取需要的内存层叠数据，`StateSummary` 承载可写入 ledger info
+/// 或 proof 的 root hash。构造时强制二者 `next_version` 相同，避免 save/commit
+/// 边界出现“状态值来自一个版本、root hash 来自另一个版本”的组合。
 #[derive(Clone, Debug, Deref)]
 pub struct StateWithSummary {
     #[deref]
@@ -96,9 +101,11 @@ impl StateWithSummary {
 
 #[derive(Clone, Debug, Deref, DerefMut)]
 pub struct LedgerStateWithSummary {
+    /// 最新状态，可能位于 checkpoint 之后的块中间版本。
     #[deref]
     #[deref_mut]
     latest: StateWithSummary,
+    /// 最近 checkpoint 状态，是生成可验证 state root 的边界。
     last_checkpoint: StateWithSummary,
 }
 

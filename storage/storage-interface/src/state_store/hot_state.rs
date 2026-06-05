@@ -11,22 +11,21 @@ use aptos_types::{
 use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
 
 pub(crate) struct HotStateLRU<'a> {
-    /// Max total number of items in the cache.
+    /// 该分片 hot cache 允许保留的最大条目数。
     capacity: NonZeroUsize,
-    /// The entire committed hot state. While this contains all the shards, this struct is supposed
-    /// to handle a single shard.
+    /// 已持久化的完整 hot state 视图；虽然底层能覆盖所有分片，本结构一次只处理一个分片。
     committed: Arc<dyn HotStateView>,
-    /// Additional entries resulted from previous speculative execution.
+    /// 之前 speculative execution 叠加出来、尚未成为本轮 pending 的条目。
     overlay: &'a LayeredMap<HashValue, StateSlot>,
-    /// The new entries from current execution.
+    /// 当前执行批次新增或改写的条目，最终会写入新的 `MapLayer`。
     pending: HashMap<HashValue, StateSlot>,
-    /// Points to the latest entry. `None` if empty.
+    /// 指向最新使用的条目；为空时 hot LRU 没有条目。
     head: Option<HashValue>,
-    /// Points to the oldest entry. `None` if empty.
+    /// 指向最久未使用的条目；evict 从这里开始。
     tail: Option<HashValue>,
-    /// Total number of items.
+    /// 当前分片 hot 条目总数。
     num_items: usize,
-    /// Sum of `StateSlot::size()` across all hot entries in this shard.
+    /// 当前分片所有 hot 条目的 `StateSlot::size()` 总和。
     total_value_bytes: usize,
 }
 
@@ -52,8 +51,10 @@ impl<'a> HotStateLRU<'a> {
         }
     }
 
-    /// Inserts a hot slot as the most recent entry. Returns the old `hot_since_version` if
-    /// replacing an existing hot entry.
+    /// 把 hot slot 插入为最新条目。
+    ///
+    /// 如果替换了已有 hot 条目，返回旧条目的 `hot_since_version`，供 hot state pruner
+    /// 识别被覆盖的持久化版本；如果是新晋升或新创建条目则返回 `None`。
     pub fn insert(&mut self, key: &StateKey, mut slot: StateSlot) -> Option<Version> {
         assert!(
             slot.is_hot(),
@@ -63,8 +64,8 @@ impl<'a> HotStateLRU<'a> {
             slot.state_key().is_none_or(|sk| key == sk),
             "Map key and embedded state_key must match."
         );
-        // Ensure state_key is populated. Slots loaded from the hot state DB don't carry
-        // the full key (only the hash), so patch it here while we have the key available.
+        // 确保 `state_key` 已填充。从 hot state DB 载入的 slot 只带 key hash，不带完整 key；
+        // 此处仍拿得到调用方传入的 key，因此在进入 LRU 链前补齐。
         if slot.state_key().is_none() {
             slot.set_state_key(key.clone());
         }
@@ -100,7 +101,10 @@ impl<'a> HotStateLRU<'a> {
         }
     }
 
-    /// Returns the list of entries evicted, beginning from the LRU.
+    /// 按 LRU 到更新的顺序返回被逐出的条目。
+    ///
+    /// 逐出的 slot 会在 `pending` 中转成 cold，以便本轮 state update 和后续 commit 能
+    /// 同时看到“链上仍有值”和“hot DB 中该条目应被删除”的状态。
     pub fn maybe_evict(&mut self) -> Vec<(HashValue, StateSlot)> {
         let mut current = match self.tail {
             Some(tail) => tail,
@@ -127,11 +131,13 @@ impl<'a> HotStateLRU<'a> {
         evicted
     }
 
-    /// Returns the deleted slot, or `None` if the key doesn't exist or is not hot.
+    /// 从 LRU 链中删除一个 hot 条目。
+    ///
+    /// 如果 key 不存在，或存在但已经是 cold slot，则返回 `None`。这样可以忽略同一批次中
+    /// 已经被逐出后留在 `pending`/`overlay` 的冷条目。
     fn delete(&mut self, key_hash: &HashValue) -> Option<StateSlot> {
-        // Fetch the slot corresponding to the given key. Note that `self.pending` and
-        // `self.overlay` may contain cold slots, like the ones recently evicted, and we need to
-        // ignore them.
+        // 读取目标 slot。`self.pending` 和 `self.overlay` 可能包含冷 slot，例如刚被逐出的
+        // 条目；这些条目不再属于 hot LRU 链，必须忽略。
         let old_slot = match self.get_slot(key_hash) {
             Some(slot) if slot.is_hot() => slot,
             _ => return None,
@@ -144,7 +150,7 @@ impl<'a> HotStateLRU<'a> {
                 self.pending.insert(*prev_key_hash, prev_slot);
             },
             None => {
-                // There is no newer entry. The current key was the head.
+                // 没有更新的条目，说明当前 key 是 head。
                 self.head = old_slot.next().copied();
             },
         }
@@ -156,7 +162,7 @@ impl<'a> HotStateLRU<'a> {
                 self.pending.insert(*next_key_hash, next_slot);
             },
             None => {
-                // There is no older entry. The current key was the tail.
+                // 没有更旧的条目，说明当前 key 是 tail。
                 self.tail = old_slot.prev().copied();
             },
         }
@@ -328,9 +334,8 @@ mod tests {
             tail: Option<HashValue>,
             num_items: usize,
         ) {
-            // For most of the logic we don't really care whether the data is in committed state or
-            // in the overlay, so we just merge everything directly to committed state, and keep
-            // the overlay empty.
+            // 测试关注 LRU 链语义，不区分数据来自 committed state 还是 overlay，因此直接把
+            // 更新合并进 committed state，并保持 overlay 为空。
             let mut locked = self.hot_state.lock().unwrap();
             for (key_hash, slot) in updates {
                 if slot.is_hot() {
@@ -403,8 +408,7 @@ mod tests {
             let mut tail = None;
             let mut num_items = 0;
             let mut total_value_bytes = 0;
-            // Use an unbounded cache because it can temporarily exceed the capacity in the middle
-            // of the block.
+            // 使用无界 cache 模拟块内临时超限；真实逻辑只会在 checkpoint 处统一逐出。
             let mut naive_lru = LruCache::unbounded();
 
             for updates in blocks {

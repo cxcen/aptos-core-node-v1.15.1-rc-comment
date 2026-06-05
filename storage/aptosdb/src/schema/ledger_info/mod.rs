@@ -1,16 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for LedgerInfoWithSignatures structure.
+//! 本模块定义 `LedgerInfoWithSignatures` 的物理存储 schema。
 //!
-//! Serialized LedgerInfoWithSignatures identified by `epoch`.
+//! key 是 epoch，value 是对应 epoch 的 ledger info 及签名集合。
 //! ```text
 //! |<---key--->|<---------------value------------->|
 //! | epoch | ledger_info_with_signatures bytes |
 //! ```
 //!
-//! `epoch` is serialized in big endian so that records in RocksDB will be in order of their
-//! numeric value.
+//! `epoch` 使用 big-endian 编码，保证按字节扫描时就是 epoch 递增顺序。
 
 use super::LEDGER_INFO_CF_NAME;
 use crate::schema::ensure_slice_len_eq;

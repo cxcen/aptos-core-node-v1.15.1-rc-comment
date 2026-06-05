@@ -32,8 +32,9 @@ fn negate_error<T>(result: BoundedMathResult<T>) -> BoundedMathResult<T> {
     })
 }
 
-// Unsigned operations operate on [0, max_value] range.
-// Signed operations operate on [-max_value, max_value] range.
+// 无符号操作限制在 [0, max_value]；有符号 delta 操作限制在 [-max_value, max_value]。
+// 这里不构造 VM error，只保留纯数学 overflow/underflow，调用方再映射成 Move abort、
+// speculative error 或 invariant violation。
 pub struct BoundedMath {
     max_value: u128,
 }
@@ -75,9 +76,7 @@ impl BoundedMath {
         left: &SignedU128,
         right: &SignedU128,
     ) -> BoundedMathResult<SignedU128> {
-        // Another useful macro, this time for merging deltas with different signs, such
-        // as +A-B and -A+B. In these cases we have to check which of A or B is greater
-        // and possibly flip a sign.
+        // 合并异号 delta（如 +A-B 或 -A+B）时，需要比较绝对值并可能翻转符号。
         macro_rules! update_different_sign {
             ($a:ident, $b:ident) => {
                 if $a >= $b {

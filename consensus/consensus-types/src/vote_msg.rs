@@ -8,15 +8,13 @@ use aptos_types::validator_verifier::ValidatorVerifier;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
-/// VoteMsg is the struct that is ultimately sent by the voter in response for
-/// receiving a proposal.
-/// VoteMsg carries the `LedgerInfo` of a block that is going to be committed in case this vote
-/// is gathers QuorumCertificate (see the detailed explanation in the comments of `LedgerInfo`).
+/// `VoteMsg` 是验证者响应 proposal 时在网络上传播的投票消息。
+/// 它携带实际投票材料和本地 `SyncInfo`；投票聚合成 QC 后才可作为排序/提交链条的一环。
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct VoteMsg {
-    /// The container for the vote (VoteData, LedgerInfo, Signature)
+    /// 实际投票材料，包含 `VoteData`、`LedgerInfo` 和签名。
     vote: Vote,
-    /// Sync info carries information about highest QC, TC and LedgerInfo
+    /// 发送方已知的最高 QC、timeout certificate 和 LedgerInfo。
     sync_info: SyncInfo,
 }
 
@@ -35,12 +33,12 @@ impl VoteMsg {
         Self { vote, sync_info }
     }
 
-    /// Container for actual voting material
+    /// 返回实际投票材料。
     pub fn vote(&self) -> &Vote {
         &self.vote
     }
 
-    /// SyncInfo of the given vote message
+    /// 返回该投票消息携带的 `SyncInfo`。
     pub fn sync_info(&self) -> &SyncInfo {
         &self.sync_info
     }
@@ -74,9 +72,8 @@ impl VoteMsg {
                 "2-chain Timeout hqc should be less or equal than the sync info hqc"
             );
         }
-        // We're not verifying SyncInfo here yet: we are going to verify it only in case we need
-        // it. This way we avoid verifying O(n) SyncInfo messages while aggregating the votes
-        // (O(n^2) signature verifications).
+        // 这里暂不完整验证 SyncInfo，只有真正需要用于同步/推进时才验证。
+        // 聚合投票时若逐个验证 O(n) 个 SyncInfo，会造成 O(n^2) 级签名验证开销。
         self.vote().verify(validator)
     }
 }

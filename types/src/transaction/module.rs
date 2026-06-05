@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 #[derive(Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
+/// 单个 Move 模块的字节码载荷。
 pub struct Module {
     #[serde(with = "serde_bytes")]
     code: Vec<u8>,
@@ -34,6 +35,7 @@ impl fmt::Debug for Module {
 }
 
 #[derive(Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
+/// Move 模块字节码的批量发布载荷。
 pub struct ModuleBundle {
     codes: Vec<Module>,
 }

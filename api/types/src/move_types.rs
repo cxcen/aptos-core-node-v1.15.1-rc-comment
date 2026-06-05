@@ -34,7 +34,7 @@ use std::{
 
 pub type ResourceGroup = BTreeMap<StructTag, Vec<u8>>;
 
-/// A parsed Move resource
+/// 已解析的 Move resource 的 API 表示。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MoveResource {
     #[serde(rename = "type")]
@@ -57,7 +57,7 @@ impl TryFrom<AnnotatedMoveStruct> for MoveResource {
 macro_rules! define_integer_type {
     ($n:ident, $t:ty, $d:literal) => {
         #[doc = $d]
-        #[doc = "Encoded as a string to encode into JSON."]
+        #[doc = "编码为字符串，以便写入 JSON。"]
         #[derive(Clone, Debug, Default, Eq, PartialEq, Copy)]
         pub struct $n(pub $t);
 
@@ -126,23 +126,15 @@ macro_rules! define_integer_type {
     };
 }
 
-define_integer_type!(U64, u64, "A string encoded U64.");
-define_integer_type!(U128, u128, "A string encoded U128.");
-define_integer_type!(
-    U256,
-    move_core_types::int256::U256,
-    "A string encoded U256."
-);
+define_integer_type!(U64, u64, "以字符串编码的 U64。");
+define_integer_type!(U128, u128, "以字符串编码的 U128。");
+define_integer_type!(U256, move_core_types::int256::U256, "以字符串编码的 U256。");
 
-define_integer_type!(I64, i64, "A string encoded I64.");
-define_integer_type!(I128, i128, "A string encoded I128.");
-define_integer_type!(
-    I256,
-    move_core_types::int256::I256,
-    "A string encoded I256."
-);
+define_integer_type!(I64, i64, "以字符串编码的 I64。");
+define_integer_type!(I128, i128, "以字符串编码的 I128。");
+define_integer_type!(I256, move_core_types::int256::I256, "以字符串编码的 I256。");
 
-/// Hex encoded bytes to allow for having bytes represented in JSON
+/// 十六进制编码字节，用于在 JSON 中表示 bytes。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HexEncodedBytes(pub Vec<u8>);
 
@@ -230,7 +222,7 @@ impl HexEncodedBytes {
     }
 }
 
-/// A JSON map representation of a Move struct's or closure's inner values
+/// Move struct 或 closure 内部值的 JSON map 表示。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveStructValue(pub BTreeMap<IdentifierWrapper, serde_json::Value>);
 
@@ -239,7 +231,7 @@ impl TryFrom<AnnotatedMoveStruct> for MoveStructValue {
 
     fn try_from(s: AnnotatedMoveStruct) -> anyhow::Result<Self> {
         let mut map = BTreeMap::new();
-        // This guarantees generated json is backwards compatible.
+        // 这保证生成的 JSON 与旧表示向后兼容。
         if s.ty_tag.is_option() {
             if let Some((_, name)) = &s.variant_info {
                 if name.to_string() == "None" {
@@ -353,10 +345,12 @@ impl TryFrom<AnnotatedMoveClosure> for MoveStructValue {
     }
 }
 
-/// An enum of the possible Move value types
+/// Move value 可能类型的 API 枚举。
+///
+/// 这是 REST JSON 可序列化的值表示，不是 VM 内部 `MoveValue` 的完整执行时表示。
 #[derive(Clone, Debug, PartialEq, Union)]
 pub enum MoveValue {
-    /// A u8 Move type
+    /// Move `u8` 值。
     U8(u8),
     U16(u16),
     U32(u32),
@@ -369,14 +363,14 @@ pub enum MoveValue {
     I64(I64),
     I128(I128),
     I256(I256),
-    /// A bool Move type
+    /// Move `bool` 值。
     Bool(bool),
     Address(Address),
-    /// A vector Move type.  May have any other [`MoveValue`] nested inside it
+    /// Move `vector` 值，可嵌套其它 [`MoveValue`]。
     Vector(Vec<MoveValue>),
     Bytes(HexEncodedBytes),
     Struct(MoveStructValue),
-    /// A string Move type
+    /// Move 字符串值。
     String(String),
 }
 
@@ -396,7 +390,7 @@ impl MoveValue {
             match String::from_utf8(bytes.clone()) {
                 Ok(string) => Ok(MoveValue::String(string)),
                 Err(_) => {
-                    // There's no real use in logging the error, since this is only done on output conversion
+                    // 这里只发生在输出转换阶段，记录该错误没有实际收益。
                     Ok(MoveValue::String(format!(
                         "Unparsable utf-8 {}",
                         HexEncodedBytes(bytes)
@@ -495,13 +489,13 @@ impl Serialize for MoveValue {
     }
 }
 
-/// A Move struct tag for referencing an onchain struct type
+/// 引用链上 Move struct type 的 Move struct tag。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoveStructTag {
     pub address: Address,
     pub module: IdentifierWrapper,
     pub name: IdentifierWrapper,
-    /// Generic type parameters associated with the struct
+    /// 与该 struct 关联的泛型类型参数。
     pub generic_type_params: Vec<MoveType>,
 }
 
@@ -626,62 +620,64 @@ impl TryFrom<&MoveStructTag> for StructTag {
     }
 }
 
-/// An enum of Move's possible types on-chain
+/// 链上 Move type 的 API 枚举。
+///
+/// 该枚举用于 REST schema、路径/查询解析和 JSON 转换。`Reference` 与
+/// `GenericTypeParam` 等变体是 API 解析容错的一部分，并不都能无损转换成 `TypeTag`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MoveType {
-    /// A bool type
+    /// `bool` 类型。
     Bool,
-    /// An 8-bit unsigned int
+    /// 8-bit unsigned int。
     U8,
-    /// A 16-bit unsigned int
+    /// 16-bit unsigned int。
     U16,
-    /// A 32-bit unsigned int
+    /// 32-bit unsigned int。
     U32,
-    /// A 64-bit unsigned int
+    /// 64-bit unsigned int。
     U64,
-    /// A 128-bit unsigned int
+    /// 128-bit unsigned int。
     U128,
-    /// A 256-bit unsigned int
+    /// 256-bit unsigned int。
     U256,
-    /// An 8-bit signed int
+    /// 8-bit signed int。
     I8,
-    /// A 16-bit signed int
+    /// 16-bit signed int。
     I16,
-    /// A 32-bit signed int
+    /// 32-bit signed int。
     I32,
-    /// A 64-bit signed int
+    /// 64-bit signed int。
     I64,
-    /// A 128-bit signed int
+    /// 128-bit signed int。
     I128,
-    /// A 256-bit signed int
+    /// 256-bit signed int。
     I256,
-    /// A 32-byte account address
+    /// 32-byte account address。
     Address,
-    /// An account signer
+    /// account signer。
     Signer,
-    /// A Vector of [`MoveType`]
+    /// [`MoveType`] 的 Vector。
     Vector { items: Box<MoveType> },
-    /// A struct of [`MoveStructTag`]
+    /// [`MoveStructTag`] 表示的 struct。
     Struct(MoveStructTag),
-    /// A function
+    /// function type。
     Function {
         args: Vec<MoveType>,
         results: Vec<MoveType>,
         abilities: AbilitySet,
     },
-    /// A generic type param with index
+    /// 带 index 的泛型类型参数。
     GenericTypeParam { index: u16 },
-    /// A reference
+    /// reference type。
     Reference { mutable: bool, to: Box<MoveType> },
-    /// A move type that couldn't be parsed
+    /// 无法解析的 Move type。
     ///
-    /// This prevents the parser from just throwing an error because one field
-    /// was unparsable, and gives the value in it.
+    /// 这避免因为单个字段无法解析就让整个解析失败，并保留原始值供 API 输出。
     Unparsable(String),
 }
 
-/// Maximum number of recursive types - Same as (non-public)
-/// move_core_types::safe_serialize::MAX_TYPE_TAG_NESTING
+/// 允许的最大递归类型层数，与非公开的
+/// `move_core_types::safe_serialize::MAX_TYPE_TAG_NESTING` 保持一致。
 pub const MAX_RECURSIVE_TYPES_ALLOWED: u8 = 8;
 
 impl VerifyInputWithRecursion for MoveType {
@@ -711,12 +707,11 @@ impl VerifyInputWithRecursion for MoveType {
 }
 
 impl MoveType {
-    /// Returns corresponding JSON data type for the value of `MoveType`
+    /// 返回 `MoveType` 对应值在 JSON 中应使用的数据类型说明。
     ///
-    /// This type notation here, is just to explain to the user in error messages the type that needs
-    /// to be passed in to represent the value.  So it is represented as `JsonType<MoveType>`, where
-    /// `JsonType` is the value to be passed in as JSON, and `MoveType` is the move type it is converting
-    /// into.
+    /// 这里的类型记法只用于错误消息，告诉用户应传入哪种 JSON 值来表示目标 Move 值。
+    /// 形式为 `JsonType<MoveType>`：`JsonType` 是需要传入的 JSON 形状，
+    /// `MoveType` 是最终要转换成的 Move type。
     pub fn json_type_name(&self) -> String {
         match self {
             MoveType::U8 => "integer<u8>".to_owned(),
@@ -744,7 +739,7 @@ impl MoveType {
                 "string<move_struct_tag_id>".to_owned()
             },
             MoveType::Function { .. } => {
-                // TODO(#15664): what to put here for functions?
+                // TODO(#15664): function type 这里应该展示什么？
                 "string<move_function_id>".to_owned()
             },
             MoveType::Reference { mutable: _, to } => to.json_type_name(),
@@ -801,12 +796,10 @@ impl fmt::Display for MoveType {
     }
 }
 
-// This function cannot handle the full range of types that MoveType can
-// represent. Internally, it uses parse_type_tag, which cannot handle references
-// or generic type parameters. This function adds nominal support for references
-// on top of parse_type_tag, but it still does not work for generic type params.
-// For that, we have the Unparsable variant of MoveType, so the deserialization
-// doesn't fail when dealing with these values.
+// 该函数不能处理 `MoveType` 可表示的完整类型范围。内部使用的 parse_type_tag 不能处理
+// references 或 generic type parameters。本函数在 parse_type_tag 之上增加了名义上的
+// reference 支持，但仍不能处理 generic type params。为此保留 `MoveType::Unparsable`
+// 变体，避免遇到这些值时反序列化整体失败。
 impl FromStr for MoveType {
     type Err = anyhow::Error;
 
@@ -821,9 +814,7 @@ impl FromStr for MoveType {
             s = &s[4..];
             is_mut = true;
         }
-        // Previously this would just crap out, but this meant the API could
-        // return a serialized version of an object and not be able to
-        // deserialize it using that same object.
+        // 过去这里会直接失败，导致 API 能返回某对象的序列化版本，却无法再用同一对象反序列化。
         let inner = match parse_type_tag(s) {
             Ok(inner) => (&inner).into(),
             Err(_e) => MoveType::Unparsable(s.to_string()),
@@ -845,7 +836,7 @@ impl Serialize for MoveType {
     }
 }
 
-// This deserialization has limitations, see the FromStr impl for MoveType.
+// 此反序列化存在限制，见 MoveType 的 FromStr 实现。
 impl<'de> Deserialize<'de> for MoveType {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -984,16 +975,16 @@ impl TryFrom<&MoveType> for TypeTag {
     }
 }
 
-/// A Move module
+/// Move module 的 API 表示。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MoveModule {
     pub address: Address,
     pub name: IdentifierWrapper,
-    /// Friends of the module
+    /// module 的 friends。
     pub friends: Vec<MoveModuleId>,
-    /// Public functions of the module
+    /// module 暴露的函数。
     pub exposed_functions: Vec<MoveFunction>,
-    /// Structs of the module
+    /// module 定义的 structs。
     pub structs: Vec<MoveStruct>,
 }
 
@@ -1011,10 +1002,9 @@ impl From<CompiledModule> for MoveModule {
             exposed_functions: m
                 .function_defs
                 .iter()
-                // Return all entry, view, or public functions.
-                // Private entry functions are still callable by entry function
-                // transactions so they should be included. Similarly, private view
-                // functions can be called via the view function API endpoint.
+                // 返回所有 entry、view 或 public 函数。private entry function 仍可通过
+                // entry function transaction 调用，因此应包含；同理，private view function
+                // 可通过 view function API endpoint 调用。
                 .filter(|def| {
                     def.is_entry
                         || match def.visibility {
@@ -1037,7 +1027,7 @@ impl From<CompiledModule> for MoveModule {
     }
 }
 
-/// A Move module Id
+/// Move module Id。
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct MoveModuleId {
     pub address: Address,
@@ -1107,42 +1097,40 @@ impl<'de> Deserialize<'de> for MoveModuleId {
     }
 }
 
-/// A move struct
+/// Move struct 的 API 表示。
 //
-// Note: In a perfect world is_enum would not be necessary and instead we would use an
-// enum to represent regular struct vs enum. But for backwards compatibility we instead
-// have separate fields, `fields` for a regular struct and `variants` for an enum.
+// 注意：理想情况下不需要 is_enum，而是用 enum 区分普通 struct 与 enum。为保持向后兼容，
+// 这里保留独立字段：普通 struct 使用 `fields`，enum 使用 `variants`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MoveStruct {
     pub name: IdentifierWrapper,
-    /// Whether the struct is a native struct of Move
+    /// 该 struct 是否为 Move native struct。
     pub is_native: bool,
-    /// Whether the struct is marked with the #[event] annotation
+    /// 该 struct 是否带有 `#[event]` annotation。
     pub is_event: bool,
-    /// Whether the struct is an enum (i.e. enum MyEnum vs struct MyStruct).
+    /// 该 struct 是否为 enum，即 `enum MyEnum` 相对于 `struct MyStruct`。
     pub is_enum: bool,
-    /// Abilities associated with the struct
+    /// 与该 struct 关联的 abilities。
     pub abilities: Vec<MoveAbility>,
-    /// Generic types associated with the struct
+    /// 与该 struct 关联的泛型类型。
     pub generic_type_params: Vec<MoveStructGenericTypeParam>,
-    /// Fields associated with the struct
+    /// 与该 struct 关联的字段。
     pub fields: Vec<MoveStructField>,
-    /// Variants of the enum. Only populated when `is_enum` is true.
+    /// enum 的 variants。仅当 `is_enum` 为 true 时填充。
     pub variants: Vec<MoveStructVariant>,
 }
 
-/// A single variant of a Move enum.
+/// Move enum 的单个 variant。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MoveStructVariant {
     pub name: IdentifierWrapper,
-    /// Fields associated with the variant, if any.
+    /// 与该 variant 关联的字段；可能为空。
     pub fields: Vec<MoveStructField>,
 }
 
-/// A move ability e.g. drop, store
-// TODO: Consider finding a way to derive NewType here instead of using the
-// custom macro, since some of the enum type information (such as the
-// variants) is currently being lost.
+/// Move ability，例如 drop、store。
+// TODO: 考虑找出在这里 derive NewType 的方式，替代自定义宏；当前会丢失部分 enum 类型信息，
+// 例如 variants。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoveAbility(pub Ability);
 
@@ -1200,12 +1188,12 @@ impl<'de> Deserialize<'de> for MoveAbility {
     }
 }
 
-/// Move generic type param
+/// Move struct 的泛型类型参数。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MoveStructGenericTypeParam {
-    /// Move abilities tied to the generic type param and associated with the type that uses it
+    /// 绑定到该泛型类型参数、并与使用它的类型关联的 Move abilities。
     pub constraints: Vec<MoveAbility>,
-    /// Whether the type is a phantom type
+    /// 该类型是否为 phantom type。
     #[oai(skip)]
     pub is_phantom: bool,
 }
@@ -1223,7 +1211,7 @@ impl From<&StructTypeParameter> for MoveStructGenericTypeParam {
     }
 }
 
-/// Move struct field
+/// Move struct 字段。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MoveStructField {
     pub name: IdentifierWrapper,
@@ -1232,20 +1220,20 @@ pub struct MoveStructField {
     pub typ: MoveType,
 }
 
-/// Move function
+/// Move function 的 API 表示。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MoveFunction {
     pub name: IdentifierWrapper,
     pub visibility: MoveFunctionVisibility,
-    /// Whether the function can be called as an entry function directly in a transaction
+    /// 该函数是否可在交易中作为 entry function 直接调用。
     pub is_entry: bool,
-    /// Whether the function is a view function or not
+    /// 该函数是否为 view function。
     pub is_view: bool,
-    /// Generic type params associated with the Move function
+    /// 与该 Move function 关联的泛型类型参数。
     pub generic_type_params: Vec<MoveFunctionGenericTypeParam>,
-    /// Parameters associated with the move function
+    /// 与该 Move function 关联的参数。
     pub params: Vec<MoveType>,
-    /// Return type of the function
+    /// 函数返回类型。
     #[serde(rename = "return")]
     #[oai(rename = "return")]
     pub return_: Vec<MoveType>,
@@ -1274,16 +1262,16 @@ impl From<&CompiledScript> for MoveFunction {
     }
 }
 
-/// Move function visibility
+/// Move function 可见性。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]
 #[oai(rename_all = "snake_case")]
 pub enum MoveFunctionVisibility {
-    /// Visible only by this module
+    /// 仅本 module 可见。
     Private,
-    /// Visible by all modules
+    /// 所有 modules 可见。
     Public,
-    /// Visible by friend modules
+    /// friend modules 可见。
     Friend,
 }
 
@@ -1307,10 +1295,10 @@ impl From<MoveFunctionVisibility> for Visibility {
     }
 }
 
-/// Move function generic type param
+/// Move function 的泛型类型参数。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MoveFunctionGenericTypeParam {
-    /// Move abilities tied to the generic type param and associated with the function that uses it
+    /// 绑定到该泛型类型参数、并与使用它的函数关联的 Move abilities。
     pub constraints: Vec<MoveAbility>,
 }
 
@@ -1322,12 +1310,11 @@ impl From<&AbilitySet> for MoveFunctionGenericTypeParam {
     }
 }
 
-/// Move module bytecode along with it's ABI
+/// Move module bytecode 及其 ABI。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MoveModuleBytecode {
     pub bytecode: HexEncodedBytes,
-    // We don't need deserialize MoveModule as it should be serialized
-    // from `bytecode`.
+    // 不需要反序列化 MoveModule；它应由 `bytecode` 解析并序列化输出。
     #[serde(skip_deserializing)]
     pub abi: Option<MoveModule>,
 }
@@ -1353,9 +1340,8 @@ impl MoveModuleBytecode {
     #[allow(clippy::unnecessary_fallible_conversions)]
     pub fn try_parse_abi(mut self) -> anyhow::Result<Self> {
         if self.abi.is_none() {
-            // Ignore error, because it is possible a transaction module payload contains
-            // invalid bytecode.
-            // So we ignore the error and output bytecode without abi.
+            // 忽略错误，因为 transaction module payload 可能包含无效 bytecode。
+            // 这种情况下输出不带 abi 的 bytecode。
             if let Ok(module) = CompiledModule::deserialize(self.bytecode.inner()) {
                 self.abi = Some(module.try_into()?);
             }
@@ -1370,12 +1356,11 @@ impl From<Module> for MoveModuleBytecode {
     }
 }
 
-/// Move script bytecode
+/// Move script bytecode。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MoveScriptBytecode {
     pub bytecode: HexEncodedBytes,
-    // We don't need deserialize MoveModule as it should be serialized
-    // from `bytecode`.
+    // 不需要反序列化 MoveFunction；它应由 `bytecode` 解析并序列化输出。
     #[serde(skip_deserializing)]
     pub abi: Option<MoveFunction>,
 }
@@ -1400,9 +1385,8 @@ impl MoveScriptBytecode {
 
     pub fn try_parse_abi(mut self) -> Self {
         if self.abi.is_none() {
-            // ignore error, because it is possible a transaction script payload contains
-            // invalid bytecode.
-            // So we ignore the error and output bytecode without abi.
+            // 忽略错误，因为 transaction script payload 可能包含无效 bytecode。
+            // 这种情况下输出不带 abi 的 bytecode。
             if let Ok(script) = CompiledScript::deserialize(self.bytecode.inner()) {
                 self.abi = Some((&script).into());
             }
@@ -1411,7 +1395,7 @@ impl MoveScriptBytecode {
     }
 }
 
-/// Entry function id
+/// Entry function id。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryFunctionId {
     pub module: MoveModuleId,

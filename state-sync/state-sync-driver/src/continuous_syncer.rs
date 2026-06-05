@@ -26,27 +26,32 @@ use aptos_types::{
 };
 use std::{sync::Arc, time::Duration};
 
-/// A simple component that manages the continuous syncing of the node
+/// 管理节点 bootstrap 之后的连续同步。
+///
+/// `ContinuousSyncer` 维护当前 data stream 和一份 speculative stream state。它从 data streaming
+/// service 拉取交易或输出，先验证 payload 版本和 ledger proof，再交给 `StorageSynchronizer`
+/// 执行或 apply。stream 失败、payload 不匹配或 storage synchronizer 报错时，会终止当前 stream，
+/// 并在下一轮 progress tick 重新选择数据流。
 pub struct ContinuousSyncer<StorageSyncer, StreamingClient> {
-    // The currently active data stream (provided by the data streaming service)
+    // 当前活跃 data stream，由 data streaming service 创建并在 reset 时显式终止。
     active_data_stream: Option<DataStreamListener>,
 
-    // The config of the state sync driver
+    // driver 配置快照，决定同步模式、超时和单轮处理通知数量。
     driver_configuration: DriverConfiguration,
 
-    // The handler for output fallback behaviour
+    // 输出回退控制器；交易执行失败或超时后可切换为 apply outputs。
     output_fallback_handler: OutputFallbackHandler,
 
-    // The speculative state tracking the active data stream
+    // 当前 stream 的推测状态，记录预期下一个版本和已验证 epoch state。
     speculative_stream_state: Option<SpeculativeStreamState>,
 
-    // The client through which to stream data from the Aptos network
+    // 通过它从网络创建/终止 data stream。
     streaming_client: StreamingClient,
 
-    // The interface to read from storage
+    // 只读存储接口，用于获取本地 pre-committed 版本和 epoch state。
     storage: Arc<dyn DbReader>,
 
-    // The storage synchronizer used to update local storage
+    // 将验证后的交易或输出写入本地存储的同步器。
     storage_synchronizer: StorageSyncer,
 }
 
@@ -73,51 +78,59 @@ impl<
         }
     }
 
-    /// Checks if the continuous syncer is able to make progress
+    /// 推动连续同步前进一小步。
+    ///
+    /// 如果已有 stream，则尽量消费待处理 notification；如果 storage synchronizer 仍有 pending
+    /// chunk，则等待它 drain；否则创建新的 stream。这样可以避免在上一个 chunk 尚未提交时启动
+    /// 新的推测状态。
     pub async fn drive_progress(
         &mut self,
         consensus_sync_request: Arc<Mutex<Option<ConsensusSyncRequest>>>,
     ) -> Result<(), Error> {
         if self.active_data_stream.is_some() {
-            // We have an active data stream. Process any notifications!
+            // 已有 stream，直接处理其中可用的数据通知。
             self.process_active_stream_notifications(consensus_sync_request)
                 .await
         } else if self.storage_synchronizer.pending_storage_data() {
-            // Wait for any pending data to be processed
+            // synchronizer pipeline 尚未清空，等待下一次 tick，避免建立新 stream 后与旧 chunk 交错。
             sample!(
                 SampleRate::Duration(Duration::from_secs(PENDING_DATA_LOG_FREQ_SECS)),
                 info!("Waiting for the storage synchronizer to handle pending data!")
             );
             Ok(())
         } else {
-            // Fetch a new data stream to start streaming data
+            // 没有活跃 stream 且本地 pipeline 已清空，可以重新向 streaming service 请求数据。
             self.initialize_active_data_stream(consensus_sync_request)
                 .await
         }
     }
 
-    /// Initializes an active data stream so that we can begin to process notifications
+    /// 初始化一个新的活跃 data stream。
+    ///
+    /// 初始化前会 reset chunk executor，清掉上一个 stream 可能遗留的推测执行状态。新 stream 的起点
+    /// 来自本地 pre-committed version/epoch；如果 consensus 有 active target request，会把 target
+    /// 传给 streaming service 作为上界。
     async fn initialize_active_data_stream(
         &mut self,
         consensus_sync_request: Arc<Mutex<Option<ConsensusSyncRequest>>>,
     ) -> Result<(), Error> {
-        // Reset the chunk executor to flush any invalid state currently held in-memory
+        // 清空 chunk executor 的内存状态，避免旧 stream 的失败执行影响新 stream。
         self.storage_synchronizer.reset_chunk_executor()?;
 
-        // Fetch the highest synced version and epoch (in storage)
+        // 从存储读取当前同步起点。
         let (highest_synced_version, highest_synced_epoch) =
             self.get_highest_synced_version_and_epoch()?;
 
-        // Fetch the highest epoch state (in storage)
+        // 读取当前最高 epoch state，用于后续验证 ledger info 签名链。
         let highest_epoch_state = utils::fetch_latest_epoch_state(self.storage.clone())?;
 
-        // Fetch the consensus sync request target (if there is one)
+        // 如果 consensus 正在等待特定目标，把目标传给 streaming service 限制数据流范围。
         let sync_request_target = consensus_sync_request
             .lock()
             .as_ref()
             .and_then(|sync_request| sync_request.get_sync_target());
 
-        // Initialize a new active data stream
+        // 根据配置模式创建 stream：执行交易、应用输出，或二者自动回退。
         let active_data_stream = match self.get_continuous_syncing_mode() {
             ContinuousSyncingMode::ApplyTransactionOutputs => {
                 self.streaming_client
@@ -179,7 +192,10 @@ impl<
         Ok(())
     }
 
-    /// Attempts to fetch a data notification from the active stream
+    /// 从当前活跃 stream 拉取下一条 data notification。
+    ///
+    /// 如果连续超时超过配置上限，会终止当前 stream 并返回错误；下一轮 progress 会重新建流并选择
+    /// 新的 peer/request。
     async fn fetch_next_data_notification(&mut self) -> Result<DataNotification, Error> {
         let max_stream_wait_time_ms = self.driver_configuration.config.max_stream_wait_time_ms;
         let max_num_stream_timeouts = self.driver_configuration.config.max_num_stream_timeouts;
@@ -190,21 +206,24 @@ impl<
         )
         .await;
         if matches!(result, Err(Error::CriticalDataStreamTimeout(_))) {
-            // If the stream has timed out too many times, we need to reset it
+            // 超时次数过多说明该 stream 不再可靠，终止它并让下一轮重新选择。
             warn!("Resetting the currently active data stream due to too many timeouts!");
             self.reset_active_stream(None).await?;
         }
         result
     }
 
-    /// Processes any notifications already pending on the active stream
+    /// 处理当前 stream 上已经可用的一批 notification。
+    ///
+    /// 单轮最多处理 `max_consecutive_stream_notifications` 条，防止 state sync 长时间占用 driver 主
+    /// 循环而饿死 consensus/client/error 通知。
     async fn process_active_stream_notifications(
         &mut self,
         consensus_sync_request: Arc<Mutex<Option<ConsensusSyncRequest>>>,
     ) -> Result<(), Error> {
         let state_sync_driver_config = &self.driver_configuration.config;
         for _ in 0..state_sync_driver_config.max_consecutive_stream_notifications {
-            // Fetch and process any data notifications
+            // 拉取一条通知并按 payload 类型分发。
             let data_notification = self.fetch_next_data_notification().await?;
             match data_notification.data_payload {
                 DataPayload::ContinuousTransactionOutputsWithProof(
@@ -258,12 +277,15 @@ impl<
         Ok(())
     }
 
-    /// Returns the continuous syncing mode of the node
+    /// 返回当前节点配置的连续同步模式。
     fn get_continuous_syncing_mode(&self) -> ContinuousSyncingMode {
         self.driver_configuration.config.continuous_syncing_mode
     }
 
-    /// Returns the highest synced version and epoch in storage
+    /// 返回存储中最高 pre-committed 版本和当前 epoch。
+    ///
+    /// 该版本作为下一个 stream 的起点，可能领先于 latest committed ledger info；driver 在与
+    /// consensus 交接时会额外等待二者对齐。
     fn get_highest_synced_version_and_epoch(&self) -> Result<(Version, Epoch), Error> {
         let highest_synced_version = utils::fetch_pre_committed_version(self.storage.clone())?;
         let highest_synced_epoch = utils::fetch_latest_epoch_state(self.storage.clone())?.epoch;
@@ -271,7 +293,11 @@ impl<
         Ok((highest_synced_version, highest_synced_epoch))
     }
 
-    /// Process a single transaction or transaction output data payload
+    /// 处理单个交易或交易输出 payload。
+    ///
+    /// 先校验 payload 起始版本，再校验证明 ledger info；验证通过后才把数据交给
+    /// `StorageSynchronizer`。成功后更新 speculative stream state，使下一条 payload 必须从紧邻
+    /// 后续版本开始。
     async fn process_transaction_or_output_payload(
         &mut self,
         consensus_sync_request: Arc<Mutex<Option<ConsensusSyncRequest>>>,
@@ -281,7 +307,7 @@ impl<
         transaction_outputs_with_proof: Option<TransactionOutputListWithProofV2>,
         payload_start_version: Option<Version>,
     ) -> Result<(), Error> {
-        // Verify the payload starting version
+        // 校验 payload 起始版本是否等于本 stream 预期的下一版本。
         let payload_start_version = self
             .verify_payload_start_version(
                 notification_metadata.notification_id,
@@ -289,7 +315,7 @@ impl<
             )
             .await?;
 
-        // Verify the given proof ledger info
+        // 校验 payload 使用的证明 ledger info 是否处在可信 epoch 链上，且没有越过 consensus 目标。
         self.verify_proof_ledger_info(
             consensus_sync_request.clone(),
             notification_metadata.notification_id,
@@ -297,7 +323,7 @@ impl<
         )
         .await?;
 
-        // Execute/apply and commit the transactions/outputs
+        // 按配置执行交易或应用输出，并把结果送入 storage synchronizer pipeline。
         let num_transactions_or_outputs = match self.get_continuous_syncing_mode() {
             ContinuousSyncingMode::ApplyTransactionOutputs => {
                 if let Some(transaction_outputs_with_proof) = transaction_outputs_with_proof {
@@ -375,7 +401,7 @@ impl<
         };
         let synced_version = payload_start_version
             .checked_add(num_transactions_or_outputs as u64)
-            .and_then(|version| version.checked_sub(1)) // synced_version = start + num txns/outputs - 1
+            .and_then(|version| version.checked_sub(1)) // synced_version = 起始版本 + 数量 - 1。
             .ok_or_else(|| Error::IntegerOverflow("The synced version has overflown!".into()))?;
         let speculative_stream_state = self.get_speculative_stream_state()?;
         speculative_stream_state.update_synced_version(synced_version);
@@ -384,13 +410,16 @@ impl<
         Ok(())
     }
 
-    /// Verifies the first payload version matches the version we wish to sync
+    /// 校验 payload 的首版本是否等于当前 stream 期望同步的版本。
+    ///
+    /// 缺失或不匹配都会终止 stream 并把反馈发回 data streaming service；继续使用该 stream 可能会
+    /// 在本地制造版本空洞或重复执行。
     async fn verify_payload_start_version(
         &mut self,
         notification_id: NotificationId,
         payload_start_version: Option<Version>,
     ) -> Result<Version, Error> {
-        // Compare the payload start version with the expected version
+        // 与 speculative state 维护的下一版本进行比较。
         let expected_version = self
             .get_speculative_stream_state()?
             .expected_next_version()?;
@@ -420,15 +449,17 @@ impl<
         }
     }
 
-    /// Verifies the given ledger info to be used as a transaction or transaction
-    /// output chunk proof. If verification fails, the active stream is terminated.
+    /// 校验交易或输出 chunk 使用的证明 ledger info。
+    ///
+    /// 如果 consensus 正在等待指定 target，证明版本不能高于该 target；随后再用 speculative epoch
+    /// state 验证 ledger info 签名链。任何失败都会终止当前 stream。
     async fn verify_proof_ledger_info(
         &mut self,
         consensus_sync_request: Arc<Mutex<Option<ConsensusSyncRequest>>>,
         notification_id: NotificationId,
         ledger_info_with_signatures: &LedgerInfoWithSignatures,
     ) -> Result<(), Error> {
-        // If we're syncing to a specific target, verify the ledger info isn't too high
+        // target sync request 存在时，禁止 stream 交付超过 target 的 ledger proof。
         let sync_request_target = consensus_sync_request
             .lock()
             .as_ref()
@@ -449,7 +480,7 @@ impl<
             }
         }
 
-        // Verify the ledger info state and signatures
+        // 使用当前 speculative epoch state 验证 ledger info 和签名。
         if let Err(error) = self
             .get_speculative_stream_state()?
             .verify_ledger_info_with_signatures(ledger_info_with_signatures)
@@ -465,13 +496,15 @@ impl<
         }
     }
 
-    /// Handles the end of stream notification or an invalid payload by
-    /// terminating the stream appropriately.
+    /// 处理 stream 结束或意外 payload。
+    ///
+    /// `EndOfStream` 是正常关闭，其他 payload 类型表示 streaming service 违反了当前 request 的
+    /// 约定，需要以错误反馈终止 stream。
     async fn handle_end_of_stream_or_invalid_payload(
         &mut self,
         data_notification: DataNotification,
     ) -> Result<(), Error> {
-        // Calculate the feedback based on the notification
+        // 根据 payload 类型构造返回给 streaming service 的反馈。
         let notification_feedback = match data_notification.data_payload {
             DataPayload::EndOfStream => NotificationFeedback::EndOfStream,
             _ => NotificationFeedback::PayloadTypeIsIncorrect,
@@ -479,34 +512,40 @@ impl<
         let notification_and_feedback =
             NotificationAndFeedback::new(data_notification.notification_id, notification_feedback);
 
-        // Reset the stream
+        // 终止 stream 并清理 speculative state。
         self.reset_active_stream(Some(notification_and_feedback))
             .await?;
 
-        // Return an error if the payload was invalid
+        // 正常结束不算错误；payload 类型不匹配需要让 driver 记录失败并下轮重试。
         match data_notification.data_payload {
             DataPayload::EndOfStream => Ok(()),
             _ => Err(Error::InvalidPayload("Unexpected payload type!".into())),
         }
     }
 
-    /// Returns the speculative stream state
+    /// 返回当前 stream 的 speculative state。
+    ///
+    /// 没有活跃 stream 时该状态必须不存在；调用者若在未初始化 stream 时访问，会得到
+    /// `UnexpectedError`，说明 driver 状态机调用顺序错误。
     fn get_speculative_stream_state(&mut self) -> Result<&mut SpeculativeStreamState, Error> {
         self.speculative_stream_state.as_mut().ok_or_else(|| {
             Error::UnexpectedError("Speculative stream state does not exist!".into())
         })
     }
 
-    /// Handles the storage synchronizer error sent by the driver
+    /// 处理 driver 转发的 storage synchronizer 错误。
+    ///
+    /// 错误会使当前 stream 被反馈为无效；如果配置允许交易/输出二选一，则进入 outputs fallback，
+    /// 后续重新建流会优先请求 transaction outputs。
     pub async fn handle_storage_synchronizer_error(
         &mut self,
         notification_and_feedback: NotificationAndFeedback,
     ) -> Result<(), Error> {
-        // Reset the active stream
+        // 先终止当前 stream，确保后续不会继续消费同一 notification 序列。
         self.reset_active_stream(Some(notification_and_feedback))
             .await?;
 
-        // Fallback to output syncing if we need to
+        // 需要时切换到输出同步，避免继续走本地 VM 执行路径。
         if let ContinuousSyncingMode::ExecuteTransactionsOrApplyOutputs =
             self.get_continuous_syncing_mode()
         {
@@ -521,7 +560,10 @@ impl<
         Ok(())
     }
 
-    /// Resets the currently active data stream and speculative state
+    /// 重置当前 active data stream 和 speculative state。
+    ///
+    /// 如果提供 `notification_and_feedback`，会先通知 streaming service 终止对应 stream；无反馈重置
+    /// 用于本地超时或控制流切换。函数返回后不会保留任何旧 stream 的版本预期。
     pub async fn reset_active_stream(
         &mut self,
         notification_and_feedback: Option<NotificationAndFeedback>,

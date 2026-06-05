@@ -34,6 +34,10 @@ pub enum SecretShareAggregationResult {
     },
 }
 
+/// 单个 round 的 secret share 聚合器。
+///
+/// 聚合需要达到配置阈值并包含 self share；如果后台聚合或解密 key 校验失败，会剔除坏 share，
+/// 在剩余权重不足时把幸存 share 返回 store，等待后续 share 触发重试。
 pub struct SecretShareAggregator {
     self_author: Author,
     shares: HashMap<Author, SecretShare>,
@@ -192,7 +196,7 @@ enum SecretShareItem {
     Decided {
         self_share: SecretShare,
     },
-    /// Round had no encrypted txns; key derivation skipped, further shares rejected.
+    /// 该 round 无加密交易，已跳过 key 派生；后续 share 会被拒绝。
     Skipped,
 }
 
@@ -261,6 +265,8 @@ impl SecretShareItem {
                     metadata,
                     share_aggregator,
                 },
+                // 进入 Aggregating 只代表阈值和 self share 前置条件满足，后台任务仍需完成重构并校验
+                // 解密 key；在成功回调前不能把该 round 当作已决定。
                 Either::Right(self_share) => Self::Aggregating {
                     metadata,
                     self_share,
@@ -281,6 +287,8 @@ impl SecretShareItem {
     fn aggregation_succeeded(&mut self) {
         let item = std::mem::replace(self, Self::new(Author::ONE));
         let new_item = match item {
+            // 只有后台 aggregate_and_verify 成功后才保存 self share 为 Decided，后续请求可以复用它；
+            // 失败路径会回到 PendingDecision，并把聚合期间到达的 share 重新合并。
             SecretShareItem::Aggregating { self_share, .. } => Self::Decided { self_share },
             other @ (SecretShareItem::PendingMetadata(_)
             | SecretShareItem::PendingDecision { .. }
@@ -306,8 +314,7 @@ impl SecretShareItem {
                 pending_shares,
             } => {
                 let mut aggregator = SecretShareAggregator::new(*self_share.author());
-                // Add pending (unverified) first, then surviving (verified).
-                // HashMap::insert overwrites, so verified shares take priority.
+                // 先加入聚合期间新到的未验证 share，再加入幸存的已验证 share；HashMap 覆盖保证已验证版本优先。
                 for (_author, (share, weight)) in pending_shares {
                     aggregator.add_share(share, weight);
                 }
@@ -393,13 +400,12 @@ impl SecretShareItem {
     }
 }
 
-/// Per-epoch store that tracks secret share aggregation state for each round.
-/// Remote shares can accumulate here while the self-share derivation is still
-/// in flight. Once enough shares arrive and the self share is added,
-/// aggregation produces a `SecretSharedKey` sent via `decision_tx`.
+/// 每个 epoch 的 secret share 聚合状态存储。
 ///
-/// Note: there is no garbage collection of items after they're decided. They
-/// are kept around until the epoch ends.
+/// 远端 share 可在本地 self-share 派生完成前到达并累积；当 self share 加入且权重满足阈值后，
+/// 后台聚合生成 `SecretSharedKey` 并通过 `decision_tx` 返回 manager。
+///
+/// 当前没有对已决定条目的独立 GC；它们会保留到 epoch 结束或 reset 裁剪。
 pub struct SecretShareStore {
     epoch: u64,
     self_author: Author,
@@ -432,8 +438,7 @@ impl SecretShareStore {
 
     pub fn reset(&mut self, round: u64) {
         self.update_highest_known_round(round);
-        // remove future rounds items in case they're already decided
-        // otherwise if the block re-enters the queue, it'll be stuck
+        // 删除目标 round 及之后的条目；如果这些 round 已 Decided，block 重新入队会被旧状态卡住。
         let _ = self.secret_share_map.split_off(&round);
     }
 
@@ -468,7 +473,7 @@ impl SecretShareStore {
             "Share from future round"
         );
 
-        // TODO(ibalajiarun): Make sure to garbage collect the items after they're decided.
+        // TODO(ibalajiarun): 已决定条目仍需补充 GC，避免在长 epoch 内持续保留。
         let item = self
             .secret_share_map
             .entry(metadata.round)
@@ -520,8 +525,10 @@ impl SecretShareStore {
         }
     }
 
-    /// This should only be called after the block is added, returns None if already decided
-    /// Otherwise returns existing shares' authors
+    /// 仅在 block 已加入队列后调用。
+    ///
+    /// 返回 `None` 表示 round 已在聚合/已决定/已跳过，或还没有 metadata；否则返回已知 share author，
+    /// 用于只向缺失 validators 请求 share。
     pub fn get_all_shares_authors(
         &self,
         metadata: &SecretShareMetadata,

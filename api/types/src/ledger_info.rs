@@ -6,10 +6,13 @@ use aptos_types::{chain_id::ChainId, ledger_info::LedgerInfoWithSignatures};
 use poem_openapi::Object as PoemObject;
 use serde::{Deserialize, Serialize};
 
-/// The Ledger information representing the current state of the chain
+/// 表示当前链状态的 Ledger 信息。
+///
+/// 这是 REST 响应中的快照元数据，用于描述当前 epoch、ledger version、裁剪边界和时间戳；
+/// 它不是共识内部的 `LedgerInfoWithSignatures` 原样暴露。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PoemObject)]
 pub struct LedgerInfo {
-    /// Chain ID of the current chain
+    /// 当前链的 Chain ID。
     pub chain_id: u8,
     pub epoch: U64,
     pub ledger_version: U64,

@@ -26,24 +26,28 @@ use aptos_types::{
 use futures::StreamExt;
 use std::{collections::BTreeMap, sync::Arc};
 
-/// The epoch state used by the consensus observer
+/// consensus observer 使用的 epoch 状态和 on-chain config 缓存。
+///
+/// observer 不参与投票，但必须使用当前 epoch verifier 校验 publisher 发送的 ordered
+/// proof、commit proof 和 payload proofs。epoch 切换时这里刷新 payload manager、
+/// Quorum Store 开关和 execution pool window。
 pub struct ObserverEpochState {
-    // The configuration of the node
+    // 节点配置，包含 observer、randomness 和 DKG override。
     node_config: NodeConfig,
 
-    // The consensus publisher
+    // 本节点同时作为 publisher 时的句柄，用于构造 observer payload manager。
     consensus_publisher: Option<Arc<ConsensusPublisher>>,
 
-    // The current epoch state
+    // 当前 epoch state，包含 epoch number 和 validator verifier。
     epoch_state: Option<Arc<EpochState>>,
 
-    // Execution pool window size (if none, execution pool is disabled)
+    // execution pool window 大小；None 表示 execution pool 未启用。
     execution_pool_window_size: Option<u64>,
 
-    // Whether quorum store is enabled for the current epoch
+    // 当前 epoch 是否启用 quorum store。
     quorum_store_enabled: bool,
 
-    // The reconfiguration event listener to refresh on-chain configs
+    // 重配置事件监听器，用于刷新 on-chain configs。
     reconfig_events: ReconfigNotificationListener<DbBackedOnChainConfig>,
 }
 
@@ -56,32 +60,34 @@ impl ObserverEpochState {
         Self {
             node_config,
             consensus_publisher,
-            epoch_state: None,                // This is updated on epoch change
-            execution_pool_window_size: None, // This is updated by the on-chain configs
-            quorum_store_enabled: false,      // This is updated by the on-chain configs
+            epoch_state: None,                // epoch 切换时更新。
+            execution_pool_window_size: None, // 由 on-chain consensus config 更新。
+            quorum_store_enabled: false,      // 由 on-chain consensus config 更新。
             reconfig_events,
         }
     }
 
-    /// Returns the current epoch state
+    /// 返回当前 epoch state。
     pub fn epoch_state(&self) -> Arc<EpochState> {
         self.epoch_state
             .clone()
             .expect("The epoch state is not set! This should never happen!")
     }
 
-    /// Returns the execution pool window size
+    /// 返回 execution pool window 大小。
     pub fn execution_pool_window_size(&self) -> Option<u64> {
         self.execution_pool_window_size
     }
 
-    /// Returns true iff the quorum store is enabled for the current epoch
+    /// 当前 epoch 启用 quorum store 时返回 true。
     pub fn is_quorum_store_enabled(&self) -> bool {
         self.quorum_store_enabled
     }
 
-    /// Waits for a new epoch to start (signaled by the reconfig events) and
-    /// returns the new payload manager and on-chain configs (for the epoch).
+    /// 等待新 epoch 开始，并返回该 epoch 的 payload manager 与 on-chain configs。
+    ///
+    /// Quorum Store 开启时，payload manager 从 observer 的 payload store 取网络传入的
+    /// payload；关闭时回到 direct mempool payload manager。
     pub async fn wait_for_epoch_start(
         &mut self,
         block_payloads: Arc<
@@ -94,11 +100,11 @@ impl ObserverEpochState {
         OnChainRandomnessConfig,
         OnChainChunkyDKGConfig,
     ) {
-        // Extract the epoch state and on-chain configs
+        // 从重配置通知中提取 epoch state 和 on-chain configs。
         let (epoch_state, consensus_config, execution_config, randomness_config, chunky_dkg_config) =
             extract_on_chain_configs(&self.node_config, &mut self.reconfig_events).await;
 
-        // Update the local epoch state and quorum store config
+        // 更新本地 epoch state、execution pool window 和 quorum store 开关。
         self.epoch_state = Some(epoch_state.clone());
         self.execution_pool_window_size = consensus_config.window_size();
         self.quorum_store_enabled = consensus_config.quorum_store_enabled();
@@ -109,7 +115,7 @@ impl ObserverEpochState {
             ))
         );
 
-        // Create the payload manager
+        // 按 quorum store 开关选择 payload manager。
         let payload_manager: Arc<dyn TPayloadManager> = if self.quorum_store_enabled {
             Arc::new(ConsensusObserverPayloadManager::new(
                 block_payloads,
@@ -119,7 +125,7 @@ impl ObserverEpochState {
             Arc::new(DirectMempoolPayloadManager {})
         };
 
-        // Return the payload manager and on-chain configs
+        // 返回 payload manager 和后续 pipeline 构建需要的 on-chain configs。
         (
             payload_manager,
             consensus_config,
@@ -130,7 +136,7 @@ impl ObserverEpochState {
     }
 }
 
-/// A simple helper function that extracts the on-chain configs from the reconfig events
+/// 从 reconfig event 中提取 observer 需要的 on-chain configs。
 async fn extract_on_chain_configs(
     node_config: &NodeConfig,
     reconfig_events: &mut ReconfigNotificationListener<DbBackedOnChainConfig>,
@@ -141,13 +147,13 @@ async fn extract_on_chain_configs(
     OnChainRandomnessConfig,
     OnChainChunkyDKGConfig,
 ) {
-    // Fetch the next reconfiguration notification
+    // 获取下一条重配置通知。
     let reconfig_notification = reconfig_events
         .next()
         .await
         .expect("Failed to get reconfig notification!");
 
-    // Extract the epoch state from the reconfiguration notification
+    // 从重配置通知中提取 validator set 并构造 epoch state。
     let on_chain_configs = reconfig_notification.on_chain_configs;
     let validator_set: ValidatorSet = on_chain_configs
         .get()
@@ -157,7 +163,7 @@ async fn extract_on_chain_configs(
         (&validator_set).into(),
     ));
 
-    // Extract the consensus config (or use the default if it's missing)
+    // 提取 consensus config；缺失时使用默认值。
     let onchain_consensus_config: anyhow::Result<OnChainConsensusConfig> = on_chain_configs.get();
     if let Err(error) = &onchain_consensus_config {
         error!(
@@ -169,7 +175,7 @@ async fn extract_on_chain_configs(
     }
     let consensus_config = onchain_consensus_config.unwrap_or_default();
 
-    // Extract the execution config (or use the default if it's missing)
+    // 提取 execution config；缺失时使用 default_if_missing。
     let onchain_execution_config: anyhow::Result<OnChainExecutionConfig> = on_chain_configs.get();
     if let Err(error) = &onchain_execution_config {
         error!(
@@ -182,7 +188,7 @@ async fn extract_on_chain_configs(
     let execution_config =
         onchain_execution_config.unwrap_or_else(|_| OnChainExecutionConfig::default_if_missing());
 
-    // Extract the randomness config sequence number (or use the default if it's missing)
+    // 提取 randomness config sequence number；缺失时使用默认值。
     let onchain_randomness_config_seq_num: anyhow::Result<RandomnessConfigSeqNum> =
         on_chain_configs.get();
     if let Err(error) = &onchain_randomness_config_seq_num {
@@ -196,7 +202,7 @@ async fn extract_on_chain_configs(
     let onchain_randomness_config_seq_num = onchain_randomness_config_seq_num
         .unwrap_or_else(|_| RandomnessConfigSeqNum::default_if_missing());
 
-    // Extract the randomness config
+    // 提取 randomness config，并结合节点 override 生成 on-chain randomness config。
     let onchain_randomness_config: anyhow::Result<RandomnessConfigMoveStruct> =
         on_chain_configs.get();
     if let Err(error) = &onchain_randomness_config {
@@ -213,7 +219,7 @@ async fn extract_on_chain_configs(
         onchain_randomness_config.ok(),
     );
 
-    // Extract the chunky DKG config sequence number (or use the default if it's missing)
+    // 提取 chunky DKG config sequence number；缺失时使用默认值。
     let onchain_chunky_dkg_config_seq_num: anyhow::Result<ChunkyDKGConfigSeqNum> =
         on_chain_configs.get();
     if let Err(error) = &onchain_chunky_dkg_config_seq_num {
@@ -227,7 +233,7 @@ async fn extract_on_chain_configs(
     let onchain_chunky_dkg_config_seq_num = onchain_chunky_dkg_config_seq_num
         .unwrap_or_else(|_| ChunkyDKGConfigSeqNum::default_if_missing());
 
-    // Extract the chunky DKG config
+    // 提取 chunky DKG config，并结合节点 override 生成 on-chain chunky DKG config。
     let onchain_chunky_dkg_config: anyhow::Result<ChunkyDKGConfigMoveStruct> =
         on_chain_configs.get();
     if let Err(error) = &onchain_chunky_dkg_config {
@@ -244,7 +250,7 @@ async fn extract_on_chain_configs(
         onchain_chunky_dkg_config.ok(),
     );
 
-    // Return the extracted epoch state and on-chain configs
+    // 返回提取出的 epoch state 和 on-chain configs。
     (
         epoch_state,
         consensus_config,

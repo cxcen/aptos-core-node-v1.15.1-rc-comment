@@ -1,13 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This crate defines interfaces that enable the extension of the Aptos VM with native functions.
+//! 本 crate 定义 Aptos VM 扩展 native function 所需的接口。
 //!
-//! Native functions provide the ability to incorporate semantics that cannot be expressed in
-//! normal Move programs.
+//! native function 用于实现普通 Move 程序无法表达的语义，或把高成本操作交给 Rust/native code
+//! 执行，例如 cryptographic hash、signature verification、aggregator、table 等。
 //!
-//! They are also commonly used to accelerate certain operations, such as cryptographic hashes,
-//! by executing them in native code.
+//! 所有 safe native 都应通过 `SafeNativeContext` 扣 gas、读取 feature flags，并用
+//! `SafeNativeError` 明确区分 user abort、limit exceeded、invariant violation 和 control-flow
+//! dispatch。native 返回的错误只是 VM 执行结果，不表示 storage 已经 commit 失败。
 
 mod builder;
 mod context;

@@ -71,7 +71,8 @@ use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-// The seed is arbitrarily picked to produce a consistent key. XXX make this more formal?
+// 固定 seed 只用于生成可复现的 genesis 测试 key；它不是生产密钥材料。
+// XXX 后续应把这件事建模得更正式。
 const GENESIS_SEED: [u8; 32] = [42; 32];
 
 const GENESIS_MODULE_NAME: &str = "genesis";
@@ -99,7 +100,7 @@ const APTOS_COINS_BASE_WITH_DECIMALS: u64 = u64::pow(10, 8);
 pub struct GenesisConfiguration {
     pub allow_new_validators: bool,
     pub epoch_duration_secs: u64,
-    // If true, genesis will create a special core resources account that can mint coins.
+    // 为 true 时，genesis 会创建一个测试用 core resources 账号，该账号可以 mint coin。
     pub is_test: bool,
     pub max_stake: u64,
     pub min_stake: u64,
@@ -126,7 +127,7 @@ pub static GENESIS_KEYPAIR: Lazy<(Ed25519PrivateKey, Ed25519PublicKey)> = Lazy::
     (private_key, public_key)
 });
 
-// Cannot be impl Default in GasScheduleV2, due to circular dependencies.
+// 由于 crate 依赖环，不能直接给 `GasScheduleV2` 实现 `Default`。
 pub fn default_gas_schedule() -> GasScheduleV2 {
     GasScheduleV2 {
         feature_version: LATEST_GAS_FEATURE_VERSION,
@@ -163,7 +164,7 @@ pub fn encode_aptos_mainnet_genesis_transaction(
     let traversal_storage = TraversalStorage::new();
     let mut traversal_context = TraversalContext::new(&traversal_storage);
 
-    // On-chain genesis process.
+    // 执行链上 genesis Move 初始化流程；这里在 genesis session 内调用，不经过普通交易路径。
     let consensus_config = OnChainConsensusConfig::default_for_genesis();
     let execution_config = OnChainExecutionConfig::default_for_genesis();
     let gas_schedule = default_gas_schedule();
@@ -214,13 +215,13 @@ pub fn encode_aptos_mainnet_genesis_transaction(
     );
     set_genesis_end(&mut session, &module_storage, &mut traversal_context);
 
-    // Reconfiguration should happen after all on-chain invocations.
+    // reconfiguration 事件必须在所有链上初始化调用之后发出，确保存储层看到完整 genesis 状态。
     emit_new_block_and_epoch_event(&mut session, &module_storage, &mut traversal_context);
 
-    // Create a change set with all initialized resources.
+    // 结束 genesis session，收集所有初始化资源对应的 change set。
     let mut change_set = assert_ok!(session.finish(&genesis_change_set_configs, &module_storage,));
 
-    // Publish the framework, using a different session id, in case both sessions create tables.
+    // 使用不同 session id 发布 framework，避免两个 session 创建 table 时产生相同句柄。
     let mut new_id = [0u8; 32];
     new_id[31] = 1;
 
@@ -291,7 +292,7 @@ pub fn encode_genesis_change_set(
     let traversal_storage = TraversalStorage::new();
     let mut traversal_context = TraversalContext::new(&traversal_storage);
 
-    // On-chain genesis process.
+    // 执行链上 genesis Move 初始化流程；测试和主网路径都先在 VM session 中生成 change set。
     initialize(
         &mut session,
         &module_storage,
@@ -387,12 +388,12 @@ pub fn encode_genesis_change_set(
     );
     set_genesis_end(&mut session, &module_storage, &mut traversal_context);
 
-    // Reconfiguration should happen after all on-chain invocations.
+    // reconfiguration 事件必须在所有链上调用之后触发，保证 epoch 事件对应最终 genesis 配置。
     emit_new_block_and_epoch_event(&mut session, &module_storage, &mut traversal_context);
 
     let mut change_set = assert_ok!(session.finish(&genesis_change_set_configs, &module_storage,));
 
-    // Publish the framework, using a different id, in case both sessions create tables.
+    // 使用不同 id 发布 framework，避免与前一个 genesis session 的 table handle 冲突。
     let mut new_id = [0u8; 32];
     new_id[31] = 1;
 
@@ -519,17 +520,15 @@ fn initialize(
     let execution_config_bytes =
         bcs::to_bytes(execution_config).expect("Failure serializing genesis consensus config");
 
-    // Calculate the per-epoch rewards rate, represented as 2 separate ints (numerator and
-    // denominator).
+    // 计算每个 epoch 的奖励率，用 numerator/denominator 两个整数表示。
     let rewards_rate_denominator = 1_000_000_000;
     let num_epochs_in_a_year = NUM_SECONDS_PER_YEAR / genesis_config.epoch_duration_secs;
-    // Multiplication before division to minimize rounding errors due to integer division.
+    // 先乘后除，减少整数除法造成的舍入误差。
     let rewards_rate_numerator = (genesis_config.rewards_apy_percentage * rewards_rate_denominator
         / 100)
         / num_epochs_in_a_year;
 
-    // Block timestamps are in microseconds and epoch_interval is used to check if a block timestamp
-    // has crossed into a new epoch. So epoch_interval also needs to be in micro seconds.
+    // 区块时间戳使用微秒；epoch_interval 会与区块时间戳比较，因此也必须转换为微秒。
     let epoch_interval_usecs = genesis_config.epoch_duration_secs * MICRO_SECONDS_PER_SECOND;
     exec_function(
         session,
@@ -962,7 +961,7 @@ fn initialize_core_resources_and_aptos_coin(
     );
 }
 
-/// Create and initialize Association and Core Code accounts.
+/// 创建并初始化 Association 与 Core Code 相关链上治理资源。
 fn initialize_on_chain_governance(
     session: &mut SessionExt<impl AptosMoveResolver>,
     module_storage: &impl AptosModuleStorage,
@@ -1085,9 +1084,9 @@ fn create_employee_validators(
     );
 }
 
-/// Creates and initializes each validator owner and validator operator. This method creates all
-/// the required accounts, sets the validator operators for each validator owner, and sets the
-/// validator config on-chain.
+/// 创建并初始化每个 validator owner 和 validator operator。
+///
+/// 该方法会创建所需账号、为 owner 设置 operator，并把 validator config 写入链上资源。
 fn create_and_initialize_validators(
     session: &mut SessionExt<impl AptosMoveResolver>,
     module_storage: &impl AptosModuleStorage,
@@ -1195,19 +1194,19 @@ fn code_to_writes_for_publishing(
     .map_err(|e| e.finish(Location::Undefined))
 }
 
-/// Produces the changes when a framework is published:
-///  1. Resources containing package information.
-///  2. Module write set with published code.
+/// 生成发布 framework 时需要合并进 genesis 的两类变化：
+/// 1. 包元数据相关资源。
+/// 2. 已发布代码对应的 module write set。
 fn publish_framework(
     genesis_vm: &GenesisMoveVm,
     genesis_runtime_environment: &RuntimeEnvironment,
     hash_value: HashValue,
     framework: &ReleaseBundle,
 ) -> (VMChangeSet, ModuleWriteSet) {
-    // Reset state view to be empty, to make sure all module write ops are creations.
+    // 重新使用空 state view，确保所有 module write op 都是 creation。
     let mut state_view = GenesisStateView::new();
 
-    // First, publish modules.
+    // 先发布模块；后续包可能依赖前面包中的模块。
     let mut writes = BTreeMap::new();
     for pack in &framework.packages {
         let modules = pack.sorted_code_and_modules();
@@ -1233,15 +1232,13 @@ fn publish_framework(
             )
         });
 
-        // Add write ops so that we can later create a module write set. Also add them to the state
-        // view so that modules in subsequent packages can link to them.
+        // 收集 write op 以生成 module write set，同时写入临时 state view，供后续包链接依赖模块。
         writes.extend(package_writes.clone());
         state_view.add_module_write_ops(package_writes);
     }
     let module_write_set = ModuleWriteSet::new(writes);
 
-    // At this point we processed all packages, and the state view contains all the code. We can
-    // run package initialization.
+    // 所有包的代码都已进入临时 state view，现在可以运行包初始化函数。
 
     let module_storage = state_view.as_aptos_code_storage(genesis_runtime_environment);
     let resolver = state_view.as_move_resolver();
@@ -1251,8 +1248,7 @@ fn publish_framework(
     let mut traversal_context = TraversalContext::new(&traversal_storage);
 
     for pack in &framework.packages {
-        // Unfortunately, package does not contain address information, so we have to access its
-        // modules to extract the destination address.
+        // package 元数据不直接携带地址，只能从其模块 self id 中提取发布目标地址。
         let addr = *pack
             .sorted_code_and_modules()
             .first()
@@ -1274,7 +1270,9 @@ fn publish_framework(
     (change_set, module_write_set)
 }
 
-/// Trigger a reconfiguration. This emits an event that will be passed along to the storage layer.
+/// 触发 genesis reconfiguration 事件。
+///
+/// 这里发出的事件会随 genesis change set 传给存储层，作为 epoch 初始化的可观测边界。
 fn emit_new_block_and_epoch_event(
     session: &mut SessionExt<impl AptosMoveResolver>,
     module_storage: &impl AptosModuleStorage,
@@ -1302,7 +1300,7 @@ fn emit_new_block_and_epoch_event(
     );
 }
 
-/// Verify the consistency of modules in the genesis write set.
+/// 校验 genesis write set 中模块写入的一致性。
 fn verify_genesis_module_write_set(write_set: &WriteSet) {
     for (state_key, write_op) in write_set.expect_write_op_iter() {
         if state_key.is_module_path() {
@@ -1311,7 +1309,7 @@ fn verify_genesis_module_write_set(write_set: &WriteSet) {
     }
 }
 
-/// Verify the consistency of events emitted during genesis.
+/// 校验 genesis 过程中发出的关键事件。
 fn verify_genesis_events(events: &[ContractEvent]) {
     let new_epoch_events: Vec<&ContractEventV1> = events
         .iter()
@@ -1331,7 +1329,7 @@ fn verify_genesis_events(events: &[ContractEvent]) {
     assert_eq!(new_epoch_events[0].sequence_number(), 0);
 }
 
-/// Generate an artificial genesis `ChangeSet` for testing
+/// 生成测试用的人工 genesis `ChangeSet`。
 pub fn generate_genesis_change_set_for_testing() -> ChangeSet {
     generate_genesis_change_set_for_testing_with_count(1)
 }
@@ -1357,23 +1355,21 @@ pub fn test_genesis_change_set_and_validators(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Validator {
-    /// The Aptos account address of the validator or the admin in the case of a commissioned or
-    /// vesting managed validator.
+    /// validator 账号地址；对 commissioned 或 vesting managed validator，该地址是管理员地址。
     pub owner_address: AccountAddress,
-    /// The Aptos account address of the validator's operator (same as `address` if the validator is
-    /// its own operator).
+    /// validator operator 的账号地址；自运营 validator 通常与 owner 相同。
     pub operator_address: AccountAddress,
     pub voter_address: AccountAddress,
-    /// Amount to stake for consensus. Also the intial amount minted to the owner account.
+    /// 参与共识的 stake 数量，同时也是给 owner 账号 mint 的初始数量。
     pub stake_amount: u64,
 
-    /// bls12381 public key used to sign consensus messages.
+    /// 用于签署共识消息的 bls12381 公钥。
     pub consensus_pubkey: Vec<u8>,
-    /// Proof of Possession of the consensus pubkey.
+    /// consensus 公钥对应的 Proof of Possession。
     pub proof_of_possession: Vec<u8>,
-    /// `NetworkAddress` for the validator.
+    /// validator 网络地址的序列化 `NetworkAddress`。
     pub network_addresses: Vec<u8>,
-    /// `NetworkAddress` for the validator's full node.
+    /// validator fullnode 网络地址的序列化 `NetworkAddress`。
     pub full_node_network_addresses: Vec<u8>,
 }
 
@@ -1441,7 +1437,7 @@ pub fn generate_test_genesis(
             is_test: true,
             min_stake: 0,
             min_voting_threshold: 0,
-            // 1M APTOS coins (with 8 decimals).
+            // 100 万 APT，包含 8 位小数。
             max_stake: 100_000_000_000_000,
             recurring_lockup_duration_secs: 7200,
             required_proposer_stake: 0,
@@ -1468,7 +1464,7 @@ pub fn generate_mainnet_genesis(
     framework: &ReleaseBundle,
     count: Option<usize>,
 ) -> (ChangeSet, Vec<TestValidator>) {
-    // TODO: Update to have custom validators/accounts with initial balances at genesis.
+    // TODO: 支持为 genesis 自定义 validator/account 初始余额。
     let test_validators = TestValidator::new_test_set(count, Some(1_000_000_000_000_000));
     let validators_: Vec<Validator> = test_validators.iter().map(|t| t.data.clone()).collect();
     let validators = &validators_;
@@ -1487,22 +1483,22 @@ pub fn generate_mainnet_genesis(
 }
 
 fn mainnet_genesis_config() -> GenesisConfiguration {
-    // TODO: Update once mainnet numbers are decided. These numbers are just placeholders.
+    // TODO: 主网参数确定后更新；这里的数值只是占位。
     GenesisConfiguration {
         allow_new_validators: true,
         epoch_duration_secs: 2 * 3600, // 2 hours
         is_test: false,
-        min_stake: 1_000_000 * APTOS_COINS_BASE_WITH_DECIMALS, // 1M APT
-        // 400M APT
+        min_stake: 1_000_000 * APTOS_COINS_BASE_WITH_DECIMALS, // 100 万 APT
+        // 4 亿 APT。
         min_voting_threshold: (400_000_000 * APTOS_COINS_BASE_WITH_DECIMALS as u128),
-        max_stake: 50_000_000 * APTOS_COINS_BASE_WITH_DECIMALS, // 50M APT.
-        recurring_lockup_duration_secs: 30 * 24 * 3600,         // 1 month
-        required_proposer_stake: 1_000_000 * APTOS_COINS_BASE_WITH_DECIMALS, // 1M APT
+        max_stake: 50_000_000 * APTOS_COINS_BASE_WITH_DECIMALS, // 5000 万 APT。
+        recurring_lockup_duration_secs: 30 * 24 * 3600,         // 1 个月。
+        required_proposer_stake: 1_000_000 * APTOS_COINS_BASE_WITH_DECIMALS, // 100 万 APT。
         rewards_apy_percentage: 10,
-        voting_duration_secs: 7 * 24 * 3600, // 7 days
+        voting_duration_secs: 7 * 24 * 3600, // 7 天。
         voting_power_increase_limit: 30,
         employee_vesting_start: 1663456089,
-        employee_vesting_period_duration: 5 * 60, // 5 minutes
+        employee_vesting_period_duration: 5 * 60, // 5 分钟。
         initial_features_override: None,
         randomness_config_override: None,
         chunky_dkg_config_override: None,
@@ -1524,7 +1520,7 @@ pub struct EmployeePool {
     pub validator: ValidatorWithCommissionRate,
     pub vesting_schedule_numerators: Vec<u64>,
     pub vesting_schedule_denominator: u64,
-    // Address that can reset the beneficiary for any shareholder.
+    // 可以为任意 shareholder 重置 beneficiary 的地址。
     pub beneficiary_resetter: AccountAddress,
 }
 
@@ -1532,7 +1528,7 @@ pub struct EmployeePool {
 pub struct ValidatorWithCommissionRate {
     pub validator: Validator,
     pub validator_commission_percentage: u64,
-    /// Whether the validator should be joining the genesis validator set.
+    /// validator 是否应加入 genesis validator set。
     pub join_during_genesis: bool,
 }
 
@@ -1550,7 +1546,7 @@ pub fn test_genesis_module_publishing() {
         aptos_cached_packages::head_release_bundle(),
     );
 
-    // All write ops must be a creation!
+    // genesis 发布模块时所有 module write op 都必须是 creation。
     let change_set = assert_ok!(change_set.try_combine_into_storage_change_set(module_write_set));
     verify_genesis_module_write_set(change_set.write_set());
 }
@@ -1565,7 +1561,7 @@ pub fn test_mainnet_end_to_end() {
     let balance = 10_000_000 * APTOS_COINS_BASE_WITH_DECIMALS;
     let non_validator_balance = 10 * APTOS_COINS_BASE_WITH_DECIMALS;
 
-    // currently just test that all functions have the right interface
+    // 该测试主要覆盖 mainnet genesis 入口的接口拼装和关键输出形态。
     let account44 = AccountAddress::from_hex_literal("0x44").unwrap();
     let account45 = AccountAddress::from_hex_literal("0x45").unwrap();
     let account46 = AccountAddress::from_hex_literal("0x46").unwrap();
@@ -1593,7 +1589,7 @@ pub fn test_mainnet_end_to_end() {
         },
         AccountBalance {
             account_address: account45,
-            balance: balance * 3, // Three times the balance so it can host 2 operators.
+            balance: balance * 3, // 三倍余额，确保可承载两个 operator。
         },
         AccountBalance {
             account_address: account46,
@@ -1790,12 +1786,10 @@ pub fn test_mainnet_end_to_end() {
 
     assert!(validator_set_addresses.contains(&zero_commission_validator_pool_address));
     assert!(validator_set_addresses.contains(&employee_1_pool_address));
-    // This validator should not be in the genesis validator set as they specified
-    // join_during_genesis = false.
+    // `join_during_genesis = false` 的 validator 不应出现在 genesis validator set 中。
     assert!(!validator_set_addresses.contains(&employee_2_pool_address));
     assert!(validator_set_addresses.contains(&same_owner_validator_1_pool_address));
     assert!(validator_set_addresses.contains(&same_owner_validator_2_pool_address));
-    // This validator should not be in the genesis validator set as they specified
-    // join_during_genesis = false.
+    // `join_during_genesis = false` 的 validator 不应出现在 genesis validator set 中。
     assert!(!validator_set_addresses.contains(&same_owner_validator_3_pool_address));
 }

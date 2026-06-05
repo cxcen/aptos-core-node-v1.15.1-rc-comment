@@ -77,19 +77,18 @@ type SubmitTransactionsBatchResult<T> =
 
 type SimulateTransactionResult<T> = poem::Result<BasicResponse<T>, SubmitTransactionError>;
 
-// TODO: Consider making both content types accept either
-// SubmitTransactionRequest or SignedTransaction, the way
-// it is now is quite confusing.
+// TODO: 评估是否让两种 `Content-Type` 都接受 `SubmitTransactionRequest` 或
+// `SignedTransaction`。当前 JSON/BCS 载荷类型不对称，客户端容易误以为两条路径语义完全相同。
 
-// We need a custom type here because we use different types for each of the
-// content types possible for the POST data.
+// 这里需要自定义请求枚举，因为同一个 POST 端点根据 `Content-Type` 解析成不同 Rust 类型。
+// JSON 路径先进入 API 类型校验和转换，BCS 路径直接反序列化为核心 `SignedTransaction`。
 #[derive(ApiRequest, Debug)]
 pub enum SubmitTransactionPost {
     #[oai(content_type = "application/json")]
     Json(Json<SubmitTransactionRequest>),
 
-    // TODO: Since I don't want to impl all the Poem derives on SignedTransaction,
-    // find a way to at least indicate in the spec that it expects a SignedTransaction.
+    // TODO: 当前没有给 `SignedTransaction` 实现 Poem 所需的所有派生；至少应在 OpenAPI spec
+    // 中明确标注该 BCS 载荷实际期望的是 `SignedTransaction`。
     // TODO: https://github.com/aptos-labs/aptos-core/issues/2275
     #[oai(content_type = "application/x.aptos.signed_transaction+bcs")]
     Bcs(Bcs),
@@ -104,15 +103,15 @@ impl VerifyInput for SubmitTransactionPost {
     }
 }
 
-// We need a custom type here because we use different types for each of the
-// content types possible for the POST data.
+// batch 提交同样按 `Content-Type` 选择不同载荷类型。外层枚举只负责 API 解析，
+// 每笔交易的签名、payload 和链 ID 校验在后续转换函数中完成。
 #[derive(ApiRequest, Debug)]
 pub enum SubmitTransactionsBatchPost {
     #[oai(content_type = "application/json")]
     Json(Json<Vec<SubmitTransactionRequest>>),
 
-    // TODO: Since I don't want to impl all the Poem derives on SignedTransaction,
-    // find a way to at least indicate in the spec that it expects a SignedTransaction.
+    // TODO: 当前没有给 `SignedTransaction` 实现 Poem 所需的所有派生；至少应在 OpenAPI spec
+    // 中明确标注该 BCS 载荷实际期望的是 `Vec<SignedTransaction>`。
     // TODO: https://github.com/aptos-labs/aptos-core/issues/2275
     #[oai(content_type = "application/x.aptos.signed_transaction+bcs")]
     Bcs(Bcs),
@@ -132,7 +131,10 @@ impl VerifyInput for SubmitTransactionsBatchPost {
     }
 }
 
-/// API for interacting with transactions
+/// 交易相关 REST API 的入口集合。
+///
+/// 该类型持有共享 `Context`，负责把 HTTP 请求转换为存储查询、mempool 提交、模拟执行或签名消息编码。
+/// API 层只做接入、格式校验、错误映射和响应渲染，不保证提交的交易最终被共识排序或上链。
 #[derive(Clone)]
 pub struct TransactionsApi {
     pub context: Arc<Context>,
@@ -140,14 +142,13 @@ pub struct TransactionsApi {
 
 #[OpenApi]
 impl TransactionsApi {
-    /// Get transactions
+    /// 获取交易列表。
     ///
-    /// Retrieve on-chain committed transactions. The page size and start ledger version
-    /// can be provided to get a specific sequence of transactions.
+    /// 返回链上已经提交的交易。调用方可以指定起始 ledger version 和页大小，从账本历史中读取一段连续交易。
     ///
-    /// If the version has been pruned, then a 410 will be returned.
+    /// 如果请求的起始版本已经被裁剪，端点返回 410。
     ///
-    /// To retrieve a pending transaction, use /transactions/by_hash.
+    /// 未提交的 pending 交易不在该列表中；需要按 hash 查询时使用 `/transactions/by_hash`。
     #[oai(
         path = "/transactions",
         method = "get",
@@ -157,13 +158,13 @@ impl TransactionsApi {
     async fn get_transactions(
         &self,
         accept_type: AcceptType,
-        /// Ledger version to start list of transactions
+        /// 交易列表的起始 ledger version。
         ///
-        /// If not provided, defaults to showing the latest transactions
+        /// 未提供时默认从最新交易附近开始分页。
         start: Query<Option<U64>>,
-        /// Max number of transactions to retrieve.
+        /// 最多返回的交易数量。
         ///
-        /// If not provided, defaults to default page size
+        /// 未提供时使用 API 默认页大小，并受节点配置上限约束。
         limit: Query<Option<u16>>,
     ) -> BasicResultWith404<Vec<Transaction>> {
         fail_point_poem("endpoint_get_transactions")?;
@@ -179,20 +180,18 @@ impl TransactionsApi {
         api_spawn_blocking(move || api.list(&accept_type, page)).await
     }
 
-    /// Get transaction by hash
+    /// 按交易 hash 查询交易。
     ///
-    /// Look up a transaction by its hash. This is the same hash that is returned
-    /// by the API when submitting a transaction (see PendingTransaction).
+    /// 查询时使用提交端点返回的同一个交易 hash，JSON 提交成功时该 hash 位于 `PendingTransaction`。
     ///
-    /// When given a transaction hash, the server first looks for the transaction
-    /// in storage (on-chain, committed). If no on-chain transaction is found, it
-    /// looks the transaction up by hash in the mempool (pending, not yet committed).
+    /// 服务器先查存储中的链上已提交交易；如果找不到，再查本地 mempool 中尚未提交的 pending 交易。
+    /// 因此返回结果可能来自两个不同生命周期阶段，客户端不能把 pending 结果视为最终上链证明。
     ///
-    /// To create a transaction hash by yourself, do the following:
-    ///   1. Hash message bytes: "RawTransaction" bytes + BCS bytes of [Transaction](https://aptos-labs.github.io/aptos-core/aptos_types/transaction/enum.Transaction.html).
-    ///   2. Apply hash algorithm `SHA3-256` to the hash message bytes.
-    ///   3. Hex-encode the hash bytes with `0x` prefix.
-    // TODO: Include a link to an example of how to do this ^
+    /// 自行计算交易 hash 的步骤：
+    ///   1. 构造 hash message bytes：`"RawTransaction"` bytes + [Transaction](https://aptos-labs.github.io/aptos-core/aptos_types/transaction/enum.Transaction.html) 的 BCS bytes。
+    ///   2. 对 hash message bytes 应用 `SHA3-256`。
+    ///   3. 将 hash bytes 编码为带 `0x` 前缀的十六进制字符串。
+    // TODO: 补充一个跨语言示例链接，说明上述 hash 计算流程。
     #[oai(
         path = "/transactions/by_hash/:txn_hash",
         method = "get",
@@ -202,9 +201,9 @@ impl TransactionsApi {
     async fn get_transaction_by_hash(
         &self,
         accept_type: AcceptType,
-        /// Hash of transaction to retrieve
+        /// 要查询的交易 hash。
         txn_hash: Path<HashValue>,
-        // TODO: Use a new request type that can't return 507.
+        // TODO: 使用不会暴露 507 的专用响应类型，同时保留其他必要错误。
     ) -> BasicResultWith404<Transaction> {
         fail_point_poem("endpoint_transaction_by_hash")?;
         self.context
@@ -213,12 +212,11 @@ impl TransactionsApi {
             .await
     }
 
-    /// Wait for transaction by hash
+    /// 按交易 hash 等待交易提交。
     ///
-    /// Same as /transactions/by_hash, but will wait for a pending transaction to be committed. To be used as a long
-    /// poll optimization by clients, to reduce latency caused by polling. The "long" poll is generally a second or
-    /// less but dictated by the server; the client must deal with the result as if the request was a normal
-    /// /transactions/by_hash request, e.g., by retrying if the transaction is pending.
+    /// 语义与 `/transactions/by_hash` 相同，但如果交易仍处于 pending，会在服务端等待一小段时间后再返回。
+    /// 这是给客户端减少频繁轮询延迟的 long poll 优化；具体等待时间由服务器配置决定，通常不超过一秒。
+    /// 客户端仍必须像普通 hash 查询一样处理结果，例如看到 pending 后继续重试。
     #[oai(
         path = "/transactions/wait_by_hash/:txn_hash",
         method = "get",
@@ -228,15 +226,16 @@ impl TransactionsApi {
     async fn wait_transaction_by_hash(
         &self,
         accept_type: AcceptType,
-        /// Hash of transaction to retrieve
+        /// 要等待的交易 hash。
         txn_hash: Path<HashValue>,
-        // TODO: Use a new request type that can't return 507.
+        // TODO: 使用不会暴露 507 的专用响应类型，同时保留其他必要错误。
     ) -> BasicResultWith404<Transaction> {
         fail_point_poem("endpoint_wait_transaction_by_hash")?;
         self.context
             .check_api_output_enabled("Get transactions by hash", &accept_type)?;
 
-        // Short poll if the active connections are too high
+        // 活跃 long poll 连接过多时退化为短查询，避免等待连接耗尽 API worker。
+        // `Relaxed` 计数只用于限流启发式，不同步交易可见性；交易状态仍由存储/mempool 查询决定。
         if self
             .context
             .wait_for_hash_active_connections
@@ -280,10 +279,9 @@ impl TransactionsApi {
         result
     }
 
-    /// Get transaction by version
+    /// 按 ledger version 查询交易。
     ///
-    /// Retrieves a transaction by a given version. If the version has been
-    /// pruned, a 410 will be returned.
+    /// version 是账本提交后的全局交易序号。请求版本过新时返回未找到；请求版本已被裁剪时返回 410。
     #[oai(
         path = "/transactions/by_version/:txn_version",
         method = "get",
@@ -293,7 +291,7 @@ impl TransactionsApi {
     async fn get_transaction_by_version(
         &self,
         accept_type: AcceptType,
-        /// Version of transaction to retrieve
+        /// 要查询的交易 ledger version。
         txn_version: Path<U64>,
     ) -> BasicResultWith404<Transaction> {
         fail_point_poem("endpoint_transaction_by_version")?;
@@ -306,12 +304,12 @@ impl TransactionsApi {
         .await
     }
 
-    /// Get transactions auxiliary info
+    /// 获取交易辅助信息。
     ///
-    /// Retrieves persisted auxiliary information (such as transaction indices within blocks) for
-    /// transactions in a given version range.
+    /// 返回指定 version 范围内已持久化的辅助信息，例如交易在 block 内的索引。
+    /// 这些信息来自存储，不包含 pending mempool 交易。
     ///
-    /// If the version range has been pruned, a 410 will be returned.
+    /// 如果请求范围已被裁剪，端点返回 410。
     #[oai(
         path = "/transactions/auxiliary_info",
         method = "get",
@@ -321,11 +319,11 @@ impl TransactionsApi {
     async fn get_transactions_auxiliary_info(
         &self,
         accept_type: AcceptType,
-        /// Starting ledger version to retrieve auxiliary info for
+        /// 辅助信息查询的起始 ledger version。
         start_version: Query<U64>,
-        /// Max number of transactions to retrieve auxiliary info for.
+        /// 最多返回多少笔交易的辅助信息。
         ///
-        /// If not provided, defaults to default page size
+        /// 未提供时使用 API 默认页大小，并受节点配置上限约束。
         limit: Query<Option<u16>>,
     ) -> BasicResultWith404<Vec<PersistedAuxiliaryInfo>> {
         fail_point_poem("endpoint_get_transactions_auxiliary_info")?;
@@ -342,17 +340,17 @@ impl TransactionsApi {
         api_spawn_blocking(move || api.list_auxiliary_infos(&accept_type, page)).await
     }
 
-    /// Get account transactions
+    /// 获取账户按 sequence number 排序的交易。
     ///
-    /// Retrieves on-chain committed sequence-number based transactions from an account.
-    /// Does not retrieve orderless transactions sent from the account.
-    /// If the start version is too far in the past, a 410 will be returned.
+    /// 返回某账户已经上链、基于 sequence number 的交易。该端点不返回同一账户发送的 orderless 交易。
+    /// 如果起始 sequence/version 对应的数据已经被裁剪，端点返回 410。
     ///
-    /// If no start version is given, it will start at version 0.
+    /// 未提供起始 sequence 时，从 sequence number 0 开始。
     ///
-    /// To retrieve a pending transaction, use /transactions/by_hash.
+    /// pending 交易需要通过 `/transactions/by_hash` 查询。
 
-    // Question[Orderless]: Can this operation id and function name be changed to "get_account_ordered_transactions"?
+    // Question[Orderless]: 是否可以把 operation id 和函数名改成 `get_account_ordered_transactions`，
+    // 以明确它不返回 orderless 交易。
     #[oai(
         path = "/accounts/:address/transactions",
         method = "get",
@@ -362,15 +360,15 @@ impl TransactionsApi {
     async fn get_accounts_transactions(
         &self,
         accept_type: AcceptType,
-        /// Address of account with or without a `0x` prefix
+        /// 账户地址，可带或不带 `0x` 前缀。
         address: Path<Address>,
-        /// Account sequence number to start list of transactions
+        /// 交易列表起始的账户 sequence number。
         ///
-        /// If not provided, defaults to showing the latest transactions
+        /// 未提供时默认返回最新交易附近的分页。
         start: Query<Option<U64>>,
-        /// Max number of transactions to retrieve.
+        /// 最多返回的交易数量。
         ///
-        /// If not provided, defaults to default page size
+        /// 未提供时使用 API 默认页大小，并受节点配置上限约束。
         limit: Query<Option<u16>>,
     ) -> BasicResultWith404<Vec<Transaction>> {
         fail_point_poem("endpoint_get_accounts_transactions")?;
@@ -386,23 +384,20 @@ impl TransactionsApi {
             .await
     }
 
-    /// Get account transaction summaries
+    /// 获取账户交易摘要。
     ///
-    /// Retrieves summaries of on-chain committed transactions (both sequence number based
-    /// and orderless transactions) from an account.
-    /// Each transaction summary contains the sender addresss, transaction hash, version, and replay protector.
+    /// 返回某账户已经上链的交易摘要，包含 sequence number 交易和 orderless 交易。
+    /// 每条摘要包含 sender 地址、交易 hash、version 和 replay protector。
     ///
-    /// If start_version is provided, the output consists of transaction summaries starting form that version.
+    /// 如果提供 `start_version`，输出从该 version 开始。
     ///
-    /// If start_version is not provided but the end_version is provided, the output consists of transaction summaries
-    /// ending at the end_version.
+    /// 如果未提供 `start_version` 但提供 `end_version`，输出以 `end_version` 为结束边界。
     ///
-    /// If both start_version and end_version are not provided, the output consists of the summaries of
-    /// most recent committed transaction from the account.
+    /// 如果两个边界都未提供，输出该账户最近提交交易的摘要。
     ///
-    /// The output always consists of transaction summaries ordered in ascending order by version.
+    /// 输出始终按 version 升序排列。
     ///
-    /// To retrieve a pending transaction, use /transactions/by_hash.
+    /// pending 交易需要通过 `/transactions/by_hash` 查询。
     #[oai(
         path = "/accounts/:address/transaction_summaries",
         method = "get",
@@ -412,19 +407,19 @@ impl TransactionsApi {
     async fn get_accounts_transaction_summaries(
         &self,
         accept_type: AcceptType,
-        /// Address of account with or without a `0x` prefix
+        /// 账户地址，可带或不带 `0x` 前缀。
         address: Path<Address>,
-        /// Transaction version to start list of transactions
+        /// 摘要列表的起始交易 version。
         ///
-        /// If not provided, defaults to showing the latest transactions
+        /// 未提供时由 `end_version` 或最新提交版本决定窗口。
         start_version: Query<Option<U64>>,
-        /// Transaction version to end list of transactions
+        /// 摘要列表的结束交易 version。
         ///
-        /// If not provided, defaults to showing the latest transactions
+        /// 未提供时默认以最新提交版本作为结束边界。
         end_version: Query<Option<U64>>,
-        /// Max number of transactions to retrieve.
+        /// 最多返回的交易摘要数量。
         ///
-        /// If not provided, defaults to default page size
+        /// 未提供时使用 API 默认页大小，并受节点配置上限约束。
         limit: Query<Option<u16>>,
     ) -> BasicResultWith404<Vec<TransactionSummary>> {
         fail_point_poem("endpoint_get_accounts_transaction_summaries")?;
@@ -448,25 +443,22 @@ impl TransactionsApi {
         .await
     }
 
-    /// Submit transaction
+    /// 提交单笔交易。
     ///
-    /// This endpoint accepts transaction submissions in two formats.
+    /// 该端点支持两种提交格式。API 成功返回只表示交易通过初步检查并进入本地 mempool，
+    /// 不代表交易已经被共识排序、执行或提交。
     ///
-    /// To submit a transaction as JSON, you must submit a SubmitTransactionRequest.
-    /// To build this request, do the following:
+    /// 以 JSON 提交时，必须提交 `SubmitTransactionRequest`。构造请求步骤：
     ///
-    ///   1. Encode the transaction as BCS. If you are using a language that has
-    ///      native BCS support, make sure of that library. If not, you may take
-    ///      advantage of /transactions/encode_submission. When using this
-    ///      endpoint, make sure you trust the node you're talking to, as it is
-    ///      possible they could manipulate your request.
-    ///   2. Sign the encoded transaction and use it to create a TransactionSignature.
-    ///   3. Submit the request. Make sure to use the "application/json" Content-Type.
+    ///   1. 将交易编码为 BCS。如果所用语言有原生 BCS 支持，应优先使用该库；否则可使用
+    ///      `/transactions/encode_submission`。使用该端点时必须信任目标节点，因为节点可能篡改待签名请求。
+    ///   2. 对编码后的交易签名，并用签名构造 `TransactionSignature`。
+    ///   3. 提交请求，并使用 `"application/json"` `Content-Type`。
     ///
-    /// To submit a transaction as BCS, you must submit a SignedTransaction
-    /// encoded as BCS. See SignedTransaction in types/src/transaction/mod.rs.
-    /// Make sure to use the `application/x.aptos.signed_transaction+bcs` Content-Type.
-    // TODO: Point to examples of both of these flows, in multiple languages.
+    /// 以 BCS 提交时，必须提交 BCS 编码的 `SignedTransaction`。参见
+    /// `types/src/transaction/mod.rs` 中的 `SignedTransaction`，并使用
+    /// `application/x.aptos.signed_transaction+bcs` `Content-Type`。
+    // TODO: 增加 JSON 和 BCS 两条提交路径的多语言示例链接。
     #[oai(
         path = "/transactions",
         method = "post",
@@ -498,28 +490,24 @@ impl TransactionsApi {
             .await
     }
 
-    /// Submit batch transactions
+    /// 批量提交交易。
     ///
-    /// This allows you to submit multiple transactions.  The response has three outcomes:
+    /// 该端点允许一次提交多笔交易。每笔交易仍独立通过初步 mempool 校验，返回结果有三类：
     ///
-    ///   1. All transactions succeed, and it will return a 202
-    ///   2. Some transactions succeed, and it will return the failed transactions and a 206
-    ///   3. No transactions succeed, and it will also return the failed transactions and a 206
+    ///   1. 全部交易成功进入 mempool，返回 202。
+    ///   2. 部分交易成功，返回失败交易列表和 206。
+    ///   3. 没有交易成功，返回失败交易列表和 206。
     ///
-    /// To submit a transaction as JSON, you must submit a SubmitTransactionRequest.
-    /// To build this request, do the following:
+    /// 以 JSON 提交时，必须提交 `SubmitTransactionRequest` 列表。构造单笔请求步骤：
     ///
-    ///   1. Encode the transaction as BCS. If you are using a language that has
-    ///      native BCS support, make sure to use that library. If not, you may take
-    ///      advantage of /transactions/encode_submission. When using this
-    ///      endpoint, make sure you trust the node you're talking to, as it is
-    ///      possible they could manipulate your request.
-    ///   2. Sign the encoded transaction and use it to create a TransactionSignature.
-    ///   3. Submit the request. Make sure to use the "application/json" Content-Type.
+    ///   1. 将交易编码为 BCS。如果所用语言有原生 BCS 支持，应优先使用该库；否则可使用
+    ///      `/transactions/encode_submission`。使用该端点时必须信任目标节点，因为节点可能篡改待签名请求。
+    ///   2. 对编码后的交易签名，并用签名构造 `TransactionSignature`。
+    ///   3. 提交请求，并使用 `"application/json"` `Content-Type`。
     ///
-    /// To submit a transaction as BCS, you must submit a SignedTransaction
-    /// encoded as BCS. See SignedTransaction in types/src/transaction/mod.rs.
-    /// Make sure to use the `application/x.aptos.signed_transaction+bcs` Content-Type.
+    /// 以 BCS 提交时，必须提交 BCS 编码的 `SignedTransaction` 列表。参见
+    /// `types/src/transaction/mod.rs` 中的 `SignedTransaction`，并使用
+    /// `application/x.aptos.signed_transaction+bcs` `Content-Type`。
     #[oai(
         path = "/transactions/batch",
         method = "post",
@@ -562,19 +550,17 @@ impl TransactionsApi {
             .await
     }
 
-    /// Simulate transaction
+    /// 模拟执行交易。
     ///
-    /// The output of the transaction will have the exact transaction outputs and events that running
-    /// an actual signed transaction would have.  However, it will not have the associated state
-    /// hashes, as they are not updated in storage.  This can be used to estimate the maximum gas
-    /// units for a submitted transaction.
+    /// 输出包含与真实签名交易执行相同形态的交易输出和事件，但不会更新存储，也不会生成有效状态 hash。
+    /// 该端点常用于估算提交交易所需的最大 gas。
     ///
-    /// To use this, you must:
-    /// - Create a SignedTransaction with a zero-padded signature.
-    /// - Submit a SubmitTransactionRequest containing a UserTransactionRequest containing that signature.
+    /// 使用要求：
+    /// - 构造带零填充签名的 `SignedTransaction`。
+    /// - 提交包含该签名的 `UserTransactionRequest`，外层为 `SubmitTransactionRequest`。
     ///
-    /// To use this endpoint with BCS, you must submit a SignedTransaction
-    /// encoded as BCS. See SignedTransaction in types/src/transaction/mod.rs.
+    /// 使用 BCS 路径时，必须提交 BCS 编码的 `SignedTransaction`。参见
+    /// `types/src/transaction/mod.rs`。
     #[oai(
         path = "/transactions/simulate",
         method = "post",
@@ -584,14 +570,11 @@ impl TransactionsApi {
     async fn simulate_transaction(
         &self,
         accept_type: AcceptType,
-        /// If set to true, the max gas value in the transaction will be ignored
-        /// and the maximum possible gas will be used
+        /// 如果为 true，忽略交易内的 max gas 值，并使用账户和链上配置允许的最大可用 gas。
         estimate_max_gas_amount: Query<Option<bool>>,
-        /// If set to true, the gas unit price in the transaction will be ignored
-        /// and the estimated value will be used
+        /// 如果为 true，忽略交易内的 gas unit price，并使用普通 gas 估算值。
         estimate_gas_unit_price: Query<Option<bool>>,
-        /// If set to true, the transaction will use a higher price than the original
-        /// estimate.
+        /// 如果为 true，使用比普通估算更激进的 prioritized gas unit price。
         estimate_prioritized_gas_unit_price: Query<Option<bool>>,
         data: SubmitTransactionPost,
     ) -> SimulateTransactionResult<Vec<UserTransaction>> {
@@ -616,7 +599,7 @@ impl TransactionsApi {
             let ledger_info = context.get_latest_ledger_info()?;
             let mut signed_transaction = api.get_signed_transaction(&ledger_info, data)?;
 
-            // Confirm the API simulation filter allows the transaction
+            // 先执行 API simulation filter，避免把被节点策略禁止的交易送入 VM 模拟路径。
             let api_filter = &context.node_config.transaction_filters.api_filter;
             if api_filter.is_enabled()
                 && !api_filter
@@ -636,7 +619,7 @@ impl TransactionsApi {
             ) {
                 (_, true) => {
                     let gas_estimation = context.estimate_gas_price(&ledger_info)?;
-                    // The prioritized gas estimate should always be set, but if it's not use the gas estimate
+                    // prioritized gas 估算理论上总是存在；缺失时回退到普通估算，保证模拟请求仍可继续。
                     Some(
                         gas_estimation
                             .prioritized_gas_estimate
@@ -647,9 +630,9 @@ impl TransactionsApi {
                 (false, false) => None,
             };
 
-            // If estimate max gas amount is provided, we will just make it the maximum value
+            // 请求估算 max gas 时，直接把交易 max gas 调整为当前账户和链上 gas 参数允许的上限。
             let estimated_max_gas_amount = if estimate_max_gas_amount.0.unwrap_or_default() {
-                // Retrieve max possible gas units
+                // 读取链上 gas schedule，得到交易最小 gas 和协议允许的最大 gas。
                 let (_, gas_params) = context.get_gas_schedule(&ledger_info)?;
                 let min_number_of_gas_units =
                     u64::from(gas_params.vm.txn.min_transaction_gas_units)
@@ -657,8 +640,8 @@ impl TransactionsApi {
                 let max_number_of_gas_units =
                     u64::from(gas_params.vm.txn.maximum_number_of_gas_units);
 
-                // Retrieve account balance to determine max gas available, right now this is using
-                // a view function, but we may want to re-evaluate this based on performance
+                // 通过 view function 读取账户余额，以估算账户实际可支付的 gas 上限。
+                // 这条路径会执行一次只读 VM 调用；后续可根据性能重新评估是否换成更轻量的余额读取方式。
                 let (_, _, state_view) = context
                     .state_view::<BasicErrorWith404>(Option::None)
                     .map_err(|err| {
@@ -695,18 +678,18 @@ impl TransactionsApi {
                 let gas_unit_price =
                     estimated_gas_unit_price.unwrap_or_else(|| signed_transaction.gas_unit_price());
 
-                // With 0 gas price, we set it to max gas units, since we can't divide by 0
+                // gas price 为 0 时不能做除法；这里把余额值当作可用 gas 上限，仅用于模拟参数填充。
                 let max_account_gas_units = if gas_unit_price == 0 {
                     balance
                 } else {
                     balance / gas_unit_price
                 };
 
-                // To give better error messaging, we should not go below the minimum number of gas units
+                // 不低于协议最小 gas，避免后续错误信息被“低于最小 gas”掩盖。
                 let max_account_gas_units =
                     std::cmp::max(min_number_of_gas_units, max_account_gas_units);
 
-                // Minimum of the max account and the max total needs to be used for estimation
+                // 估算值必须同时满足账户余额上限和协议最大 gas 上限。
                 Some(std::cmp::min(
                     max_account_gas_units,
                     max_number_of_gas_units,
@@ -715,7 +698,8 @@ impl TransactionsApi {
                 None
             };
 
-            // If there is an estimation of either, replace the values
+            // 只要任一 gas 参数被估算，就重建 raw transaction 并保留原 authenticator。
+            // 模拟路径要求签名无效，因此此处不会制造可被真实提交的有效交易。
             if estimated_max_gas_amount.is_some() || estimated_gas_unit_price.is_some() {
                 signed_transaction = override_gas_parameters(
                     &signed_transaction,
@@ -729,24 +713,20 @@ impl TransactionsApi {
         .await
     }
 
-    /// Encode submission
+    /// 编码提交请求。
     ///
-    /// This endpoint accepts an EncodeSubmissionRequest, which internally is a
-    /// UserTransactionRequestInner (and optionally secondary signers) encoded
-    /// as JSON, validates the request format, and then returns that request
-    /// encoded in BCS. The client can then use this to create a transaction
-    /// signature to be used in a SubmitTransactionRequest, which it then
-    /// passes to the /transactions POST endpoint.
+    /// 该端点接受 JSON 形式的 `EncodeSubmissionRequest`，其内部包含
+    /// `UserTransactionRequestInner` 以及可选 secondary signers。服务器校验格式后返回 BCS 编码后的
+    /// 待签名 bytes，客户端用这些 bytes 生成签名，再构造 `SubmitTransactionRequest` 并提交到
+    /// `/transactions` POST 端点。
     ///
-    /// To be clear, this endpoint makes it possible to submit transaction
-    /// requests to the API from languages that do not have library support for
-    /// BCS. If you are using an SDK that has BCS support, such as the official
-    /// Rust, TypeScript, or Python SDKs, you do not need to use this endpoint.
+    /// 该端点主要服务没有 BCS 库支持的语言。如果使用的 SDK 已支持 BCS，例如官方 Rust、TypeScript 或
+    /// Python SDK，通常不需要调用该端点。调用方必须信任节点返回的待签名内容。
     ///
-    /// To sign a message using the response from this endpoint:
-    /// - Decode the hex encoded string in the response to bytes.
-    /// - Sign the bytes to create the signature.
-    /// - Use that as the signature field in something like Ed25519Signature, which you then use to build a TransactionSignature.
+    /// 使用该端点响应签名的步骤：
+    /// - 将响应中的十六进制字符串解码为 bytes。
+    /// - 对 bytes 签名生成 signature。
+    /// - 将 signature 填入类似 `Ed25519Signature` 的字段，再构造 `TransactionSignature`。
     //
     #[oai(
         path = "/transactions/encode_submission",
@@ -758,7 +738,7 @@ impl TransactionsApi {
         &self,
         accept_type: AcceptType,
         data: Json<EncodeSubmissionRequest>,
-        // TODO: Use a new request type that can't return 507 but still returns all the other necessary errors.
+        // TODO: 使用不会暴露 507 的专用响应类型，同时保留其他必要错误。
     ) -> BasicResult<HexEncodedBytes> {
         data.0
             .verify()
@@ -795,19 +775,14 @@ impl TransactionsApi {
         }
     }
 
-    /// Estimate gas price
+    /// 估算 gas 价格。
     ///
-    /// Gives an estimate of the gas unit price required to get a transaction on chain in a
-    /// reasonable amount of time. The gas unit price is the amount that each transaction commits to
-    /// pay for each unit of gas consumed in executing the transaction. The estimate is based on
-    /// recent history: it gives the minimum gas that would have been required to get into recent
-    /// blocks, for blocks that were full. (When blocks are not full, the estimate will match the
-    /// minimum gas unit price.)
+    /// 返回交易在合理时间内上链所需的 gas unit price 估算。gas unit price 表示交易承诺为每单位执行 gas
+    /// 支付的金额。估算基于近期历史：对于已满 block，返回进入这些 block 所需的最低 gas；若近期 block
+    /// 未满，估算会接近最小 gas unit price。
     ///
-    /// The estimation is given in three values: de-prioritized (low), regular, and prioritized
-    /// (aggressive). Using a more aggressive value increases the likelihood that the transaction
-    /// will make it into the next block; more aggressive values are computed with a larger history
-    /// and higher percentile statistics. More details are in AIP-34.
+    /// JSON 响应提供三档：de-prioritized（低）、regular 和 prioritized（激进）。使用更激进的值会提高交易
+    /// 进入下一个 block 的概率；激进值基于更长历史窗口和更高百分位统计。更多背景参见 AIP-34。
     #[oai(
         path = "/estimate_gas_price",
         method = "get",
@@ -850,7 +825,10 @@ impl TransactionsApi {
 impl TransactionsApi {
     const MAX_SIGNED_TRANSACTION_DEPTH: usize = 16;
 
-    /// List all transactions paging by ledger version
+    /// 按 ledger version 分页列出交易。
+    ///
+    /// JSON 响应会把核心交易类型转换为 API 友好结构，并补齐 block timestamp；BCS 响应直接返回核心类型，
+    /// 以保持二进制兼容性和较低转换成本。
     fn list(&self, accept_type: &AcceptType, page: Page) -> BasicResultWith404<Vec<Transaction>> {
         let latest_ledger_info = self.context.get_latest_ledger_info()?;
         let ledger_version = latest_ledger_info.version();
@@ -1005,7 +983,10 @@ impl TransactionsApi {
         }
     }
 
-    /// Converts a transaction into the outgoing type
+    /// 将内部交易数据转换为当前 `AcceptType` 对应的响应类型。
+    ///
+    /// pending 交易只存在于 mempool，没有链上事件和状态变更；on-chain 交易需要结合状态视图和 indexer reader
+    /// 渲染为完整 API 类型。BCS 路径保留内部枚举，避免 JSON 渲染时的额外状态读取。
     fn get_transaction_inner(
         &self,
         accept_type: &AcceptType,
@@ -1057,7 +1038,10 @@ impl TransactionsApi {
         }
     }
 
-    /// Retrieves a transaction by ledger version
+    /// 按 ledger version 从存储中读取交易。
+    ///
+    /// 返回值区分三种边界：版本过新、版本已裁剪、版本可读取。调用方据此映射为 404 或 410，
+    /// 避免把历史裁剪误报成普通未找到。
     fn get_by_version(
         &self,
         version: u64,
@@ -1078,10 +1062,10 @@ impl TransactionsApi {
         ))
     }
 
-    /// Retrieves a transaction by hash. First the node tries to find the transaction
-    /// in the DB. If the transaction is found there, it means the transaction is
-    /// committed. If it is not found there, it looks in mempool. If it is found there,
-    /// it means the transaction is still pending.
+    /// 按 hash 查询交易，先查 mempool，再查存储。
+    ///
+    /// pending 交易可能尚未写入 DB，因此必须查询 mempool。存储查询被放到阻塞线程中执行，避免同步 DB I/O
+    /// 占用 async worker。返回的 `TransactionData` 明确标出 pending/on-chain 生命周期阶段。
     async fn get_by_hash(
         &self,
         hash: aptos_crypto::HashValue,
@@ -1111,18 +1095,21 @@ impl TransactionsApi {
         )
     }
 
-    /// List sequence number based transactions for an account
+    /// 列出账户基于 sequence number 的已提交交易。
+    ///
+    /// 该路径先构造 `Account` 以校验账户存在并获取最新 ledger 边界，再按账户 sequence 范围读取存储。
+    /// orderless 交易不通过该索引返回。
     fn list_ordered_txns_by_account(
         &self,
         accept_type: &AcceptType,
         page: Page,
         address: Address,
     ) -> BasicResultWith404<Vec<Transaction>> {
-        // Verify the account exists
+        // 构造 `Account` 会校验账户存在，同时捕获本次查询使用的 ledger 边界。
         let account = Account::new(self.context.clone(), address, None, None, None)?;
 
         let latest_ledger_info = account.latest_ledger_info;
-        // TODO: Return more specific errors from within this function.
+        // TODO: 在内部存储函数中返回更细粒度错误，避免这里统一映射后丢失失败原因。
         let data = self.context.get_account_ordered_transactions(
             address.into(),
             page.start_option(),
@@ -1143,7 +1130,10 @@ impl TransactionsApi {
         }
     }
 
-    /// List transaction summaries of committed transactions of an account
+    /// 列出账户已提交交易的摘要。
+    ///
+    /// 摘要查询覆盖 sequence number 和 orderless 交易，并以 version 范围作为边界。JSON 路径转换为 API
+    /// 类型；BCS 路径保留核心摘要类型。
     fn list_txn_summaries_by_account(
         &self,
         accept_type: &AcceptType,
@@ -1156,7 +1146,7 @@ impl TransactionsApi {
             .context
             .get_latest_ledger_info_and_verify_lookup_version(None)?;
 
-        // TODO: Return more specific errors from within this function.
+        // TODO: 在内部存储函数中返回更细粒度错误，避免这里统一映射后丢失失败原因。
         match self.context.get_account_transaction_summaries(
             address.into(),
             start_version.map(|v| v.into()),
@@ -1212,7 +1202,10 @@ impl TransactionsApi {
         Ok(())
     }
 
-    /// Parses a single signed transaction
+    /// 从请求载荷解析单笔 `SignedTransaction`。
+    ///
+    /// BCS 路径直接反序列化核心类型，并使用深度限制防止恶意嵌套输入导致过量递归。
+    /// JSON 路径先通过最新状态视图转换 API 类型，以便补齐链 ID、账户上下文和 Move 类型校验。
     fn get_signed_transaction(
         &self,
         ledger_info: &LedgerInfo,
@@ -1230,9 +1223,9 @@ impl TransactionsApi {
                                 ledger_info,
                             )
                         })?;
-                // Verify the signed transaction
+                // 反序列化后仍需要校验 payload 结构，避免无效模块名、函数名或已废弃 payload 进入 mempool。
                 self.validate_signed_transaction_payload(ledger_info, &signed_transaction)?;
-                // TODO: Verify script args?
+                // TODO: 进一步校验 script args 的格式和边界。
 
                 Ok(signed_transaction)
             },
@@ -1256,7 +1249,11 @@ impl TransactionsApi {
         }
     }
 
-    /// Validates a signed transaction's payload
+    /// 校验已签名交易的 payload 形态。
+    ///
+    /// 这里做的是 API 层可以在提交 mempool 前完成的结构性校验：模块/函数标识符、脚本参数类型、
+    /// 已废弃 payload、encrypted payload 开关和 authenticator 兼容性。VM 语义校验仍在 mempool/VM validator
+    /// 中执行。
     fn validate_signed_transaction_payload(
         &self,
         ledger_info: &LedgerInfo,
@@ -1288,8 +1285,7 @@ impl TransactionsApi {
                 }
             },
 
-            // Deprecated. To avoid panics when malicios users submit this
-            // payload, return an error.
+            // `ModuleBundle` 已废弃。为了避免恶意用户提交该 payload 触发下游 panic，这里直接返回输入错误。
             TransactionPayload::ModuleBundle(_) => {
                 return Err(SubmitTransactionError::bad_request_with_code(
                     "Module bundle payload has been removed",
@@ -1375,8 +1371,8 @@ impl TransactionsApi {
         Ok(())
     }
 
-    // Validates that the module, function, and args in EntryFunction payload are correctly
-    // formatted.
+    // 校验 `EntryFunction` payload 中的模块名、函数名和类型参数格式。
+    // 这不是 Move VM 执行前的完整语义检查，只防止明显格式错误的输入继续进入后续提交路径。
     fn validate_entry_function_payload_format(
         ledger_info: &LedgerInfo,
         payload: &EntryFunction,
@@ -1415,7 +1411,10 @@ impl TransactionsApi {
         Ok(())
     }
 
-    /// Parses a batch of signed transactions
+    /// 从请求载荷解析一批 `SignedTransaction`。
+    ///
+    /// batch 中每笔交易独立转换和校验；JSON 路径把错误位置带入上下文，方便客户端定位第几个元素失败。
+    /// 该函数不负责 batch 大小限制，调用方会在解析后按配置上限拒绝过大的请求。
     fn get_signed_transactions_batch(
         &self,
         ledger_info: &LedgerInfo,
@@ -1433,7 +1432,7 @@ impl TransactionsApi {
                                 ledger_info,
                             )
                         })?;
-                // Verify each signed transaction
+                // BCS 反序列化后逐笔校验 payload，防止 batch 中夹带已废弃或格式非法的交易。
                 for signed_transaction in signed_transactions.iter() {
                     self.validate_signed_transaction_payload(ledger_info, signed_transaction)?;
                 }
@@ -1464,7 +1463,10 @@ impl TransactionsApi {
         }
     }
 
-    /// Submits a single transaction, and converts mempool codes to errors
+    /// 提交单笔交易到 mempool，并把 mempool 状态码转换为 API 错误模型。
+    ///
+    /// `Context::submit_transaction()` 通过 channel/oneshot 与 mempool 主任务交互；API 层不持有交易的最终状态。
+    /// `Accepted` 只表示交易被本地 mempool 接收，其他状态会映射为客户端可理解的错误码。
     async fn create_internal(&self, txn: SignedTransaction) -> Result<(), AptosError> {
         let (mempool_status, vm_status_opt) = self
             .context
@@ -1524,7 +1526,10 @@ impl TransactionsApi {
         }
     }
 
-    /// Submits a single transaction
+    /// 提交单笔交易并根据响应格式生成 HTTP 响应。
+    ///
+    /// JSON 路径额外渲染 `PendingTransaction`，让客户端直接获得 hash；BCS 路径为了效率只返回空成功载荷，
+    /// 客户端可自行对原始交易求 hash。
     async fn create(
         &self,
         accept_type: &AcceptType,
@@ -1546,7 +1551,7 @@ impl TransactionsApi {
                             )
                         })?;
 
-                    // We provide the pending transaction so that users have the hash associated
+                    // JSON 响应返回 pending transaction，方便用户立即拿到与本次提交关联的 hash。
                     let pending_txn = state_view
                             .as_converter(self.context.db.clone(), self.context.indexer_reader.clone())
                             .try_into_pending_transaction_poem(txn)
@@ -1562,9 +1567,8 @@ impl TransactionsApi {
                         SubmitTransactionResponseStatus::Accepted,
                     ))
                 },
-                // With BCS, we don't return the pending transaction for efficiency, because there
-                // is no new information.  The hash can be retrieved by hashing the original
-                // transaction.
+                // BCS 响应不返回 pending transaction：二进制请求方已经拥有原交易，重新返回不会增加信息量。
+                // 需要 hash 时，客户端可以直接对原交易求 hash。
                 AcceptType::Bcs => SubmitTransactionResponse::try_from_bcs((
                     (),
                     ledger_info,
@@ -1594,14 +1598,17 @@ impl TransactionsApi {
         }
     }
 
-    /// Submits a batch of transactions
+    /// 批量提交交易并聚合每笔失败信息。
+    ///
+    /// batch 不具备事务性：某笔失败不会回滚已经进入 mempool 的其他交易。全部失败时返回输入错误；
+    /// 部分失败时用 `AcceptedPartial` 表示客户端需要检查失败列表。
     async fn create_batch(
         &self,
         accept_type: &AcceptType,
         ledger_info: &LedgerInfo,
         txns: Vec<SignedTransaction>,
     ) -> SubmitTransactionsBatchResult<TransactionsBatchSubmissionResult> {
-        // Iterate through transactions keeping track of failures
+        // 逐笔提交并记录失败位置；成功交易已经交给 mempool，后续不会因同批其他交易失败而回滚。
         let mut txn_failures = Vec::new();
         for (idx, txn) in txns.iter().enumerate() {
             if let Err(error) = self.create_internal(txn.clone()).await {
@@ -1612,7 +1619,7 @@ impl TransactionsApi {
             }
         }
 
-        // Return the possible failures, and have a different success code for partial success
+        // 根据失败数量选择响应状态：全部成功、部分成功或全部失败。
         let response_status = if txn_failures.is_empty() {
             SubmitTransactionsBatchResponseStatus::Accepted
         } else if txn_failures.len() == txns.len() {
@@ -1635,21 +1642,19 @@ impl TransactionsApi {
         ))
     }
 
-    // TODO: This function leverages a lot of types from aptos_types, use the
-    // local API types and just return those directly, instead of converting
-    // from these types in render_transactions.
-    /// Simulate a transaction in the VM
+    // TODO: 该函数仍大量依赖 `aptos_types`，后续可直接构造本地 API 类型，减少在
+    // `render_transactions` 中来回转换核心类型的成本。
+    /// 在 VM 中模拟执行交易。
     ///
-    /// Note: this returns a `Vec<UserTransaction>`, but for backwards compatibility, this can't
-    /// be removed even though, there is only one possible transaction
+    /// 注意：为保持向后兼容，虽然模拟请求只可能产生一笔用户交易，这里仍返回 `Vec<UserTransaction>`。
+    /// 模拟不会写入存储，返回的状态 hash 会被填为零值。
     pub fn simulate(
         &self,
         accept_type: &AcceptType,
         ledger_info: LedgerInfo,
         txn: SignedTransaction,
     ) -> SimulateTransactionResult<Vec<UserTransaction>> {
-        // The caller must ensure that the signature is not valid, as otherwise
-        // a malicious actor could execute the transaction without their knowledge
+        // 调用方必须提交无效签名。若允许有效签名进入模拟路径，恶意中间方可能把同一交易重新提交到真实执行路径。
         if txn.verify_signature().is_ok() {
             return Err(SubmitTransactionError::bad_request_with_code(
                 "Simulated transactions must not have a valid signature",
@@ -1670,13 +1675,13 @@ impl TransactionsApi {
             ));
         }
 
-        // Simulate transaction
+        // 使用最新状态视图创建 simulation VM 并执行交易；该执行不会提交 write set。
         let state_view = self.context.latest_state_view_poem(&ledger_info)?;
         let (vm_status, output) =
             AptosSimulationVM::create_vm_and_simulate_signed_transaction(&txn, &state_view);
         let version = ledger_info.version();
 
-        // Ensure that all known statuses return their values in the output (even if they aren't supposed to)
+        // 为模拟输出合并所有已知状态，即使某些状态在真实链上输出中通常不会暴露，也要保留给客户端诊断。
         let exe_status = ExecutionStatus::conmbine_vm_status_for_simulation(
             output.auxiliary_data(),
             output.status().clone(),
@@ -1740,8 +1745,8 @@ impl TransactionsApi {
             .simulate_txn_stats()
             .increment(stats_key, output.gas_used());
 
-        // Build up a transaction from the outputs
-        // All state hashes are invalid, and will be filled with 0s
+        // 根据模拟输出组装一笔伪 on-chain transaction。
+        // 因为没有真实提交，所有状态 hash 和 accumulator root 都填零，客户端不能把它们用于证明。
         let txn = aptos_types::transaction::Transaction::UserTransaction(txn);
         let zero_hash = aptos_crypto::HashValue::zero();
         let info = aptos_types::transaction::TransactionInfo::new(
@@ -1773,8 +1778,7 @@ impl TransactionsApi {
                     .context
                     .render_transactions_non_sequential(&ledger_info, vec![simulated_txn])?;
 
-                // Users can only make requests to simulate UserTransactions, so unpack
-                // the Vec<Transaction> into Vec<UserTransaction>.
+                // 模拟端点只接受用户交易，因此这里把渲染后的 `Vec<Transaction>` 解包为 `Vec<UserTransaction>`。
                 let mut user_transactions = Vec::new();
                 for transaction in transactions.into_iter() {
                     match transaction {
@@ -1817,13 +1821,15 @@ impl TransactionsApi {
         result.map(|r| r.with_gas_used(Some(output.gas_used())))
     }
 
-    /// Encode message as BCS
+    /// 把提交请求编码为待签名的 BCS message bytes。
+    ///
+    /// 该函数只支持 JSON 响应，因为端点本身用于帮助缺少 BCS 支持的客户端获取待签名 bytes。
     pub fn get_signing_message(
         &self,
         accept_type: &AcceptType,
         request: EncodeSubmissionRequest,
     ) -> BasicResult<HexEncodedBytes> {
-        // We don't want to encourage people to use this API if they can sign the request directly
+        // 如果客户端已经请求 BCS，就说明它大概率具备本地 BCS 能力；这里拒绝以避免鼓励绕远路签名。
         if accept_type == &AcceptType::Bcs {
             return Err(BasicError::bad_request_with_code_no_info(
                 "BCS is not supported for encode submission",
@@ -1885,7 +1891,7 @@ impl TransactionsApi {
         let limit = page.limit(&latest_ledger_info)?;
         let start_version = page.compute_start(limit, ledger_version.0, &latest_ledger_info)?;
 
-        // Use iterator for more efficient batch retrieval
+        // 使用存储迭代器批量读取，避免为连续 version 范围发起多次独立 DB 查询。
         let iterator = self
             .context
             .db
@@ -1915,7 +1921,7 @@ impl TransactionsApi {
 
         match accept_type {
             AcceptType::Json => {
-                // Transform to API types for JSON (user-friendly, extensible)
+                // JSON 路径转换成 API 类型，便于后续扩展字段并保持用户友好。
                 let api_auxiliary_infos: Vec<PersistedAuxiliaryInfo> = raw_auxiliary_infos
                     .into_iter()
                     .map(PersistedAuxiliaryInfo::from)
@@ -1927,7 +1933,7 @@ impl TransactionsApi {
                 ))
             },
             AcceptType::Bcs => {
-                // Use raw core types for BCS (backward compatible, versioned enum)
+                // BCS 路径保留原始核心类型，保持向后兼容和 versioned enum 语义。
                 BasicResponse::try_from_bcs((
                     raw_auxiliary_infos,
                     &latest_ledger_info,
@@ -1955,7 +1961,7 @@ fn override_gas_parameters(
         signed_txn.chain_id(),
     );
 
-    // TODO: Check that signature is null, this would just be helpful for downstream use
+    // TODO: 检查签名是否为空签名；这能帮助下游更早发现误把真实可执行交易送入模拟参数重写路径。
     SignedTransaction::new_signed_transaction(raw_txn, signed_txn.authenticator())
 }
 

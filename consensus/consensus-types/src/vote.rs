@@ -15,25 +15,24 @@ use aptos_types::{
 use serde::{Deserialize, Serialize};
 use std::fmt::{Debug, Display, Formatter};
 
-/// Vote is the struct that is ultimately sent by the voter in response for
-/// receiving a proposal.
-/// Vote carries the `LedgerInfo` of a block that is going to be committed in case this vote
-/// is gathers QuorumCertificate (see the detailed explanation in the comments of `LedgerInfo`).
+/// `Vote` 是验证者收到 proposal 后签出的提交/排序投票材料。
+/// 它把 `VoteData`、带共识数据哈希的 `LedgerInfo` 和签名绑定在一起；
+/// 只有聚合成 QC 并满足链式提交规则后，`LedgerInfo.commit_info` 才成为提交证明。
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct Vote {
-    /// The data of the vote.
+    /// 投票覆盖的 proposed block 与 parent block 信息。
     vote_data: VoteData,
-    /// The identity of the voter.
+    /// 投票者身份。
     author: Author,
-    /// LedgerInfo of a block that is going to be committed in case this vote gathers QC.
+    /// 本票签名的 `LedgerInfo`；其中 `consensus_data_hash` 必须等于 `vote_data` 哈希。
     ledger_info: LedgerInfo,
-    /// Signature on the LedgerInfo along with a status on whether the signature is verified.
+    /// 对 `LedgerInfo` 的签名，以及缓存的签名验证状态。
     signature: SignatureWithStatus,
-    /// The 2-chain timeout and corresponding signature.
+    /// 可选的 2-chain timeout 及其单独签名，用于聚合 timeout certificate。
     two_chain_timeout: Option<(TwoChainTimeout, bls12381::Signature)>,
 }
 
-// this is required by structured log
+// 结构化日志依赖 `Debug` 输出与 `Display` 保持一致。
 impl Debug for Vote {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "{}", self)
@@ -54,8 +53,7 @@ impl Display for Vote {
 }
 
 impl Vote {
-    /// Generates a new Vote corresponding to the "fast-vote" path without the round signatures
-    /// that can be aggregated into a timeout certificate
+    /// 构造 fast-vote 路径使用的普通投票，不包含可聚合为 timeout certificate 的 round 签名。
     pub fn new(
         vote_data: VoteData,
         author: Author,
@@ -72,7 +70,7 @@ impl Vote {
         ))
     }
 
-    /// Generates a new Vote using a signature over the specified ledger_info
+    /// 使用指定 `ledger_info` 上的签名构造投票。
     pub fn new_with_signature(
         vote_data: VoteData,
         author: Author,
@@ -88,7 +86,7 @@ impl Vote {
         }
     }
 
-    /// Add the 2-chain timeout and signature in the vote.
+    /// 在投票中附加 2-chain timeout 及其签名。
     pub fn add_2chain_timeout(&mut self, timeout: TwoChainTimeout, signature: bls12381::Signature) {
         self.two_chain_timeout = Some((timeout, signature));
     }
@@ -97,17 +95,17 @@ impl Vote {
         &self.vote_data
     }
 
-    /// Return the author of the vote
+    /// 返回投票作者。
     pub fn author(&self) -> Author {
         self.author
     }
 
-    /// Return the LedgerInfo associated with this vote
+    /// 返回该投票签名的 `LedgerInfo`。
     pub fn ledger_info(&self) -> &LedgerInfo {
         &self.ledger_info
     }
 
-    /// Return the signature of the vote
+    /// 返回投票签名。
     pub fn signature(&self) -> &bls12381::Signature {
         self.signature.signature()
     }
@@ -116,12 +114,12 @@ impl Vote {
         &self.signature
     }
 
-    /// Returns whether the signature is verified
+    /// 返回签名是否已经通过验证。
     pub fn is_verified(&self) -> bool {
         self.signature.is_verified()
     }
 
-    /// Returns the 2-chain timeout.
+    /// 基于该投票生成 2-chain timeout 消息。
     pub fn generate_2chain_timeout(&self, qc: QuorumCert) -> TwoChainTimeout {
         TwoChainTimeout::new(
             self.vote_data.proposed().epoch(),
@@ -130,26 +128,25 @@ impl Vote {
         )
     }
 
-    /// Return the epoch of the vote
+    /// 返回投票所属 epoch。
     pub fn epoch(&self) -> u64 {
         self.vote_data.proposed().epoch()
     }
 
-    /// Return the two chain timeout vote and signature.
+    /// 返回随投票携带的 2-chain timeout 及其签名。
     pub fn two_chain_timeout(&self) -> Option<&(TwoChainTimeout, bls12381::Signature)> {
         self.two_chain_timeout.as_ref()
     }
 
-    /// The vote message is considered a timeout vote message if it carries a signature on the
-    /// round, which can then be used for aggregating it to the TimeoutCertificate.
+    /// 若投票携带 round 上的 timeout 签名，则可作为 timeout vote 聚合进 `TimeoutCertificate`。
     pub fn is_timeout(&self) -> bool {
         self.two_chain_timeout.is_some()
     }
 
-    /// Verifies that the consensus data hash of LedgerInfo corresponds to the vote info,
-    /// and then verifies the signature.
+    /// 先校验 `LedgerInfo.consensus_data_hash` 与 `VoteData` 匹配，再校验签名。
+    /// 若携带 2-chain timeout，还会校验 timeout 内容与投票 epoch/round 一致。
     pub fn verify(&self, validator: &ValidatorVerifier) -> anyhow::Result<()> {
-        // TODO(ibalajiarun): Ensure timeout is None if RoundTimeoutMsg is enabled.
+        // TODO(ibalajiarun): 启用 `RoundTimeoutMsg` 时应确保这里不再携带 timeout。
 
         ensure!(
             self.ledger_info.consensus_data_hash() == self.vote_data.hash(),
@@ -169,7 +166,7 @@ impl Vote {
                 .verify(self.author(), &timeout.signing_format(), signature)
                 .context("Failed to verify 2-chain timeout signature")?;
         }
-        // Let us verify the vote data as well
+        // 最后校验 vote data 自身的静态不变量。
         self.vote_data().verify()?;
         Ok(())
     }

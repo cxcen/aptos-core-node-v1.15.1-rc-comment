@@ -27,16 +27,24 @@ use std::sync::Arc;
 pub static SIG_VERIFY_POOL: Lazy<Arc<rayon::ThreadPool>> = Lazy::new(|| {
     Arc::new(
         rayon::ThreadPoolBuilder::new()
-            .num_threads(8) // More than 8 threads doesn't seem to help much
+            .num_threads(8) // 经验上超过 8 个线程对这段签名转换/检查帮助不大。
             .thread_name(|index| format!("chunk-sig-check-{}", index))
             .build()
             .unwrap(),
     )
 });
 
+/// state sync chunk 的统一输入抽象。
+///
+/// Chunk executor 可以接收“需要本地 VM 重新执行的交易”，也可以接收“远端已经给出
+/// transaction outputs、这里只需应用输出”的 chunk。两种输入都会在同一个父
+/// `LedgerState` 和 `CachedStateView` 上产出 `ExecutionOutput`，后续再进入 state
+/// checkpoint、ledger update 和 commit 阶段。
 pub trait TransactionChunk {
+    /// 本 chunk 第一笔交易在全局账本中的版本。
     fn first_version(&self) -> Version;
 
+    /// chunk 内交易数量；提交路径用它校验版本连续性和辅助信息数量。
     fn len(&self) -> usize;
 
     fn is_empty(&self) -> bool {
@@ -50,6 +58,10 @@ pub trait TransactionChunk {
     ) -> Result<ExecutionOutput>;
 }
 
+/// 需要本地 VM 执行的 state sync chunk。
+///
+/// 交易和 persisted auxiliary info 由 state sync 输入提供，所有权在 `into_output` 中被
+/// 消费，避免同一批交易在执行后再次被不同父状态复用。
 pub struct ChunkToExecute {
     pub transactions: Vec<Transaction>,
     pub persisted_aux_info: Vec<PersistedAuxiliaryInfo>,
@@ -82,8 +94,9 @@ impl TransactionChunk for ChunkToExecute {
             "transactions and persisted_aux_info must have the same length"
         );
 
-        // TODO(skedia) In the chunk executor path, we ideally don't need to verify the signature
-        // as only transactions with verified signatures are committed to the storage.
+        // TODO(skedia): 理想情况下 chunk executor 路径不需要重新做签名验证，因为只有已
+        // 验签的交易才会被写入 storage；这里仍转换为签名已验证交易，保持与 VM 执行
+        // 接口的输入契约一致。
         let sig_verified_txns = {
             let _timer = CHUNK_OTHER_TIMERS.timer_with(&["sig_verify"]);
 
@@ -113,6 +126,11 @@ impl TransactionChunk for ChunkToExecute {
     }
 }
 
+/// 已带 transaction outputs 的 state sync chunk。
+///
+/// 这条路径不再调用 VM 执行交易，而是把远端输出应用到本地父状态上；随后仍会经过
+/// chunk verifier 校验 transaction infos，确保远端输出与本地计算出的 ledger update
+/// 和已验证 proof 一致。
 pub struct ChunkToApply {
     pub transactions: Vec<Transaction>,
     pub transaction_outputs: Vec<TransactionOutput>,

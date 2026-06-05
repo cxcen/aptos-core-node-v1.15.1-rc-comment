@@ -11,10 +11,13 @@ use std::{
     sync::Arc,
 };
 
-/// [ This class is used when consensus.decoupled = true ]
-/// PersistingPhase is a singleton that receives aggregated blocks from
-/// the buffer manager and persists them. Upon success, it returns
-/// a response.
+/// `consensus.decoupled = true` 时使用的单例 phase。
+///
+/// `PersistingPhase` 从 buffer manager 接收已聚合 commit proof 的 blocks，并持久化提交。
+/// 成功后返回响应给 buffer manager。
+///
+/// 进入该阶段说明 commit proof 已聚合；这里等待 block 内部 commit ledger future 完成，并在 epoch
+/// 结束时广播 epoch change proof。pre-commit 可能早已完成，但只有 commit ledger 成功后才算提交。
 
 pub struct PersistingRequest {
     pub blocks: Vec<Arc<PipelinedBlock>>,
@@ -64,6 +67,8 @@ impl StatelessPipeline for PersistingPhase {
 
         for b in &blocks {
             if let Some(tx) = b.pipeline_tx().lock().as_mut() {
+                // commit proof 注入 block 内部 pipeline，解开 commit_ledger 依赖。
+                // sender take 后不会被 reset 或重复响应再次触发。
                 tx.commit_proof_tx
                     .take()
                     .map(|tx| tx.send(commit_ledger_info.clone()));
@@ -73,6 +78,7 @@ impl StatelessPipeline for PersistingPhase {
 
         let response = Ok(blocks.last().expect("Blocks can't be empty").round());
         if commit_ledger_info.ledger_info().ends_epoch() {
+            // epoch-ending commit proof 需要广播给 peers，帮助落后节点完成 epoch change。
             self.commit_msg_tx
                 .send_epoch_change(EpochChangeProof::new(vec![commit_ledger_info], false))
                 .await;

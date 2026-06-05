@@ -12,7 +12,7 @@ use move_core_types::{
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
-/// Struct that represents a SentPaymentEvent.
+/// 表示 coin 模块 `WithdrawEvent` legacy 事件。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WithdrawEvent {
     amount: u64,

@@ -1,6 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
-//! Scratchpad for on chain values during the execution.
+//! 执行期间访问链上值的暂存层。
+//!
+//! `StorageAdapter` 把 executor 提供的状态视图转成 Move VM 需要的 resolver 接口。
+//! 它只负责读取资源、表项、aggregator 和 delayed field，并记录资源组访问所需的计费信息；
+//! 这些读取会影响本次 VM 执行输出，但不会在这里直接提交到存储。
 
 use crate::move_vm_ext::{
     resource_state_key, AptosMoveResolver, AsExecutorView, AsResourceGroupView,
@@ -59,11 +63,11 @@ pub fn get_resource_group_member_from_metadata(
         .find_map(|attr| attr.get_resource_group_member())
 }
 
-/// Adapter to convert a `ExecutorView` into a `AptosMoveResolver`.
+/// 将 `ExecutorView` 转成 `AptosMoveResolver` 的适配器。
 ///
-/// Resources in groups are handled either through dedicated interfaces of executor_view
-/// (that tie to specialized handling in block executor), or via 'standard' interfaces
-/// for (non-group) resources and subsequent handling in the StorageAdapter itself.
+/// 资源组成员通过 executor view 的专用接口读取，以便 Block-STM 和资源组缓存能识别整组依赖；
+/// 非资源组资源走普通状态键读取。适配器只定义 Move VM 读边界和资源组大小计费边界，
+/// 写入仍在 session finish 后转换成 change set，再交由上层 executor 处理。
 pub struct StorageAdapter<'e, E> {
     executor_view: &'e E,
     resource_group_view: ResourceGroupAdapter<'e>,
@@ -258,7 +262,10 @@ impl<E: ExecutorView> ConfigStorage for StorageAdapter<'_, E> {
     }
 }
 
-/// Converts `StateView` into `AptosMoveResolver`.
+/// 将 `StateView` 转成 `AptosMoveResolver`。
+///
+/// 该路径主要服务验证、模拟和测试等只需要基础状态视图的场景；它仍然只暴露读取能力，
+/// 不会绕过 VM/session 的 change set 边界直接写状态。
 pub trait AsMoveResolver<S> {
     fn as_move_resolver(&self) -> StorageAdapter<'_, S>;
 }
@@ -293,14 +300,14 @@ impl<E: ExecutorView> StateStorageView for StorageAdapter<'_, E> {
     }
 }
 
-// Allows to extract the view from `StorageAdapter`.
+// 允许调用方从 `StorageAdapter` 取回原始 executor view，用于需要执行器特有读接口的路径。
 impl<E: ExecutorView> AsExecutorView for StorageAdapter<'_, E> {
     fn as_executor_view(&self) -> &dyn ExecutorView {
         self.executor_view
     }
 }
 
-// Allows to extract the view from `StorageAdapter`.
+// 允许调用方取回资源组视图，使资源组拆分和合并逻辑保持在同一适配层内。
 impl<E> AsResourceGroupView for StorageAdapter<'_, E> {
     fn as_resource_group_view(&self) -> &dyn ResourceGroupView {
         &self.resource_group_view
@@ -312,7 +319,7 @@ pub(crate) mod tests {
     use super::*;
     use aptos_vm_types::resource_group_adapter::GroupSizeKind;
 
-    // Expose a method to create a storage adapter with a provided group size kind.
+    // 测试辅助：按指定资源组大小计费模式创建 storage adapter。
     pub(crate) fn as_resolver_with_group_size_kind<S: StateView>(
         state_view: &S,
         group_size_kind: GroupSizeKind,
@@ -327,7 +334,7 @@ pub(crate) mod tests {
             };
 
         let group_adapter = ResourceGroupAdapter::new(
-            // TODO[agg_v2](test) add a converter for StateView for tests that implements ResourceGroupView
+            // TODO[agg_v2](test)：为实现 `ResourceGroupView` 的测试 `StateView` 增加转换器。
             None,
             state_view,
             gas_feature_version,

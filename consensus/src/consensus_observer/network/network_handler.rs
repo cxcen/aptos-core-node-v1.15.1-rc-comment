@@ -19,7 +19,7 @@ use aptos_config::{config::ConsensusObserverConfig, network_id::PeerNetworkId};
 use aptos_logger::{error, info, warn};
 use futures::StreamExt;
 
-/// A simple struct that holds a message to be sent to the consensus observer
+/// 转发给 consensus observer 主状态机的 direct send 消息。
 pub struct ConsensusObserverNetworkMessage {
     peer_network_id: PeerNetworkId,
     message: ConsensusObserverDirectSend,
@@ -33,13 +33,15 @@ impl ConsensusObserverNetworkMessage {
         }
     }
 
-    /// Consumes and unpacks the message into its parts
+    /// 消费消息并拆出来源 peer 与 direct send 内容。
     pub fn into_parts(self) -> (PeerNetworkId, ConsensusObserverDirectSend) {
         (self.peer_network_id, self.message)
     }
 }
 
-/// A simple struct that holds a message to be sent to the consensus publisher
+/// 转发给 consensus publisher 的 RPC 请求消息。
+///
+/// publisher 处理订阅/取消订阅请求后，必须通过 `response_sender` 给原 RPC 返回 ACK。
 pub struct ConsensusPublisherNetworkMessage {
     peer_network_id: PeerNetworkId,
     message: ConsensusObserverRequest,
@@ -59,25 +61,27 @@ impl ConsensusPublisherNetworkMessage {
         }
     }
 
-    /// Consumes and unpacks the message into its parts
+    /// 消费消息并拆出来源 peer、请求内容和响应通道。
     pub fn into_parts(self) -> (PeerNetworkId, ConsensusObserverRequest, ResponseSender) {
         (self.peer_network_id, self.message, self.response_sender)
     }
 }
 
-/// The network message handler that forwards messages to the consensus
-/// observer and publisher, depending on the destination.
+/// observer 网络消息分发器。
+///
+/// 它根据消息类型把 direct send 转给 observer，把 RPC request 转给 publisher。该层只
+/// 做 enable/disable 和 channel 转发，不验证 block/payload/proof。
 pub struct ConsensusObserverNetworkHandler {
-    // The consensus observer config
+    // consensus observer 配置，决定 observer/publisher 路径是否启用及 channel 大小。
     consensus_observer_config: ConsensusObserverConfig,
 
-    // The stream of network events
+    // 从 Aptos network 合并出的消息流。
     network_service_events: ConsensusObserverNetworkEvents,
 
-    // The sender for consensus observer messages
+    // 发往 consensus observer 主状态机的 channel。
     observer_message_sender: Sender<(), ConsensusObserverNetworkMessage>,
 
-    // The sender for consensus publisher messages
+    // 发往 consensus publisher 的 channel。
     publisher_message_sender: Sender<(), ConsensusPublisherNetworkMessage>,
 }
 
@@ -90,21 +94,21 @@ impl ConsensusObserverNetworkHandler {
         Receiver<(), ConsensusObserverNetworkMessage>,
         Receiver<(), ConsensusPublisherNetworkMessage>,
     ) {
-        // Create a channel for sending consensus observer messages
+        // 创建发往 consensus observer 的有界 FIFO channel。
         let (observer_message_sender, observer_message_receiver) = aptos_channel::new(
             QueueStyle::FIFO,
             consensus_observer_config.max_network_channel_size as usize,
             None,
         );
 
-        // Create a channel for sending consensus publisher messages
+        // 创建发往 consensus publisher 的有界 FIFO channel。
         let (publisher_message_sender, publisher_message_receiver) = aptos_channel::new(
             QueueStyle::FIFO,
             consensus_observer_config.max_network_channel_size as usize,
             None,
         );
 
-        // Create the network handler
+        // 组装 network handler。
         let network_handler = Self {
             consensus_observer_config,
             network_service_events,
@@ -119,16 +123,16 @@ impl ConsensusObserverNetworkHandler {
         )
     }
 
-    /// Starts the network handler that forwards messages to the observer and publisher
+    /// 启动网络分发循环，将消息转发给 observer 或 publisher。
     pub async fn start(mut self) {
         info!(LogSchema::new(LogEntry::ConsensusObserver)
             .message("Starting the consensus observer network handler!"));
 
-        // Start the network message handler loop
+        // 持续消费网络事件，直到底层 stream 结束。
         loop {
             tokio::select! {
                 Some(network_message) = self.network_service_events.next() => {
-                    // Unpack the network message
+                    // 拆出来源 peer、消息体和可选 RPC 响应通道。
                     let NetworkMessage {
                         peer_network_id,
                         protocol_id: _,
@@ -136,7 +140,7 @@ impl ConsensusObserverNetworkHandler {
                         response_sender,
                     } = network_message;
 
-                    // Process the consensus observer message
+                    // 按顶层消息类型分发；Response 不应从入站网络直接进入该 handler。
                     match consensus_observer_message {
                         ConsensusObserverMessage::DirectSend(message) => {
                             self.handle_observer_message(peer_network_id, message);
@@ -155,31 +159,31 @@ impl ConsensusObserverNetworkHandler {
                     }
                 }
                 else => {
-                    break; // Exit the network handler loop
+                    break; // 底层网络事件流结束，退出 handler 循环。
                 }
             }
         }
 
-        // Log an error that the network handler has stopped
+        // handler 停止通常意味着网络事件流结束，需要记录异常。
         error!(LogSchema::new(LogEntry::ConsensusObserver)
             .message("Consensus observer network handler has stopped!"));
     }
 
-    /// Handles an observer message by forwarding it to the consensus observer
+    /// 将 direct send 消息转发给 consensus observer。
     fn handle_observer_message(
         &mut self,
         peer_network_id: PeerNetworkId,
         message: ConsensusObserverDirectSend,
     ) {
-        // Drop the message if the observer is not enabled
+        // observer 未启用时直接丢弃 direct send。
         if !self.consensus_observer_config.observer_enabled {
             return;
         }
 
-        // Create the consensus observer message
+        // 包装来源 peer 和消息体。
         let network_message = ConsensusObserverNetworkMessage::new(peer_network_id, message);
 
-        // Send the message to the consensus observer
+        // 推入 observer channel；满队列或接收端关闭时记录错误。
         if let Err(error) = self.observer_message_sender.push((), network_message) {
             error!(
                 LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
@@ -190,19 +194,19 @@ impl ConsensusObserverNetworkHandler {
         }
     }
 
-    /// Handles a publisher message by forwarding it to the consensus publisher
+    /// 将订阅 RPC 请求转发给 consensus publisher。
     fn handle_publisher_message(
         &mut self,
         peer_network_id: PeerNetworkId,
         request: ConsensusObserverRequest,
         response_sender: Option<ResponseSender>,
     ) {
-        // Drop the message if the publisher is not enabled
+        // publisher 未启用时直接丢弃请求。
         if !self.consensus_observer_config.publisher_enabled {
             return;
         }
 
-        // Ensure that the response sender is present
+        // RPC 请求必须有 response sender，否则无法回 ACK。
         let response_sender = match response_sender {
             Some(response_sender) => response_sender,
             None => {
@@ -212,15 +216,15 @@ impl ConsensusObserverNetworkHandler {
                         request
                     ))
                 );
-                return; // Something has gone wrong!
+                return; // 请求形态异常，无法继续转发。
             },
         };
 
-        // Create the consensus publisher message
+        // 包装来源 peer、请求体和响应通道。
         let network_message =
             ConsensusPublisherNetworkMessage::new(peer_network_id, request, response_sender);
 
-        // Send the message to the consensus publisher
+        // 推入 publisher channel；满队列或接收端关闭时记录错误。
         if let Err(error) = self.publisher_message_sender.push((), network_message) {
             error!(
                 LogSchema::new(LogEntry::ConsensusObserver).message(&format!(

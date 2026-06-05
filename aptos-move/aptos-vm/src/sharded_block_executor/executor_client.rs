@@ -32,12 +32,12 @@ impl ShardedExecutionOutput {
     }
 }
 
-// Interface to communicate from the block executor coordinator to the executor shards.
+// block executor coordinator 向 executor shard 下发执行请求并控制关闭的接口。
 pub trait ExecutorClient<S: StateView + Sync + Send + 'static>: Send + Sync {
     fn num_shards(&self) -> usize;
 
-    // A blocking call that executes the transactions in the block. It returns the execution results from each shard
-    // and in the round order and also the global output.
+    // 阻塞执行一个已分区区块，返回每个 shard 按 round 排列的执行输出以及 global shard 输出。
+    // 返回值仍只是交易输出，真正提交由上层 executor/storage pipeline 完成。
     fn execute_block(
         &self,
         state_view: Arc<S>,

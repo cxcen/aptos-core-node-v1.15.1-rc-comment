@@ -65,15 +65,20 @@ pub(crate) type LeafNode = aptos_jellyfish_merkle::node_type::LeafNode<StateKey>
 pub(crate) type Node = aptos_jellyfish_merkle::node_type::Node<StateKey>;
 type NodeBatch = aptos_jellyfish_merkle::NodeBatch<StateKey>;
 
+/// state merkle JMT 的物理存储封装。
+///
+/// 顶层节点和 metadata 存在 `state_merkle_metadata_db`，较低层节点按 state shard 分散到
+/// `state_merkle_db_shards`。提交时 shard 数据可并行写入，但 top level metadata 必须在最后写入，
+/// 这样重启恢复可以通过 progress metadata 判断哪些版本完整可用。
 #[derive(Debug)]
 pub struct StateMerkleDb {
-    // Stores metadata and top levels (non-sharded part) of tree nodes.
+    // 保存 metadata 和非分片的顶层 JMT 节点。
     state_merkle_metadata_db: Arc<DB>,
-    // Stores sharded part of tree nodes.
+    // 保存分片后的 JMT 节点；每个 shard 独立 RocksDB，便于并行写入和裁剪。
     state_merkle_db_shards: [Arc<DB>; NUM_STATE_SHARDS],
-    // shard_id -> cache.
+    // `shard_id -> cache`；`None` 代表顶层非分片节点缓存。
     version_caches: HashMap<Option<usize>, VersionedNodeCache>,
-    // `None` means the cache is not enabled.
+    // `None` 表示未启用 LRU node cache。
     lru_cache: Option<LruNodeCache>,
     is_hot: bool,
 }
@@ -97,8 +102,7 @@ impl StateMerkleDb {
         env: Option<&Env>,
         block_cache: Option<&Cache>,
         readonly: bool,
-        // TODO(grao): Currently when this value is set to 0 we disable both caches. This is
-        // hacky, need to revisit.
+        // TODO(grao): 当前用 0 同时禁用 version cache 和 LRU cache，这个约定不够清晰，需要重访。
         max_nodes_per_lru_cache_shard: usize,
         is_hot: bool,
         delete_on_restart: bool,
@@ -138,6 +142,8 @@ impl StateMerkleDb {
             batches_for_shards.len() == NUM_STATE_SHARDS,
             "Shard count mismatch."
         );
+        // 先并行写 shard，再写顶层 root/progress。这样重启时如果只看到 shard 的部分节点，
+        // `get_state_snapshot_version_before` 不会把缺少顶层 root 的版本当成完整 snapshot。
         THREAD_MANAGER.get_io_pool().install(|| {
             batches_for_shards
                 .into_par_iter()
@@ -154,19 +160,15 @@ impl StateMerkleDb {
         self.commit_top_levels(version, top_levels_batch)
     }
 
-    /// Commits JMT node data without writing any commit progress metadata
-    /// (`StateMerkleCommitProgress` / `StateMerkleShardCommitProgress`).
+    /// 写入 JMT node 数据，但不写入任何 commit progress metadata。
     ///
-    /// Only used by `TreeWriter::write_node_batch` during fast-sync / state snapshot restore,
-    /// where the caller (JMT restore) writes raw `NodeBatch` data that contains only JMT nodes —
-    /// no progress bookkeeping. Progress is tracked externally by the restore framework instead.
+    /// 仅供 fast-sync / state snapshot restore 期间的 `TreeWriter::write_node_batch` 使用。此时
+    /// 调用方写入的是只包含 JMT node 的原始 `NodeBatch`，恢复进度由外部 restore 框架记录，
+    /// 不应混入 `StateMerkleCommitProgress` / `StateMerkleShardCommitProgress`。
     ///
-    /// Unlike [`Self::commit`] which writes shards in parallel, this method commits shards
-    /// sequentially from left (shard 0) to right (shard N-1). This is because JMT restore
-    /// processes keys in hash order (left to right), so each `write_node_batch` call contains
-    /// frozen nodes spanning a contiguous range of shards. Sequential left-to-right writes
-    /// ensure that on crash, all fully-committed shards form a prefix, making it
-    /// straightforward to determine a consistent resume point.
+    /// 与并行写 shard 的 [`Self::commit`] 不同，本函数按 shard 0 到 shard N-1 顺序写入。
+    /// JMT restore 按 key hash 从左到右处理，每次 `write_node_batch` 覆盖连续 shard 范围；
+    /// 顺序写入保证崩溃时已完整提交的 shard 构成前缀，恢复时可直接确定一致的续传点。
     pub(crate) fn commit_no_progress(
         &self,
         top_level_batch: SchemaBatch,
@@ -190,7 +192,7 @@ impl StateMerkleDb {
         cp_root_path: impl AsRef<Path>,
         is_hot: bool,
     ) -> Result<()> {
-        // TODO(grao): Support path override here.
+        // TODO(grao): 支持 checkpoint 路径覆盖，而不是直接从 root path 推导。
         let state_merkle_db = Self::new(
             &StorageDirPaths::from_path(db_root_path),
             RocksdbConfig::default(),
@@ -250,6 +252,8 @@ impl StateMerkleDb {
         version: Version,
         batch: impl IntoRawBatch,
     ) -> Result<()> {
+        // 顶层 batch 通常包含 root node 和 StateMerkleCommitProgress；它是该 snapshot 版本可读的
+        // 最后落盘标记，必须在所有 shard batch 成功后写入。
         info!(version = version, "Committing StateMerkleDb.");
         self.state_merkle_metadata_db.write_schemas(batch)
     }
@@ -316,13 +320,12 @@ impl StateMerkleDb {
                 {
                     return Ok(Some(version));
                 }
-                // Since we split state merkle commit into multiple batches, it's possible that
-                // the root is not committed yet. In this case we need to look at the previous
-                // root.
+                // state merkle commit 被拆成多个 batch，可能已经看到某版本节点但 root 尚未提交。
+                // 此时必须继续向前找上一个完整 root，避免把部分提交版本当作 snapshot。
                 return self.get_state_snapshot_version_before(version);
             }
         }
-        // No version before genesis.
+        // genesis 之前没有可用版本。
         Ok(None)
     }
 
@@ -362,7 +365,7 @@ impl StateMerkleDb {
             {
                 batch.put::<StaleNodeIndexCrossEpochSchema>(row, &())
             } else {
-                // These are processed by the state merkle pruner.
+                // 普通 stale node 由 state merkle pruner 按窗口处理。
                 batch.put::<StaleNodeIndexSchema>(row, &())
             }
         })?;
@@ -390,7 +393,7 @@ impl StateMerkleDb {
         }
     }
 
-    // A non-sharded helper function accepting KV updates from all shards.
+    // 测试辅助：接受所有 shard 的 KV 更新，再拆分成 shard batch。
     #[cfg(test)]
     pub fn merklize_value_set(
         &self,
@@ -433,9 +436,9 @@ impl StateMerkleDb {
         Ok((top_levels_batch, sharded_batches, root_hash))
     }
 
-    /// Calculates db updates for nodes in shard `shard_id`.
+    /// 计算单个 shard 内 JMT 节点的 DB 更新。
     ///
-    /// Assumes 16 shards in total for now.
+    /// 当前实现假定总 shard 数为 16；调用方必须传入与该 shard 对应的 value set。
     pub fn merklize_value_set_for_shard(
         &self,
         shard_id: usize,
@@ -488,9 +491,9 @@ impl StateMerkleDb {
         Ok((shard_root_node, batch))
     }
 
-    /// Calculates db updates for non-sharded nodes at top levels.
+    /// 计算非分片顶层 JMT 节点的 DB 更新。
     ///
-    /// Assumes 16 shards in total for now.
+    /// 当前实现假定底层有 16 个 shard root；这些 root 会组合成最终全局 state root。
     pub fn calculate_top_levels(
         &self,
         shard_root_nodes: Vec<Node>,
@@ -639,6 +642,8 @@ impl StateMerkleDb {
             if let Some(overall_state_merkle_commit_progress) =
                 get_state_merkle_commit_progress(&state_merkle_db)?
             {
+                // 以顶层 StateMerkleCommitProgress 为完整 snapshot 边界，清理各 shard 中可能已经写入、
+                // 但顶层 root 尚未确认的更晚节点和 stale index。
                 truncate_state_merkle_db_shards(
                     &state_merkle_db,
                     overall_state_merkle_commit_progress,
@@ -722,7 +727,7 @@ impl StateMerkleDb {
             .join("metadata")
     }
 
-    /// Finds the rightmost leaf by scanning the entire DB.
+    /// 通过扫描整个 DB 查找最右侧 leaf。
     #[cfg(test)]
     pub fn get_rightmost_leaf_naive(
         &self,
@@ -730,13 +735,13 @@ impl StateMerkleDb {
     ) -> Result<Option<(NodeKey, LeafNode)>> {
         let mut ret = None;
 
-        // traverse all shards in a naive way
+        // 朴素地扫描所有 shard，仅用于测试校验优化实现。
         let shards = 0..self.num_shards();
         let start_num_of_nibbles = 1;
         for shard_id in shards.rev() {
             let shard_db = self.state_merkle_db_shards[shard_id].clone();
             let mut shard_iter = shard_db.iter::<JellyfishMerkleNodeSchema>()?;
-            // DB sharded only contain nodes with num_of_nibbles >= 1
+            // shard DB 只包含 nibble 数大于等于 1 的节点。
             shard_iter.seek(&(version, start_num_of_nibbles)).unwrap();
 
             while let Some((node_key, node)) = shard_iter.next().transpose()? {
@@ -770,30 +775,26 @@ impl StateMerkleDb {
             shard_id
         );
         let shard_db = self.state_merkle_db_shards[shard_id].clone();
-        // The encoding of key and value in DB looks like:
+        // DB 中 key/value 编码如下：
         //
         // | <-------------- key --------------> | <- value -> |
         // | version | num_nibbles | nibble_path |    node     |
         //
-        // Here version is fixed. For each num_nibbles, there could be a range of nibble paths
-        // of the same length. If one of them is the rightmost leaf R, it must be at the end of this
-        // range. Otherwise let's assume the R is in the middle of the range, so we
-        // call the node at the end of this range X:
-        //   1. If X is leaf, then X.account_key() > R.account_key(), because the nibble path is a
-        //      prefix of the account key. So R is not the rightmost leaf.
-        //   2. If X is internal node, then X must be on the right side of R, so all its children's
-        //      account keys are larger than R.account_key(). So R is not the rightmost leaf.
+        // 在固定 version 下，每个 `num_nibbles` 对应一段相同长度的 nibble path。若最右 leaf `R`
+        // 位于该段中，它必然是该段末尾；否则假设 `R` 在中间，并把段末尾节点记为 `X`：
+        // 1. 若 `X` 是 leaf，则 `X.account_key() > R.account_key()`，因为 nibble path 是账户 key
+        //    前缀，因此 `R` 不可能是最右 leaf。
+        // 2. 若 `X` 是 internal node，则它在 `R` 右侧，其所有子节点账户 key 都大于 `R.account_key()`，
+        //    因此 `R` 同样不是最右 leaf。
         //
-        // Given that num_nibbles ranges from 0 to ROOT_NIBBLE_HEIGHT, there are only
-        // ROOT_NIBBLE_HEIGHT+1 ranges, so we can just find the node at the end of each range and
-        // then pick the one with the largest account key.
+        // `num_nibbles` 只在 `0..=ROOT_NIBBLE_HEIGHT` 范围内，因此只需检查每段末尾节点，
+        // 再从这些候选中选出账户 key 最大的 leaf。
         let mut ret = None;
 
         for num_nibbles in 0..=ROOT_NIBBLE_HEIGHT {
             let mut iter = shard_db.iter::<JellyfishMerkleNodeSchema>()?;
-            // nibble_path is always non-empty except for the root, so if we use an empty nibble
-            // path as the seek key, the iterator will end up pointing to the end of the previous
-            // range.
+            // 除 root 外 nibble path 总是非空；若用空 nibble path 作为 seek key，迭代器会落到
+            // 前一个范围的末尾，因此这里用下一个 nibble 长度构造 seek 边界。
             let seek_key = (version, (num_nibbles + 1) as u8);
             iter.seek_for_prev(&seek_key)?;
 
@@ -873,7 +874,7 @@ impl TreeReader<StateKey> for StateMerkleDb {
         let ret = None;
         let shards = 0..NUM_STATE_SHARDS;
 
-        // Search from right to left to find the first leaf node.
+        // 从右向左扫描 shard，找到的第一个 leaf 就是全局最右 leaf。
         for shard_id in shards.rev() {
             if let Some((node_key, leaf_node)) =
                 self.get_rightmost_leaf_in_single_shard(version, shard_id)?
@@ -890,7 +891,7 @@ impl TreeWriter<StateKey> for StateMerkleDb {
     fn write_node_batch(&self, node_batch: &NodeBatch) -> Result<()> {
         let _timer = OTHER_TIMERS_SECONDS
             .timer_with(&[&format!("{}__tree_writer_write_batch", self.db_tag())]);
-        // Get the top level batch and sharded batch from raw NodeBatch
+        // 从原始 `NodeBatch` 拆分出 top-level batch 与各 shard batch。
         let mut top_level_batch = SchemaBatch::new();
         let mut jmt_shard_batches: Vec<SchemaBatch> = Vec::with_capacity(NUM_STATE_SHARDS);
         jmt_shard_batches.resize_with(NUM_STATE_SHARDS, SchemaBatch::new);

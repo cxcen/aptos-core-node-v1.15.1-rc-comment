@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 按 block timestamp 生效的 feature gate。
+//!
+//! timed feature 用于在 testnet/mainnet 的具体时间点切换 VM 或 native 行为。
+//! replay 默认不启用这些 flag，除非在 `TimedFeatureOverride::Replay` 中显式覆盖；
+//! 因此新增会影响 bytecode verifier、gas 或 native 结果的 flag 时，必须同时考虑
+//! 历史重放和测试网络过渡。
+
 use crate::chain_id::{ChainId, NamedChain};
 use chrono::{DateTime, TimeZone, Utc};
 use chrono_tz::America::Los_Angeles;
@@ -8,56 +15,54 @@ use serde::Serialize;
 use strum::{EnumCount, IntoEnumIterator};
 use strum_macros::{EnumCount as EnumCountMacro, EnumIter};
 
-/// NOTE: if you add a restriction e.g. for the bytecode verifier and want
-/// to test whether testnet/mainnet is effected, you MUST define an override
-/// to enable the flag during replay. By default, flags are not enabled in replay.
+/// 按时间启用的 feature flag。
+///
+/// 注意：如果新增的是 bytecode verifier 等限制性规则，并需要通过 replay 检查
+/// testnet/mainnet 是否受影响，必须定义 replay override。默认情况下 replay
+/// 不启用 timed feature。
 #[derive(Debug, EnumCountMacro, EnumIter, Clone, Copy, Eq, PartialEq)]
 pub enum TimedFeatureFlag {
-    // Was always enabled.
+    // 历史上一直启用。
     _LimitTypeTagSize,
-    // Enabled on mainnet, cannot be disabled.
+    // 已在 mainnet 启用，不能关闭。
     _ModuleComplexityCheck,
     EntryCompatibility,
     ChargeBytesForPrints,
 
-    // Fixes the bug of table natives not tracking the memory usage of the global values they create.
+    // 修复 table native 未统计其创建 global value 内存占用的问题。
     FixMemoryUsageTracking,
-    // Was used to disable checking for captured option types. Feature is now permanently enabled.
+    // 曾用于关闭 captured option type 检查；现在该功能永久启用。
     _DisabledCaptureOption,
 
-    /// Fixes the bug that table natives double count the memory usage of the global values.
+    /// 修复 table native 重复统计 global value 内存占用的问题。
     FixTableNativesMemoryDoubleCounting,
 
-    /// Enables depth checking for captured values when packing closures.
-    /// This prevents deeply nested closure chains that could cause stack overflow.
+    /// 打包 closure 时检查 captured value 深度，防止过深 closure 链导致栈溢出。
     ClosureDepthCheck,
 
-    /// Fixes handling of results in crypto algebra natives.
+    /// 修复 crypto algebra native 的返回结果处理。
     FixCryptoAlgebraNativesResultHandling,
 
-    /// Use the full transaction size (including authenticator) for gas checks
-    /// instead of just the raw transaction size.
+    /// gas 检查使用完整交易大小（包含 authenticator），而不是仅使用 raw transaction 大小。
     UseFullTransactionSizeForGasCheck,
 
-    /// Enables strict bounds in the production verifier config for struct definitions,
-    /// struct variants, fields in struct, function definitions, and basic blocks in script.
+    /// 在生产 verifier 配置中对 struct、variant、field、function 和 script basic block 启用严格上限。
     EnableStrictBoundsInProdConfig,
 
-    /// Revise some bounds in prod config which have been established by previous configs.
+    /// 修订之前生产配置已建立的部分上限。
     RevisedBoundsInProdConfig,
 
-    /// If enabled, `bcs::constant_serialized_size` uses local cache to deduplicate traversals
-    /// of same struct nodes, counting cache hits as 1 node instead of re-expanding its full
-    /// subtree.
+    /// 启用后，`bcs::constant_serialized_size` 使用本地 cache 去重相同 struct
+    /// 节点遍历；cache 命中按 1 个节点计数，不再展开完整子树。
     ConstantSerializedSizeLocalCache,
 }
 
-/// Representation of features that are gated by the block timestamps.
+/// 由 block timestamp 门控的 feature 集合表示。
 #[derive(Debug, Clone)]
 enum TimedFeaturesImpl {
     OnNamedChain {
         named_chain: NamedChain,
-        // Unix Epoch timestamp in microseconds.
+        // Unix epoch 时间戳，单位为微秒。
         timestamp_micros: u64,
     },
     EnableAll,
@@ -76,12 +81,12 @@ impl TimedFeatureOverride {
         use TimedFeatureOverride::*;
 
         match (self, flag) {
-            // Add overrides for replay here.
+            // replay 覆盖项放在这里。
             (Replay, _LimitTypeTagSize) => Some(true),
             (Replay, _ModuleComplexityCheck) => Some(true),
-            // Add overrides for testing here.
+            // testing 覆盖项放在这里。
             (Testing, EntryCompatibility) => Some(true),
-            // Exhaustive over flags so adding a new flag forces a decision.
+            // 对所有 flag 穷尽匹配，强制新增 flag 时做出 override 决策。
             (
                 _,
                 _LimitTypeTagSize
@@ -105,13 +110,13 @@ impl TimedFeatureOverride {
 const BEGINNING_OF_TIME: DateTime<Utc> = DateTime::UNIX_EPOCH;
 
 impl TimedFeatureFlag {
-    /// Returns the activation time of the feature on the given chain.
+    /// 返回某条具名链上该 feature 的激活时间。
     pub fn activation_time_on(&self, chain_id: &NamedChain) -> DateTime<Utc> {
         use NamedChain::*;
         use TimedFeatureFlag::*;
 
         match (self, chain_id) {
-            // Note: These have been enabled since the start due to a bug.
+            // 注意：由于历史 bug，这些 flag 从创世起即视为启用。
             (_LimitTypeTagSize, TESTNET) => BEGINNING_OF_TIME,
             (_LimitTypeTagSize, MAINNET) => BEGINNING_OF_TIME,
 
@@ -133,8 +138,7 @@ impl TimedFeatureFlag {
                 .unwrap()
                 .with_timezone(&Utc),
 
-            // Note: Activation time set to 1 hour after the beginning of time
-            //       so we can test the old and new behaviors in tests.
+            // 测试链上设为 UNIX epoch 后 1 小时，用于同时覆盖旧/新行为。
             (FixMemoryUsageTracking, TESTING) => Utc.with_ymd_and_hms(1970, 1, 1, 1, 0, 0).unwrap(),
             (FixMemoryUsageTracking, TESTNET) => Los_Angeles
                 .with_ymd_and_hms(2025, 3, 7, 12, 0, 0)
@@ -157,9 +161,9 @@ impl TimedFeatureFlag {
                 .with_ymd_and_hms(2025, 9, 15, 12, 0, 0)
                 .unwrap()
                 .with_timezone(&Utc),
-            // For testing, time set to 1 hour after the beginning of time to test the old and new behaviors in tests.
+            // 测试链上设为 UNIX epoch 后 1 小时，用于覆盖旧/新行为。
             (_DisabledCaptureOption, TESTING) => Utc.with_ymd_and_hms(1970, 1, 1, 1, 0, 0).unwrap(),
-            // For mainnet, always enable this feature.
+            // mainnet 上始终启用该 feature。
             (_DisabledCaptureOption, MAINNET) => BEGINNING_OF_TIME,
 
             (FixTableNativesMemoryDoubleCounting, TESTNET) => Los_Angeles
@@ -171,7 +175,7 @@ impl TimedFeatureFlag {
                 .unwrap()
                 .with_timezone(&Utc),
 
-            // Security fix: check depth of captured values when packing closures.
+            // 安全修复：打包 closure 时检查 captured value 深度。
             (ClosureDepthCheck, TESTNET) => Los_Angeles
                 .with_ymd_and_hms(2026, 2, 2, 22, 0, 0)
                 .unwrap()
@@ -181,7 +185,7 @@ impl TimedFeatureFlag {
                 .unwrap()
                 .with_timezone(&Utc),
 
-            // For testing, time set to 1 hour after the beginning of time to test the old and new behaviors in tests.
+            // 测试链上设为 UNIX epoch 后 1 小时，用于覆盖旧/新行为。
             (FixCryptoAlgebraNativesResultHandling, TESTING) => {
                 Utc.with_ymd_and_hms(1970, 1, 1, 1, 0, 0).unwrap()
             },
@@ -194,7 +198,7 @@ impl TimedFeatureFlag {
                 .unwrap()
                 .with_timezone(&Utc),
 
-            // Note: This is needed to allow forge to undergo a gated transition as well.
+            // forge 也需要走带门控的过渡流程。
             (UseFullTransactionSizeForGasCheck, TESTING) => Los_Angeles
                 .with_ymd_and_hms(2026, 2, 16, 10, 0, 0)
                 .unwrap()
@@ -235,8 +239,7 @@ impl TimedFeatureFlag {
                 .unwrap()
                 .with_timezone(&Utc),
 
-            // For chains other than testnet and mainnet, a timed feature is considered enabled from
-            // the very beginning, if left unspecified.
+            // testnet/mainnet 之外的具名链，如果未显式列出时间，则从创世起视为启用。
             (_, TESTING | DEVNET | PREMAINNET) => BEGINNING_OF_TIME,
         }
     }
@@ -249,14 +252,14 @@ pub struct TimedFeaturesBuilder {
 }
 
 impl TimedFeaturesBuilder {
-    /// `timestamp_micros` is a Unix Epoch timestamp in microseconds.
+    /// `timestamp_micros` 是 Unix epoch 时间戳，单位为微秒。
     pub fn new(chain_id: ChainId, timestamp_micros: u64) -> Self {
         let inner = match NamedChain::from_chain_id(&chain_id) {
             Ok(named_chain) => TimedFeaturesImpl::OnNamedChain {
                 named_chain,
                 timestamp_micros,
             },
-            Err(_) => TimedFeaturesImpl::EnableAll, // Unknown chain => enable all features by default.
+            Err(_) => TimedFeaturesImpl::EnableAll, // 未知链默认启用全部 timed feature。
         };
         Self {
             inner,

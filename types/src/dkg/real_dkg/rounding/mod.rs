@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! DKG stake 比例到整数权重的取整逻辑。
+//!
+//! DKG 底层阈值配置需要整数权重，但链上配置以 stake 比例表达 secrecy 与
+//! reconstruction 阈值。本模块用固定点算法把 validator voting power 转成整数
+//! 权重，并确保低于 secrecy 阈值的集合不能重构、超过 reconstruction 阈值的集合
+//! 可以重构。
+
 use anyhow::{bail, ensure};
 use aptos_dkg::pvss::WeightedConfigBlstrs;
 use fixed::types::U64F64;
@@ -12,24 +19,27 @@ use std::{
 };
 
 pub fn total_weight_lower_bound(validator_stakes: &[u64]) -> usize {
-    // Each validator has at least 1 weight.
+    // 每个 validator 至少拥有 1 个权重单位。
     validator_stakes.len()
 }
 
-/// Compute the smallest `stake_per_weight` which guarantees a valid rounding.
-/// Output the corresponding estimated total weight, which is:
+/// 计算可保证有效取整的最小 `stake_per_weight` 对应的估计总权重：
 /// `(num_validators/2 + 2)/(reconstruct_threshold - secrecy_threshold)`.
 ///
-/// Here is an example with `secrecy_threshold_in_stake_ratio=1/2, reconstruct_threshold_in_stake_ratio=2/3`.
-/// Say the estimated total weight is `3n+12`, where `n` is the number of validators.
-/// After `compute_profile_fixed_point()` processing,
-/// - A validator with stake `cur_stake` gets rounded weight `round((3*n+12)*cur_stake/stake_total)`;
-/// - `rounding_weight_gain_total` and `rounding_weight_loss_total` are determined, whose sum is at most `n/2` (since everyone's rounding error is at most `1/2`);
-/// - `reconstruction_threshold` is set to be `ceil(1.5n + 6 + rounding_weight_gain_total) + 1`.
-/// Now, a validator subset of stake ratio `r` has `weight_sub_total` in range:
+/// 以 `secrecy_threshold_in_stake_ratio=1/2`、
+/// `reconstruct_threshold_in_stake_ratio=2/3` 为例。若估计总权重为 `3n+12`
+///（`n` 为 validator 数量），经过 `compute_profile_fixed_point()` 后：
+/// - stake 为 `cur_stake` 的 validator 获得
+///   `round((3*n+12)*cur_stake/stake_total)`；
+/// - `rounding_weight_gain_total` 与 `rounding_weight_loss_total` 的和至多为
+///   `n/2`，因为每个 validator 的取整误差最多为 `1/2`；
+/// - `reconstruction_threshold` 设为
+///   `ceil(1.5n + 6 + rounding_weight_gain_total) + 1`。
+///
+/// 此时 stake 比例为 `r` 的 validator 子集，其 `weight_sub_total` 落在：
 ///   `[(3*n+12)*r - rounding_weight_loss_total, (3*n+12)*r + rounding_weight_gain_total]`
-/// - when `r <= 1/2`, `weight_sub_total <= 1.5*n + 6 + rounding_weight_gain_total < reconstruction_threshold`.
-/// - when `r > 2/3`, `weight_sub_total >= 2*n + 8 - rounding_weight_loss_total >= 1.5*n + 8 + rounding_weight_gain_total > reconstruction_threshold`.
+/// - 当 `r <= 1/2` 时，`weight_sub_total <= 1.5*n + 6 + rounding_weight_gain_total < reconstruction_threshold`；
+/// - 当 `r > 2/3` 时，`weight_sub_total >= 2*n + 8 - rounding_weight_loss_total >= 1.5*n + 8 + rounding_weight_gain_total > reconstruction_threshold`。
 
 pub fn total_weight_upper_bound(
     validator_stakes: &[u64],
@@ -49,7 +59,7 @@ pub fn total_weight_upper_bound(
 
 #[derive(Clone, Debug)]
 pub struct DKGRounding {
-    /// Currently either "binary_search" or "infallible".
+    /// 当前取值为 `binary_search` 或 `infallible`。
     pub rounding_method: String,
     pub profile: DKGRoundingProfile,
     pub wconfig: WeightedConfigBlstrs,
@@ -122,17 +132,17 @@ impl DKGRounding {
 
 #[derive(Clone, Default)]
 pub struct DKGRoundingProfile {
-    // calculated weights for each validator after rounding
+    // 每个 validator 取整后的整数权重。
     pub validator_weights: Vec<u64>,
-    // The ratio of stake that may reveal the randomness, e.g. 50%
+    // 可能泄露随机数的 stake 比例阈值，例如 50%。
     pub secrecy_threshold_in_stake_ratio: U64F64,
-    // The ratio of stake that always can reconstruct the randomness, e.g. 66.67%
+    // 始终可以重构随机数的 stake 比例阈值，例如 66.67%。
     pub reconstruct_threshold_in_stake_ratio: U64F64,
-    // The number of weights needed to reconstruct the randomness
+    // 重构随机数所需的整数权重阈值。
     pub reconstruct_threshold_in_weights: u64,
-    // The ratio of stake that always can reconstruct the randomness for the fast path, e.g. 66.67% + delta
+    // fast path 下始终可以重构随机数的 stake 比例阈值，例如 66.67% + delta。
     pub fast_reconstruct_threshold_in_stake_ratio: Option<U64F64>,
-    // The number of weights needed to reconstruct the randomness for the fast path
+    // fast path 下重构随机数所需的整数权重阈值。
     pub fast_reconstruct_threshold_in_weights: Option<u64>,
 }
 
@@ -209,7 +219,7 @@ impl DKGRoundingProfile {
             return Ok(best_profile);
         }
 
-        // binary search for the minimum weight that satisfies the conditions
+        // 二分搜索满足条件的最小总权重。
         while weight_low <= weight_high {
             let weight_mid = weight_low + (weight_high - weight_low) / 2;
             let stake_per_weight = max(
@@ -223,7 +233,7 @@ impl DKGRoundingProfile {
                 fast_secrecy_threshold_in_stake_ratio,
             );
 
-            // Check if the current weight satisfies the conditions
+            // 检查当前权重是否满足 secrecy/reconstruction 条件。
             if is_valid_profile(&profile, reconstruct_threshold_in_stake_ratio) {
                 best_profile = profile;
                 weight_high = weight_mid - 1;
@@ -243,8 +253,9 @@ impl DKGRoundingProfile {
         }
     }
 
-    /// Assign weights using a `stake_per_weight` that guarantees liveness and privacy.
-    /// See comments of `total_weight_upper_bound()` for the detailed math.
+    /// 使用保证活性和隐私性的 `stake_per_weight` 分配整数权重。
+    ///
+    /// 详细数学推导见 `total_weight_upper_bound()` 注释。
     pub fn infallible(
         validator_stakes: &Vec<u64>,
         mut secrecy_threshold_in_stake_ratio: U64F64,
@@ -280,7 +291,7 @@ fn is_valid_profile(
     profile: &DKGRoundingProfile,
     reconstruct_threshold_in_stake_ratio: U64F64,
 ) -> bool {
-    // ensure the reconstruction is below threshold, and the fast path threshold is valid
+    // 确保 reconstruction 比例不超过阈值，并且 fast path 阈值有效。
     profile.reconstruct_threshold_in_stake_ratio <= reconstruct_threshold_in_stake_ratio
         && (profile.fast_reconstruct_threshold_in_stake_ratio.is_none()
             || profile.fast_reconstruct_threshold_in_stake_ratio.unwrap() <= U64F64::from_num(1))
@@ -292,8 +303,8 @@ fn compute_profile_fixed_point(
     secrecy_threshold_in_stake_ratio: U64F64,
     maybe_fast_secrecy_threshold_in_stake_ratio: Option<U64F64>,
 ) -> DKGRoundingProfile {
-    // Use fixed-point arithmetic to ensure the same result across machines.
-    // See paper for details of the rounding algorithm
+    // 使用固定点算术确保不同机器得到一致结果。
+    // 取整算法细节见论文：
     // https://eprint.iacr.org/2024/198
     let one = U64F64::from_num(1);
     let stake_sum: u64 = validator_stakes.iter().sum::<u64>();
@@ -303,7 +314,7 @@ fn compute_profile_fixed_point(
     let mut validator_weights: Vec<u64> = vec![];
     for stake in validator_stakes {
         let ideal_weight_fixed = U64F64::from_num(*stake) / stake_per_weight;
-        // rounded to the nearest integer
+        // 四舍五入到最近整数。
         let rounded_weight_fixed = (ideal_weight_fixed + (one / 2)).floor();
         let rounded_weight = rounded_weight_fixed.to_num::<u64>();
         validator_weights.push(rounded_weight);

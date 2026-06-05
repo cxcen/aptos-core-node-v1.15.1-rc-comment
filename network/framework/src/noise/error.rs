@@ -8,7 +8,7 @@ use aptos_types::PeerId;
 use std::io;
 use thiserror::Error;
 
-/// Different errors than can be raised when negotiating a Noise handshake.
+/// Noise handshake 协商过程中可能产生的错误。
 #[derive(Debug, Error)]
 pub enum NoiseHandshakeError {
     #[error("noise client: MUST_FIX: missing remote server's public key when dialing")]
@@ -85,8 +85,7 @@ pub enum NoiseHandshakeError {
 }
 
 impl NoiseHandshakeError {
-    /// Errors that are either clear bugs or indicate some security issue. Should
-    /// immediately alert an engineer if we hit one of these errors.
+    /// 需要安全告警的错误：通常表示明确 bug 或潜在安全事件。
     pub fn should_security_log(&self) -> bool {
         use NoiseHandshakeError::*;
         matches!(self, ServerReplayDetected(_, _))

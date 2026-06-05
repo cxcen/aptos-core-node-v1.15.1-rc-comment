@@ -12,28 +12,27 @@ use std::{cell::RefCell, collections::HashMap};
 
 type Children = (HashValue, Option<HashValue>);
 
-/// An immutable transaction accumulator (not a summary, since it stores all leaf
-/// nodes and caches internal nodes) that allows for easily computing root hashes,
-/// consistency proofs, etc... at any versions in the range `0..=self.version()`.
+/// 不可变 transaction accumulator。
 ///
-/// This implementation intentionally eschews the existing storage implementation
-/// and `Position` APIs to be as different as possible so we can better guarantee
-/// correctness across implementations. Here, we mostly use "naive" recursive
-/// algorithms (with internal caches).
+/// 这不是 summary，因为它保存所有叶子节点并缓存内部节点，可方便地计算
+/// `0..=self.version()` 范围内任意版本的 root hash、consistency proof 等。
 ///
-/// Note: intended for test-only code; panics whenever something goes wrong.
+/// 该 mock 故意避开现有 storage 实现和 `Position` API，使测试能从另一套尽量不同的实现
+/// 交叉验证正确性。这里主要使用带内部 cache 的朴素递归算法。
+///
+/// 注意：仅用于测试代码；遇到异常会直接 panic，不适合作为生产 accumulator 实现。
 #[derive(Clone, Debug)]
 pub struct MockTransactionAccumulator {
-    /// The list of leaf nodes.
+    /// 叶子节点列表。
     leaves: Vec<HashValue>,
-    /// Cache that maps child nodes to their parent node.
+    /// 从子节点对映射到父节点的 cache。
     c2p: RefCell<HashMap<Children, HashValue>>,
-    /// Cache that maps from a parent node to its child nodes.
+    /// 从父节点映射到子节点对的 cache。
     p2c: RefCell<HashMap<HashValue, Children>>,
 }
 
 impl MockTransactionAccumulator {
-    /// Create a full transaction accumulator from a list of leaf node hashes.
+    /// 基于叶子节点哈希列表创建完整 transaction accumulator。
     pub fn from_leaves(leaves: Vec<HashValue>) -> Self {
         assert!(!leaves.is_empty());
         Self {
@@ -43,7 +42,7 @@ impl MockTransactionAccumulator {
         }
     }
 
-    /// Create an accumulator with some mock leaf hash values at the given version.
+    /// 使用给定 version 生成 mock 叶子哈希，并创建 accumulator。
     pub fn with_version(version: Version) -> Self {
         Self::from_leaves(mock_txn_hashes(version))
     }
@@ -58,8 +57,7 @@ impl MockTransactionAccumulator {
         MerkleTreeInternalNode::<TransactionAccumulatorHasher>::new(left, right).hash()
     }
 
-    /// Compute the parent node hash from a pair of siblings while also updating
-    /// internal caches.
+    /// 根据一对子节点计算父节点哈希，并同时更新内部 cache。
     fn hash_internal(&self, pair: Children) -> HashValue {
         let parent = *self
             .c2p
@@ -70,8 +68,9 @@ impl MockTransactionAccumulator {
         parent
     }
 
-    /// Get the accumulator root hash at a specific version. Note that this method
-    /// has the side effect of seeding the parent<->child caches.
+    /// 获取特定 version 的 accumulator root hash。
+    ///
+    /// 注意：该方法会顺带填充 parent<->child cache。
     pub fn get_root_hash(&self, version: Version) -> HashValue {
         assert!(version <= self.version());
         let leaves_view = &self.leaves[0..=version as usize];
@@ -88,30 +87,31 @@ impl MockTransactionAccumulator {
     }
 
     fn children(&self, parent: HashValue) -> Option<Children> {
-        // assert: parent in internal node set
+        // 断言：parent 位于内部节点集合中。
         self.p2c.borrow().get(&parent).copied()
     }
 
     fn height(&self, subtree_root: HashValue) -> u64 {
-        // assert: subtree_root in internal node set
+        // 断言：subtree_root 位于内部节点集合中。
         match self.children(subtree_root) {
-            // leaves have no children
+            // 叶子没有子节点。
             None => 0,
             Some((left, _)) => self.height(left) + 1,
         }
     }
 
-    /// A node is frozen if it is complete. A node is complete if it's a leaf node
-    /// or both of its children are complete. Note that a complete right child
-    /// also implies that the left child is complete (since this is an accumulator).
+    /// 如果节点是完整的，则它是冻结的。
+    ///
+    /// 节点完整的条件是：它是叶子，或两个子节点都完整。由于这是 accumulator，
+    /// 右子树完整也意味着左子树完整。
     fn is_frozen(&self, subtree_root: HashValue) -> bool {
-        // assert: subtree_root in internal node set
+        // 断言：subtree_root 位于内部节点集合中。
         match self.children(subtree_root) {
-            // leaf node ==> frozen
+            // 叶子节点 ==> 冻结。
             None => true,
-            // right subtree complete ==> left subtree also complete ==> frozen
+            // 右子树完整 ==> 左子树也完整 ==> 冻结。
             Some((_, Some(right))) => self.is_frozen(right),
-            // not complete ==> not frozen
+            // 非完整 ==> 非冻结。
             Some((_, None)) => false,
         }
     }
@@ -119,7 +119,7 @@ impl MockTransactionAccumulator {
     /// f(n) := if n.is_frozen => [n]
     ///         else           => f(n.left) || f(n.right)
     fn frozen_subtrees(&self, subtree_root: HashValue) -> Vec<HashValue> {
-        // assert: subtree_root in internal node set
+        // 断言：subtree_root 位于内部节点集合中。
         if self.is_frozen(subtree_root) {
             vec![subtree_root]
         } else {
@@ -160,31 +160,27 @@ impl MockTransactionAccumulator {
         AccumulatorConsistencyProof::new(subtrees)
     }
 
-    /// Given a subtree root at an older version and a subtree root at a newer
-    /// version, find the frozen subtree siblings needed to bring the frozen
-    /// subtrees at the old subtree to the frozen subtrees at the new subtree.
+    /// 给定旧版本和新版本的子树 root，找出把旧子树的冻结子树扩展到新子树冻结子树所需的
+    /// 冻结子树兄弟节点。
     ///
-    /// This method is recursive, typically starting at the root hashes for the
-    /// old and new accumulators. Note that the new accumulator root can start at
-    /// a greater height. After recursing left `height_diff` times, the old and
-    /// new subtree roots will be tracking the same position. When old and new
-    /// subtrees are tracking the same position, `height_diff == 0`.
+    /// 该方法是递归的，通常从旧 accumulator 和新 accumulator 的 root hash 开始。新
+    /// accumulator root 的高度可能更高；向左递归 `height_diff` 次后，旧/新子树 root
+    /// 会跟踪到相同位置。当二者跟踪同一位置时，`height_diff == 0`。
     ///
-    /// The old subtree parameter is an Option; when None, it means there is no
-    /// subtree at this position in the old accumulator.
+    /// 旧子树参数是 [`Option`]；为 [`None`] 时，表示旧 accumulator 在该位置没有子树。
     ///
     /// ```not_rust
-    /// // base case:
-    /// // position does not exist in old subtree
+    /// // 基础情形：
+    /// // 该位置在旧子树中不存在
     /// f(None, new, _) := frozen_subtrees(new)
-    /// // node is frozen in both accumulators
+    /// // 节点在两个 accumulator 中都 frozen
     /// f(Some(same), same, 0) := []
     ///
-    /// // inductive step:
-    /// // same position
+    /// // 归纳步骤：
+    /// // 相同位置
     /// f(Some(old), new, 0)
     ///     := f(Some(old.left), new.left, 0) || new.maybe_right.map(|new_right| f(old.maybe_right, new_right, 0))
-    /// // new.height > old.height ==> old is in new's left descendents
+    /// // new.height > old.height ==> old 位于 new 的左后代中
     /// f(Some(old), new, dh > 0)
     ///     := f(Some(old), new.left, dh - 1) || f(None, new.right, _)
     /// ```
@@ -194,24 +190,22 @@ impl MockTransactionAccumulator {
         new_subtree: HashValue,
         height_diff: u64,
     ) -> Vec<HashValue> {
-        // assert: Some(old_subtree) and new_subtree in internal node set
+        // 断言：Some(old_subtree) 和 new_subtree 都在内部节点集合中。
 
         let old_subtree = match maybe_old_subtree {
             Some(old_subtree) => old_subtree,
-            // When we are in a disjoint subtree from the old accumulator, we just
-            // need the frozen subtrees.
+            // 如果当前位于与旧 accumulator 不相交的子树，只需要该子树的 frozen subtrees。
             None => return self.frozen_subtrees(new_subtree),
         };
 
         if height_diff == 0 {
-            // the old subtree and new subtree are at the same position
+            // 旧子树和新子树位于相同位置。
 
             if old_subtree == new_subtree {
-                // the same subtree is frozen in both accumulators, don't need
-                // anything here.
+                // 相同子树在两个 accumulator 中都 frozen，此处不需要任何 proof 元素。
                 vec![]
             } else {
-                // this subtree is different between the old and new accumulator
+                // 该子树在旧/新 accumulator 中不同。
 
                 let (old_left, maybe_old_right) = self
                     .children(old_subtree)
@@ -220,7 +214,7 @@ impl MockTransactionAccumulator {
                     .children(new_subtree)
                     .expect("cannot have two different leaf nodes");
 
-                // recurse left and right
+                // 分别向左、向右递归。
                 let mut left_subtrees = self.frozen_subtree_diff(Some(old_left), new_left, 0);
                 let right_subtrees = maybe_new_right
                     .map(|new_right| self.frozen_subtree_diff(maybe_old_right, new_right, 0))
@@ -229,19 +223,17 @@ impl MockTransactionAccumulator {
                 left_subtrees
             }
         } else {
-            // the new subtree is still above the old subtree (which is somewhere
-            // in the new subtree's left descendents).
+            // 新子树仍在旧子树上方；旧子树位于新子树的某个左后代中。
 
             let (left, maybe_right) = self
                 .children(new_subtree)
                 .expect("non-zero height_diff implies new_subtree is an internal node, which must have children");
             let right = maybe_right
                 .expect("non-zero height_diff implies new subtree must have a right child");
-            // recurse to the left
+            // 向左递归。
             let mut left_subtrees =
                 self.frozen_subtree_diff(Some(old_subtree), left, height_diff - 1);
-            // this is effectively just frozen_subtrees(new.right), since the right
-            // subtree will always be disjoint
+            // 这等价于 frozen_subtrees(new.right)，因为右子树总是不相交。
             let right_subtrees = self.frozen_subtree_diff(None, right, 0);
             left_subtrees.extend(right_subtrees);
             left_subtrees
@@ -276,7 +268,7 @@ mod tests {
 
         let end_li = mock_ledger_info(end, accumulator.get_root_hash(end));
 
-        // check for { m1, m2 : 0 <= m1 <= m2 <= end } that accumulators A and B have the same root hash
+        // 检查 { m1, m2 : 0 <= m1 <= m2 <= end } 下 accumulator A 和 B 具有相同 root hash。
         // |------------------------------------------->|        A: accumulator
         // |--------------->|------------>|------------>|        B: B_{None,m1}.extend(B_{m1,m2}).extend(B_{m2,end})
         // 0               m1            m2            end

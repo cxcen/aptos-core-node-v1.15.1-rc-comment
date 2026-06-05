@@ -124,7 +124,7 @@ pub enum PayloadExecutionLimit {
 
 impl PayloadExecutionLimit {
     pub fn new(max_txns: Option<u64>, _max_gas: Option<u64>) -> Self {
-        // TODO: on next release, start using TxnAndGasLimits
+        // TODO: 下一版本开始使用 `TxnAndGasLimits` 同时表达交易数和 gas 限制。
         match max_txns {
             Some(max_txns) => PayloadExecutionLimit::MaxTransactionsToExecute(max_txns),
             None => PayloadExecutionLimit::None,

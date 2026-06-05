@@ -8,14 +8,13 @@ use aptos_crypto::HashValue;
 use move_core_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
 
-/// The extended block metadata.
+/// 扩展版区块元数据。
 ///
-/// NOTE for `V0`: this is designed to allow a default block metadata to be represented by this type.
-/// By doing so, we can use a single type `BlockMetadataExt` across `StateComputer`,
-/// and avoid defining an extra `GenericBlockMetadata` enum for many util functions.
+/// 关于 `V0`：该分支用于让默认区块元数据也能由此类型表示。这样 `StateComputer` 可以统一使用
+/// `BlockMetadataExt`，许多工具函数也无需再定义额外的 `GenericBlockMetadata` 枚举。
 ///
-/// Implementation also ensures correct conversion to enum `Transaction`:
-/// `V0` goes to variant `Transaction::BlockMetadata` and the rest goes to variant `Transaction::BlockMetadataExt`.
+/// 实现同时保证到 `Transaction` 枚举的转换保持正确：`V0` 转成
+/// `Transaction::BlockMetadata`，其余版本转成 `Transaction::BlockMetadataExt`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockMetadataExt {
     V0(BlockMetadata),
@@ -24,6 +23,7 @@ pub enum BlockMetadataExt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 携带随机数的区块元数据。
 pub struct BlockMetadataWithRandomness {
     pub id: HashValue,
     pub epoch: u64,
@@ -37,6 +37,10 @@ pub struct BlockMetadataWithRandomness {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 携带随机数和区块交易解密密钥的区块元数据。
+///
+/// `decryption_key` 为可选值；缺失密钥时，加密交易解密路径必须以配置/密钥不可用处理，
+/// 不能把缺失密钥解释为密文已通过验证。
 pub struct BlockMetadataWithRandAndDecKey {
     pub id: HashValue,
     pub epoch: u64,

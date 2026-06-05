@@ -26,11 +26,14 @@ use derive_more::Deref;
 use itertools::Itertools;
 use rayon::prelude::*;
 
-/// The data structure through which the entire state at a given
-/// version can be summarized to a concise digest (the root hash).
+/// 把某个版本的完整状态压缩成 root hash 的摘要结构。
+///
+/// `hot_state_summary` 和 `global_state_summary` 分别覆盖 hot state 与全局 cold state。
+/// writer 在提交时必须让这里的 `next_version` 与 `LedgerState` 的 `next_version`
+/// 同步推进，否则 ledger info 中的 state root 无法证明对应版本的状态读取。
 #[derive(Clone, Debug)]
 pub struct StateSummary {
-    /// The next version. If this is 0, the state is the "pre-genesis" empty state.
+    /// 下一笔交易版本；为 0 时表示 genesis 前空状态。
     next_version: Version,
     pub hot_state_summary: SparseMerkleTree,
     pub global_state_summary: SparseMerkleTree,
@@ -93,7 +96,7 @@ impl StateSummary {
         assert_ne!(self.hot_state_summary.root_hash(), *CORRUPTION_SENTINEL);
         assert_ne!(self.global_state_summary.root_hash(), *CORRUPTION_SENTINEL);
 
-        // Persisted must be before or at my version.
+        // 持久化摘要必须早于或等于当前摘要版本；否则说明 fork 或恢复边界混入了未来状态。
         if persisted.next_version() > self.next_version() {
             let msg = format!(
                 "Persisted version ({}) is ahead of current version ({}), possibly due to a fork.",
@@ -103,7 +106,7 @@ impl StateSummary {
             warn!("{}", msg);
             bail!("{}", msg);
         }
-        // Updates must start at exactly my version.
+        // 更新必须正好从当前 `next_version` 开始，保证 root hash 与交易版本连续。
         assert_eq!(
             updates.first_version(),
             self.next_version(),
@@ -161,21 +164,20 @@ impl StateSummary {
     ) -> Result<SparseMerkleTree> {
         let smt_updates = updates
             .shards
-            .par_iter() // clone hashes and sort items in parallel
-            // TODO(aldenhu): smt per shard?
+            .par_iter() // 并行克隆 hash 并排序每个分片内的 item。
+            // TODO(aldenhu): 评估是否改成每分片一个 SMT。
             .flat_map(|shard| {
                 shard
                     .iter()
                     .filter_map(|(k, u)| {
-                        // Filter out `MakeHot` ops.
+                        // 过滤 `MakeHot`，它只改变 hotness，不改变全局状态值。
                         u.state_op
                             .as_state_value_opt()
                             .map(|value_opt| (k, value_opt))
                     })
                     .map(|(k, value_opt)| (*k, value_opt.map(|v| v.hash())))
-                    // The keys in the shard are already unique, and shards are ordered by the
-                    // first nibble of the key hash. `batch_update_sorted_uniq` can be
-                    // called if within each shard items are sorted by key hash.
+                    // 分片内 key 已经唯一，分片按 key hash 的首个 nibble 排序。只要每个
+                    // 分片内部再按 key hash 排序，就满足 `batch_update_sorted_uniq` 的输入要求。
                     .sorted_by_key(|(k, _v)| k.crypto_hash_ref())
                     .collect_vec()
             })
@@ -189,7 +191,7 @@ impl StateSummary {
     }
 }
 
-/// At a given version, the summaries of the state and the last checkpoint state at or before the version.
+/// 某个版本的 latest state summary，以及该版本之前或正好在该版本的最近 checkpoint summary。
 #[derive(Clone, Debug, Deref)]
 pub struct LedgerStateSummary {
     #[deref]
@@ -313,7 +315,7 @@ impl<'db> ProvableStateSummary<'db> {
         use_hot_state: bool,
     ) -> Result<SparseMerkleProofExt> {
         if rand::random::<usize>().is_multiple_of(10000) {
-            // 1 out of 10000 times, verify a full proof from the root.
+            // 每 10000 次抽样 1 次从 root 开始验证完整 proof，尽早发现 DB proof/缓存不一致。
             if use_hot_state {
                 let (hot_value_opt, proof) =
                     self.db.get_hot_state_value_with_proof_by_version_ext(
@@ -345,7 +347,7 @@ impl<'db> ProvableStateSummary<'db> {
 }
 
 impl ProofRead for HotProvableStateSummary<'_, '_> {
-    // TODO(aldenhu): return error
+    // TODO(aldenhu): 改接口返回 error，避免 proof 读取失败时 panic。
     fn get_proof(&self, key: &HashValue, root_depth: usize) -> Option<SparseMerkleProofExt> {
         let inner = &self.inner;
         inner.version().map(|ver| {
@@ -358,7 +360,7 @@ impl ProofRead for HotProvableStateSummary<'_, '_> {
 }
 
 impl ProofRead for ColdProvableStateSummary<'_, '_> {
-    // TODO(aldenhu): return error
+    // TODO(aldenhu): 改接口返回 error，避免 proof 读取失败时 panic。
     fn get_proof(&self, key: &HashValue, root_depth: usize) -> Option<SparseMerkleProofExt> {
         let inner = &self.inner;
         inner.version().map(|ver| {

@@ -5,14 +5,16 @@ use aptos_metrics_core::{
     exponential_buckets, make_thread_local_histogram_vec, make_thread_local_int_counter_vec,
 };
 
+// SchemaDB 指标覆盖 seek、iterator、get 和 batch 提交路径，仅用于性能观测。
+// 所有标签都使用 DB/CF 名称，避免把具体 key/value 内容暴露到指标系统。
 make_thread_local_histogram_vec!(
     pub,
     APTOS_SCHEMADB_SEEK_LATENCY_SECONDS,
-    // metric name
+    // 指标名称。
     "aptos_schemadb_seek_latency_seconds",
-    // metric description
+    // 指标描述。
     "Aptos schemadb seek latency in seconds",
-    // metric labels (dimensions)
+    // 指标标签（维度）。
     &["cf_name", "tag"],
     exponential_buckets(/*start=*/ 1e-6, /*factor=*/ 2.0, /*count=*/ 22).unwrap(),
 );
@@ -20,11 +22,11 @@ make_thread_local_histogram_vec!(
 make_thread_local_histogram_vec!(
     pub,
     APTOS_SCHEMADB_ITER_LATENCY_SECONDS,
-    // metric name
+    // 指标名称。
     "aptos_schemadb_iter_latency_seconds",
-    // metric description
+    // 指标描述。
     "Aptos schemadb iter latency in seconds",
-    // metric labels (dimensions)
+    // 指标标签（维度）。
     &["cf_name"],
     exponential_buckets(/*start=*/ 1e-6, /*factor=*/ 2.0, /*count=*/ 22).unwrap(),
 );
@@ -32,22 +34,22 @@ make_thread_local_histogram_vec!(
 make_thread_local_histogram_vec!(
     pub,
     APTOS_SCHEMADB_ITER_BYTES,
-    // metric name
+    // 指标名称。
     "aptos_schemadb_iter_bytes",
-    // metric description
+    // 指标描述。
     "Aptos schemadb iter size in bytes",
-    // metric labels (dimensions)
+    // 指标标签（维度）。
     &["cf_name"]
 );
 
 make_thread_local_histogram_vec!(
     pub,
     APTOS_SCHEMADB_GET_LATENCY_SECONDS,
-    // metric name
+    // 指标名称。
     "aptos_schemadb_get_latency_seconds",
-    // metric description
+    // 指标描述。
     "Aptos schemadb get latency in seconds",
-    // metric labels (dimensions)
+    // 指标标签（维度）。
     &["cf_name"],
     exponential_buckets(/*start=*/ 1e-6, /*factor=*/ 2.0, /*count=*/ 22).unwrap(),
 );
@@ -55,22 +57,22 @@ make_thread_local_histogram_vec!(
 make_thread_local_histogram_vec!(
     pub,
     APTOS_SCHEMADB_GET_BYTES,
-    // metric name
+    // 指标名称。
     "aptos_schemadb_get_bytes",
-    // metric description
+    // 指标描述。
     "Aptos schemadb get call returned data size in bytes",
-    // metric labels (dimensions)
+    // 指标标签（维度）。
     &["cf_name"]
 );
 
 make_thread_local_histogram_vec!(
     pub,
     APTOS_SCHEMADB_BATCH_COMMIT_LATENCY_SECONDS,
-    // metric name
+    // 指标名称。
     "aptos_schemadb_batch_commit_latency_seconds",
-    // metric description
+    // 指标描述。
     "Aptos schemadb schema batch commit latency in seconds",
-    // metric labels (dimensions)
+    // 指标标签（维度）。
     &["db_name"],
     exponential_buckets(/*start=*/ 1e-3, /*factor=*/ 2.0, /*count=*/ 20).unwrap(),
 );
@@ -78,22 +80,22 @@ make_thread_local_histogram_vec!(
 make_thread_local_histogram_vec!(
     pub,
     APTOS_SCHEMADB_BATCH_COMMIT_BYTES,
-    // metric name
+    // 指标名称。
     "aptos_schemadb_batch_commit_bytes",
-    // metric description
+    // 指标描述。
     "Aptos schemadb schema batch commit size in bytes",
-    // metric labels (dimensions)
+    // 指标标签（维度）。
     &["db_name"]
 );
 
 make_thread_local_histogram_vec!(
     pub,
     APTOS_SCHEMADB_PUT_BYTES_SAMPLED,
-    // metric name
+    // 指标名称。
     "aptos_schemadb_put_bytes_sampled",
-    // metric description
+    // 指标描述。
     "Aptos schemadb put call puts data size in bytes (sampled)",
-    // metric labels (dimensions)
+    // 指标标签（维度）。
     &["cf_name"]
 );
 

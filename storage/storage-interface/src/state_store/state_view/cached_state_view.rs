@@ -88,30 +88,33 @@ impl ShardedStateCache {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PrimingPolicy {
-    /// Prime cache for all keys in the write sets.
+    /// 为 write set 中的所有 key 预热缓存。
     All,
-    /// Only prime cache for the keys that are prepared for hot state promotion.
+    /// 只为准备做 hot state promotion 的 key 预热缓存。
     MakeHotOnly,
 }
 
-/// `CachedStateView` is like a snapshot of the global state comprised of state view at two
-/// levels, persistent storage and memory.
-/// TODO(aldenhu): This is actually MemorizingStateUpdateView?
+/// 带读缓存的状态视图，由持久化状态和内存 speculative delta 共同组成。
+///
+/// 读取顺序是 speculative delta、hot state、cold DB。cold DB 读取固定在
+/// `self.speculative.base_version()`，因此不会被后续 commit 或 pruner 进度推进悄悄改写。
+/// 读取到的 slot 会记入 `memorized`，用于后续 usage 计算和 `LedgerState::update`。
+/// TODO(aldenhu): 这个类型更接近 MemorizingStateUpdateView。
 pub struct CachedStateView {
-    /// For logging and debugging purpose, identifies what this view is for.
+    /// 用于日志和调试，标识该 view 服务的调用场景。
     id: StateViewId,
 
-    /// The in-memory state on top of known persisted state.
+    /// 叠加在已知持久化状态之上的内存状态差异。
     speculative: StateDelta,
 
-    /// Persisted hot state. To be fetched if a key isn't in `speculative`.
+    /// 已持久化 hot state；当 key 不在 speculative delta 中时尝试读取。
     hot: Arc<dyn HotStateView>,
 
-    /// Persisted base state. To be fetched if a key isn't in either `speculative` or `hot_state`.
-    /// `self.speculative.base_version()` is targeted in db fetches.
+    /// 已持久化 cold state；当 key 既不在 speculative delta 也不在 hot state 中时读取。
+    /// DB 读取固定使用 `self.speculative.base_version()`。
     cold: Arc<dyn DbReader>,
 
-    /// State values (with update versions) read across the lifetime of the state view.
+    /// 该 state view 生命周期内读过的状态值及其更新版本。
     memorized: ShardedStateCache,
 }
 
@@ -122,9 +125,10 @@ impl Debug for CachedStateView {
 }
 
 impl CachedStateView {
-    /// Constructs a [`CachedStateView`] with persistent state view in the DB and the in-memory
-    /// speculative state represented by `speculative_state`. The persistent state view is the
-    /// latest one preceding `next_version`
+    /// 构造带持久化 DB 视图和内存 speculative state 的 [`CachedStateView`]。
+    ///
+    /// 持久化视图是 `state` 前面的最新持久化状态；内存 delta 则覆盖该持久化基线之后
+    /// 尚未 commit 的更新。
     pub fn new(id: StateViewId, reader: Arc<dyn DbReader>, state: State) -> StateViewResult<Self> {
         let (hot_state, persisted_state) = reader.get_persisted_state()?;
         Ok(Self::new_impl(
@@ -223,7 +227,10 @@ impl CachedStateView {
         Ok(())
     }
 
-    /// Consumes `Self` and returns the state and all the memorized state reads.
+    /// 消费 `Self` 并返回所有记忆化读集合。
+    ///
+    /// 调用方通常在完成执行或 state update 后取出该缓存，确保后续 usage/root hash
+    /// 计算基于同一批读取，而不是再次访问可能已被 pruner 推进的历史 DB 版本。
     pub fn into_memorized_reads(self) -> ShardedStateCache {
         self.memorized
     }
@@ -287,13 +294,13 @@ impl TStateView for CachedStateView {
         let _timer = TIMER.timer_with(&["get_state_value"]);
         COUNTER.inc_with(&["sv_total_get"]);
 
-        // First check if requested key is already memorized.
+        // 先检查请求 key 是否已经被本 view 记忆化，保证同一 view 生命周期内读一致。
         if let Some(slot) = self.memorized.get_cloned(state_key) {
             COUNTER.inc_with(&["sv_memorized"]);
             return Ok(slot);
         }
 
-        // TODO(aldenhu): reduce duplicated gets
+        // TODO(aldenhu): 减少并发 miss 时的重复读取。
         let slot = self.get_unmemorized(state_key)?;
         self.memorized.try_insert(state_key, &slot);
         Ok(slot)
@@ -330,13 +337,13 @@ impl TStateView for CachedDbStateView {
     }
 
     fn get_state_slot(&self, state_key: &Self::Key) -> StateViewResult<StateSlot> {
-        // First check if the cache has the state value.
+        // 先查本地 cache，避免同一个 `DbStateView` 重复访问 DB。
         if let Some(val_opt) = self.state_cache.read().get(state_key) {
-            // This can return None, which means the value has been deleted from the DB.
+            // slot 可能表示 vacant，说明该值在指定版本已经从 DB 视角被删除。
             return Ok(val_opt.clone());
         }
         let state_slot = self.db_state_view.get_state_slot(state_key)?;
-        // Update the cache if still empty
+        // cache 仍为空时写入；若其他线程抢先写入，则复用已有值。
         let mut cache = self.state_cache.write();
         let new_value = cache.entry(state_key.clone()).or_insert_with(|| state_slot);
         Ok(new_value.clone())

@@ -27,12 +27,11 @@ use std::{
     sync::Arc,
 };
 
-/// This structure is a wrapper of [`ExecutedBlock`](aptos_consensus_types::pipelined_block::PipelinedBlock)
-/// that adds `children` field to know the parent-child relationship between blocks.
+/// `PipelinedBlock` 的树节点包装层，用额外的 `children` 维护父子关系。
 struct LinkableBlock {
-    /// Executed block that has raw block data and execution output.
+    /// 原始 block 数据和执行流水线状态的共享所有权。
     executed_block: Arc<PipelinedBlock>,
-    /// The set of children for cascading pruning. Note: a block may have multiple children.
+    /// 子节点集合，用于级联剪枝；同一个父块在 fork 下可以有多个子块。
     children: HashSet<HashValue>,
 }
 
@@ -67,36 +66,38 @@ impl LinkableBlock {
     }
 }
 
-/// This structure maintains a consistent block tree of parent and children links. Blocks contain
-/// parent links and are immutable.  For all parent links, a child link exists. This structure
-/// should only be used internally in BlockStore.
+/// 维护 parent link 与 child link 一致的内存 block tree。
+///
+/// `PipelinedBlock` 自身只携带不可变 parent link；这里补充反向 child link，
+/// 让提交后可以从 window root 级联剪枝。该结构只在 `BlockStore` 内部使用，
+/// 持久化写入、恢复和 executor 任务取消由外层 `BlockStore` 统一编排。
 pub struct BlockTree {
-    /// All the blocks known to this replica (with parent links)
+    /// 当前副本仍持有的所有块，包含 active tree 和短暂保留的 pruned blocks。
     id_to_block: HashMap<HashValue, LinkableBlock>,
-    /// Root of the tree. This is the root of ordering phase
+    /// 排序阶段 root，order vote/ordered cert 不能越过它引用不存在的祖先。
     ordered_root_id: HashValue,
-    /// Commit Root id: this is the root of commit phase
+    /// 提交阶段 root，代表 executor/storage 已经确认提交的边界。
     commit_root_id: HashValue,
-    /// Window Root id: this is the first item in the [`OrderedBlockWindow`](OrderedBlockWindow)
+    /// execution pool 窗口 root，是 `OrderedBlockWindow` 中第一项的父边界。
     window_root_id: HashValue,
-    /// A certified block id with highest round
+    /// 目前 round 最高的 certified block id。
     highest_certified_block_id: HashValue,
 
-    /// The quorum certificate of highest_certified_block
+    /// `highest_certified_block_id` 对应的 QC。
     highest_quorum_cert: Arc<QuorumCert>,
-    /// The highest 2-chain timeout certificate (if any).
+    /// 当前已知 round 最高的 2-chain TC。
     highest_2chain_timeout_cert: Option<Arc<TwoChainTimeoutCertificate>>,
-    /// The quorum certificate that has highest commit info.
+    /// commit info round 最高的 ordered cert。
     highest_ordered_cert: Arc<WrappedLedgerInfo>,
-    /// The quorum certificate that has highest commit decision info.
+    /// commit decision round 最高的 ledger info。
     highest_commit_cert: Arc<WrappedLedgerInfo>,
-    /// Map of block id to its completed quorum certificate (2f + 1 votes)
+    /// block id 到已完成 QC 的索引；每个 QC 代表 2f + 1 票。
     id_to_quorum_cert: HashMap<HashValue, Arc<QuorumCert>>,
-    /// To keep the IDs of the elements that have been pruned from the tree but not cleaned up yet.
+    /// 已从 active tree 剪下但仍保留在内存中的 block id，供落后 peer 短时间拉取。
     pruned_block_ids: VecDeque<HashValue>,
-    /// Num pruned blocks to keep in memory.
+    /// 内存中最多保留的已剪枝 block 数量。
     max_pruned_blocks_in_mem: usize,
-    /// Round to Block index. We expect only one block per round.
+    /// round 到 block id 的索引；正常情况下 unequivocal proposer election 保证每轮只有一个块。
     round_to_ids: BTreeMap<Round, HashValue>,
 }
 
@@ -114,7 +115,7 @@ impl BlockTree {
         assert!(window_root.round() <= root_ordered_cert.commit_info().round());
         let window_root_id = window_root.id();
 
-        // Build the tree from the window root block which is <= the commit root block.
+        // 从 window root 初始化树；它的 round 不大于 commit root 的 round。
         let mut id_to_block = HashMap::new();
         let mut round_to_ids = BTreeMap::new();
         round_to_ids.insert(window_root.round(), window_root_id);
@@ -133,7 +134,7 @@ impl BlockTree {
         BlockTree {
             id_to_block,
             ordered_root_id: commit_root_id,
-            commit_root_id, // initially we set commit_root_id = root_id
+            commit_root_id, // 初始化时提交 root 就是恢复出的 root。
             window_root_id,
             highest_certified_block_id: commit_root_id,
             highest_quorum_cert: Arc::clone(&root_quorum_cert),
@@ -147,17 +148,17 @@ impl BlockTree {
         }
     }
 
-    // This method will only be used in this module.
+    // 只在本模块内部读取包装节点，避免外部绕过 BlockStore 的锁和持久化边界。
     fn get_linkable_block(&self, block_id: &HashValue) -> Option<&LinkableBlock> {
         self.id_to_block.get(block_id)
     }
 
-    // This method will only be used in this module.
+    // 只在本模块内部修改包装节点，主要用于新增 child link。
     fn get_linkable_block_mut(&mut self, block_id: &HashValue) -> Option<&mut LinkableBlock> {
         self.id_to_block.get_mut(block_id)
     }
 
-    /// fetch all the quorum certs with non-empty commit info
+    /// 取出所有携带非空 commit info 的 QC，供恢复/清理逻辑重建提交边界。
     pub fn get_all_quorum_certs_with_commit_info(&self) -> Vec<QuorumCert> {
         self.id_to_quorum_cert
             .values()
@@ -172,7 +173,7 @@ impl BlockTree {
     }
 
     fn remove_block(&mut self, block_id: HashValue) {
-        // Remove the block from the store
+        // 从内存索引移除块，同时删除 round 索引和 QC 索引。
         if let Some(block) = self.id_to_block.remove(&block_id) {
             let round = block.executed_block().round();
             self.round_to_ids.remove(&round);
@@ -218,7 +219,7 @@ impl BlockTree {
         self.highest_2chain_timeout_cert.clone()
     }
 
-    /// Replace highest timeout cert with the given value.
+    /// 用更新的 TC 替换本地最高 2-chain timeout certificate。
     pub(super) fn replace_2chain_timeout_cert(&mut self, tc: Arc<TwoChainTimeoutCertificate>) {
         self.highest_2chain_timeout_cert.replace(tc);
     }
@@ -238,35 +239,33 @@ impl BlockTree {
         self.id_to_quorum_cert.get(block_id).cloned()
     }
 
-    /// Retrieves a Window of Recent Blocks
+    /// 读取目标 block 之前的最近有序窗口。
     ///
-    /// Returns an [`OrderedBlockWindow`](OrderedBlockWindow) containing the previous `window_size`
-    /// blocks, EXCLUDING the provided `current_block`. Returns an `OrderedBlockWindow` containing
-    /// the recent blocks in ascending order by round (oldest -> newest).
+    /// 返回的 `OrderedBlockWindow` 不包含 `current_block`，只包含其之前最多
+    /// `window_size` 个祖先块，并按 round 从低到高排列。
     ///
-    /// # Parameters
-    /// - `current_block`: The reference block to base the window on.
-    /// - `window_size`: The number of recent blocks to include in the window, excluding the `current_block`.
+    /// # 参数
+    /// - `current_block`：窗口基准块。
+    /// - `window_size`：除 `current_block` 外最多包含的祖先块数量。
     ///
-    /// # Example
-    /// Given a `current_block` with `round: 30` and a `window_size` of 3:
+    /// # 示例
+    /// 如果 `current_block.round() == 30` 且 `window_size == 3`：
     ///
     /// ```text
     /// get_block_window(current_block, window_size)
-    /// // returns vec![
+    /// // 返回 vec![
     /// //     Block { BlockData { round: 28 } },
     /// //     Block { BlockData { round: 29 } }
     /// // ]
     /// ```
     ///
-    /// *Note*: The output vector in this example contains 2 blocks, not 3, as only blocks with rounds
-    /// preceding `current_block.round()` are included.
+    /// 注意：示例中只返回 2 个块，因为窗口只包含 `current_block.round()` 之前的块。
     pub fn get_ordered_block_window(
         &self,
         block: &Block,
         window_size: Option<u64>,
     ) -> anyhow::Result<OrderedBlockWindow> {
-        // Block round should never be less than the commit root round
+        // 待取窗口的 block 不能落在 commit root 之前。
         ensure!(
             block.round() >= self.commit_root().round(),
             "Block round {} is less than the commit root round {}, cannot get_ordered_block_window",
@@ -274,7 +273,7 @@ impl BlockTree {
             self.commit_root().round()
         );
 
-        // window_size is None only if execution pool is turned off
+        // `window_size == None` 只出现在 execution pool 关闭的配置下。
         let Some(window_size) = window_size else {
             return Ok(OrderedBlockWindow::empty());
         };
@@ -286,7 +285,7 @@ impl BlockTree {
         let mut window = vec![];
         let mut current_block = block.clone();
 
-        // Add each block to the window until you reach the start round
+        // 沿 parent link 向前收集，直到到达窗口起始 round。
         while !current_block.is_genesis_block()
             && current_block.quorum_cert().certified_block().round() >= window_start_round
         {
@@ -298,7 +297,7 @@ impl BlockTree {
             }
         }
 
-        // The window order is lower round -> higher round
+        // 调整为从低 round 到高 round，符合 OrderedBlockWindow 的消费顺序。
         window.reverse();
         ensure!(window.len() < window_size as usize);
         Ok(OrderedBlockWindow::new(window))
@@ -323,7 +322,8 @@ impl BlockTree {
             let linkable_block = LinkableBlock::new(block);
             let arc_block = Arc::clone(linkable_block.executed_block());
             assert!(self.id_to_block.insert(block_id, linkable_block).is_none());
-            // Note: the assumption is that we have/enforce unequivocal proposer election.
+            // 这里假设 proposer election 是 unequivocal；如果同一 round 出现多个块，
+            // 只记录告警，不让 round 索引覆盖先到块。
             if let Some(old_block_id) = self.round_to_ids.get(&arc_block.round()) {
                 warn!(
                     "Multiple blocks received for round {}. Previous block id: {}",
@@ -350,10 +350,9 @@ impl BlockTree {
         let block_id = qc.certified_block().id();
         let qc = Arc::new(qc);
 
-        // Safety invariant: For any two quorum certificates qc1, qc2 in the block store,
-        // qc1 == qc2 || qc1.round != qc2.round
-        // The invariant is quadratic but can be maintained in linear time by the check
-        // below.
+        // 安全不变量：BlockStore 中任意两个 QC `qc1`、`qc2`，必须满足
+        // `qc1 == qc2 || qc1.round != qc2.round`。完整检查是平方复杂度，
+        // 这里通过按新 QC 的 round 做线性检查维持同一约束。
         precondition!({
             let qc_round = qc.certified_block().round();
             self.id_to_quorum_cert.values().all(|x| {
@@ -378,7 +377,8 @@ impl BlockTree {
             .or_insert_with(|| Arc::clone(&qc));
 
         if self.highest_ordered_cert.commit_info().round() < qc.commit_info().round() {
-            // Question: We are updating highest_ordered_cert but not highest_ordered_root. Is that fine?
+            // 这里只推进最高 ordered cert，不同步推进 ordered root；root 的推进由
+            // `insert_ordered_cert`/提交回调路径在外层协调。
             self.highest_ordered_cert = Arc::new(qc.into_wrapped_ledger_info());
         }
 
@@ -391,22 +391,24 @@ impl BlockTree {
         }
     }
 
-    /// Find the blocks to prune up to next_root_id (keep next_root_id's block). Any branches not
-    /// part of the next_root_id's tree should be removed as well.
+    /// 找出推进到 `next_window_root_id` 时需要剪枝的块，保留新 root 自身。
     ///
-    /// For example, root = B0
+    /// 不属于新 root 子树的分支也会被移除。
+    ///
+    /// 例如，root 为 B0：
     /// B0--> B1--> B2
     ///        ╰--> B3--> B4
     ///
-    /// prune_tree(B_3) should be left with
-    /// B3--> B4, root = B3
+    /// `prune_tree(B3)` 后应保留：
+    /// B3--> B4（root 为 B3）
     ///
-    /// Note this function is read-only, use with process_pruned_blocks to do the actual prune.
+    /// 该函数只计算待剪枝集合；真正移除内存索引由 `process_pruned_blocks` 完成，
+    /// 持久化删除由调用方负责。
     pub(super) fn find_blocks_to_prune(
         &self,
         next_window_root_id: HashValue,
     ) -> VecDeque<HashValue> {
-        // Nothing to do if this is the window root
+        // 新 root 与当前 window root 相同，说明无需剪枝。
         if next_window_root_id == self.window_root_id {
             return VecDeque::new();
         }
@@ -416,8 +418,7 @@ impl BlockTree {
 
         while let Some(block_to_remove) = blocks_to_be_pruned.pop() {
             block_to_remove.executed_block().abort_pipeline();
-            // Add the children to the blocks to be pruned (if any), but stop when it reaches the
-            // new root
+            // 将子树加入待剪枝集合；遇到新 root 时停止，保留它之后的主分支。
             for child_id in block_to_remove.children() {
                 if next_window_root_id == *child_id {
                     continue;
@@ -427,7 +428,7 @@ impl BlockTree {
                         .expect("Child must exist in the tree"),
                 );
             }
-            // Track all the block ids removed
+            // 记录本轮从 active tree 剪下的 block id。
             blocks_pruned.push_back(block_to_remove.id());
         }
         blocks_pruned
@@ -453,28 +454,28 @@ impl BlockTree {
         self.window_root_id = root_id;
     }
 
-    /// `window_root` is the first block in the [OrderedBlockWindow](OrderedBlockWindow)
+    /// `window_root` 是 `OrderedBlockWindow` 的第一个块。
     ///
     /// ```text
-    ///                 block_window
+    ///                 block_window（窗口范围）
     ///                       ↓
     ///              ┌──────────────────┐
     ///  Genesis ──> │ A1 ──> A2 ──> A3 │ ──> A4
     ///              └──────────────────┘
     ///                 ↑                      ↑
-    ///            window_root          block_to_commit
+    ///            window_root（窗口根） block_to_commit（待提交块）
     /// ```
     pub(super) fn find_window_root(
         &self,
         block_to_commit_id: HashValue,
         window_size: Option<u64>,
     ) -> HashValue {
-        // Window Size is None only if execution pool is off
+        // `window_size == None` 只表示 execution pool 关闭。
         if let Some(window_size) = window_size {
             assert_ne!(window_size, 0, "Window size must be greater than 0");
         }
 
-        // Try to get the block, then the ordered window, then the first block's parent ID
+        // 先读取提交块，再构造有序窗口，最后用窗口首块作为新的 window root。
         let block = self
             .get_block(&block_to_commit_id)
             .expect("Block not found");
@@ -483,21 +484,19 @@ impl BlockTree {
             .expect("Ordered block window not found");
         let pipelined_blocks = ordered_block_window.pipelined_blocks();
 
-        // If the first block is None, it falls back on the current block as the window root
+        // 如果窗口为空，则当前提交块本身就是新的 window root。
         let window_root_block = pipelined_blocks.first().unwrap_or(&block);
         window_root_block.id()
     }
 
-    /// Process the data returned by the prune_tree, they're separated because caller might
-    /// be interested in doing extra work e.g. delete from persistent storage.
-    /// Note that we do not necessarily remove the pruned blocks: they're kept in a separate buffer
-    /// for some time in order to enable other peers to retrieve the blocks even after they've
-    /// been committed.
+    /// 处理 `find_blocks_to_prune` 返回的集合。
+    ///
+    /// 计算和处理分开，是因为调用方还需要先执行持久化删除等额外动作。
+    /// 被剪枝块不会立即全部从内存删除，而是进入短期缓冲，便于其他 peer
+    /// 在块已提交后仍能完成 block retrieval。
     pub(super) fn process_pruned_blocks(&mut self, mut newly_pruned_blocks: VecDeque<HashValue>) {
         counters::NUM_BLOCKS_IN_TREE.sub(newly_pruned_blocks.len() as i64);
-        // The newly pruned blocks are pushed back to the deque pruned_block_ids.
-        // In case the overall number of the elements is greater than the predefined threshold,
-        // the oldest elements (in the front of the deque) are removed from the tree.
+        // 新剪下的块追加到队尾；超过阈值时，从队首删除最老的块并清理索引。
         self.pruned_block_ids.append(&mut newly_pruned_blocks);
         if self.pruned_block_ids.len() > self.max_pruned_blocks_in_mem {
             let num_blocks_to_remove = self.pruned_block_ids.len() - self.max_pruned_blocks_in_mem;
@@ -509,13 +508,11 @@ impl BlockTree {
         }
     }
 
-    /// Returns all the blocks between the commit root and the given block, including the given block
-    /// but excluding the root.
-    /// In case a given block is not the successor of the root, return None.
-    /// While generally the provided blocks should always belong to the active tree, there might be
-    /// a race, in which the root of the tree is propagated forward between retrieving the block
-    /// and getting its path from root (e.g., at proposal generator). Hence, we don't want to panic
-    /// and prefer to return None instead.
+    /// 返回 root 与目标块之间的路径，包含目标块但不包含 root。
+    ///
+    /// 如果目标块不是 root 的后继，返回 `None`。通常调用方传入的块应在 active tree
+    /// 中，但 proposal generator 等路径可能先读到块，随后 root 被提交推进；
+    /// 这种竞态下返回 `None` 比 panic 更合适。
     pub(super) fn path_from_root_to_block(
         &self,
         block_id: HashValue,
@@ -536,11 +533,11 @@ impl BlockTree {
                 None => return None,
             }
         }
-        // At this point cur_block.round() <= self.root.round()
+        // 此时 `cur_block.round() <= root_round`，需要确认确实回到了指定 root。
         if cur_block_id != root_id {
             return None;
         }
-        // Called `.reverse()` to get the chronically increased order.
+        // 反转后得到从 root 后继到目标块的时间顺序。
         res.reverse();
         Some(res)
     }
@@ -563,7 +560,7 @@ impl BlockTree {
         self.max_pruned_blocks_in_mem
     }
 
-    /// Update the counters for committed blocks and prune them from the in-memory and persisted store.
+    /// 处理提交回调：更新提交边界，并从内存树和持久化存储中剪枝。
     pub fn commit_callback(
         &mut self,
         storage: Arc<dyn PersistentLivenessStorage>,
@@ -589,9 +586,8 @@ impl BlockTree {
         let ids_to_remove = self.find_blocks_to_prune(window_root_id);
 
         if let Err(e) = storage.prune_tree(ids_to_remove.clone().into_iter().collect()) {
-            // it's fine to fail here, as long as the commit succeeds, the next restart will clean
-            // up dangling blocks, and we need to prune the tree to keep the root consistent with
-            // executor.
+            // 持久化删除失败不阻塞提交：只要提交已成功，下一次重启恢复会清理悬挂块。
+            // 内存树仍需推进 root，保持与 executor 的提交边界一致。
             warn!(error = ?e, "fail to delete block");
         }
         self.process_pruned_blocks(ids_to_remove);
@@ -609,9 +605,9 @@ impl BlockTree {
 
 #[cfg(any(test, feature = "fuzzing"))]
 impl BlockTree {
-    /// Returns the number of blocks in the tree
+    /// 返回 active tree 中的 block 数量。
     pub(super) fn len(&self) -> usize {
-        // BFS over the tree to find the number of blocks in the tree.
+        // 从 commit root 做 BFS，统计当前 active tree 的块数。
         let mut res = 0;
         let mut to_visit = vec![self.linkable_root()];
         while let Some(block) = to_visit.pop() {
@@ -626,25 +622,23 @@ impl BlockTree {
         res
     }
 
-    /// Returns the number of child links in the tree
+    /// 返回 active tree 中 child link 的数量。
     pub(super) fn child_links(&self) -> usize {
         self.len() - 1
     }
 
-    /// The number of pruned blocks that are still available in memory
+    /// 返回仍保留在内存中的已剪枝 block 数量。
     pub(super) fn pruned_blocks_in_mem(&self) -> usize {
         self.pruned_block_ids.len()
     }
 
-    /// Returns the window root
+    /// 返回当前 window root。
     pub(super) fn window_root(&self) -> Arc<PipelinedBlock> {
         self.get_block(&self.window_root_id)
             .expect("Window root not found")
     }
 
-    // This method will only be used in this module.
-    // This method is used in pruning and length query,
-    // to reflect the actual root, we use commit root
+    // 只在本模块内部用于剪枝和长度查询；这些视角需要反映真实提交 root。
     fn linkable_root(&self) -> &LinkableBlock {
         self.get_linkable_block(&self.commit_root_id)
             .expect("Root must exist")

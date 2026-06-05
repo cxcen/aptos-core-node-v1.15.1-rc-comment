@@ -1,12 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines the structs transported during the AptosNet handshake protocol and
-//! the AptosNet messaging protocol.
-//! The handshake protocol is executed prior to executing the messaging protocol, and is used to
-//! determine the version of messaging protocol to use. Each node only supports one version of the
-//! handshake protocol on an end-point, and that is advertised as part of its discovery
-//! NetworkAddress.
+//! wire 模块集中定义 AptosNet handshake 和 messaging 协议的线路格式。handshake 决定
+//! 后续使用哪个消息协议版本以及哪些应用协议可用；messaging 则在已认证连接上承载
+//! RPC、DirectSend、stream fragment 和错误帧。
 
 pub mod handshake;
 pub mod messaging;

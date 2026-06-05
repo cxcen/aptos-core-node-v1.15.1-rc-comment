@@ -11,13 +11,16 @@ use std::{
     sync::Arc,
 };
 
-/// [ This class is used when consensus.decoupled = true ]
-/// ExecutionPhase is a singleton that receives ordered blocks from
-/// the buffer manager and execute them. After the execution is done,
-/// ExecutionPhase sends the ordered blocks back to the buffer manager.
+/// `consensus.decoupled = true` 时使用的单例 phase。
 ///
+/// `ExecutionPhase` 从 buffer manager 接收 ordered blocks 并执行。执行完成后，它把
+/// ordered blocks 回传给 buffer manager。
+///
+/// 这是旧的直接执行 phase：每个 block 依赖父 block id 顺序执行，返回的只是 execution output，
+/// 还需要后续 signing/commit proof/persisting 才能成为 committed ledger。
 
 pub struct ExecutionRequest {
+    /// 已按 consensus 顺序排列的 block；为空时返回 `EmptyBlocks`，避免生成无意义的 commit info。
     pub ordered_blocks: Vec<ExecutedBlock>,
 }
 
@@ -59,13 +62,14 @@ impl StatelessPipeline for ExecutionPhase {
         let ExecutionRequest { ordered_blocks } = req;
 
         if ordered_blocks.is_empty() {
-            // return err when the blocks are empty
+            // blocks 为空时返回错误。
             return ExecutionResponse {
                 block_id: HashValue::zero(),
                 inner: Err(ExecutorError::EmptyBlocks),
             };
         }
 
+        // 响应使用最后一个 block id 作为 batch key，buffer manager 以此匹配对应 BufferItem。
         let block_id = ordered_blocks.last().unwrap().id();
         let mut result = vec![];
 

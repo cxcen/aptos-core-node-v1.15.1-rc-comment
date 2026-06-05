@@ -47,6 +47,11 @@ use futures_channel::oneshot;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio_retry::strategy::ExponentialBackoff;
 
+/// 本地 DAG 轮次驱动器。
+///
+/// `DagDriver` 负责在 round 可推进时拉取 payload、构造本 validator 的 `Node`、先持久化
+/// pending node，再启动可靠广播；同时接收其他 validator 的 certified node 并交给 `OrderRule`。
+/// 它不直接执行 block，也不提交 ledger，只把排序出的节点通过 notifier 送入后续 pipeline。
 pub(crate) struct DagDriver {
     author: Author,
     epoch_state: Arc<EpochState>,
@@ -110,7 +115,7 @@ impl DagDriver {
             quorum_store_enabled,
         };
 
-        // If we were broadcasting the node for the round already, resume it
+        // 如果 crash 前已经为下一轮生成并保存 pending node，重启后恢复该节点的可靠广播。
         if let Some(node) =
             pending_node.filter(|node| node.round() == highest_strong_links_round + 1)
         {
@@ -124,7 +129,7 @@ impl DagDriver {
                 .expect("must succeed");
             driver.broadcast_node(node);
         } else {
-            // kick start a new round
+            // 没有可恢复 pending node 时，根据已有强链接启动下一轮。
             if !driver.dag.read().is_empty() {
                 block_on(driver.enter_new_round(highest_strong_links_round + 1));
             }
@@ -136,7 +141,7 @@ impl DagDriver {
         {
             let dag_reader = self.dag.read();
 
-            // Ensure the window hasn't moved, so we don't request fetch unnecessarily.
+            // 先确认 DAG 窗口尚未越过该节点，避免为明显过期节点发起无意义 fetch。
             ensure!(node.round() >= dag_reader.lowest_round(), "stale node");
 
             if !dag_reader.all_exists(node.parents_metadata()) {
@@ -147,11 +152,8 @@ impl DagDriver {
             }
         }
 
-        // Note on concurrency: it is possible that a prune operation kicks in here and
-        // moves the window forward making the `node` stale, but we guarantee that the
-        // order rule only visits `window` length rounds, so having node around should
-        // be fine. Any stale node inserted due to this race will be cleaned up with
-        // the next prune operation.
+        // 并发边界：读锁释放后 prune 可能推进窗口，使该节点变成 stale。排序规则只访问窗口内 round，
+        // 因此偶发插入的 stale node 不会扩大排序范围，并会在下一次 prune 时清理。
 
         self.dag.add_node(node)?;
 
@@ -178,7 +180,7 @@ impl DagDriver {
             dag_reader.highest_strong_links_round(&self.epoch_state.verifier);
         (
             highest_strong_links_round,
-            // unwrap is for round 0
+            // round 0 没有父强链接，`unwrap_or_default` 仅覆盖创世起点。
             dag_reader
                 .get_strong_links_for_round(highest_strong_links_round, &self.epoch_state.verifier)
                 .unwrap_or_default(),
@@ -282,7 +284,7 @@ impl DagDriver {
             },
         };
 
-        // TODO: need to wait to pass median of parents timestamp
+        // TODO: 这里目前只保证大于最高父时间戳，尚未等待超过父节点时间戳中位数。
         let highest_parent_timestamp = strong_links
             .iter()
             .map(|node| node.metadata().timestamp())
@@ -359,14 +361,13 @@ impl DagDriver {
             debug!("Finish reliable broadcast for round {}", round);
         };
         tokio::spawn(Abortable::new(task, abort_registration));
-        // TODO: a bounded vec queue can hold more than window rounds, but we want to limit
-        // by number of rounds.
+        // TODO: 当前 bounded queue 按 handle 数量裁剪，理想上应按 round 数限制可靠广播任务。
         if let Some((_handle, prev_round_timestamp)) = self
             .rb_handles
             .lock()
             .push_back((DropGuard::new(abort_handle), timestamp))
         {
-            // TODO: this observation is inaccurate.
+            // TODO: 被挤出的 handle 只能表示本地停止跟踪该广播任务，不等价于该 round 全局完成。
             observe_round(prev_round_timestamp, RoundStage::Finished);
         }
     }

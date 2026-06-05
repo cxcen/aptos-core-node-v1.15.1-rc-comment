@@ -12,6 +12,10 @@ use aptos_storage_interface::Result;
 use aptos_types::transaction::Version;
 use std::sync::Arc;
 
+/// 清理 transaction auxiliary data 的 ledger 子 pruner。
+///
+/// 这类数据按交易版本索引，随 ledger pruner 进度被裁剪。它和交易本体、write set、
+/// transaction info 使用独立 progress，避免某个 column family 清理失败时误报整体完成。
 #[derive(Debug)]
 pub struct TransactionAuxiliaryDataPruner {
     ledger_db: Arc<LedgerDb>,
@@ -24,6 +28,7 @@ impl DBSubPruner for TransactionAuxiliaryDataPruner {
 
     fn prune(&self, current_progress: Version, target_version: Version) -> Result<()> {
         let mut batch = SchemaBatch::new();
+        // 先删除目标范围数据，再在同一 batch 中推进 progress。
         TransactionAuxiliaryDataDb::prune(current_progress, target_version, &mut batch)?;
         batch.put::<DbMetadataSchema>(
             &DbMetadataKey::TransactionAuxiliaryDataPrunerProgress,
@@ -36,6 +41,7 @@ impl DBSubPruner for TransactionAuxiliaryDataPruner {
 }
 
 impl TransactionAuxiliaryDataPruner {
+    /// 创建子 pruner，并把落后的子进度追到 ledger metadata progress。
     pub(in crate::pruner) fn new(
         ledger_db: Arc<LedgerDb>,
         metadata_progress: Version,

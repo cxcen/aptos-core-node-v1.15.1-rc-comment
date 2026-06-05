@@ -1,9 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for a transaction index via which the version of a
-//! transaction sent by `account_address` with `sequence_number` can be found. With the version one
-//! can resort to `TransactionSchema` for the transaction content.
+//! 本模块定义按账户查询交易摘要的物理索引 schema。
+//!
+//! key 由 `account_address` 和交易版本组成，value 是可直接用于账户交易列表的
+//! `IndexedTransactionSummary`。拿到版本后仍可回表读取 `TransactionSchema` 或
+//! `TransactionInfoSchema`。
 //!
 //! ```text
 //! |<-------key------->|<---value--->|

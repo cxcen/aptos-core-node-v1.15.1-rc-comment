@@ -69,42 +69,38 @@ pub(crate) enum ReadKind {
     Value,
 }
 
-/// The enum captures the state that the transaction execution extracted from
-/// a read callback to block executor, in order to be validated by Block-STM.
-/// The captured state is fine-grained, e.g. it distinguishes between reading
-/// a full value, and other kinds of reads that may access only the metadata
-/// information, or check whether data exists at a given key.
+/// 记录交易执行通过 block executor 读回调观察到的状态，供 Block-STM 后续 validation 使用。
+///
+/// 捕获粒度是细分的：完整 value 读取、只读取 metadata、只读取 resource size、以及仅检查 key
+/// 是否存在，都被建模成不同信息层级。这样 validation 可以只比较执行真正依赖的信息，避免
+/// metadata 读取被无关 value 变化误判为冲突。
 #[derive(Derivative)]
 #[derivative(Clone(bound = ""), Debug(bound = ""), PartialEq(bound = ""))]
 pub(crate) enum DataRead<V> {
-    // Version supersedes V comparison.
+    // Version 优先于 V 值比较。
     Versioned(
         Version,
-        // Currently, we are conservative and check the version for equality
-        // (version implies value equality, but not vice versa). TODO: when
-        // comparing the instances of V is cheaper, compare those instead.
+        // 当前保守地检查 version 是否相等：version 相等蕴含 value 相等，但反过来不成立。
+        // TODO: 如果比较 V 实例更便宜，可以改为比较值本身。
         #[derivative(PartialEq = "ignore", Debug = "ignore")] TriompheArc<V>,
         #[derivative(PartialEq = "ignore", Debug = "ignore")] Option<TriompheArc<MoveTypeLayout>>,
     ),
-    // Metadata and ResourceSize are insufficient to determine each other, but both
-    // can be determined from Versioned. When both are available, the information
-    // is stored in the MetadataAndResourceSize variant.
+    // Metadata 和 ResourceSize 彼此不能推出，但都能从 Versioned 读推出。两者都可用时，统一
+    // 存进 MetadataAndResourceSize。
     MetadataAndResourceSize(Option<StateValueMetadata>, Option<u64>),
     Metadata(Option<StateValueMetadata>),
     ResourceSize(Option<u64>),
-    // Exists is a lower tier, can be determined both from Metadata and ResourceSize.
+    // Exists 是更低信息层级，可由 Metadata 或 ResourceSize 推出。
     Exists(bool),
-    /// Read resolved an aggregatorV1 delta to a value.
-    /// TODO[agg_v1](cleanup): deprecate.
+    /// 读取把 aggregatorV1 delta 解析成了具体值。
+    /// TODO[agg_v1](cleanup): 废弃该路径。
     Resolved(u128),
-    // CAUTION: when adding a new variant here, it must be ensured that compare
-    // data reads implements a comparison (o.w. unreachable arm will be hit).
+    // 注意：这里新增变体时，必须同步实现 data read 比较逻辑，否则会触发 unreachable 分支。
 }
 
 impl<V> DataRead<V> {
-    // Assigns highest rank to Versioned / Resolved, then Metadata, then Exists.
-    // (e.g. versioned read implies metadata and existence information, and
-    // metadata information implies existence information).
+    // 按信息量排序：Versioned/Resolved 最高，其次是 Metadata/ResourceSize，最后是 Exists。
+    // 例如 versioned read 蕴含 metadata 和存在性信息，metadata 信息又蕴含存在性信息。
     fn get_kind(&self) -> ReadKind {
         use DataRead::*;
         match self {
@@ -138,13 +134,13 @@ impl<V: TransactionWrite> DataRead<V> {
         v.bytes().map(|bytes| bytes.len() as u64)
     }
 
-    /// Convert to a different kind of DataRead.
+    /// 转换为另一种 DataRead 信息层级。
     ///
-    /// If the reads contains sufficient information, extract this information and generate
-    /// a new DataRead of the desired kind (e.g. Metadata kind from Value).
+    /// 如果当前 read 包含足够信息，则提取对应信息并生成目标类型的 DataRead（例如从 Value
+    /// 下投到 Metadata）。
     ///
-    /// Note that metadata or size do not contain sufficient information to determine
-    /// MetadataAndResourceSize variant, but it is possible to convert in the other direction.
+    /// 注意：单独 metadata 或 size 不足以推出 MetadataAndResourceSize，但可以从
+    /// MetadataAndResourceSize 反向转换到单独 metadata 或 size。
     pub(crate) fn convert_to(&self, kind: &ReadKind) -> Option<DataRead<V>> {
         match self {
             DataRead::Versioned(version, v, layout) => {
@@ -245,9 +241,9 @@ impl<V: TransactionWrite> DataRead<V> {
 
     pub(crate) fn from_value_with_layout(version: Version, value: ValueWithLayout<V>) -> Self {
         match value {
-            // If value was never exchanged, then value shouldn't be used, and so we construct
-            // a MetadataAndResourceSize variant that implies everything non-value. This also
-            // ensures that RawFromStorage can't be consistent with any other value read.
+            // 如果 value 从未完成 delayed field exchange，就不应作为 value 参与比较；这里构造
+            // MetadataAndResourceSize，表示它只支持非 value 信息。同时这也保证 RawFromStorage
+            // 不会和任何真正 value read 被判为一致。
             ValueWithLayout::RawFromStorage(v) => {
                 DataRead::MetadataAndResourceSize(v.as_state_value_metadata(), Self::value_size(&v))
             },
@@ -258,22 +254,19 @@ impl<V: TransactionWrite> DataRead<V> {
     }
 }
 
-// Represents the result of comparing DataReads ('self' and 'other').
+// 表示比较两个 DataRead（self 和 other）的结果。
 #[derive(Debug)]
 enum DataReadComparison {
-    // Information in 'self' DataRead contains information about the kind of the
-    // 'other' DataRead, and is consistent with 'other'.
+    // self 的信息覆盖 other 所需的信息层级，并且与 other 一致。
     Contains,
-    // Information in 'self' DataRead contains information about the kind of the
-    // 'other' DataRead, but is inconsistent with 'other'.
+    // self 的信息覆盖 other 所需的信息层级，但与 other 不一致。
     Inconsistent,
-    // All information about the kind of 'other' is not contained in 'self' kind.
-    // For example, exists does not provide enough information about metadata.
+    // self 的信息层级不足以判断 other。例如 exists 不足以判断 metadata。
     Insufficient,
 }
 
 struct DataReadComparator {
-    // If set, BlockSTM V2 is enabled.
+    // 设为 Some 时表示启用 BlockSTM V2，并携带当前 incarnation。
     blockstm_v2_incarnation: Option<Incarnation>,
 }
 
@@ -293,9 +286,9 @@ impl DataReadComparator {
                 if v1_version == v2_version {
                     true
                 } else {
-                    // TODO(BlockSTMv2): Like in MVDataMap, we assume data reads are not equal if both layouts
-                    // are set, in order to avoid expensive equality checks. This should be compensated here
-                    // by the above early return if versions are equal (for both V1 and V2 BlockSTM).
+                    // TODO(BlockSTMv2): 和 MVDataMap 一样，为避免昂贵的相等性检查，当两侧 layout
+                    // 都存在时默认认为 data reads 不相等。上方 version 相等的快速返回会补偿这一点，
+                    // 对 V1/V2 BlockSTM 都适用。
                     self.blockstm_v2_incarnation.is_some()
                         && v1_layout.is_none()
                         && v2_layout.is_none()
@@ -367,9 +360,8 @@ impl DataReadComparator {
         }
     }
 
-    // A convenience method, since the same key can be read in different modes, producing
-    // different DataRead / ReadKinds. Returns true if self has >= kind than other, i.e.
-    // contains more or equal information, and is consistent with the information in other.
+    // 便捷比较方法：同一个 key 可能以不同模式读取，生成不同 DataRead/ReadKind。若 self 的
+    // 信息层级不低于 other，且与 other 信息一致，则返回 Contains。
     fn compare_data_reads<V: TransactionWrite + PartialEq>(
         &self,
         self_read: &DataRead<V>,
@@ -379,8 +371,7 @@ impl DataReadComparator {
         let other_kind = other_read.get_kind();
 
         if self_kind == other_kind {
-            // Optimization to avoid unnecessary clone in convert_to (because contains
-            // method is called during validation).
+            // 避免在 validation 高频调用路径中为了 convert_to 产生不必要 clone。
             if self.data_read_equals(self_read, other_read) {
                 DataReadComparison::Contains
             } else {
@@ -401,48 +392,42 @@ impl DataReadComparator {
     }
 }
 
-/// Additional state regarding groups that may be provided to the VM during transaction
-/// execution and is captured. There may be a DataRead per tag within the group, and also
-/// the group size, computed based on speculative information in MVHashMap, by "collecting"
-/// over the latest contents present in the group, i.e. the respective tags and values (in
-/// this sense, group size is even more speculative than other captured information, as it
-/// does not depend on a single "latest" entry, but collected sizes of many "latest" entries).
+/// 交易执行期间提供给 VM 并被捕获的 resource group 附加状态。
+///
+/// group 内每个 tag 都可能有一个 DataRead，同时还可能捕获 group size。group size 基于
+/// MVHashMap 中的推测信息计算：它会收集当前 group 内各 tag/value 的最新可见内容。因而从
+/// 推测性角度看，group size 比普通 read 更脆弱，因为它不依赖单个“latest”条目，而是依赖
+/// 多个 latest 条目的聚合大小。
 #[derive(Derivative, Clone)]
 #[derivative(Default(bound = ""))]
 pub(crate) struct GroupRead<T: Transaction> {
-    /// The size of the resource group can be read (used for gas charging).
+    /// resource group 的可读大小，主要用于 gas charging。
     pub(crate) collected_size: Option<ResourceGroupSize>,
-    /// Reads to individual resources in the group, keyed by a tag.
+    /// group 内单个资源的读取结果，按 tag 索引。
     pub(crate) inner_reads: HashMap<T::Tag, DataRead<T::Value>>,
 }
 
-/// Defines different ways `DelayedFieldResolver` can be used to read its values
-/// from the state.
-/// The enum variants should not be re-ordered, as it defines a relation
-/// HistoryBounded < Value
+/// 定义 `DelayedFieldResolver` 从状态读取 delayed field 的不同方式。
+///
+/// 变体顺序表达信息层级关系 `HistoryBounded < Value`，不要重排。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DelayedFieldReadKind {
-    /// The returned value is guaranteed to be correct.
+    /// 返回值保证是正确的完整值。
     HistoryBounded,
-    /// The returned value is based on last committed value, ignoring
-    /// any pending changes.
+    /// 返回值基于最后提交值，并忽略所有待处理变更。
     Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DelayedFieldRead {
-    // Represents a full read - that value has been returned to the caller,
-    // meaning that read is valid only if value is identical.
+    // 完整读取：value 已返回给调用方，因此 validation 时只有 value 完全一致才有效。
     Value {
         value: DelayedFieldValue,
     },
-    // Represents a restricted read - where a range of values that satisfy DeltaHistory
-    // are all valid and produce the same outcome.
-    // Only boolean outcomes of "try_add_delta" operations have been returned to the caller,
-    // and so we need to respect that those return the same outcome when doing the validation.
-    // Running inner_aggregator_value is kept only for internal bookkeeping - and is used to
-    // as a value against which results are computed, but is not checked for read validation.
-    // Only aggregators can be in the HistoryBounded state.
+    // 受限读取：满足 DeltaHistory 的一段值都会产生相同结果，因此都可视为有效。
+    // 调用方只拿到了 `try_add_delta` 操作的布尔结果，validation 必须保证这些操作仍返回相同
+    // 结果。运行中的 inner_aggregator_value 仅用于内部记账和结果计算，不作为 read validation
+    // 的相等性条件。只有 aggregator 可以处于 HistoryBounded 状态。
     HistoryBounded {
         restriction: DeltaHistory,
         max_value: u128,
@@ -459,13 +444,13 @@ impl DelayedFieldRead {
         }
     }
 
-    /// If the reads contains sufficient information, return it, otherwise return None
+    /// 如果该 read 包含请求层级所需的信息则返回它，否则返回 None。
     pub(crate) fn filter_by_kind(
         &self,
         min_kind: DelayedFieldReadKind,
     ) -> Option<DelayedFieldRead> {
         let self_kind = self.get_kind();
-        // Respecting the ordering based on information: HistoryBounded < Value
+        // 遵守信息层级顺序：HistoryBounded < Value。
         if self_kind >= min_kind {
             Some(self.clone())
         } else {
@@ -473,9 +458,8 @@ impl DelayedFieldRead {
         }
     }
 
-    // A convenience method, since the same key can be read in different modes, producing
-    // different DataRead / ReadKinds. Returns true if self has >= kind than other, i.e.
-    // contains more or equal information, and is consistent with the information in other.
+    // 便捷比较方法：同一 delayed field 可用不同模式读取。若 self 信息层级不低于 other，且
+    // 与 other 一致，则返回 Contains。
     fn contains(&self, other: &DelayedFieldRead) -> DataReadComparison {
         use DelayedFieldRead::*;
         match (&self, other) {
@@ -527,52 +511,46 @@ impl DelayedFieldRead {
     }
 }
 
-/// Represents a module read, either from global module cache that spans multiple blocks, or from
-/// per-block cache used by block executor to add committed modules. When transaction reads a
-/// module, it should first check the read-set here, to ensure that if some module A has been read,
-/// the same A is read again within the same transaction.
+/// 表示一次模块读取，来源可能是跨 block 复用的 global module cache，也可能是 block executor
+/// 用于保存已提交/新加载模块的 per-block cache。
+///
+/// 交易读取模块时必须先查询这里的读集，确保同一交易内如果已经读过模块 A，后续仍读到同一个 A。
 enum ModuleRead<DC, VC, S> {
-    /// Read from the global module cache. Modules in this cache have storage version, but require
-    /// different validation - a check that they have not been overridden.
+    /// 从 global module cache 读取。该 cache 中的模块对应 storage 版本，但 validation 需要
+    /// 额外确认它们未被当前 block 的模块发布覆盖。
     GlobalCache(Arc<ModuleCode<DC, VC, S>>),
-    /// Read from per-block cache that contains committed (by specified transaction) and newly
-    /// loaded from storage (i.e., not yet moved to global module cache) modules.
+    /// 从 per-block cache 读取。该 cache 保存指定交易提交的模块，以及从 storage 新加载但尚未
+    /// 移入 global module cache 的模块。
     PerBlockCache(Option<(Arc<ModuleCode<DC, VC, S>>, Option<TxnIndex>)>),
 }
 
-/// Represents a result of a read from [CapturedReads] when they are used as the transaction-level
-/// cache.
+/// [CapturedReads] 作为交易级 cache 时的读取结果。
 #[derive(Debug, Eq, PartialEq)]
 pub enum CacheRead<T> {
     Hit(T),
     Miss,
 }
 
-/// Serves as a "read-set" of a transaction execution, and provides APIs for capturing reads,
-/// resolving new reads based on already captured reads when possible, and for validation.
+/// 作为一次交易执行的读集，提供捕获读取、基于已捕获读取解析新读取、以及 validation 的 API。
 ///
-/// All reads must first be resolved from CapturedReads. If not possible, then the proper
-/// resolution from MVHashMap/storage should be captured. This enforces an invariant that
-/// 'capture_read' will never be called with a read that can be resolved from the already
-/// captured variant (e.g. Size, Metadata, or exists if SizeAndMetadata is already captured).
+/// 所有读取都必须先尝试从 CapturedReads 解析；如果无法解析，再从 MVHashMap/storage 取得真实
+/// 结果并捕获。该约束保证 `capture_read` 不会收到一个已能由现有捕获项推出的 read，例如已经
+/// 捕获 SizeAndMetadata 后又捕获 Size、Metadata 或 exists。
 pub(crate) struct CapturedReads<T: Transaction, K, DC, VC, S> {
     data_reads: HashMap<T::Key, DataRead<T::Value>>,
     group_reads: HashMap<T::Key, GroupRead<T>>,
     delayed_field_reads: HashMap<DelayedFieldID, DelayedFieldRead>,
-    // Captured always, but used for aggregator v1 validation in BlockSTMv2 flow.
+    // 始终捕获，但只在 BlockSTMv2 流程中用于 aggregator v1 validation。
     aggregator_v1_reads: HashSet<T::Key>,
 
     module_reads: hashbrown::HashMap<K, ModuleRead<DC, VC, S>>,
 
-    /// If there is a speculative failure (e.g. delta application failure, or an observed
-    /// inconsistency), the transaction output is irrelevant (must be discarded and transaction
-    /// re-executed). We have two global flags, one for speculative failures regarding
-    /// delayed fields, and the second for all other speculative failures, because these
-    /// require different validation behavior (delayed fields are validated commit-time).
+    /// 如果出现推测失败（例如 delta application failure 或观察到不一致），交易输出已经无效，
+    /// 必须丢弃并重新执行。这里保留两个全局标志：一个用于 delayed fields 相关推测失败，另一个
+    /// 用于其他推测失败，因为 delayed fields 在 commit-time validation，处理路径不同。
     delayed_field_speculative_failure: bool,
     non_delayed_field_speculative_failure: bool,
-    /// Set if the invariant on CapturedReads intended use is violated. Leads to an alert
-    /// and sequential execution fallback.
+    /// 当 CapturedReads 的使用不变量被破坏时置位。该状态会触发告警并回退到顺序执行。
     incorrect_use: bool,
 
     data_read_comparator: DataReadComparator,
@@ -605,8 +583,7 @@ enum UpdateResult {
     Inserted,
     Updated,
     IncorrectUse(String),
-    // Inconsistency makes it to VMError, and while it should not get committed,
-    // we still do not include read-specific error information.
+    // 不一致会进入 VMError，虽然不应被提交，这里仍不携带 read-specific 错误信息。
     Inconsistency,
 }
 
@@ -621,7 +598,7 @@ where
         self.data_read_comparator.blockstm_v2_incarnation
     }
 
-    // Return an iterator over the captured reads.
+    // 返回包含 delayed field 的已捕获 data reads，用于后续 value/id exchange。
     pub(crate) fn get_read_values_with_delayed_fields<SV: TStateView<Key = T::Key>>(
         &self,
         view: &LatestView<T, SV>,
@@ -645,7 +622,7 @@ where
             .collect()
     }
 
-    // Return an iterator over the captured group reads that contain a delayed field
+    // 返回包含 delayed field 的已捕获 group reads。
     pub(crate) fn get_group_read_values_with_delayed_fields<'a>(
         &'a self,
         skip: &'a HashSet<T::Key>,
@@ -659,12 +636,11 @@ where
         })
     }
 
-    // Given a hashmap entry for a key, incorporate a new DataRead. This checks
-    // consistency and ensures that the most comprehensive read is recorded.
+    // 给定某个 key 的 HashMap entry，合并新的 DataRead。该过程会检查一致性，并确保最终记录
+    // 信息量最高的 read。
     //
-    // Required usage pattern: if existing entry contains enough information to
-    // deduce the read, update_entry should not be called by the caller (i.e.
-    // the need to cache the read must already be established).
+    // 必须遵守的调用模式：如果现有 entry 已包含足够信息可以推出本次 read，调用方就不应调用
+    // update_entry；也就是说，调用到这里时已经确定确实需要缓存该 read。
     fn update_entry<Q, V: TransactionWrite + PartialEq>(
         entry: Entry<Q, DataRead<V>>,
         read: DataRead<V>,
@@ -679,19 +655,19 @@ where
                 let existing_read = e.get_mut();
 
                 if existing_read.merge_metadata_and_size(&read) {
-                    // First, try to combine metadata and size information.
+                    // 先尝试合并 metadata 和 size 信息。
                     return UpdateResult::Updated;
                 }
 
                 if read.get_kind() == existing_read.get_kind() {
-                    // Incorrect use takes precedence over any inconsistency.
+                    // 同层级重复捕获属于使用错误，优先级高于不一致判断。
                     return UpdateResult::IncorrectUse(format!(
                         "Read {:?} must be resolved from a stored read {:?} of same kind",
                         read, existing_read
                     ));
                 }
 
-                // In all other cases, new read must have more information.
+                // 其他情况下，新 read 必须包含更多信息。
                 match data_read_comparator.compare_data_reads(&read, existing_read) {
                     DataReadComparison::Contains => {
                         *existing_read = read;
@@ -730,9 +706,8 @@ where
             .and_then(|group| group.collected_size)
     }
 
-    // Note: capture_group_read converts inconsistencies to PartialVMError, while
-    // capture_data_read below uses Ok(ReadResult::HaltSpeculativeExecution), which
-    // is mapped in view.rs. TODO: we may want to unify the interfaces / handling.
+    // 注意：capture_group_read 会把不一致转换为 PartialVMError；下面的 capture_data_read 则返回
+    // Ok(ReadResult::HaltSpeculativeExecution)，再由 view.rs 映射。TODO: 统一接口/处理方式。
     pub(crate) fn capture_group_read(
         &mut self,
         group_key: T::Key,
@@ -741,9 +716,8 @@ where
         target_kind: &ReadKind,
     ) -> PartialVMResult<GroupReadResult> {
         let data_read = data_read.convert_to(target_kind).ok_or_else(|| {
-            // The read could not be converted to target kind. This should not happen due
-            // to concurrency, so we return PanicError which internally logs an error and
-            // set the incorrect_use flag.
+            // read 无法转换到目标层级。并发推测不会导致这种情况，因此返回 PanicError，并设置
+            // incorrect_use 标志供 fallback/告警使用。
             self.incorrect_use = true;
             code_invariant_error("Couldn't convert a value from versioned group map")
         })?;
@@ -771,9 +745,8 @@ where
         target_kind: &ReadKind,
     ) -> PartialVMResult<ReadResult> {
         let data_read = data_read.convert_to(target_kind).ok_or_else(|| {
-            // The read could not be converted to target kind. This should not happen due
-            // to concurrency, so we return PanicError which internally logs an error and
-            // set the incorrect_use flag.
+            // read 无法转换到目标层级。并发推测不会导致这种情况，因此返回 PanicError，并设置
+            // incorrect_use 标志供 fallback/告警使用。
             self.incorrect_use = true;
             code_invariant_error("Couldn't convert a value from versioned data map")
         })?;
@@ -787,9 +760,9 @@ where
         }
     }
 
-    // () in PanicOr<()> corresponds to delayed_field_speculative_failure, and gets
-    // translated to HaltSpeculativeExecution (for ReadResult or GroupReadResult).
-    // Incorrect use is handled by setting incorrect_use and returning PanicError.
+    // PanicOr<()> 中的 () 表示 delayed_field_speculative_failure，并会转换为
+    // HaltSpeculativeExecution（针对 ReadResult 或 GroupReadResult）。使用错误则通过设置
+    // incorrect_use 并返回 PanicError 处理。
     fn capture_read(
         &mut self,
         state_key: T::Key,
@@ -825,7 +798,7 @@ where
         }
     }
 
-    // If maybe_tag is provided, then we check the group, otherwise, normal reads.
+    // 提供 maybe_tag 时检查 group read；否则检查普通 data read。
     pub(crate) fn get_by_kind(
         &self,
         state_key: &T::Key,
@@ -875,7 +848,7 @@ where
                             *existing_read = read;
                             UpdateResult::Updated
                         },
-                        // Handled immediately below.
+                        // 立即在下面转换为 delayed field 推测失败。
                         DataReadComparison::Inconsistent => UpdateResult::Inconsistency,
                         DataReadComparison::Insufficient => UpdateResult::IncorrectUse(format!(
                             "Incorrect use capture_delayed_field_read, {:?} insufficient for {:?}",
@@ -892,7 +865,7 @@ where
                 Err(code_invariant_error(m).into())
             },
             UpdateResult::Inconsistency => {
-                // Record speculative failure.
+                // 记录 delayed field 推测失败，提交期 validation 会据此让交易重执行。
                 self.delayed_field_speculative_failure = true;
                 Err(PanicOr::Or(DelayedFieldsSpeculativeError::InconsistentRead))
             },
@@ -930,7 +903,7 @@ where
         use MVDataError::*;
         use MVDataOutput::*;
         for (key, read) in iter {
-            // We use fetch_data even with BlockSTMv2, because we don't want to record reads.
+            // 即使在 BlockSTMv2 中也使用 fetch_data_no_record，因为 validation 不应新增读集。
             if !match data_map.fetch_data_no_record(key, idx_to_validate) {
                 Ok(Versioned(version, value)) => {
                     matches!(
@@ -946,9 +919,8 @@ where
                         .compare_data_reads(&DataRead::Resolved(value), read),
                     DataReadComparison::Contains
                 ),
-                // Dependency implies a validation failure, and if the original read were to
-                // observe an unresolved delta, it would set the aggregator base value in the
-                // multi-versioned data-structure, resolve, and record the resolved value.
+                // 依赖意味着 validation 失败。如果原始读取观察到 unresolved delta，它会在多版本
+                // 数据结构中设置 aggregator base value、完成解析，并记录 resolved value。
                 Err(Dependency(_))
                 | Err(Unresolved(_))
                 | Err(DeltaApplicationFailure)
@@ -969,20 +941,20 @@ where
             return false;
         }
 
-        // This includes AggregatorV1 reads and keeps BlockSTMv1 behavior intact.
+        // 包含 AggregatorV1 reads，以保持 BlockSTMv1 行为不变。
         self.validate_data_reads_impl(self.data_reads.iter(), data_map, idx_to_validate)
     }
 
-    // This method is only used in the BlockSTMv2 flow. BlockSTMv1 validates
-    // aggregator v1 reads as a part of data reads.
+    // 该方法只用于 BlockSTMv2。BlockSTMv1 会把 aggregator v1 reads 作为普通 data reads 的
+    // 一部分进行 validation。
     pub(crate) fn validate_aggregator_v1_reads(
         &self,
         data_map: &VersionedData<T::Key, T::Value>,
         aggregator_write_keys: impl Iterator<Item = T::Key>,
         idx_to_validate: TxnIndex,
     ) -> Result<bool, PanicError> {
-        // Few aggregator v1 instances exist in the system (and legacy now, deprecated
-        // by DelayedFields), hence the efficiency of construction below is not a concern.
+        // 系统中的 aggregator v1 实例很少，且已是被 DelayedFields 取代的 legacy 机制，因此
+        // 下面构造临时 Vec 的效率不是重点。
         let mut aggregator_v1_iterable = Vec::with_capacity(self.aggregator_v1_reads.len());
         for k in &self.aggregator_v1_reads {
             match self.data_reads.get(k) {
@@ -1003,13 +975,12 @@ where
         );
 
         if ret {
-            // Additional invariant check (that AggregatorV1 reads are captured for
-            // aggregator write keys). This protects against the case where aggregator v1
-            // state value read was read by a wrong interface (e.g. via resource API).
+            // 额外不变量检查：aggregator write key 对应的 AggregatorV1 reads 必须被捕获。这可防止
+            // aggregator v1 state value 通过错误接口（例如 resource API）被读取。
             for key in aggregator_write_keys {
                 if self.data_reads.contains_key(&key) && !self.aggregator_v1_reads.contains(&key) {
-                    // Not assuming read-before-write here: if there was a read, it must also be
-                    // captured as an aggregator_v1 read.
+                    // 这里不假设 read-before-write；只要发生过读取，就必须同时作为 aggregator_v1
+                    // read 被捕获。
                     return Err(code_invariant_error(format!(
                         "Captured read at aggregator key {:?} not found among AggregatorV1 reads",
                         key
@@ -1021,12 +992,12 @@ where
         Ok(ret)
     }
 
-    /// Records the read to global cache that spans across multiple blocks.
+    /// 记录一次来自跨 block global cache 的模块读取。
     pub(crate) fn capture_global_cache_read(&mut self, key: K, read: Arc<ModuleCode<DC, VC, S>>) {
         self.module_reads.insert(key, ModuleRead::GlobalCache(read));
     }
 
-    /// Records the read to per-block level cache.
+    /// 记录一次来自 per-block cache 的模块读取。
     pub(crate) fn capture_per_block_cache_read(
         &mut self,
         key: K,
@@ -1036,7 +1007,7 @@ where
             .insert(key, ModuleRead::PerBlockCache(read));
     }
 
-    /// If the module has been previously read, returns it.
+    /// 如果该模块已经在当前交易中读过，则返回捕获的读取结果。
     pub(crate) fn get_module_read<Q>(
         &self,
         key: &Q,
@@ -1047,21 +1018,20 @@ where
         match self.module_reads.get(key) {
             Some(ModuleRead::PerBlockCache(read)) => CacheRead::Hit(read.clone()),
             Some(ModuleRead::GlobalCache(read)) => {
-                // From global cache, we return a storage version.
+                // 全局 cache 中的模块对应 storage 版本，因此返回 None 作为交易版本。
                 CacheRead::Hit(Some((read.clone(), None)))
             },
             None => CacheRead::Miss,
         }
     }
 
-    /// For every module read that was captured, checks if the reads are still the same:
-    ///   1. Entries read from the global module cache are not overridden.
-    ///   2. Entries that were not in per-block cache before are still not there.
-    ///   3. Entries that were in per-block cache have the same commit index.
+    /// 对每个捕获到的模块读取，检查当前读取是否仍与执行时一致：
+    /// 1. 来自 global module cache 的条目没有被当前 block 覆盖。
+    /// 2. 执行时不在 per-block cache 中的条目现在仍不存在。
+    /// 3. 执行时在 per-block cache 中的条目仍具有相同 commit index。
     ///
-    /// maybe_updated_module_keys set to None in BlockSTMv1, in which case all module reads
-    /// are validated. BlockSTMv2 provides a set of module keys that were updated, and
-    /// validation simply checks for an intersection with the captured module reads.
+    /// BlockSTMv1 会传入 None，此时校验全部 module reads。BlockSTMv2 会提供已更新模块 key 集合，
+    /// validation 只需检查它与 captured module reads 的交集。
     pub(crate) fn validate_module_reads(
         &self,
         global_module_cache: &GlobalModuleCache<K, DC, VC, S>,
@@ -1083,14 +1053,14 @@ where
 
         match maybe_updated_module_keys {
             Some(updated_module_keys) if updated_module_keys.len() <= self.module_reads.len() => {
-                // When updated_module_keys is smaller, iterate over it and lookup in module_reads
+                // updated_module_keys 更小时，遍历它并在 module_reads 中查找。
                 updated_module_keys
                     .iter()
                     .filter(|&k| self.module_reads.contains_key(k))
                     .all(|key| validate(key, self.module_reads.get(key).unwrap()))
             },
             Some(updated_module_keys) => {
-                // When module_reads is smaller, iterate over it and filter by updated_module_keys
+                // module_reads 更小时，遍历 module_reads 并用 updated_module_keys 过滤。
                 self.module_reads
                     .iter()
                     .filter(|(k, _)| updated_module_keys.contains(k))
@@ -1152,8 +1122,8 @@ where
         })
     }
 
-    // This validation needs to be called at commit time
-    // (as it internally uses read_latest_predicted_value to get the current value).
+    // 该 validation 必须在 commit time 调用，因为内部会用 read_latest_predicted_value 读取当前
+    // 预测值。
     pub(crate) fn validate_delayed_field_reads(
         &self,
         delayed_fields: &dyn TVersionedDelayedFieldView<DelayedFieldID>,
@@ -1233,7 +1203,7 @@ where
             }
         }
 
-        // TODO(loader_v2): Test summaries are the same.
+        // TODO(loader_v2): 测试 summary 是否保持一致。
         for key in self.module_reads.keys() {
             let key = T::Key::from_address_and_module_name(key.address(), key.name());
             ret.insert(InputOutputKey::Resource(key));
@@ -1264,7 +1234,7 @@ where
     T: Transaction,
     K: Hash + Eq + Ord + Clone + WithAddress + WithName,
 {
-    /// Captures the module read for sequential execution.
+    /// 捕获顺序执行路径中的模块读取。
     pub(crate) fn capture_module_read(&mut self, key: K) {
         self.module_reads.insert(key);
     }
@@ -1294,19 +1264,17 @@ where
     }
 }
 
-/// A module storage view that retrieves modules from a captured read-set snapshot.
+/// 从已捕获读集快照中取模块的 module storage view。
 ///
-/// This is used during trace replay to ensure modules are resolved from execution-time state, not
-/// from the current cache state (which may have been updated by subsequent transactions). This
-/// prevents race conditions where transaction A executes at time T1 with code state S1, commits,
-/// then transaction B publishes new modules (code state S2), and finally A's post-commit replay
-/// runs at time T3 - without this snapshot view, replay would incorrectly see code state S2 and
-/// not state S1.
+/// trace replay 使用它保证模块解析来自执行时状态，而不是当前 cache 状态；当前 cache 可能已经被
+/// 后续交易更新。它避免了这样的竞争：交易 A 在 T1 使用 code state S1 执行并提交，交易 B 随后
+/// 发布新模块形成 code state S2，最后 A 的 post-commit replay 在 T3 运行。如果没有该快照 view，
+/// replay 会错误地看到 S2，而不是 A 执行时实际使用的 S1。
 pub(crate) struct SnapshotModuleView<'a> {
-    /// Reference to the captured reads containing the module snapshot from execution time.
+    /// 指向 captured reads 中执行时模块快照的引用。
     captured_module_reads:
         &'a hashbrown::HashMap<ModuleId, ModuleRead<CompiledModule, Module, AptosModuleExtension>>,
-    /// Runtime environment for accessing VM config and other shared state.
+    /// 用于访问 VM 配置和共享状态的 runtime environment。
     runtime_environment: &'a RuntimeEnvironment,
 }
 
@@ -1335,7 +1303,7 @@ impl<'a> SnapshotModuleView<'a> {
         self.captured_module_reads
             .get(&(address, module_name))
             .ok_or_else(|| {
-                // Module has to be in the read-set during execution.
+                // 模块必须已经在执行阶段进入读集，否则 replay 无法证明使用的是执行时状态。
                 PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
                     .with_message(format!(
                         "Module {}::{} does not exist in read-set snapshot",
@@ -1353,7 +1321,7 @@ impl WithRuntimeEnvironment for SnapshotModuleView<'_> {
     }
 }
 
-// No-op: no need for layouts in snapshot.
+// 空实现：snapshot view 不需要 layout cache。
 impl NoOpLayoutCache for SnapshotModuleView<'_> {}
 
 impl ModuleStorage for SnapshotModuleView<'_> {
@@ -1428,8 +1396,7 @@ impl ModuleStorage for SnapshotModuleView<'_> {
         _address: &AccountAddress,
         _module_name: &IdentStr,
     ) -> VMResult<Option<Arc<Module>>> {
-        // Snapshot module view does not need to support eagerly verified loading of modules
-        // because it is only used lazily.
+        // Snapshot module view 只在 lazily verified 路径使用，不需要支持 eagerly verified 加载。
         Err(
             PartialVMError::new_invariant_violation("Eager verification is not supported")
                 .finish(Location::Undefined),
@@ -1450,7 +1417,7 @@ impl ModuleStorage for SnapshotModuleView<'_> {
                 if code.is_verified() {
                     Ok(Some(code.verified().clone()))
                 } else {
-                    // Should not happen: read-set records verification results.
+                    // 正常不会发生：读集会记录执行时的 verification 结果。
                     Err(PartialVMError::new_invariant_violation(format!(
                         "Verified module {}::{} does not exist in read-set",
                         module_id.address(),
@@ -1486,8 +1453,8 @@ mod test {
     };
     use test_case::test_case;
 
-    // Macro to reduce code duplication for CapturedReads type parameters
-    // TODO(BlockSTMv2): Test w. BlockSTMv2 data read comparator.
+    // 用宏减少 CapturedReads 类型参数重复。
+    // TODO(BlockSTMv2): 增加 BlockSTMv2 data read comparator 的测试。
     macro_rules! test_captured_reads {
         (update_entry, $entry:expr, $read:expr) => {
             CapturedReads::<
@@ -1514,11 +1481,11 @@ mod test {
     fn test_metadata_size_merge_success(direction: bool) {
         let metadata = Some(raw_metadata(1));
         let size = Some(42u64);
-        // Test Metadata + ResourceSize -> MetadataAndResourceSize
+        // 测试 Metadata + ResourceSize 合并为 MetadataAndResourceSize。
         let metadata_read = DataRead::Metadata::<ValueType>(metadata.clone());
         let size_read = DataRead::ResourceSize::<ValueType>(size);
 
-        // Merge should succeed.
+        // 合并应成功。
         let ret = if direction {
             let mut ret = metadata_read.clone();
             assert!(ret.merge_metadata_and_size(&size_read));
@@ -1529,7 +1496,7 @@ mod test {
             ret
         };
 
-        // Check that metadata_read is now MetadataAndResourceSize
+        // 检查结果已经变为 MetadataAndResourceSize。
         if let DataRead::MetadataAndResourceSize(merged_metadata, merged_size) = ret {
             assert_eq!(merged_metadata, metadata);
             assert_eq!(merged_size, size);
@@ -1540,12 +1507,12 @@ mod test {
 
     #[test]
     fn merge_metadata_and_size() {
-        // Create test data
+        // 构造测试数据。
         let metadata = Some(raw_metadata(1));
         let size = Some(42u64);
         let exists_value = true;
 
-        // Test case 3: self is Metadata, other is not ResourceSize - merge should fail
+        // 场景 3：self 是 Metadata，但 other 不是 ResourceSize，合并应失败。
         let mut metadata_read = DataRead::Metadata::<ValueType>(metadata.clone());
         let mut size_read = DataRead::ResourceSize::<ValueType>(size);
         let mut exists_read = DataRead::Exists::<ValueType>(exists_value);
@@ -1560,7 +1527,7 @@ mod test {
         let mut metadata_and_size_read =
             DataRead::MetadataAndResourceSize::<ValueType>(metadata.clone(), size);
 
-        // Merge should fail
+        // 合并应失败。
         assert!(!metadata_read.merge_metadata_and_size(&exists_read));
         assert!(!size_read.merge_metadata_and_size(&exists_read));
         assert!(!metadata_read.merge_metadata_and_size(&versioned_read));
@@ -1568,20 +1535,20 @@ mod test {
         assert!(!metadata_read.merge_metadata_and_size(&metadata_and_size_read));
         assert!(!size_read.merge_metadata_and_size(&metadata_and_size_read));
 
-        // metadata_read should remain unchanged
+        // metadata_read 应保持不变。
         if let DataRead::Metadata(unchanged_metadata) = &metadata_read {
             assert_eq!(*unchanged_metadata, metadata);
         } else {
             panic!("Expected Metadata to remain unchanged");
         }
-        // size_read should remain unchanged
+        // size_read 应保持不变。
         if let DataRead::ResourceSize(unchanged_size) = &size_read {
             assert_eq!(*unchanged_size, size);
         } else {
             panic!("Expected ResourceSize to remain unchanged");
         }
 
-        // Merge should fail exists_read should remain unchanged.
+        // 合并应失败，exists_read 应保持不变。
         assert!(!exists_read.merge_metadata_and_size(&versioned_read));
         if let DataRead::Exists(unchanged_exists) = exists_read {
             assert_eq!(unchanged_exists, exists_value);
@@ -1595,7 +1562,7 @@ mod test {
 
     #[test]
     fn data_read_kind() {
-        // Test that get_kind returns the proper kind for data read instances.
+        // 测试 get_kind 能为各类 data read 返回正确层级。
         assert_eq!(
             DataRead::Versioned(
                 Err(StorageVersion),
@@ -1686,7 +1653,7 @@ mod test {
 
     #[test]
     fn as_contained_kind() {
-        // Legacy state values do not have metadata.
+        // legacy state value 没有 metadata。
         let versioned_legacy = DataRead::Versioned(
             Err(StorageVersion),
             TriompheArc::new(ValueType::with_len_and_metadata(
@@ -1715,22 +1682,22 @@ mod test {
         let exists = DataRead::Exists(true);
         let not_exists = DataRead::Exists(false);
 
-        // Test contains & downcast.
+        // 测试包含关系和向低层级转换。
         assert_contains!(versioned_legacy, legacy_metadata);
         assert_contains!(resolved, legacy_metadata);
         assert_contains!(versioned_legacy, exists);
         assert_contains!(resolved, exists);
         assert_contains!(legacy_metadata, exists);
-        // Same checks for deletion (Resolved cannot be a deletion).
+        // 对删除值做相同检查；Resolved 不可能表示 deletion。
         assert_contains!(versioned_deletion, deletion_metadata);
         assert_contains!(versioned_deletion, not_exists);
         assert_contains!(deletion_metadata, not_exists);
-        // Same checks with real metadata.
+        // 使用真实 metadata 做相同检查。
         assert_contains!(versioned_with_metadata, metadata);
         assert_contains!(versioned_with_metadata, exists);
         assert_contains!(metadata, exists);
 
-        // Test upcast.
+        // 测试向高层级转换时信息不足。
         assert_insufficient!(legacy_metadata, versioned_legacy);
         assert_insufficient!(deletion_metadata, versioned_legacy);
         assert_insufficient!(exists, versioned_legacy);
@@ -1738,7 +1705,7 @@ mod test {
         assert_insufficient!(exists, legacy_metadata);
         assert_insufficient!(not_exists, legacy_metadata);
 
-        // Test inconsistency at the same kind.
+        // 测试同层级不一致。
         assert_inconsistent_same_kind!(exists, not_exists);
         assert_inconsistent_same_kind!(deletion_metadata, legacy_metadata);
         assert_inconsistent_same_kind!(deletion_metadata, metadata);
@@ -1749,7 +1716,7 @@ mod test {
         assert_inconsistent_same_kind!(versioned_with_metadata, versioned_deletion);
         assert_inconsistent_same_kind!(versioned_with_metadata, resolved);
         assert_inconsistent_same_kind!(versioned_deletion, resolved);
-        // Test inconsistency with downcast.
+        // 测试向低层级转换后的不一致。
         assert_inconsistent_downcast!(versioned_legacy, metadata);
         assert_inconsistent_downcast!(versioned_legacy, deletion_metadata);
         assert_inconsistent_downcast!(versioned_legacy, not_exists);
@@ -1766,7 +1733,7 @@ mod test {
         assert_inconsistent_downcast!(legacy_metadata, not_exists);
         assert_inconsistent_downcast!(deletion_metadata, exists);
 
-        // Test that V is getting ignored in the comparison.
+        // 测试比较时 V 的值会被忽略，只看 version。
         assert_eq!(
             versioned_legacy,
             DataRead::Versioned(
@@ -1910,7 +1877,7 @@ mod test {
 
     #[test]
     fn test_update_entry() {
-        // Legacy state values do not have metadata.
+        // legacy state value 没有 metadata。
         let versioned_legacy = DataRead::Versioned(
             Err(StorageVersion),
             TriompheArc::new(ValueType::with_len_and_metadata(
@@ -1942,27 +1909,26 @@ mod test {
         let mut map: HashMap<u32, DataRead<ValueType>> = HashMap::new();
         assert_none!(map.get(&0));
 
-        // Populate the empty entry.
+        // 填充空 entry。
         assert_insert!(map, 0, not_exists);
-        // Update to the same data is not correct use.
+        // 用相同数据更新属于错误用法。
         assert_update_incorrect!(map, 0, not_exists);
-        // Incorrect use (<= kind provided than already captured) takes precedence
-        // over inconsistency.
+        // 当提供的信息层级不高于已捕获层级时，错误用法优先于不一致判断。
         assert_update_incorrect!(map, 0, exists);
 
-        // Update to a consistent higher kind.
+        // 更新为一致的更高信息层级。
         assert_update!(map, 0, deletion_metadata);
-        // Update w. consistent lower kind is insufficient.
+        // 用一致但更低的信息层级更新时，信息不足。
         assert_update_insufficient!(map, 0, not_exists);
 
-        // More of the above behavior, with different kinds.
+        // 用不同 read kind 继续覆盖上述行为。
         assert_update_incorrect!(map, 0, deletion_metadata);
 
         assert_update_insufficient!(map, 0, exists);
         assert_update_inconsistent!(map, 0, resolved);
         assert_update_insufficient!(map, 0, exists);
         assert_update_inconsistent!(map, 0, versioned_with_metadata);
-        // Updated key 0 for the last time.
+        // 最后一次更新 key 0。
         assert_update!(map, 0, versioned_deletion);
         assert_update_insufficient!(map, 0, not_exists);
         assert_update_insufficient!(map, 0, legacy_metadata);
@@ -1989,8 +1955,7 @@ mod test {
         assert_none!(map.get(&2));
         assert_insert!(map, 2, legacy_metadata);
         assert_update!(map, 2, resolved);
-        // Resolved also has Value ReadKind, and it is incorrect to call
-        // with the same ReadKind,
+        // Resolved 也属于 Value ReadKind，再用同一 ReadKind 调用是不正确的。
         assert_update_incorrect!(map, 2, versioned_legacy);
         assert_update_insufficient!(map, 2, legacy_metadata);
         assert_update_incorrect!(map, 2, versioned_deletion);
@@ -2047,7 +2012,7 @@ mod test {
 
             for i in 0..3 {
                 if $mt.is_none() || i != 1 {
-                    // Do not request metadata of group member.
+                    // 不请求 group member 的 metadata。
                     assert_none!($x.get_by_kind(&$k, $mt.as_ref(), read_kinds[i].clone()));
                 }
             }
@@ -2056,7 +2021,7 @@ mod test {
                 assert_ok!($x.capture_read($k.clone(), $mt.clone(), $y[i].clone()));
                 for j in 0..i {
                     if $mt.is_none() || j != 1 {
-                        // Do not request metadata of group member
+                        // 不请求 group member 的 metadata。
                         assert_some_eq!(
                             $x.get_by_kind(&$k, $mt.as_ref(), read_kinds[j].clone()),
                             $y[j]
@@ -2151,7 +2116,7 @@ mod test {
             with_metadata_reads
         );
 
-        // Test incorrect with with incompatible types.
+        // 测试不兼容类型导致的错误用法。
         assert!(!captured_reads.incorrect_use);
 
         for i in 0..3 {
@@ -2298,7 +2263,7 @@ mod test {
             None
         ));
 
-        // Now, mark one of the entries in invalid. Validations should fail!
+        // 现在把其中一个条目标记为无效，validation 应失败。
         global_module_cache.mark_overridden(&1);
         let valid = captured_reads.validate_module_reads(
             &global_module_cache,
@@ -2307,7 +2272,7 @@ mod test {
         );
         assert!(!valid);
 
-        // Without invalid module (and if it is not captured), validation should pass.
+        // 移除无效模块，且读集中不再捕获它后，validation 应通过。
         assert!(global_module_cache.remove(&1));
         captured_reads.module_reads.remove(&1);
         assert!(captured_reads.validate_module_reads(
@@ -2316,7 +2281,7 @@ mod test {
             None
         ));
 
-        // Validation fails if we captured a cross-block module which does not exist anymore.
+        // 如果捕获过的跨 block 模块已经不存在，validation 应失败。
         assert!(global_module_cache.remove(&0));
         let valid = captured_reads.validate_module_reads(
             &global_module_cache,
@@ -2393,7 +2358,7 @@ mod test {
             )
             .unwrap();
 
-        // Entry did not exist before and now exists.
+        // 条目执行时不存在、现在存在，应视为不一致。
         let valid = captured_reads.validate_module_reads(
             &global_module_cache,
             &per_block_module_cache,
@@ -2408,7 +2373,7 @@ mod test {
             None
         ));
 
-        // Version has been republished, with a higher transaction index. Should fail validation.
+        // 同一模块以更高交易索引重新发布，validation 应失败。
         let a = mock_deserialized_code(0, MockExtension::new(8));
         per_block_module_cache
             .insert_deserialized_module(
@@ -2433,7 +2398,7 @@ mod test {
         let mut global_module_cache = GlobalModuleCache::empty();
         let per_block_module_cache = SyncModuleCache::empty();
 
-        // Module exists in global cache.
+        // 模块存在于 global cache。
         let m = mock_verified_code(0, MockExtension::new(8));
         global_module_cache.insert(0, m.clone());
         captured_reads.capture_global_cache_read(0, m);
@@ -2443,7 +2408,7 @@ mod test {
             None
         ));
 
-        // Assume we republish this module: validation must fail.
+        // 假设重新发布该模块，validation 必须失败。
         let a = mock_deserialized_code(100, MockExtension::new(8));
         global_module_cache.mark_overridden(&0);
         per_block_module_cache
@@ -2462,7 +2427,7 @@ mod test {
         );
         assert!(!valid);
 
-        // Assume we re-read the new correct version. Then validation should pass again.
+        // 假设重新读取了新的正确版本，validation 应再次通过。
         captured_reads.capture_per_block_cache_read(0, Some((a, Some(10))));
         assert!(captured_reads.validate_module_reads(
             &global_module_cache,
@@ -2478,7 +2443,7 @@ mod test {
         let mut global_module_cache = GlobalModuleCache::empty();
         let per_block_module_cache = SyncModuleCache::empty();
 
-        // Set up multiple modules in captured reads
+        // 在 captured reads 中准备多个模块。
         let module_0 = mock_verified_code(0, MockExtension::new(8));
         let module_1 = mock_verified_code(1, MockExtension::new(8));
         let module_2 = mock_verified_code(2, MockExtension::new(8));
@@ -2494,17 +2459,17 @@ mod test {
         captured_reads.capture_global_cache_read(2, module_2);
         captured_reads.capture_global_cache_read(3, module_3);
 
-        // All modules should validate with None
+        // 传入 None 时应校验全部模块并通过。
         assert!(captured_reads.validate_module_reads(
             &global_module_cache,
             &per_block_module_cache,
             None
         ));
 
-        // Test progressively growing BTreeSet - module_reads has 4 elements (0,1,2,3)
+        // 测试逐步增长的 BTreeSet；module_reads 有 4 个元素（0、1、2、3）。
         let mut test_set = BTreeSet::new();
         for i in 0..6 {
-            // Should pass when all modules are valid.
+            // 所有模块都有效时应通过。
             assert!(captured_reads.validate_module_reads(
                 &global_module_cache,
                 &per_block_module_cache,
@@ -2513,34 +2478,34 @@ mod test {
             test_set.insert(i);
         }
 
-        // Now invalidate module 1 and test selective validation with progressive sets
+        // 现在让 module 1 失效，并用不同集合测试选择性 validation。
         global_module_cache.mark_overridden(&1);
 
-        // Should fail with None (validates all modules)
+        // None 会校验全部模块，因此应失败。
         assert!(!captured_reads.validate_module_reads(
             &global_module_cache,
             &per_block_module_cache,
             None
         ));
 
-        // Test specific cases to verify optimization branches
-        // Case 1: Small set (size 2 < 4) - triggers first branch (iterate over BTreeSet)
-        let small_set = BTreeSet::from([0, 2]); // Valid modules only
+        // 测试具体场景以覆盖优化分支。
+        // 场景 1：小集合（size 2 < 4），触发遍历 BTreeSet 的分支。
+        let small_set = BTreeSet::from([0, 2]); // 只包含有效模块。
         assert!(captured_reads.validate_module_reads(
             &global_module_cache,
             &per_block_module_cache,
             Some(&small_set)
         ));
 
-        // Case 2: Large set (size 6 > 4) - triggers second branch (iterate over module_reads)
-        let large_set = BTreeSet::from([0, 2, 3, 4, 5, 6]); // Valid captured modules + non-captured
+        // 场景 2：大集合（size 6 > 4），触发遍历 module_reads 的分支。
+        let large_set = BTreeSet::from([0, 2, 3, 4, 5, 6]); // 有效已捕获模块 + 未捕获模块。
         assert!(captured_reads.validate_module_reads(
             &global_module_cache,
             &per_block_module_cache,
             Some(&large_set)
         ));
 
-        // Case 3: Set with invalid module in small set (size 1 < 4)
+        // 场景 3：小集合中包含无效模块（size 1 < 4）。
         let invalid_small_set = BTreeSet::from([1]);
         assert!(!captured_reads.validate_module_reads(
             &global_module_cache,
@@ -2548,7 +2513,7 @@ mod test {
             Some(&invalid_small_set)
         ));
 
-        // Case 4: Set with invalid module in large set (size 6 > 4)
+        // 场景 4：大集合中包含无效模块（size 6 > 4）。
         let invalid_large_set = BTreeSet::from([0, 1, 2, 3, 4, 5]);
         assert!(!captured_reads.validate_module_reads(
             &global_module_cache,

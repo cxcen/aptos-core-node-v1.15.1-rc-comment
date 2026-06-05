@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 查询本地 state KV 中某个 resource key 的历史值。
+//!
+//! 该命令根据 address 和 struct tag 构造 `StateKey`，向后最多打印 10 个可见版本。
+//! 它只展示本地 DB 内容，不证明该值属于某个可信 state root。
+
 use crate::db_debugger::common::DbDir;
 use aptos_storage_interface::Result;
 use aptos_types::{
@@ -70,6 +75,7 @@ impl Cmd {
         let mut start_version = self.version;
         let mut count = 0;
         while count < 10 {
+            // 从指定 version 开始向历史版本回溯，便于观察某个 resource 的最近变化。
             match db.get_state_value_with_version_by_version(&key, start_version)? {
                 None => {
                     if count == 0 {

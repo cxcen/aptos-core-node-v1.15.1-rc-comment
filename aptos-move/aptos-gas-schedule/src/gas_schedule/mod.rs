@@ -33,8 +33,10 @@ pub mod gas_params {
     }
 }
 
-/// Gas parameters for everything that is needed to run the Aptos blockchain, including
-/// instructions, transactions and native functions from various packages.
+/// Aptos 区块链执行所需的完整 gas 参数集合。
+///
+/// `vm` 覆盖 bytecode instruction、transaction、abstract value size、IO/storage/dependency 等
+/// VM 侧计费；`natives` 覆盖 Move stdlib、table extension 和 Aptos framework native 计费。
 #[derive(Debug, Clone)]
 pub struct AptosGasParameters {
     pub vm: VMGasParameters,
@@ -84,8 +86,11 @@ impl InitialGasSchedule for AptosGasParameters {
 
 #[derive(Debug, Clone)]
 pub struct VMGasParameters {
+    /// 抽象值大小等杂项参数，主要服务 instruction/native 的值大小计费。
     pub misc: MiscGasParameters,
+    /// Move bytecode instruction 的 execution gas 参数。
     pub instr: InstructionGasParameters,
+    /// transaction 固有成本、IO/storage/dependency 限额和价格参数。
     pub txn: TransactionGasParameters,
 }
 
@@ -139,8 +144,11 @@ impl InitialGasSchedule for VMGasParameters {
 
 #[derive(Debug, Clone)]
 pub struct NativeGasParameters {
+    /// Move stdlib native function 的 gas 参数。
     pub move_stdlib: MoveStdlibGasParameters,
+    /// table extension native function 的 gas 参数，其中 read IO 会在 environment 中与全局 IO pricing 对齐。
     pub table: TableGasParameters,
+    /// Aptos framework native function 的 gas 参数。
     pub aptos_framework: AptosFrameworkGasParameters,
 }
 

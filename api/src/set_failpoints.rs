@@ -14,10 +14,16 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
 pub struct FailpointConf {
+    /// failpoint 名称，对应 `api::...` 或其他已注册 failpoint。
     name: String,
+    /// failpoint action 字符串，语义由 fail crate 解析。
     actions: String,
 }
 
+/// 在启用 `failpoints` feature 且节点配置允许时，动态设置 failpoint。
+///
+/// 这是测试/故障注入入口，不属于 OpenAPI spec。它只改变本进程 failpoint 配置，
+/// 用于验证 REST 错误路径、panic/内部错误映射和请求生命周期。
 #[cfg(feature = "failpoints")]
 #[handler]
 pub fn set_failpoint_poem(
@@ -42,6 +48,9 @@ pub fn set_failpoint_poem(
 #[allow(unused_variables)]
 #[cfg(not(feature = "failpoints"))]
 #[handler]
+/// 未编译 `failpoints` feature 时的占位 handler。
+///
+/// 路由仍存在，但始终返回错误，避免运行时误以为可以进行故障注入。
 pub fn set_failpoint_poem(
     context: Data<&std::sync::Arc<Context>>,
     Query(failpoint_conf): Query<FailpointConf>,

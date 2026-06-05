@@ -17,6 +17,10 @@ use std::{
 type NodeCache = HashMap<NodeKey, Node>;
 
 pub(crate) struct VersionedNodeCache {
+    /// 最近若干版本的 JMT node 批次。
+    ///
+    /// 新版本先进入这里，以便相邻批次 merklize 时可以直接复用刚生成但尚未落盘的节点；当版本
+    /// 数超过窗口后，最旧版本会被转入跨版本的 `LruNodeCache`。
     inner: RwLock<VecDeque<(Version, Arc<NodeCache>)>>,
 }
 
@@ -59,6 +63,8 @@ impl VersionedNodeCache {
     pub fn maybe_evict_version(&self, lru_cache: &LruNodeCache) {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["version_cache_evict"]);
 
+        // 先在读锁下决定待驱逐版本，并 clone `Arc` 保证并行搬运期间节点批次仍然存活；
+        // 真正 pop 时再用写锁确认队首没有被其他线程改变。
         let to_evict = {
             let locked = self.inner.read();
             if locked.len() > Self::NUM_VERSIONS_TO_CACHE {
@@ -71,6 +77,8 @@ impl VersionedNodeCache {
         };
 
         if let Some((version, cache)) = to_evict {
+            // 驱逐不是丢弃节点，而是把旧版本节点转入分片 LRU。这样恢复/读取较旧 JMT 路径时仍有
+            // 命中机会，同时不会让每个版本的完整 node map 无限增长。
             THREAD_MANAGER.get_non_exe_cpu_pool().install(|| {
                 cache
                     .iter()

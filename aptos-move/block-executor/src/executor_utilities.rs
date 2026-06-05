@@ -27,8 +27,7 @@ use rand::{thread_rng, Rng};
 use std::collections::BTreeMap;
 use triomphe::Arc as TriompheArc;
 
-// TODO(clean-up): refactor & replace these macros with functions for code clarity. Currently
-// not possible due to type & API mismatch.
+// TODO(clean-up): 为提升可读性，后续把这些宏改成函数；当前由于类型和 API 不匹配还不能直接替换。
 macro_rules! groups_to_finalize {
     ($outputs:expr, $($txn_idx:expr),*) => {{
         let group_write_ops = $outputs.resource_group_metadata_ops($($txn_idx),*);
@@ -36,7 +35,7 @@ macro_rules! groups_to_finalize {
         group_write_ops.into_iter()
             .map(|val| (val, false))
             .chain([()].into_iter().flat_map(|_| {
-                // Lazily evaluated only after iterating over group_write_ops.
+                // 只有 group_write_ops 迭代完成后才惰性求值。
                 $outputs.group_reads_needing_delayed_field_exchange($($txn_idx),*)
                     .into_iter()
                     .map(|(key, metadata)| {
@@ -48,12 +47,12 @@ macro_rules! groups_to_finalize {
     }};
 }
 
-// Selects and prepares resource writes that require ID replacement for delayed fields.
-// - reads needing replacement: returns the error if data is not in Exchanged format.
-// - normal resource writes: select writes that have layout set and are not a deletion.
+// 选择并准备需要为 delayed fields 替换 ID 的 resource writes。
+// - 需要替换的 reads：如果数据不是 Exchanged 格式，则返回错误。
+// - 普通 resource writes：只选择带 layout 且不是 deletion 的写入。
 //
-// Since reads needing exchange also do not contain deletions (see 'does_value_need_exchange')
-// logic in value_exchange.rs, it is guaranteed that no returned values is a deletion.
+// 需要 exchange 的 reads 也不会包含 deletion（见 value_exchange.rs 中的 does_value_need_exchange
+// 逻辑），因此返回值保证都不是 deletion。
 macro_rules! resource_writes_to_materialize {
     ($writes:expr, $outputs:expr, $data_source:expr, $($txn_idx:expr),*) => {{
 	$outputs
@@ -102,13 +101,12 @@ pub(crate) fn map_finalized_group<T: Transaction>(
     let metadata_is_deletion = metadata_op.is_deletion();
 
     if is_read_needing_exchange && metadata_is_deletion {
-        // Value needed exchange but was not written / modified during the txn
-        // execution: may not be empty.
+        // value 需要 exchange，但交易执行期间没有写入/修改它；此时 metadata op 不能是 deletion。
         Err(code_invariant_error(
             "Value only read and exchanged, but metadata op is Deletion".to_string(),
         ))
     } else if finalized_group.is_empty() != metadata_is_deletion {
-        // finalize_group already applies the deletions.
+        // finalize_group 已经应用 deletion。
         Err(code_invariant_error(format!(
             "Group is empty = {} but op is deletion = {} in parallel execution",
             finalized_group.is_empty(),
@@ -178,11 +176,9 @@ pub(crate) fn serialize_groups<T: Transaction>(
 }
 
 pub(crate) fn gen_id_start_value(sequential: bool) -> u32 {
-    // IDs are ephemeral. Pick a random prefix, and different each time,
-    // in case exchange is mistakenly not performed - to more easily catch it.
-    // And in a bad case where it happens in prod, to and make sure incorrect
-    // block doesn't get committed, but chain halts.
-    // (take a different range from parallel execution, to even more easily differentiate)
+    // ID 是易失性的。每次选择不同随机前缀，便于在 exchange 被遗漏时更容易暴露问题。最坏情况下
+    // 如果生产环境发生遗漏，也应让错误 block 无法提交并导致链停，而不是静默提交错误状态。
+    // 顺序执行和并行执行使用不同范围，进一步降低混淆概率。
 
     let offset = if sequential { 0 } else { 1000 };
     thread_rng().gen_range(1 + offset, 1000 + offset) * 1_000_000
@@ -231,8 +227,8 @@ pub(crate) fn map_id_to_values_in_group_writes<
     Ok(patched_finalized_groups)
 }
 
-// For each delayed field in resource write set, replace the identifiers with values
-// (ignoring other writes). Currently also checks the keys are unique.
+// 对 resource write set 中每个 delayed field，把标识符替换回值（忽略其他写入）。当前也顺带
+// 检查 key 是否唯一。
 pub(crate) fn map_id_to_values_in_write_set<T: Transaction, S: TStateView<Key = T::Key> + Sync>(
     resource_write_set: Vec<(T::Key, TriompheArc<T::Value>, TriompheArc<MoveTypeLayout>)>,
     latest_view: &LatestView<T, S>,
@@ -248,7 +244,7 @@ pub(crate) fn map_id_to_values_in_write_set<T: Transaction, S: TStateView<Key = 
         .collect::<std::result::Result<_, PanicError>>()
 }
 
-// For each delayed field in the event, replace delayed field identifier with value.
+// 对事件中的每个 delayed field，把 delayed field 标识符替换回值。
 pub(crate) fn map_id_to_values_events<T: Transaction, S: TStateView<Key = T::Key> + Sync>(
     events: Box<dyn Iterator<Item = (T::Event, Option<MoveTypeLayout>)>>,
     latest_view: &LatestView<T, S>,
@@ -277,7 +273,7 @@ pub(crate) fn map_id_to_values_events<T: Transaction, S: TStateView<Key = T::Key
         .collect::<Result<Vec<_>, PanicError>>()
 }
 
-// Parse the input `value` and replace delayed field identifiers with corresponding values
+// 解析输入 `value`，并把 delayed field 标识符替换为对应值。
 fn replace_ids_with_values<T: Transaction, S: TStateView<Key = T::Key> + Sync>(
     value: &TriompheArc<T::Value>,
     layout: &MoveTypeLayout,
@@ -315,20 +311,19 @@ pub(crate) fn update_transaction_on_abort<T, E>(
 {
     counters::SPECULATIVE_ABORT_COUNT.inc();
 
-    // Any logs from the aborted execution should be cleared and not reported.
+    // 被 abort 的推测执行日志必须清理，不能上报给最终交易结果。
     clear_speculative_txn_logs(txn_idx as usize);
 
-    // Not valid and successfully aborted, mark the latest write/delta sets as estimates.
+    // 当前 incarnation 无效且已成功 abort，将最新 write/delta sets 标记为 estimates。
     if let Some(keys) = last_input_output.modified_resource_keys(txn_idx) {
         for (k, _) in keys {
             versioned_cache.data().mark_estimate(&k, txn_idx);
         }
     }
 
-    // Group metadata lives in same versioned cache as data / resources.
-    // We are not marking metadata change as estimate, but after a transaction execution
-    // changes metadata, suffix validation is guaranteed to be triggered. Estimation affecting
-    // execution behavior is left to size, which uses a heuristic approach.
+    // group metadata 与普通 data/resource 位于同一个 versioned cache。这里不把 metadata change
+    // 标记为 estimate；交易执行改变 metadata 后一定会触发 suffix validation。真正影响执行行为
+    // 的估计交给 group size 处理，后者采用启发式方法。
     last_input_output
         .for_each_resource_group_key_and_tags(txn_idx, |key, tags| {
             versioned_cache

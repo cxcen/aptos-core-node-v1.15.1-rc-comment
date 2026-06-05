@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! DAG proposal backoff 聚合器。
+//!
+//! 这里把链健康度和执行 pipeline 背压合并成 payload 限制、round 延迟和是否停止投票。
+//! backoff 只影响本地新 proposal/vote 行为，不改变已排序 block 的执行和提交边界。
+
 use super::{pipeline_health::TPipelineHealth, TChainHealth};
 use aptos_config::config::DagPayloadConfig;
 use aptos_consensus_types::common::Round;
@@ -8,6 +13,7 @@ use aptos_types::epoch_state::EpochState;
 use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
+/// 同时考虑链参与度和 pipeline 延迟的本地背压视图。
 pub struct HealthBackoff {
     epoch_state: Arc<EpochState>,
     chain_health: Arc<dyn TChainHealth>,
@@ -60,7 +66,7 @@ impl HealthBackoff {
         .min()
         .expect("must not be empty");
 
-        // TODO: figure out receiver side checks
+        // TODO: 接收方 payload 限制校验仍需和发送方限额对齐。
         let max_txns = max_txns_per_round.saturating_div(
             (self.epoch_state.verifier.len() as f64 * voting_power_ratio).ceil() as u64,
         );

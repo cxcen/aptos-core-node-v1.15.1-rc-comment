@@ -5,9 +5,10 @@ use aptos_types::state_store::state_value::StateValue;
 use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Clone)]
-// This struct is used to store the status of a remote state value. It provides semantics for
-// blocking on a remote state value to be available locally while it is being asynchronously
-// fetched from a remote server.
+// 保存远端状态值的本地等待状态。
+//
+// 读取方在 `Waiting` 时通过 condvar 阻塞；发送方调用 `set_value` 后切换到 `Ready` 并唤醒所有等待者。
+// 该结构只同步跨 shard 执行期间的值可见性，不承担提交或持久化职责。
 pub struct RemoteStateValue {
     value_condition: Arc<(Mutex<RemoteValueStatus>, Condvar)>,
 }
@@ -47,8 +48,8 @@ impl RemoteStateValue {
 
 #[derive(Clone)]
 pub enum RemoteValueStatus {
-    /// The state value is available as a result of cross shard execution
+    /// 跨 shard 执行已经产出该状态值。
     Ready(Option<StateValue>),
-    /// We are still waiting for remote shard to push the state value
+    /// 仍在等待远端 shard 推送该状态值。
     Waiting,
 }

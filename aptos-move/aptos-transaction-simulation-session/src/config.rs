@@ -5,14 +5,14 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-// TODO: Config versioning?
+// TODO: 为配置文件增加版本号，方便未来迁移旧 session 目录。
 
-/// Represents the (optional) base state of a session.
+/// session 可选的基础状态来源。
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub enum BaseState {
-    /// No base state; the session is entirely local (e.g., for integration tests or synthetic simulations).
+    /// 没有外部基础状态；session 完全基于本地 genesis/delta，常用于集成测试或合成模拟。
     Empty,
-    /// The session starts from a remote network state (a "forked state").
+    /// session 从远端网络版本读取基础状态，再在本地 delta 中叠加修改。
     Remote {
         node_url: Url,
         network_version: u64,
@@ -20,19 +20,20 @@ pub enum BaseState {
     },
 }
 
-/// The configuration for a session, stored to a file in the session directory
-/// to allow the session to be restored.
+/// 持久化在 session 目录中的配置。
+///
+/// `base` 决定缺失状态从哪里读取，`ops` 只用于给每次操作的输出目录编号；它不代表链上版本。
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub struct Config {
-    /// The base state of the session.
+    /// session 的基础状态来源。
     pub base: BaseState,
 
-    /// The number of operations the session has performed.
+    /// session 已执行的操作数量，用于输出目录命名和恢复后继续编号。
     pub ops: u64,
 }
 
 impl Config {
-    /// Creates a new empty configuration.
+    /// 创建基于本地空基础状态的配置。
     pub fn new() -> Self {
         Self {
             base: BaseState::Empty,
@@ -40,7 +41,7 @@ impl Config {
         }
     }
 
-    /// Creates a configuration with remote base state.
+    /// 创建从远端节点版本 fork 状态的配置。
     pub fn with_remote(node_url: Url, network_version: u64, api_key: Option<String>) -> Self {
         Self {
             base: BaseState::Remote {
@@ -52,14 +53,14 @@ impl Config {
         }
     }
 
-    /// Saves the configuration to a file.
+    /// 将配置写入 JSON 文件，供后续 `Session::load` 恢复。
     pub fn save_to_file(&self, path: &std::path::Path) -> Result<()> {
         let json = serde_json::to_string_pretty(self)?;
         std::fs::write(path, json)?;
         Ok(())
     }
 
-    /// Loads the configuration from a file.
+    /// 从 JSON 文件加载配置。
     pub fn load_from_file(path: &std::path::Path) -> Result<Self> {
         let json = std::fs::read_to_string(path)?;
         let config = serde_json::from_str(&json)?;

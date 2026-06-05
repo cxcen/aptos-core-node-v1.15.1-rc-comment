@@ -65,14 +65,16 @@ use std::{
     },
 };
 
-/// Alternate implementation of [crate::state_store::buffered_state::BufferedState] for use with consensus-only-perf-test feature.
-/// It stores the [StateDelta]s in memory similar to [crate::state_store::buffered_state::BufferedState] except that it does not
-/// commit it to persistant storage.
+/// `consensus-only-perf-test` 使用的
+/// [crate::state_store::buffered_state::BufferedState] 替代实现。
+///
+/// 它像真实 buffered state 一样在内存里保存 [StateDelta]，但不会把 state snapshot/JMT 提交到持久化
+/// 存储；因此只适合共识性能测试，不提供 crash recovery 语义。
 #[derive(Debug)]
 pub struct FakeBufferedState {
-    // state until the latest checkpoint.
+    // 截至最新 checkpoint 的状态。
     state_until_checkpoint: Option<Box<StateDelta>>,
-    // state after the latest checkpoint.
+    // 最新 checkpoint 之后的增量状态。
     state_after_checkpoint: StateDelta,
 }
 
@@ -148,24 +150,23 @@ impl FakeBufferedState {
     }
 }
 
-/// Alternate implementation of [AptosDB] for use with consensus-only-perf-test feature.
-/// It stores and serves data from in-memory data structures as opposed to [AptosDB],
-/// which uses RocksDB. Note that FakeAptosDB re-implements only a subset of the
-/// features of [AptosDB] while passing through remaining features to the wrapped inner
-/// [AptosDB].
+/// `consensus-only-perf-test` 使用的 [AptosDB] 替代实现。
+///
+/// 与使用 RocksDB 的真实 [AptosDB] 不同，`FakeAptosDB` 主要从内存结构读写数据，以降低共识性能
+/// 测试中的存储成本。它只重实现共识测试需要的子集，其余能力仍透传给内部真实 [AptosDB]。
 pub struct FakeAptosDB {
     inner: AptosDB,
-    // A map of transaction hash to transaction version
+    // transaction hash -> transaction version，用于按 hash 查找交易。
     txn_version_by_hash: Arc<DashMap<HashValue, Version>>,
-    // A map of transaction version to Transaction
+    // transaction version -> Transaction。
     txn_by_version: Arc<DashMap<Version, Transaction>>,
-    // A map of transaction to TransactionInfo
+    // transaction version -> TransactionInfo。
     txn_info_by_version: Arc<DashMap<Version, TransactionInfo>>,
-    // A map of Position to transaction HashValue
+    // accumulator position -> transaction hash，用于构造轻量 proof/summary。
     txn_hash_by_position: Arc<DashMap<Position, HashValue>>,
-    // A map of account address to the highest executed sequence number
+    // account address -> 已执行的最高 sequence number。
     account_seq_num: Arc<DashMap<AccountAddress, u64>>,
-    // A map of transaction version to block timestamp
+    // 最新 block timestamp；仅用于模拟时间相关 reader。
     latest_block_timestamp: AtomicU64,
     latest_version: Mutex<Option<Version>>,
     ledger_commit_lock: std::sync::Mutex<()>,
@@ -201,7 +202,8 @@ impl FakeAptosDB {
                 first_version, /* num_existing_leaves */
                 &txn_hashes,
             )?;
-        // Store the transaction hash by position to serve [DbReader::get_pre_committed_ledger_summary] calls
+        // 按 accumulator position 保存 transaction hash，用于服务
+        // [DbReader::get_pre_committed_ledger_summary]。
         writes.iter().for_each(|(pos, hash)| {
             self.txn_hash_by_position.insert(*pos, *hash);
         });
@@ -233,8 +235,7 @@ impl FakeAptosDB {
             buffered_state.current_state().current_version,
         );
 
-        // Ensure the incoming committing requests are always consecutive and the version in
-        // buffered state is consistent with that in db.
+        // 确保提交请求版本连续，并且 buffered state 的版本与内存 DB 的最新版本一致。
         let next_version_in_buffered_state = buffered_state
             .current_state()
             .current_version
@@ -249,8 +250,8 @@ impl FakeAptosDB {
         );
 
         let num_txns = txns_to_commit.len() as u64;
-        // ledger_info_with_sigs could be None if we are doing state synchronization. In this case
-        // txns_to_commit should not be empty. Otherwise it is okay to commit empty blocks.
+        // state synchronization 提交 chunk 时 `ledger_info_with_sigs` 可能为 None，此时必须有交易可提交；
+        // 普通共识路径则允许带 ledger info 的空 block。
         ensure!(
             ledger_info_with_sigs.is_some() || num_txns > 0,
             "txns_to_commit is empty while ledger_info_with_sigs is None.",
@@ -293,7 +294,7 @@ impl FakeAptosDB {
         )?;
         let last_version = first_version + txns_to_commit.len() as u64 - 1;
 
-        // Iterate through the transactions and update the in-memory maps
+        // 遍历交易并更新所有内存索引，模拟真实 ledger DB 的提交结果。
         zip_eq(first_version..=last_version, txns_to_commit).try_for_each(
             |(ver, txn_to_commit)| -> Result<(), anyhow::Error> {
                 self.txn_by_version
@@ -303,7 +304,7 @@ impl FakeAptosDB {
                 self.txn_version_by_hash
                     .insert(txn_to_commit.transaction().committed_hash(), ver);
 
-                // If it is a user transaction, also update the account sequence number
+                // 用户交易还需要更新账户 sequence number 索引。
                 if let Some(user_txn) = txn_to_commit.transaction().try_as_signed_user_txn() {
                     self.account_seq_num
                         .entry(user_txn.sender())
@@ -336,7 +337,7 @@ impl FakeAptosDB {
         new_root_hash: HashValue,
         ledger_info_with_sigs: Option<&LedgerInfoWithSignatures>,
     ) -> Result<()> {
-        // If expected ledger info is provided, verify result root hash and save the ledger info.
+        // 如果提供了预期 ledger info，则校验执行结果 root hash，并保存该 ledger info。
         if let Some(x) = ledger_info_with_sigs {
             let expected_root_hash = x.ledger_info().transaction_accumulator_hash();
             ensure!(
@@ -353,7 +354,7 @@ impl FakeAptosDB {
                 current_epoch,
             );
 
-            // Once everything is successfully persisted, update the latest in-memory ledger info.
+            // 所有内存索引更新成功后，再发布最新 ledger info，模拟真实 writer 的提交可见性边界。
             self.inner
                 .ledger_db
                 .metadata_db()
@@ -377,15 +378,14 @@ impl FakeAptosDB {
         state_updates_until_last_checkpoint: Option<BatchedStateUpdateRefs>,
     ) -> Result<()> {
         gauged_api("save_transactions", || {
-            // Executing and committing from more than one threads not allowed -- consensus and
-            // state sync must hand over to each other after all pending execution and committing
-            // complete.
+            // 不允许多个线程同时执行/提交。consensus 与 state sync 必须在所有待执行和待提交任务完成后
+            // 再交接 writer 所有权。
             let _lock = self
                 .ledger_commit_lock
                 .try_lock()
                 .expect("Concurrent committing detected.");
 
-            // For reconfig suffix.
+            // 用于 reconfig suffix：需要执行但不产生新的 signed transaction 序列。
             if ledger_info_with_sigs.is_none() && txns_to_commit.is_empty() {
                 return Ok(());
             }
@@ -400,9 +400,8 @@ impl FakeAptosDB {
 
             let current_li = self.get_latest_ledger_info();
 
-            // Persist the writeset of the genesis transaction executed on the VM. The framework
-            // code in genesis is necessary for benchmark execution. Note that only the genesis
-            // transaction is executed on the VM when consensus-only-perf-test feature is enabled.
+            // 持久化 VM 执行 genesis transaction 产生的 writeset。benchmark 执行仍依赖 genesis 中的
+            // framework 代码；启用 `consensus-only-perf-test` 时，只有 genesis transaction 会真正由 VM 执行。
             if first_version == 0 {
                 self.inner.save_transactions_for_test(
                     txns_to_commit,
@@ -529,8 +528,7 @@ impl DbReader for FakeAptosDB {
                 .into_iter()
                 .unzip();
 
-            // None of the consumers check the proof in consensus-only-perf-test mode, so it is fine to
-            // return an empty proof.
+            // `consensus-only-perf-test` 模式下没有消费者校验 proof，因此可以返回空 proof。
             Ok(TransactionListWithProof::new(
                 txn_list,
                 None,
@@ -757,10 +755,8 @@ impl DbReader for FakeAptosDB {
         let account_address = access_path.address;
         let struct_tag = access_path.get_struct_tag();
 
-        // Since the genesis write set is persisted with AptosDB, we call
-        // it to serve state values targeting the framework account
-        // (to access AptosCoin, for example).
-        // The in-memory data structures only handles "normal user" accounts.
+        // genesis writeset 仍由真实 AptosDB 持久化，因此框架账户状态（例如访问 AptosCoin）需要透传给
+        // 内部 AptosDB。内存结构只处理普通用户账户状态。
         if account_address != AccountAddress::ONE
             && struct_tag.is_some()
             && struct_tag.unwrap() == AccountResource::struct_tag()
@@ -808,10 +804,9 @@ impl DbReader for FakeAptosDB {
     }
 
     fn get_pre_committed_ledger_summary(&self) -> Result<LedgerSummary> {
-        // If the genesis is not executed yet, we need to get the executed trees from the inner AptosDB
-        // This is because when we call save_transactions for the genesis block, we call [AptosDB::save_transactions]
-        // where there is an expectation that the root of the SMTs are the same pointers. Here,
-        // we get from the inner AptosDB which ensures that the pointers match when save_transactions is called.
+        // genesis 尚未执行时，需要从内部 AptosDB 取得 executed trees。因为 genesis block 会调用
+        // [AptosDB::save_transactions]，该路径要求 SMT root 指针一致；从内部 DB 读取可以保证调用
+        // `save_transactions` 时指针匹配。
         if self.ensure_synced_version().unwrap_or_default() == 0 {
             return self.inner.get_pre_committed_ledger_summary();
         }
@@ -908,8 +903,7 @@ impl DbReader for FakeAptosDB {
     }
 }
 
-/// This is necessary for constructing the [LedgerSummary] to serve [DbReader::get_pre_committed_ledger_summary]
-/// requests.
+/// 构造 [LedgerSummary] 以服务 [DbReader::get_pre_committed_ledger_summary] 请求所需的 hash reader。
 impl HashReader for FakeAptosDB {
     fn get(&self, position: Position) -> anyhow::Result<HashValue> {
         self.txn_hash_by_position
@@ -1011,14 +1005,14 @@ mod tests {
         for txn_to_commit in txns_to_commit {
             let txn_info = &*db.txn_info_by_version.get(&cur_ver).unwrap();
 
-            // Verify transaction hash.
+            // 校验 transaction hash。
             assert_eq!(
                 txn_info.transaction_hash(),
                 txn_to_commit.transaction().committed_hash()
             );
 
             if !txn_to_commit.is_state_checkpoint() {
-                // Fetch and verify transaction itself.
+                // 读取并校验 transaction 本体。
                 let txn = txn_to_commit
                     .transaction()
                     .try_as_signed_user_txn()
@@ -1124,7 +1118,7 @@ mod tests {
         txn_outputs_with_proof: &TransactionOutputListWithProof,
         first_transaction_output_version: Option<Version>,
     ) -> Result<()> {
-        // Verify the first transaction/output versions match
+        // 校验首个 transaction/output 版本一致。
         ensure!(
             txn_outputs_with_proof.get_first_output_version() == first_transaction_output_version,
             "First transaction and output version ({:?}) doesn't match given version ({:?}).",
@@ -1132,7 +1126,7 @@ mod tests {
             first_transaction_output_version,
         );
 
-        // Verify the lengths of the transaction(output)s and transaction infos match
+        // 校验 transaction(output) 与 transaction info 数量一致。
         ensure!(
             txn_outputs_with_proof.proof.transaction_infos.len()
                 == txn_outputs_with_proof.get_num_outputs(),
@@ -1142,13 +1136,13 @@ mod tests {
             txn_outputs_with_proof.get_num_outputs(),
         );
 
-        // Verify the events, status, gas used and transaction hashes.
+        // 校验 events、status、gas used 和 transaction hash。
         itertools::zip_eq(
             &txn_outputs_with_proof.transactions_and_outputs,
             &txn_outputs_with_proof.proof.transaction_infos,
         )
         .map(|((txn, txn_output), txn_info)| {
-            // Verify the gas matches for both the transaction info and output
+            // 校验 transaction info 与 output 中的 gas 一致。
             ensure!(
                 txn_output.gas_used() == txn_info.gas_used(),
                 "The gas used in transaction output does not match the transaction info \
@@ -1157,7 +1151,7 @@ mod tests {
                 txn_info.gas_used(),
             );
 
-            // Verify the execution status matches for both the transaction info and output.
+            // 校验 transaction info 与 output 中的执行状态一致。
             ensure!(
                 *txn_output.status() == TransactionStatus::Keep(txn_info.status().clone()),
                 "The execution status of transaction output does not match the transaction \
@@ -1166,7 +1160,7 @@ mod tests {
                 txn_info.status(),
             );
 
-            // Verify the transaction hashes match those of the transaction infos
+            // 校验 transaction hash 与 transaction info 中记录的 hash 一致。
             let txn_hash = txn.committed_hash();
             ensure!(
                 txn_hash == txn_info.transaction_hash(),
@@ -1186,7 +1180,7 @@ mod tests {
         txn_list: &TransactionListWithProof,
         first_transaction_version: Option<Version>,
     ) -> Result<()> {
-        // Verify the first transaction versions match
+        // 校验首个 transaction 版本一致。
         ensure!(
             txn_list.get_first_transaction_version() == first_transaction_version,
             "First transaction version ({:?}) doesn't match given version ({:?}).",
@@ -1194,7 +1188,7 @@ mod tests {
             first_transaction_version,
         );
 
-        // Verify the lengths of the transactions and transaction infos match
+        // 校验 transaction 与 transaction info 数量一致。
         ensure!(
             txn_list.proof.transaction_infos.len() == txn_list.get_num_transactions(),
             "The number of TransactionInfo objects ({}) does not match the number of \
@@ -1203,7 +1197,7 @@ mod tests {
             txn_list.get_num_transactions(),
         );
 
-        // Verify the transaction hashes match those of the transaction infos
+        // 校验 transaction hash 与 transaction info 中记录的 hash 一致。
         let transaction_hashes: Vec<_> =
             txn_list.transactions.iter().map(CryptoHash::hash).collect();
         itertools::zip_eq(transaction_hashes, &txn_list.proof.transaction_infos)

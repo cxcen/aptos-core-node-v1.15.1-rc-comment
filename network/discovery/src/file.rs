@@ -36,7 +36,7 @@ impl Stream for FileStream {
     type Item = Result<PeerSet, DiscoveryError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // Wait for delay, or add the delay for next call
+        // 等待本轮间隔，同时为下一轮轮询注册 wake。
         futures::ready!(self.interval.as_mut().poll_next(cx));
 
         Poll::Ready(Some(match load_file(self.file_path.as_path()) {
@@ -46,7 +46,10 @@ impl Stream for FileStream {
     }
 }
 
-/// Loads a YAML configuration file
+/// 加载 YAML 格式的静态 peer 配置文件。
+///
+/// 文件 discovery 的边界很窄：它只解析 `PeerSet` 并把结果作为发现更新发出；
+/// 地址是否可连、key 是否匹配以及连接重试策略都由后续网络组件处理。
 fn load_file(path: &Path) -> Result<PeerSet, DiscoveryError> {
     let contents = std::fs::read_to_string(path).map_err(DiscoveryError::IO)?;
     serde_yaml::from_str(&contents).map_err(|err| DiscoveryError::Parsing(err.to_string()))
@@ -71,7 +74,7 @@ mod tests {
 
     fn create_listener(path: Arc<TempPath>) -> Receiver<ConnectivityRequest> {
         let check_interval = Duration::from_millis(5);
-        // TODO: Figure out why mock time doesn't work right
+        // TODO: 找出 mock time 在这里行为异常的原因。
         let time_service = TimeService::real();
         let (conn_mgr_reqs_tx, conn_mgr_reqs_rx) = aptos_channels::new(
             1,
@@ -108,7 +111,7 @@ mod tests {
 
         let mut conn_mgr_reqs_rx = create_listener(path.clone());
 
-        // Try empty
+        // 尝试空 peer 集合。
         if let Some(ConnectivityRequest::UpdateDiscoveredPeers(
             DiscoverySource::File,
             actual_peers,
@@ -119,7 +122,7 @@ mod tests {
             panic!("No message sent by discovery")
         }
 
-        // Try with a peer
+        // 尝试包含一个 peer 的集合。
         let mut peers = PeerSet::new();
         let addr = NetworkAddress::from_str("/ip4/1.2.3.4/tcp/6180/noise-ik/080e287879c918794170e258bfaddd75acac5b3e350419044655e4983a487120/handshake/0").unwrap();
         let key = addr.find_noise_proto().unwrap();
@@ -132,7 +135,7 @@ mod tests {
         );
         let file_contents = serde_yaml::to_vec(&peers).unwrap();
         std::fs::write(path.as_ref(), file_contents).unwrap();
-        // Clear old items
+        // 清空旧消息，确保后续断言观察到新写入内容。
         while conn_mgr_reqs_rx.next().await.is_none() {}
 
         if let Some(ConnectivityRequest::UpdateDiscoveredPeers(
@@ -172,17 +175,17 @@ mod tests {
         }
     }
 
-    /// Tests that clearing a discovery file (writing an empty PeerSet) is
-    /// propagated as an update with no peers — the unit-test equivalent of
-    /// the smoke test `test_file_discovery` which verified that clearing the
-    /// file removes previously discovered peers.
+    /// 验证清空 discovery 文件（写入空 `PeerSet`）会传播为空 peer 更新。
+    ///
+    /// 这是 smoke test `test_file_discovery` 的单元测试等价覆盖，用来确认清空文件会
+    /// 移除先前发现的 peer。
     #[tokio::test]
     async fn test_file_cleared_after_peers_added() {
         let path = TempPath::new();
         path.create_as_file().unwrap();
         let path = Arc::new(path);
 
-        // Write initial peers
+        // 写入初始 peer。
         let mut peers = PeerSet::new();
         let addr = NetworkAddress::from_str("/ip4/1.2.3.4/tcp/6180/noise-ik/080e287879c918794170e258bfaddd75acac5b3e350419044655e4983a487120/handshake/0").unwrap();
         let key = addr.find_noise_proto().unwrap();
@@ -196,7 +199,7 @@ mod tests {
 
         let mut conn_mgr_reqs_rx = create_listener(path.clone());
 
-        // First update should contain the peer
+        // 第一次更新应包含该 peer。
         if let Some(ConnectivityRequest::UpdateDiscoveredPeers(
             DiscoverySource::File,
             actual_peers,
@@ -207,11 +210,10 @@ mod tests {
             panic!("Expected initial peer set update")
         }
 
-        // Clear the file (write empty peer set)
+        // 清空文件（写入空 peer set）。
         write_peer_set(&PeerSet::new(), path.as_ref().as_ref());
 
-        // The next update should propagate the empty peer set
-        // (may need to skip stale reads of the old state)
+        // 后续更新应传播空 peer set；期间可能需要跳过旧状态的陈旧读取。
         let mut found_empty = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         for _ in 0..20 {
@@ -226,7 +228,7 @@ mod tests {
                     }
                 },
                 Ok(_) => {},
-                Err(_) => break, // timed out
+                Err(_) => break, // 超时。
             }
         }
         assert!(

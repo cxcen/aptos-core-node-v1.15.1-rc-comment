@@ -24,10 +24,10 @@ use schema::{
 };
 use std::{iter::Iterator, path::Path, time::Instant};
 
-/// The name of the consensus db file
+/// consensus DB 文件名。
 pub const CONSENSUS_DB_NAME: &str = "consensus_db";
 
-/// Creates new physical DB checkpoint in directory specified by `checkpoint_path`.
+/// 在 `checkpoint_path` 指定目录下创建新的物理 DB checkpoint。
 pub fn create_checkpoint<P: AsRef<Path> + Clone>(db_path: P, checkpoint_path: P) -> Result<()> {
     let start = Instant::now();
     let consensus_db_checkpoint_path = checkpoint_path.as_ref().join(CONSENSUS_DB_NAME);
@@ -151,14 +151,13 @@ impl ConsensusDB {
         self.commit(batch)
     }
 
-    /// Write the whole schema batch including all data necessary to mutate the ledger
-    /// state of some transaction by leveraging rocksdb atomicity support.
+    /// 利用 RocksDB 原子批写能力写入完整 schema batch。
     fn commit(&self, batch: SchemaBatch) -> Result<(), DbError> {
         self.db.write_schemas_relaxed(batch)?;
         Ok(())
     }
 
-    /// Get latest timeout certificates (we only store the latest highest timeout certificates).
+    /// 读取最新 timeout certificate；DB 中只保存最近的最高 timeout certificate。
     fn get_highest_2chain_timeout_certificate(&self) -> Result<Option<Vec<u8>>, DbError> {
         Ok(self
             .db
@@ -171,7 +170,7 @@ impl ConsensusDB {
         self.commit(batch)
     }
 
-    /// Get serialized latest vote (if available)
+    /// 读取序列化后的最新 vote（如果存在）。
     fn get_last_vote(&self) -> Result<Option<Vec<u8>>, DbError> {
         Ok(self
             .db

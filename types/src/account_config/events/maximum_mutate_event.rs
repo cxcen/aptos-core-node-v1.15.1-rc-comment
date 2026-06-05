@@ -14,6 +14,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token_event_store 模块 `MaximumMutateEvent` legacy 事件的 Rust 表示。
 pub struct MaximumMutateEvent {
     creator: AccountAddress,
     collection: String,
@@ -66,7 +67,7 @@ impl MaximumMutateEvent {
 
 impl MoveStructType for MaximumMutateEvent {
     const MODULE_NAME: &'static IdentStr = ident_str!("token_event_store");
-    // The struct name in the Move code contains a typo.
+    // Move 代码中的结构体名称包含拼写错误。
     const STRUCT_NAME: &'static IdentStr = ident_str!("MaxiumMutateEvent");
 }
 
@@ -76,7 +77,7 @@ pub static MAXIMUM_MUTATE_EVENT_TYPE: Lazy<TypeTag> = Lazy::new(|| {
     TypeTag::Struct(Box::new(StructTag {
         address: TOKEN_ADDRESS,
         module: ident_str!("token_event_store").to_owned(),
-        // The struct name in the Move code contains a typo.
+        // Move 代码中的结构体名称包含拼写错误。
         name: ident_str!("MaxiumMutateEvent").to_owned(),
         type_args: vec![],
     }))

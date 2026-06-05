@@ -25,19 +25,19 @@ use std::{
     sync::Arc,
 };
 
-/// Returns the transactions for the consensus observer payload manager
+/// 为 consensus observer 路径解析 payload 中的交易。
 async fn get_transactions_for_observer(
     block: &Block,
     block_payloads: &Arc<Mutex<BTreeMap<(u64, Round), BlockPayloadStatus>>>,
     consensus_publisher: &Option<Arc<ConsensusPublisher>>,
 ) -> ExecutorResult<(Vec<SignedTransaction>, Option<u64>, Option<u64>)> {
-    // The data should already be available (as consensus observer will only ever
-    // forward a block to the executor once the data has been received and verified).
+    // observer 只会在 payload 数据已接收并验证后才把 block 转发给 executor，
+    // 因此这里预期数据已经可用。
     let block_payload = match block_payloads.lock().entry((block.epoch(), block.round())) {
         Entry::Occupied(mut value) => match value.get_mut() {
             BlockPayloadStatus::AvailableAndVerified(block_payload) => block_payload.clone(),
             BlockPayloadStatus::AvailableAndUnverified(_) => {
-                // This shouldn't happen (the payload should already be verified)
+                // 正常不会发生：payload 在到达这里前应已验证。
                 let error = format!(
                     "Payload data for block epoch {}, round {} is unverified!",
                     block.epoch(),
@@ -47,7 +47,7 @@ async fn get_transactions_for_observer(
             },
         },
         Entry::Vacant(_) => {
-            // This shouldn't happen (the payload should already be present)
+            // 正常不会发生：payload 数据应已存在。
             let error = format!(
                 "Missing payload data for block epoch {}, round {}!",
                 block.epoch(),
@@ -57,7 +57,7 @@ async fn get_transactions_for_observer(
         },
     };
 
-    // If the payload is valid, publish it to any downstream observers
+    // payload 有效时发布给下游 observer。
     let transaction_payload = block_payload.transaction_payload();
     if let Some(consensus_publisher) = consensus_publisher {
         let message = ConsensusObserverMessage::new_block_payload_message(
@@ -67,7 +67,7 @@ async fn get_transactions_for_observer(
         consensus_publisher.publish_message(message);
     }
 
-    // Return the transactions and the transaction limit
+    // 返回交易列表和交易数/gas 限制。
     Ok((
         transaction_payload.transactions(),
         transaction_payload.transaction_limit(),
@@ -103,7 +103,7 @@ impl TPayloadManager for ConsensusObserverPayloadManager {
         _block: &Block,
         _block_txn_filter_config: &BlockTransactionFilterConfig,
     ) -> anyhow::Result<()> {
-        Ok(()) // Consensus observer doesn't filter transactions
+        Ok(()) // Consensus observer 不执行交易过滤。
     }
 
     fn check_payload_availability(&self, _block: &Block) -> Result<(), BitVec> {

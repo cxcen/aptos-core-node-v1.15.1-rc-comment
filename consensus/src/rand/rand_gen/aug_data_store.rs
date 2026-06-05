@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! rand augmented data 的本地缓存和持久化恢复。
+//!
+//! store 在启动时只保留当前 epoch 的 aug data/certified aug data，并删除旧 epoch 数据。
+//! 本地 aug data 必须先持久化再广播，避免 crash 后无法响应其他节点对已见数据的认证路径。
+
 use crate::rand::rand_gen::{
     storage::interface::RandStorage,
     types::{
@@ -14,6 +19,7 @@ use aptos_logger::error;
 use aptos_types::validator_signer::ValidatorSigner;
 use std::{collections::HashMap, sync::Arc};
 
+/// 当前 epoch 的 augmented data 状态。
 pub struct AugDataStore<D> {
     epoch: u64,
     signer: Arc<ValidatorSigner>,

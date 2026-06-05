@@ -10,6 +10,9 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// `token_event_store::TokenEventStoreV1` Move 资源的 Rust 表示。
+///
+/// 该资源保存多类 token v1 event handle；保留其链上字段顺序以兼容 BCS、API 和 indexer。
 pub struct TokenEventStoreV1Resource {
     collection_uri_mutate_events: EventHandle,
     collection_maximum_mutate_events: EventHandle,

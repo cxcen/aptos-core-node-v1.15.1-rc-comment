@@ -25,6 +25,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 macro_rules! ark_constant_op_internal {
     ($context:expr, $ark_typ:ty, $ark_func:ident, $gas:expr) => {{
+        // 常量 native 无 Move 参数；先收取对应结构的固定 gas，再把 arkworks 常量存入 handle 表。
         $context.charge($gas)?;
         let new_element = <$ark_typ>::$ark_func();
         let new_handle = store_element!($context, new_element)?;
@@ -37,6 +38,7 @@ pub fn zero_internal(
     ty_args: &[Type],
     mut _args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
+    // type 参数决定返回哪个结构的零元。feature gate 未开启或类型不支持时返回 Move abort。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {
@@ -103,6 +105,7 @@ pub fn one_internal(
     ty_args: &[Type],
     mut _args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
+    // type 参数决定返回乘法单位/群生成元/GT 生成元；所有成功路径都返回新 handle。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {
@@ -131,6 +134,7 @@ pub fn one_internal(
             ALGEBRA_ARK_BLS12_381_G2_PROJ_GENERATOR
         ),
         Some(Structure::BLS12381Gt) => {
+            // GT 生成元来自预反序列化常量；加载失败说明 native 常量损坏，映射为 Move internal abort code。
             context.charge(ALGEBRA_ARK_BLS12_381_FQ12_CLONE)?;
             let element = BLS12381_GT_GENERATOR.as_ref().ok_or_else(|| {
                 SafeNativeError::abort_with_message(
@@ -163,6 +167,7 @@ pub fn one_internal(
             ALGEBRA_ARK_BN254_G2_PROJ_GENERATOR
         ),
         Some(Structure::BN254Gt) => {
+            // BN254 GT 生成元同样来自预反序列化常量；成功时 clone 到 algebra context。
             context.charge(ALGEBRA_ARK_BN254_FQ12_CLONE)?;
             let element = BN254_GT_GENERATOR.as_ref().ok_or_else(|| {
                 SafeNativeError::abort_with_message(
@@ -183,6 +188,7 @@ pub fn order_internal(
     mut _args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(1, ty_args.len());
+    // 返回指定结构的阶，格式为 Move 侧约定的小端字节向量；这里不分配 algebra handle。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {

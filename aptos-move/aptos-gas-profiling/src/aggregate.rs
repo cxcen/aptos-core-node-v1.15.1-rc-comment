@@ -9,12 +9,13 @@ use crate::{
 use aptos_gas_algebra::{GasQuantity, InternalGas, InternalGasUnit};
 use std::collections::{btree_map, BTreeMap};
 
-/// Represents an aggregation of execution gas events, including the count and total gas costs for each type of event.
+/// 表示对 execution gas 事件日志的聚合结果，包含每类事件的命中次数和累计 gas。
 ///
-/// The events are sorted by the amount of gas used, from high to low.
+/// 这里聚合的是 profiler 已记录的观测事件，不会重新扣费或重新计算 storage fee。
+/// 各列表按累计 gas 从高到低排序。
 #[derive(Debug)]
 pub struct AggregatedExecutionGasEvents {
-    // TODO: Make this more strongly typed?
+    // TODO: 这里可以改成更强类型的表示。
     pub ops: Vec<(String, usize, InternalGas)>,
     pub methods: Vec<(String, usize, InternalGas)>,
     pub methods_self: Vec<(String, usize, InternalGas)>,
@@ -55,13 +56,16 @@ where
         .into_iter()
         .map(|(key, (count, amount))| (key, count, amount))
         .collect::<Vec<_>>();
-    // Sort in descending order.
+    // 按累计值降序排列，让最高成本项排在前面。
     v.sort_by(|(_key1, _count1, amount1), (_key2, _count2, amount2)| amount2.cmp(amount1));
     v
 }
 
 impl ExecutionAndIOCosts {
-    /// Counts the number of hits and aggregates the gas costs for each type of event.
+    /// 统计每类观测事件的命中次数，并聚合这些事件对应的 gas 成本。
+    ///
+    /// bytecode/native/load resource 来自执行事件流；event/write set 是 IO transient 成本；
+    /// storage fee 的 Octa 维度不在这里聚合。
     pub fn aggregate_gas_events(&self) -> AggregatedExecutionGasEvents {
         use ExecutionGasEvent::*;
 
@@ -140,7 +144,7 @@ impl ExecutionAndIOCosts {
     }
 }
 
-/// Check if a name looks like a function call (e.g., "0xcafe::module::function")
+/// 判断名称是否看起来像函数调用，例如 "0xcafe::module::function"。
 fn is_function_name(name: &str) -> bool {
     name.contains("::")
 }
@@ -154,7 +158,7 @@ fn compute_method_recursive_cost(
         sum += compute_method_recursive_cost(child, methods);
     }
 
-    // Only include entries that look like function names (contain "::")
+    // 只纳入看起来像函数名的条目，即包含 "::" 的节点。
     if !node.children.is_empty() && is_function_name(&node.text) {
         insert_or_add(methods, node.text.clone(), sum);
     }
@@ -169,11 +173,11 @@ fn compute_method_self_cost(
     for child in &node.children {
         compute_method_self_cost(child, methods);
 
-        // method invocation cost itself is counted to both parent and child.
+        // 方法调用自身的成本会同时计入父节点和子节点。
         sum += child.val;
     }
 
-    // Only include entries that look like function names (contain "::")
+    // 只纳入看起来像函数名的条目，即包含 "::" 的节点。
     if !node.children.is_empty() && is_function_name(&node.text) {
         insert_or_add(methods, node.text.clone(), sum);
     }

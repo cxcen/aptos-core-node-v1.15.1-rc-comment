@@ -61,9 +61,9 @@ pub(crate) mod user_transaction_sessions;
 pub mod view_with_change_set;
 
 pub(crate) enum ResourceGroupChangeSet {
-    // Merged resource groups op.
+    // V0：把资源组成员合并成整组 blob 的单个写操作。
     V0(BTreeMap<StateKey, MoveStorageOp<BytesWithResourceLayout>>),
-    // Granular ops to individual resources within a group.
+    // V1：保留资源组内单个资源粒度的写操作。
     V1(BTreeMap<StateKey, BTreeMap<StructTag, MoveStorageOp<BytesWithResourceLayout>>>),
 }
 type AccountChangeSet = AccountChanges<BytesWithResourceLayout>;
@@ -163,7 +163,7 @@ where
         configs: &ChangeSetConfigs,
         module_storage: &impl ModuleStorage,
     ) -> VMResult<VMChangeSet> {
-        // Note: enabled by 1.38 gas feature version.
+        // 注意：该错误码传播行为由 1.38 gas feature version 启用。
         let is_1_38_release = module_storage
             .runtime_environment()
             .vm_config()
@@ -175,17 +175,16 @@ where
                                   has_aggregator_lifting: bool|
          -> PartialVMResult<BytesWithResourceLayout> {
             let serialization_result = if has_aggregator_lifting {
-                // We allow serialization of native values here because we want to
-                // temporarily store native values (via encoding to ensure deterministic
-                // gas charging) in block storage.
+                // 允许序列化 native value，因为 aggregator lifting 会把 native value 临时编码到
+                // block storage，以保证推测执行中的 gas 收费可确定。
                 ValueSerDeContext::new(function_extension.max_value_nest_depth())
                     .with_delayed_fields_serde()
                     .with_func_args_deserialization(&function_extension)
                     .serialize(&value, &layout)?
                     .map(|bytes| (bytes.into(), Some(layout)))
             } else {
-                // Otherwise, there should be no native values so ensure
-                // serialization fails here if there are any.
+                // 非 aggregator lifting 路径不应出现 native value；若出现，序列化必须失败，
+                // 防止不可提交的运行时值越过 session/change set 边界。
                 ValueSerDeContext::new(function_extension.max_value_nest_depth())
                     .with_func_args_deserialization(&function_extension)
                     .serialize(&value, &layout)?
@@ -245,8 +244,10 @@ where
         Ok(change_set)
     }
 
-    /// Returns the publish request if it exists. If the provided flag is set to true, disables any
-    /// subsequent module publish requests.
+    /// 取出当前 session 中的 module publish request。
+    ///
+    /// 取出后 native code context 会阻止后续 publish request 复用同一请求，避免一个 session
+    /// 在 finish 前重复消费模块发布意图。
     pub(crate) fn extract_publish_request(&mut self) -> Option<PublishRequest> {
         let ctx = self.extensions.get_mut::<NativeCodeContext>();
         ctx.extract_publish_request()
@@ -309,34 +310,24 @@ where
         Ok(())
     }
 
-    /// * Separate the resource groups from the non-resource.
-    /// * non-resource groups are kept as is
-    /// * resource groups are merged into the correct format as deltas to the source data
-    ///   * Remove resource group data from the deltas
-    ///   * Attempt to read the existing resource group data or create a new empty container
-    ///   * Apply the deltas to the resource group data
-    /// The process for translating Move deltas of resource groups to resources is
-    /// * Add -- insert element in container
-    ///   * If entry exists, Unreachable
-    ///   * If group exists, Modify
-    ///   * If group doesn't exist, Add
-    /// * Modify -- update element in container
-    ///   * If group or data doesn't exist, Unreachable
-    ///   * Otherwise modify
-    /// * Delete -- remove element from container
-    ///   * If group or data doesn't exist, Unreachable
-    ///   * If elements remain, Modify
-    ///   * Otherwise delete
+    /// 拆分普通资源和资源组写入，并把资源组写入整理成执行器期望的格式。
     ///
-    /// V1 Resource group change set behavior keeps ops for individual resources separate, not
-    /// merging them into a single op corresponding to the whole resource group (V0).
+    /// 普通资源保持原样；资源组成员从普通 delta 中移出，并根据当前资源组模式处理：
+    /// V0 会读取已有整组数据或创建空容器，再把成员 delta 应用到整组 blob；
+    /// V1 保留每个 tagged resource 的独立写操作。
+    ///
+    /// 资源组成员 delta 的语义为：
+    /// Add 插入容器元素，元素已存在是不可达不变量；组存在时对应 Modify，组不存在时对应 Add。
+    /// Modify 更新已有元素，组或元素不存在是不可达不变量。
+    /// Delete 移除已有元素，组或元素不存在是不可达不变量；删除后仍有成员则 Modify，否则 Delete。
+    ///
+    /// 该函数只构造 session 的写集表示，不把资源组写入提交到存储。
     fn split_and_merge_resource_groups(
         resolver: &impl AptosMoveResolver,
         module_storage: &impl ModuleStorage,
         change_set: ChangeSet,
     ) -> PartialVMResult<(ChangeSet, ResourceGroupChangeSet)> {
-        // The use of this implies that we could theoretically call unwrap with no consequences,
-        // but using unwrap means the code panics if someone can come up with an attack.
+        // 按当前不变量这里理论上可以 unwrap；显式返回 VM 错误可以避免未来出现攻击输入时触发 panic。
         let common_error = || {
             PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
                 .with_message("split_and_merge_resource_groups error".to_string())
@@ -363,9 +354,8 @@ where
 
             for (struct_tag, blob_op) in resources {
                 let resource_group_tag = {
-                    // INVARIANT:
-                    //   We do not need to meter metadata access here. If this resource is in data
-                    //   cache, we must have already fetched metadata for its tag.
+                    // 不变量：这里无需为 metadata 访问计费。资源若已经进入 data cache，
+                    // 说明此前已经按 tag 获取过 metadata。
                     let module = module_storage
                         .unmetered_get_existing_deserialized_module(
                             &struct_tag.address,
@@ -411,14 +401,12 @@ where
                         )?;
                     },
                     ResourceGroupChangeSet::V1(v1_changes) => {
-                        // Maintain the behavior of failing the transaction on resource
-                        // group member existence invariants.
+                        // 保持历史行为：资源组成员存在性不变量被破坏时，本交易失败。
                         for (struct_tag, current_op) in resources.iter() {
                             let exists =
                                 resolver.resource_exists_in_group(&state_key, struct_tag)?;
                             if matches!(current_op, MoveStorageOp::New(_)) == exists {
-                                // Deletion and Modification require resource to exist,
-                                // while creation requires the resource to not exist.
+                                // Delete/Modify 要求资源已存在；New 要求资源不存在。
                                 return Err(common_error());
                             }
                         }
@@ -500,7 +488,7 @@ where
             }
         }
 
-        // We need to remove values that are already in the writes.
+        // 已经被资源写集覆盖的读无需再 exchange，避免同一状态键同时作为写和 delayed-field read。
         let reads_needing_exchange = aggregator_change_set
             .reads_needing_exchange
             .into_iter()
@@ -528,8 +516,9 @@ where
     }
 }
 
-/// Converts module bytes and their compiled representation extracted from publish request into
-/// write ops. Only used by V2 loader implementation.
+/// 将 publish request 中提取出的模块字节和已验证模块表示转换成 module write op。
+///
+/// 该函数只服务 V2 loader 路径；它登记模块读写关系并产生写集，不直接发布模块到存储。
 pub fn convert_modules_into_write_ops(
     resolver: &impl AptosMoveResolver,
     features: &Features,
@@ -540,7 +529,11 @@ pub fn convert_modules_into_write_ops(
     woc.convert_modules_into_write_ops(module_storage, verified_module_bundle.into_iter())
 }
 
-/// Initializes and returns Aptos native extensions.
+/// 初始化并返回 Aptos native extension 集合。
+///
+/// 每个 session 都有独立的 table、aggregator、event、randomness、transaction context 等 native
+/// 状态。`finish` 会消费这些 extension 并把它们转成 VM 输出，因此 native 状态不能跨 session
+/// 复用。
 pub(crate) fn make_aptos_extensions<'a, DataView>(
     data_view: &'a DataView,
     chain_id: ChainId,
@@ -555,10 +548,9 @@ where
     let session_counter = session_id.session_counter();
     let txn_hash = session_id.txn_hash();
 
-    // Note: if any new native functions that return references are added,
-    // then runtime reference check models need to be added for them with
-    // `extensions.add_native_runtime_ref_checks_model`.
-    // See documentation for `NativeRuntimeRefChecksModel` for details.
+    // 注意：如果新增返回引用的 native function，必须同时通过
+    // `extensions.add_native_runtime_ref_checks_model` 添加运行时引用检查模型。
+    // 细节见 `NativeRuntimeRefChecksModel` 文档。
     extensions.add(NativeTableContext::new(txn_hash, data_view));
     extensions.add(NativeRistrettoPointContext::new());
     extensions.add(AlgebraContext::new());

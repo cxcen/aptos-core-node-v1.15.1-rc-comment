@@ -1,6 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! rand 结果阻塞的 ordered block 队列。
+//!
+//! 队列只释放从头开始所有 block 都已设置 randomness 或 skip 的前缀，保证执行流水线保持共识排序顺序。
+
 use crate::{
     block_storage::tracing::{observe_block, BlockStage},
     pipeline::buffer_manager::OrderedBlocks,
@@ -13,7 +17,7 @@ use std::{
     sync::Arc,
 };
 
-/// Maintain the ordered blocks received from consensus and corresponding randomness
+/// 保存一批 ordered blocks 及其对应 randomness 决策状态。
 pub struct QueueItem {
     ordered_blocks: OrderedBlocks,
     offsets_by_round: HashMap<Round, usize>,
@@ -90,7 +94,7 @@ impl QueueItem {
     }
 }
 
-/// Maintain ordered blocks that have pending randomness
+/// 保存仍有 randomness 未决定的 ordered block 批次。
 pub struct BlockQueue {
     queue: BTreeMap<Round, QueueItem>,
 }
@@ -112,8 +116,9 @@ impl BlockQueue {
         assert!(self.queue.insert(item.first_round(), item).is_none());
     }
 
-    /// Dequeue all ordered blocks prefix that have randomness
-    /// Unwrap is safe because the queue is not empty
+    /// 弹出从队头开始已全部具备 randomness 的 ordered block 前缀。
+    ///
+    /// `unwrap` 安全，因为 `take_while` 只在队列非空且队头已就绪时进入。
     #[allow(clippy::unwrap_used)]
     pub fn dequeue_rand_ready_prefix(&mut self) -> Vec<OrderedBlocks> {
         let mut rand_ready_prefix = vec![];
@@ -136,7 +141,7 @@ impl BlockQueue {
         rand_ready_prefix
     }
 
-    /// Return the `QueueItem` that contains the given round, if exists.
+    /// 查找包含指定 round 的队列项。
     pub fn item_mut(&mut self, round: Round) -> Option<&mut QueueItem> {
         self.queue
             .range_mut(0..=round)
@@ -145,7 +150,7 @@ impl BlockQueue {
             .filter(|item| item.offsets_by_round.contains_key(&round))
     }
 
-    /// Update the corresponding block's randomness, return true if updated successfully
+    /// 更新指定 round 的 randomness；首次更新成功返回 true，重复更新返回 false。
     pub fn set_randomness(&mut self, round: Round, randomness: Randomness) -> bool {
         if let Some(item) = self.item_mut(round) {
             item.set_randomness(round, randomness)

@@ -1,14 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! The purpose of this file is to define wrappers that we can use in the
-//! endpoint handlers, specifically for accepting these types as parameters.
-//! In Poem, it is not enough to impl FromStr for the types we want to use
-//! as path parameters, as that does not describe anything about the input.
-//! These wrappers say "I don't care" and use the impl_poem_type and
-//! impl_poem_parameter macros to make it that we declare these inputs as
-//! just strings, using the FromStr impl to parse the path param. They can
-//! then be unpacked to the real type beneath.
+//! 本文件定义 endpoint handler 使用的包装类型，主要用于把内部类型安全地暴露为路径参数
+//! 或查询参数。
+//!
+//! 对 Poem 而言，仅给路径参数类型实现 `FromStr` 不足以描述 OpenAPI 输入形状。这些包装层把
+//! 输入声明为字符串，并通过 `impl_poem_type` 与 `impl_poem_parameter` 接入 schema，
+//! 再使用 `FromStr` 解析回内部类型。它们只是 API 边界类型，不改变底层 Move/Aptos 类型语义。
 
 use crate::{Address, VerifyInput, U64};
 use anyhow::{bail, Context};
@@ -18,7 +16,7 @@ use poem_openapi::Object;
 use serde::{Deserialize, Serialize};
 use std::{convert::From, fmt, ops::Deref, str::FromStr};
 
-/// A wrapper of a Move identifier
+/// Move identifier 的 API 参数包装。
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct IdentifierWrapper(pub Identifier);
 
@@ -90,11 +88,9 @@ impl fmt::Display for IdentifierWrapper {
     }
 }
 
-// Unlike IdentifierWrapper, we don't use this struct as a path / query param.
-// Instead, we define this wrapper struct for two reasons:
-// 1. To avoid implementing Poem derives on types outside of the API crate.
-// 2. To express the EventKey as types that already work in the API, such as
-//    Address and U64 instead of AccountAddress and u64.
+// 与 IdentifierWrapper 不同，此结构体不作为路径参数或查询参数使用。这里定义包装层有两个原因：
+// 1. 避免在 API crate 之外的类型上实现 Poem derives。
+// 2. 使用 API 已支持的类型表达 EventKey，例如使用 Address 和 U64，而不是 AccountAddress 和 u64。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Object, PartialEq, Serialize)]
 pub struct EventGuid {
     pub creation_number: U64,
@@ -119,7 +115,7 @@ impl From<EventGuid> for EventKey {
     }
 }
 
-/// This wraps the StateKey, serializing it as hex encoded bytes.
+/// `StateKey` 的 API 包装，序列化为十六进制编码字节。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StateKeyWrapper(pub StateKey);
 

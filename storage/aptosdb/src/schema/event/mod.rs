@@ -1,10 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for the contract events.
+//! 本模块定义 contract event 的物理存储 schema。
 //!
-//! An event is keyed by the version of the transaction it belongs to and the index of it among all
-//! events yielded by the same transaction.
+//! key 由交易版本和同一交易内的 event 下标组成，调用方可用 `Version` 作为 seek 前缀顺序
+//! 读取一笔交易产生的全部 event。
 //! ```text
 //! |<-------key----->|<---value--->|
 //! | version | index | event bytes |

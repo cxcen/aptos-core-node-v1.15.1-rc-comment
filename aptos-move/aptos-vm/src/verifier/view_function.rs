@@ -14,8 +14,7 @@ use move_vm_runtime::{
 };
 use move_vm_types::gas::{GasMeter, UnmeteredGasMeter};
 
-/// Based on the function attributes in the module metadata, determine whether a
-/// function is a view function.
+/// 根据模块 metadata 中的函数 attribute 判断函数是否为 view function。
 pub fn determine_is_view(
     module_metadata: Option<&RuntimeModuleMetadataV1>,
     fun_name: &IdentStr,
@@ -30,8 +29,10 @@ pub fn determine_is_view(
     }
 }
 
-/// Validate view function call. This checks whether the function is marked as a view
-/// function, and validates the arguments.
+/// 校验 view function 调用。
+///
+/// 该检查确认函数带 view 标记、有返回值，并按 transaction argument 规则构造参数。
+/// view 校验只保护只读调用入口，不提交任何 Move session 输出。
 pub(crate) fn validate_view_function(
     session: &mut SessionExt<impl AptosMoveResolver>,
     loader: &impl Loader,
@@ -43,7 +44,7 @@ pub(crate) fn validate_view_function(
     module_metadata: Option<&RuntimeModuleMetadataV1>,
     struct_constructors_feature: bool,
 ) -> PartialVMResult<Vec<Vec<u8>>> {
-    // Must be marked as view function.
+    // 必须显式标记为 view function。
     let is_view = determine_is_view(module_metadata, fun_name);
     if !is_view {
         return Err(
@@ -52,7 +53,7 @@ pub(crate) fn validate_view_function(
         );
     }
 
-    // Must return values.
+    // view function 必须返回值。
     if func.return_tys().is_empty() {
         return Err(
             PartialVMError::new(StatusCode::INVALID_MAIN_FUNCTION_SIGNATURE)
@@ -81,7 +82,7 @@ pub(crate) fn validate_view_function(
         transaction_arg_validation::construct_args(
             session,
             loader,
-            // No metering with eager loading.
+            // eager loading 路径不在这里计量。
             &mut UnmeteredGasMeter,
             &mut TraversalContext::new(&traversal_storage),
             func.param_tys(),

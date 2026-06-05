@@ -16,6 +16,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// collection 模块 `Mint` 事件的 Rust 表示。
 pub struct Mint {
     collection: AccountAddress,
     index: AggregatorSnapshotResource<u64>,

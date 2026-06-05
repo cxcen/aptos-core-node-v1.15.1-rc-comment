@@ -1,14 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
-
-// <Black magic>
-// Increase recursion limit to allow for use of select! macro.
 #![recursion_limit = "1024"]
-// </Black magic>
 
-// TODO(philiphayes): uncomment when feature stabilizes (est. 1.50.0)
-// tracking issue: https://github.com/rust-lang/rust/issues/78835
-// #![doc = include_str!("../README.md")]
+// TODO(philiphayes): 相关 Rust feature 稳定后再恢复这里的 gate。
+// 跟踪 issue: https://github.com/rust-lang/rust/issues/78835
 
 pub mod application;
 pub mod connectivity_manager;

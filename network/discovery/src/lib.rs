@@ -40,7 +40,12 @@ pub enum DiscoveryError {
     Rest(aptos_rest_client::error::RestError),
 }
 
-/// A union type for all implementations of `DiscoveryChangeListenerTrait`
+/// 所有 discovery 源的统一 listener。
+///
+/// listener 只负责把具体来源（on-chain reconfiguration、文件轮询或 REST 查询）转换成
+/// `PeerSet`，再通过 connectivity manager channel 发送
+/// `ConnectivityRequest::UpdateDiscoveredPeers`。它不决定是否拨号、不持有连接，也不验证
+/// Noise 握手结果；这些边界由 connectivity manager 和 PeerManager 负责。
 pub struct DiscoveryChangeListener<P: OnChainConfigProvider> {
     discovery_source: DiscoverySource,
     network_context: NetworkContext,

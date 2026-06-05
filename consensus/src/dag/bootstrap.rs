@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! DAG 共识 epoch 启动、active/sync 模式切换和组件装配。
+//!
+//! bootstrapper 负责创建 DAG store、anchor election、可靠广播、fetcher、网络 handler、state sync
+//! 触发器和执行 pipeline 适配器。它只组织生命周期和消息流，不改变各子模块的验证条件。
+
 use super::{
     adapter::{OrderedNotifierAdapter, TLedgerInfoProvider},
     anchor_election::{AnchorElection, CommitHistory, RoundRobinAnchorElection},
@@ -277,8 +282,8 @@ impl SyncMode {
                     Ok(sync_result) => {
                         if sync_result.is_ok() {
                             info!("sync succeeded. running full bootstrap.");
-                            // If the sync task finishes successfully, we can transition to Active mode by
-                            // rebootstrapping all components starting from the DAG store.
+                            // sync 任务成功结束时，从 DAG store 重新 bootstrap 所有组件后切回
+                            // Active mode。
                             let (new_state, new_handler, new_fetch_service) = bootstrapper.full_bootstrap();
                             Some(Mode::Active(ActiveMode {
                                 handler: new_handler,
@@ -288,7 +293,7 @@ impl SyncMode {
                             }))
                         } else {
                             info!("sync failed. resuming with current DAG state.");
-                            // If the sync task fails, then continue the DAG in Active Mode with existing state.
+                            // sync 任务失败时，使用现有状态继续以 Active mode 运行 DAG。
                             let (new_handler, new_fetch_service) =
                                 bootstrapper.bootstrap_components(&self.base_state);
                             Some(Mode::Active(ActiveMode {
@@ -303,9 +308,8 @@ impl SyncMode {
                 }
             },
             res = network_handle.run(dag_rpc_rx, &mut buffer) => {
-                // The network handle returns if the sender side of dag_rpc_rx closes,
-                // or network handle found a future CertifiedNodeMessage to cancel the
-                // current sync.
+                // 如果 dag_rpc_rx 的发送端关闭，或者 network handle 发现未来轮次的
+                // CertifiedNodeMessage 需要取消当前 sync，则 network handle 会返回。
                 if let Some(msg) = res {
                     Some(Mode::Sync(SyncMode {
                         certified_node_msg: msg,
@@ -562,7 +566,7 @@ impl DagBootstrapper {
         let rb_config = self.config.rb_config.clone();
         let round_state_config = self.config.round_state_config.clone();
 
-        // A backoff policy that starts at _base_*_factor_ ms and multiplies by _base_ each iteration.
+        // backoff 策略从 _base_*_factor_ ms 开始，每轮按 _base_ 倍增。
         let rb_backoff_policy = ExponentialBackoff::from_millis(rb_config.backoff_policy_base_ms)
             .factor(rb_config.backoff_policy_factor)
             .max_delay(Duration::from_millis(rb_config.backoff_policy_max_delay_ms));
@@ -623,7 +627,7 @@ impl DagBootstrapper {
                     .health_config
                     .pipeline_backpressure_config
                     .clone(),
-                // TODO: add pipeline backpressure based on execution speed to DAG config
+                // TODO: 在 DAG config 中加入基于执行速度的 pipeline backpressure。
                 None,
             ),
             ordered_notifier.clone(),

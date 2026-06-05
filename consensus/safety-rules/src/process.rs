@@ -33,6 +33,7 @@ impl Process {
     }
 
     pub fn start(&mut self) {
+        // Process 只能启动一次；take 后所有权移交给远程服务 loop。
         let data = self.data.take().expect("Unable to retrieve ProcessData");
         remote_service::execute(data.storage, data.server_addr, data.network_timeout);
     }
@@ -41,11 +42,12 @@ impl Process {
 struct ProcessData {
     server_addr: SocketAddr,
     storage: PersistentSafetyStorage,
-    // Timeout in Seconds for network operations
+    // 网络操作的超时时间，单位沿用配置字段：毫秒。
     network_timeout: u64,
 }
 
 pub struct ProcessService {
+    // ProcessService 是 client 侧句柄，只保存独立 SafetyRules 进程的网络地址和超时配置。
     server_addr: SocketAddr,
     network_timeout_ms: u64,
 }

@@ -10,7 +10,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
-/// Struct that represents a NewEpochEvent.
+/// 表示 reconfiguration 模块 `NewEpochEvent` 事件。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct NewEpochEvent {
     epoch: u64,

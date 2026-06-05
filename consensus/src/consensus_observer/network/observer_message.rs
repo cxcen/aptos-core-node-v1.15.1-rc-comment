@@ -31,7 +31,11 @@ use std::{
     vec::IntoIter,
 };
 
-/// Types of messages that can be sent between the consensus publisher and observer
+/// consensus publisher 和 observer 之间传输的顶层消息。
+///
+/// `Request/Response` 走 RPC，用于订阅握手；`DirectSend` 走单向推送，用于 ordered
+/// block、commit decision 和 payload。observer 必须把所有网络输入都当作未信任
+/// 数据，后续按 proof、payload digest 和订阅来源逐层验证。
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum ConsensusObserverMessage {
     Request(ConsensusObserverRequest),
@@ -40,8 +44,10 @@ pub enum ConsensusObserverMessage {
 }
 
 impl ConsensusObserverMessage {
-    /// Creates and returns a new ordered block message using the given blocks and ordered proof.
-    /// When `use_v2` is true, the message uses the V2 format which includes secret_shared_key.
+    /// 使用给定 blocks 和 ordered proof 构造 ordered block 推送消息。
+    ///
+    /// `use_v2` 为 true 时使用携带 `secret_shared_key` 的 V2 wire format，使 observer
+    /// 的解密输入可以和 validator consensus pipeline 保持一致。
     pub fn new_ordered_block_message(
         blocks: Vec<Arc<PipelinedBlock>>,
         ordered_proof: LedgerInfoWithSignatures,
@@ -56,7 +62,7 @@ impl ConsensusObserverMessage {
         }
     }
 
-    /// Creates and returns a new commit decision message using the given commit decision
+    /// 使用 commit proof 构造 commit decision 推送消息。
     pub fn new_commit_decision_message(
         commit_proof: LedgerInfoWithSignatures,
     ) -> ConsensusObserverDirectSend {
@@ -64,7 +70,7 @@ impl ConsensusObserverMessage {
         ConsensusObserverDirectSend::CommitDecision(commit_decision)
     }
 
-    /// Creates and returns a new block payload message using the given block, transactions and limit
+    /// 使用 block info 和交易 payload 构造 block payload 推送消息。
     pub fn new_block_payload_message(
         block: BlockInfo,
         transaction_payload: BlockTransactionPayload,
@@ -90,7 +96,7 @@ impl Display for ConsensusObserverMessage {
     }
 }
 
-/// Types of requests that can be sent between the consensus publisher and observer
+/// observer 通过 RPC 发给 publisher 的订阅请求类型。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ConsensusObserverRequest {
     Subscribe,
@@ -98,7 +104,7 @@ pub enum ConsensusObserverRequest {
 }
 
 impl ConsensusObserverRequest {
-    /// Returns a summary label for the request
+    /// 返回用于日志和指标的请求标签。
     pub fn get_label(&self) -> &'static str {
         match self {
             ConsensusObserverRequest::Subscribe => "subscribe",
@@ -113,7 +119,7 @@ impl Display for ConsensusObserverRequest {
     }
 }
 
-/// Types of responses that can be sent between the consensus publisher and observer
+/// publisher 对订阅 RPC 返回的响应类型。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ConsensusObserverResponse {
     SubscribeAck,
@@ -121,7 +127,7 @@ pub enum ConsensusObserverResponse {
 }
 
 impl ConsensusObserverResponse {
-    /// Returns a summary label for the response
+    /// 返回用于日志和指标的响应标签。
     pub fn get_label(&self) -> &'static str {
         match self {
             ConsensusObserverResponse::SubscribeAck => "subscribe_ack",
@@ -136,7 +142,7 @@ impl Display for ConsensusObserverResponse {
     }
 }
 
-/// Types of direct sends that can be sent between the consensus publisher and observer
+/// publisher 通过 direct send 推给 observer 的共识数据类型。
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum ConsensusObserverDirectSend {
     OrderedBlock(OrderedBlock),
@@ -147,7 +153,7 @@ pub enum ConsensusObserverDirectSend {
 }
 
 impl ConsensusObserverDirectSend {
-    /// Returns a summary label for the direct send
+    /// 返回用于日志和指标的 direct send 标签。
     pub fn get_label(&self) -> &'static str {
         match self {
             ConsensusObserverDirectSend::OrderedBlock(_) => "ordered_block",
@@ -196,7 +202,10 @@ impl Display for ConsensusObserverDirectSend {
     }
 }
 
-/// OrderedBlock message contains the ordered blocks and the proof of the ordering
+/// 已排序 block 及其排序证明。
+///
+/// 该消息来自 publisher 网络路径，不等同于本地 validator consensus 已接受的 block。
+/// observer 在使用前必须验证 block 链接关系和 `ordered_proof` 签名。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OrderedBlock {
     blocks: Vec<Arc<PipelinedBlock>>,
@@ -211,12 +220,12 @@ impl OrderedBlock {
         }
     }
 
-    /// Returns a reference to the ordered blocks
+    /// 返回 ordered blocks 的引用。
     pub fn blocks(&self) -> &Vec<Arc<PipelinedBlock>> {
         &self.blocks
     }
 
-    /// Returns a copy of the first ordered block
+    /// 返回第一个 ordered block 的 `Arc` 克隆。
     pub fn first_block(&self) -> Arc<PipelinedBlock> {
         self.blocks
             .first()
@@ -224,7 +233,7 @@ impl OrderedBlock {
             .expect("At least one block is expected!")
     }
 
-    /// Returns a copy of the last ordered block
+    /// 返回最后一个 ordered block 的 `Arc` 克隆。
     pub fn last_block(&self) -> Arc<PipelinedBlock> {
         self.blocks
             .last()
@@ -232,27 +241,29 @@ impl OrderedBlock {
             .expect("At least one block is expected!")
     }
 
-    /// Returns a reference to the ordered proof
+    /// 返回排序证明的引用。
     pub fn ordered_proof(&self) -> &LedgerInfoWithSignatures {
         &self.ordered_proof
     }
 
-    /// Returns a reference to the ordered proof block info
+    /// 返回排序证明中的 commit block info。
     pub fn proof_block_info(&self) -> &BlockInfo {
         self.ordered_proof.commit_info()
     }
 
-    /// Verifies the ordered blocks and returns an error if the data is invalid.
-    /// Note: this does not check the ordered proof.
+    /// 校验 ordered blocks 自身结构，数据无效时返回错误。
+    ///
+    /// 注意：这里不校验 `ordered_proof` 签名，只检查非空、最后一个 block ID 和 proof
+    /// commit ID 一致，以及 block 之间 parent 链接连续。
     pub fn verify_ordered_blocks(&self) -> Result<(), Error> {
-        // Verify that we have at least one ordered block
+        // ordered block 不能为空，否则无法建立 proof 和执行窗口的锚点。
         if self.blocks.is_empty() {
             return Err(Error::InvalidMessageError(
                 "Received empty ordered block!".to_string(),
             ));
         }
 
-        // Verify the last block ID matches the ordered proof block ID
+        // 最后一个 block 必须正好是 ordered proof 指向的 block。
         if self.last_block().id() != self.proof_block_info().id() {
             return Err(Error::InvalidMessageError(
                 format!(
@@ -264,7 +275,7 @@ impl OrderedBlock {
             ));
         }
 
-        // Verify the blocks are correctly chained together (from the last block to the first)
+        // 从尾到头校验 parent 链，保证消息中的 block 序列是一条连续分支。
         let mut expected_parent_id = None;
         for block in self.blocks.iter().rev() {
             if let Some(expected_parent_id) = expected_parent_id {
@@ -285,7 +296,7 @@ impl OrderedBlock {
         Ok(())
     }
 
-    /// Verifies the ordered proof and returns an error if the proof is invalid
+    /// 使用当前 epoch verifier 校验 ordered proof，签名无效时返回错误。
     pub fn verify_ordered_proof(&self, epoch_state: &EpochState) -> Result<(), Error> {
         epoch_state.verify(&self.ordered_proof).map_err(|error| {
             Error::InvalidMessageError(format!(
@@ -297,8 +308,10 @@ impl OrderedBlock {
     }
 }
 
-/// OrderedBlockWithWindow message contains the ordered blocks, and
-/// the window information (e.g., dependencies for execution pool).
+/// 携带 execution pool window 的 ordered block 消息。
+///
+/// window 描述 observer 执行该 ordered block 时需要参考的父 block 集合，用来和
+/// validator consensus 路径中的 execution pool 依赖边界对齐。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OrderedBlockWithWindow {
     ordered_block: OrderedBlock,
@@ -313,27 +326,27 @@ impl OrderedBlockWithWindow {
         }
     }
 
-    /// Returns a reference to the execution pool window
+    /// 返回 execution pool window 的引用。
     pub fn execution_pool_window(&self) -> &ExecutionPoolWindow {
         &self.execution_pool_window
     }
 
-    /// Consumes the ordered block with window and returns the inner parts
+    /// 消费消息并拆出 ordered block 与 execution pool window。
     pub fn into_parts(self) -> (OrderedBlock, ExecutionPoolWindow) {
         (self.ordered_block, self.execution_pool_window)
     }
 
-    /// Returns a reference to the ordered block
+    /// 返回内部 ordered block 的引用。
     pub fn ordered_block(&self) -> &OrderedBlock {
         &self.ordered_block
     }
 }
 
-/// The execution pool window information for an ordered block
+/// ordered block 的 execution pool window 信息。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExecutionPoolWindow {
-    // TODO: identify exactly what information is required here
-    block_ids: Vec<HashValue>, // The list of parent block hashes in chronological order
+    // TODO: 明确 execution pool window 实际需要携带哪些信息。
+    block_ids: Vec<HashValue>, // 按时间顺序排列的父 block hash 列表。
 }
 
 impl ExecutionPoolWindow {
@@ -341,18 +354,18 @@ impl ExecutionPoolWindow {
         Self { block_ids }
     }
 
-    /// Returns a reference to the block IDs in the execution pool window
+    /// 返回 window 中的 block ID 列表。
     pub fn block_ids(&self) -> &Vec<HashValue> {
         &self.block_ids
     }
 
-    /// Verifies the execution pool window contents and returns an error if the data is invalid
+    /// 校验 execution pool window 内容，数据无效时返回错误。
     pub fn verify_window_contents(&self, _expected_window_size: u64) -> Result<(), Error> {
         Ok(()) // TODO: Implement this method!
     }
 }
 
-/// Borrowed V2 wire format for serialization (avoids cloning PipelinedBlock fields).
+/// V2 序列化时使用的借用型 wire format，避免克隆 `PipelinedBlock` 字段。
 #[derive(Serialize)]
 struct PipelinedBlockV2Ref<'a> {
     block: &'a Block,
@@ -361,7 +374,7 @@ struct PipelinedBlockV2Ref<'a> {
     decrypted_txns: Vec<SignedTransaction>,
 }
 
-/// Owned V2 wire format for deserialization.
+/// V2 反序列化时使用的 owned wire format。
 #[derive(Deserialize)]
 struct PipelinedBlockV2Owned {
     block: Block,
@@ -383,20 +396,20 @@ impl PipelinedBlockV2Owned {
         if let Some(key) = self.secret_shared_key {
             block.set_decryption_key(key);
         }
-        // decrypted_txns is independent of secret_shared_key: the validator
-        // pipeline emits FailedDecryption variants (TrustedSetupExhausted,
-        // EpochEndRetry, BatchLimitReached, DecryptionKeyUnavailable, etc.)
-        // without ever setting a decryption key. Dropping them here would
-        // cause the observer's prepare input to diverge from the validator's,
-        // changing executed-txn count and block_approx_output_size.
+        // decrypted_txns 独立于 secret_shared_key：validator pipeline 可能在未设置解密
+        // key 时产生 FailedDecryption 变体（TrustedSetupExhausted、EpochEndRetry、
+        // BatchLimitReached、DecryptionKeyUnavailable 等）。这里不能丢弃这些交易，
+        // 否则 observer 的 prepare 输入会偏离 validator，进而改变 executed-txn count
+        // 和 block_approx_output_size。
         block.set_decrypted_txns(self.decrypted_txns);
         Arc::new(block)
     }
 }
 
-/// OrderedBlockV2 carries PipelinedBlocks with secret_shared_key on the wire.
-/// Uses custom Serialize/Deserialize to borrow during serialization (zero-copy)
-/// and own during deserialization.
+/// V2 ordered block 在 wire 上携带包含 `secret_shared_key` 的 `PipelinedBlock`。
+///
+/// 自定义 Serialize/Deserialize 让发送侧序列化时借用字段、接收侧反序列化时重新
+/// 构造 owned block，避免 publisher 额外复制，同时保留 observer 执行所需的解密边界。
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrderedBlockV2 {
     blocks: Vec<Arc<PipelinedBlock>>,
@@ -411,7 +424,7 @@ impl OrderedBlockV2 {
         }
     }
 
-    /// Converts the V2 ordered block into a V1 OrderedBlock
+    /// 将 V2 ordered block 转为 V1 `OrderedBlock` 结构。
     pub fn into_ordered_block(self) -> OrderedBlock {
         OrderedBlock::new(self.blocks, self.ordered_proof)
     }
@@ -468,7 +481,7 @@ impl<'de> Deserialize<'de> for OrderedBlockV2 {
     }
 }
 
-/// CommitDecision message contains the commit decision proof
+/// commit decision 消息，携带 commit proof。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CommitDecision {
     commit_proof: LedgerInfoWithSignatures,
@@ -479,27 +492,27 @@ impl CommitDecision {
         Self { commit_proof }
     }
 
-    /// Returns a reference to the commit proof
+    /// 返回 commit proof 的引用。
     pub fn commit_proof(&self) -> &LedgerInfoWithSignatures {
         &self.commit_proof
     }
 
-    /// Returns the epoch of the commit proof
+    /// 返回 commit proof 所属 epoch。
     pub fn epoch(&self) -> u64 {
         self.commit_proof.ledger_info().epoch()
     }
 
-    /// Returns a reference to the commit proof block info
+    /// 返回 commit proof 中的 block info。
     pub fn proof_block_info(&self) -> &BlockInfo {
         self.commit_proof.commit_info()
     }
 
-    /// Returns the round of the commit proof
+    /// 返回 commit proof 所属 round。
     pub fn round(&self) -> Round {
         self.commit_proof.ledger_info().round()
     }
 
-    /// Verifies the commit proof and returns an error if the proof is invalid
+    /// 使用当前 epoch verifier 校验 commit proof，签名无效时返回错误。
     pub fn verify_commit_proof(&self, epoch_state: &EpochState) -> Result<(), Error> {
         epoch_state.verify(&self.commit_proof).map_err(|error| {
             Error::InvalidMessageError(format!(
@@ -511,7 +524,7 @@ impl CommitDecision {
     }
 }
 
-/// The transaction payload and proof of each block
+/// 单个 block 的交易列表及对应 ProofOfStore。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PayloadWithProof<T: TBatchInfo> {
     transactions: Vec<SignedTransaction>,
@@ -527,7 +540,7 @@ impl<T: TBatchInfo> PayloadWithProof<T> {
     }
 
     #[cfg(test)]
-    /// Returns an empty payload with proof (for testing)
+    /// 返回空 payload 与 proof（仅测试使用）。
     pub fn empty() -> Self {
         Self {
             transactions: vec![],
@@ -536,7 +549,7 @@ impl<T: TBatchInfo> PayloadWithProof<T> {
     }
 }
 
-/// The transaction payload and proof of each block with a transaction limit
+/// 携带交易数上限的 block 交易列表及 ProofOfStore。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PayloadWithProofAndLimit<T: TBatchInfo> {
     payload_with_proof: PayloadWithProof<T>,
@@ -552,7 +565,7 @@ impl<T: TBatchInfo> PayloadWithProofAndLimit<T> {
     }
 
     #[cfg(test)]
-    /// Returns an empty payload with proof and limit (for testing)
+    /// 返回空 payload、proof 和 limit（仅测试使用）。
     pub fn empty() -> Self {
         Self {
             payload_with_proof: PayloadWithProof::empty(),
@@ -598,7 +611,7 @@ impl<T: TBatchInfo> TransactionsWithProof<T> {
     }
 }
 
-/// The transaction payload and proof of each block with a transaction and block gas limit
+/// 携带交易数上限和 block gas 上限的 block 交易列表及 ProofOfStore。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TransactionsWithProofAndLimits<T: TBatchInfo> {
     payload_with_proof: PayloadWithProof<T>,
@@ -620,7 +633,7 @@ impl<T: TBatchInfo> TransactionsWithProofAndLimits<T> {
     }
 
     #[cfg(test)]
-    /// Returns an empty payload with proof and limit (for testing)
+    /// 返回空 payload、proof 和 limit（仅测试使用）。
     pub fn empty() -> Self {
         Self {
             payload_with_proof: PayloadWithProof::empty(),
@@ -630,10 +643,13 @@ impl<T: TBatchInfo> TransactionsWithProofAndLimits<T> {
     }
 }
 
-/// The transaction payload of each block
+/// observer wire format 中的 block 交易 payload。
+///
+/// 这里显式保留历史 QS 变体和 V1/V2 OptQS 变体，以便 observer 能验证 publisher
+/// 发送的 payload 是否和 ordered block 内声明的 payload 完全一致。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum BlockTransactionPayload {
-    // TODO: deprecate InQuorumStore* variants
+    // TODO: 废弃 InQuorumStore* 历史变体。
     DeprecatedInQuorumStore(PayloadWithProof<BatchInfo>),
     DeprecatedInQuorumStoreWithLimit(PayloadWithProofAndLimit<BatchInfo>),
     QuorumStoreInlineHybrid(PayloadWithProofAndLimit<BatchInfo>, Vec<BatchInfo>),
@@ -646,7 +662,7 @@ pub enum BlockTransactionPayload {
 }
 
 impl BlockTransactionPayload {
-    /// Creates a returns a new InQuorumStore transaction payload
+    /// 创建旧版 InQuorumStore transaction payload。
     pub fn new_in_quorum_store(
         transactions: Vec<SignedTransaction>,
         proofs: Vec<ProofOfStore<BatchInfo>>,
@@ -655,7 +671,7 @@ impl BlockTransactionPayload {
         Self::DeprecatedInQuorumStore(payload_with_proof)
     }
 
-    /// Creates a returns a new InQuorumStoreWithLimit transaction payload
+    /// 创建旧版带交易数上限的 InQuorumStore transaction payload。
     pub fn new_in_quorum_store_with_limit(
         transactions: Vec<SignedTransaction>,
         proofs: Vec<ProofOfStore<BatchInfo>>,
@@ -666,7 +682,7 @@ impl BlockTransactionPayload {
         Self::DeprecatedInQuorumStoreWithLimit(proof_with_limit)
     }
 
-    /// Creates a returns a new QuorumStoreInlineHybrid transaction payload
+    /// 创建 QuorumStoreInlineHybrid transaction payload。
     pub fn new_quorum_store_inline_hybrid(
         transactions: Vec<SignedTransaction>,
         proofs: Vec<ProofOfStore<BatchInfo>>,
@@ -721,12 +737,12 @@ impl BlockTransactionPayload {
     }
 
     #[cfg(test)]
-    /// Returns an empty transaction payload (for testing)
+    /// 返回空 transaction payload（仅测试使用）。
     pub fn empty() -> Self {
         Self::QuorumStoreInlineHybrid(PayloadWithProofAndLimit::empty(), vec![])
     }
 
-    /// Returns the list of inline batches and optimistic batches in the transaction payload (V1)
+    /// 返回 V1 payload 中 inline batches 与 optimistic batches 的列表。
     pub fn optqs_and_inline_batches(&self) -> &[BatchInfo] {
         match self {
             BlockTransactionPayload::DeprecatedInQuorumStore(_)
@@ -738,7 +754,7 @@ impl BlockTransactionPayload {
         }
     }
 
-    /// Returns the transaction limit of the payload
+    /// 返回 payload 的交易数上限。
     pub fn transaction_limit(&self) -> Option<u64> {
         match self {
             BlockTransactionPayload::DeprecatedInQuorumStore(_) => None,
@@ -754,7 +770,7 @@ impl BlockTransactionPayload {
         }
     }
 
-    /// Returns the block gas limit of the payload
+    /// 返回 payload 的 block gas 上限。
     pub fn gas_limit(&self) -> Option<u64> {
         match self {
             BlockTransactionPayload::DeprecatedInQuorumStore(_)
@@ -766,7 +782,7 @@ impl BlockTransactionPayload {
         }
     }
 
-    /// Returns the proofs of the transaction payload
+    /// 返回 V1 transaction payload 的 proofs。
     pub fn payload_proofs(&self) -> anyhow::Result<Vec<ProofOfStore<BatchInfo>>> {
         match self {
             BlockTransactionPayload::DeprecatedInQuorumStore(payload) => Ok(payload.proofs.clone()),
@@ -782,7 +798,7 @@ impl BlockTransactionPayload {
         }
     }
 
-    /// Returns the proofs of the transaction payload
+    /// 返回 V2 transaction payload 的 proofs。
     pub fn payload_proofs_v2(&self) -> Vec<ProofOfStore<BatchInfoExt>> {
         match self {
             BlockTransactionPayload::OptQuorumStoreV2(payload, _) => payload.proofs(),
@@ -790,7 +806,7 @@ impl BlockTransactionPayload {
         }
     }
 
-    /// Returns the transactions in the payload
+    /// 返回 payload 中的交易列表。
     pub fn transactions(&self) -> Vec<SignedTransaction> {
         match self {
             BlockTransactionPayload::DeprecatedInQuorumStore(payload) => {
@@ -808,7 +824,7 @@ impl BlockTransactionPayload {
         }
     }
 
-    /// Verifies the transaction payload against the given ordered block payload
+    /// 对照 ordered block 中声明的 payload 校验网络传入的 transaction payload。
     pub fn verify_against_ordered_payload(
         &self,
         ordered_block_payload: &Payload,
@@ -828,23 +844,23 @@ impl BlockTransactionPayload {
                 ));
             },
             Payload::OptQuorumStore(OptQuorumStorePayload::V1(p)) => {
-                // Verify the batches in the requested block
+                // 校验 requested block 中的 proof batches。
                 self.verify_batches(p.proof_with_data())?;
 
-                // Verify optQS and inline batches
+                // 校验 OptQS batches 与 inline batches。
                 self.verify_optqs_and_inline_batches(p.opt_batches(), p.inline_batches())?;
 
-                // Verify the transaction limit
+                // 校验交易数上限。
                 self.verify_transaction_limit(p.max_txns_to_execute())?;
             },
             Payload::OptQuorumStore(OptQuorumStorePayload::V2(p)) => {
-                // Verify the batches in the requested block
+                // 校验 requested block 中的 proof batches。
                 self.verify_batches_v2(p.proof_with_data())?;
 
-                // Verify optQS and inline batches
+                // 校验 OptQS batches 与 inline batches。
                 self.verify_optqs_and_inline_batches_v2(p.opt_batches(), p.inline_batches())?;
 
-                // Verify the transaction limit
+                // 校验交易数上限。
                 self.verify_transaction_limit(p.max_txns_to_execute())?;
             },
         }
@@ -852,16 +868,16 @@ impl BlockTransactionPayload {
         Ok(())
     }
 
-    /// Verifies the payload batches against the expected batches
+    /// 对照期望 proof batches 校验 payload batches。
     fn verify_batches(&self, expected_proofs: &[ProofOfStore<BatchInfo>]) -> Result<(), Error> {
-        // Get the batches in the block transaction payload
+        // 取出网络 payload 中声明的 proof batches。
         let payload_proofs = self
             .payload_proofs()
             .expect("non-OptQSV2 batch is expected");
         let payload_batches: Vec<&BatchInfo> =
             payload_proofs.iter().map(|proof| proof.info()).collect();
 
-        // Compare the expected batches against the payload batches
+        // 将 ordered block 里的期望 batches 与网络 payload 中的 batches 做精确比较。
         let expected_batches: Vec<&BatchInfo> =
             expected_proofs.iter().map(|proof| proof.info()).collect();
         if expected_batches != payload_batches {
@@ -874,18 +890,18 @@ impl BlockTransactionPayload {
         Ok(())
     }
 
-    /// Verifies the inline batches against the expected inline batches
+    /// 对照期望 inline batches 校验 payload 中的 inline batches。
     fn verify_inline_batches(
         &self,
         expected_inline_batches: &[(BatchInfo, Vec<SignedTransaction>)],
     ) -> Result<(), Error> {
-        // Get the expected inline batches
+        // 取出 ordered block 中声明的 inline batches。
         let expected_inline_batches: Vec<&BatchInfo> = expected_inline_batches
             .iter()
             .map(|(batch_info, _)| batch_info)
             .collect();
 
-        // Get the inline batches in the payload
+        // 取出网络 payload 中携带的 inline batches。
         let inline_batches: Vec<&BatchInfo> = match self {
             BlockTransactionPayload::QuorumStoreInlineHybrid(_, inline_batches)
             | BlockTransactionPayload::QuorumStoreInlineHybridV2(_, inline_batches) => {
@@ -898,7 +914,7 @@ impl BlockTransactionPayload {
             },
         };
 
-        // Compare the expected inline batches against the payload inline batches
+        // 精确比较期望 inline batches 和 payload inline batches。
         if expected_inline_batches != inline_batches {
             return Err(Error::InvalidMessageError(format!(
                 "Transaction payload failed inline batch verification! Expected inline batches {:?} but found {:?}",
@@ -940,17 +956,17 @@ impl BlockTransactionPayload {
         Ok(())
     }
 
-    /// Verifies the payload batches against the expected batches
+    /// 对照期望 V2 proof batches 校验 payload batches。
     fn verify_batches_v2(
         &self,
         expected_proofs: &[ProofOfStore<BatchInfoExt>],
     ) -> Result<(), Error> {
-        // Get the batches in the block transaction payload
+        // 取出网络 payload 中声明的 V2 proof batches。
         let payload_proofs = self.payload_proofs_v2();
         let payload_batches: Vec<&BatchInfoExt> =
             payload_proofs.iter().map(|proof| proof.info()).collect();
 
-        // Compare the expected batches against the payload batches
+        // 将 ordered block 里的期望 batches 与网络 payload 中的 batches 做精确比较。
         let expected_batches: Vec<&BatchInfoExt> =
             expected_proofs.iter().map(|proof| proof.info()).collect();
         if expected_batches != payload_batches {
@@ -994,12 +1010,12 @@ impl BlockTransactionPayload {
         Ok(())
     }
 
-    /// Verifies the payload limit against the expected limit
+    /// 对照 ordered block 中的上限校验 payload limit。
     fn verify_transaction_limit(
         &self,
         expected_transaction_limit: Option<u64>,
     ) -> Result<(), Error> {
-        // Get the payload limit
+        // 取出网络 payload 中声明的 limit。
         let limit = match self {
             BlockTransactionPayload::DeprecatedInQuorumStore(_) => {
                 return Err(Error::InvalidMessageError(
@@ -1017,7 +1033,7 @@ impl BlockTransactionPayload {
             BlockTransactionPayload::OptQuorumStoreV2(payload, _) => payload.transaction_limit(),
         };
 
-        // Compare the expected limit against the payload limit
+        // 精确比较期望 limit 和 payload limit。
         if expected_transaction_limit != limit {
             return Err(Error::InvalidMessageError(format!(
                 "Transaction payload failed limit verification! Expected limit: {:?}, Found limit: {:?}",
@@ -1029,7 +1045,10 @@ impl BlockTransactionPayload {
     }
 }
 
-/// Payload message contains the block and transaction payload
+/// block payload 消息，携带 block info 和对应交易 payload。
+///
+/// 该消息补齐 Quorum Store 场景中 ordered block 之外的交易内容。observer 只有在
+/// digest 和 proof signature 都通过后，才会把 payload 标记为 verified。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BlockPayload {
     block: BlockInfo,
@@ -1044,34 +1063,34 @@ impl BlockPayload {
         }
     }
 
-    /// Returns a reference to the block info
+    /// 返回 block info 的引用。
     pub fn block(&self) -> &BlockInfo {
         &self.block
     }
 
-    /// Returns the epoch of the block info
+    /// 返回 block info 所属 epoch。
     pub fn epoch(&self) -> u64 {
         self.block.epoch()
     }
 
-    /// Returns the round of the block info
+    /// 返回 block info 所属 round。
     pub fn round(&self) -> Round {
         self.block.round()
     }
 
-    /// Returns a reference to the block transaction payload
+    /// 返回 block transaction payload 的引用。
     pub fn transaction_payload(&self) -> &BlockTransactionPayload {
         &self.transaction_payload
     }
 
-    /// Verifies the block payload digests and returns an error if the data is invalid
+    /// 校验 block payload digest，数据无效时返回错误。
     pub fn verify_payload_digests(&self) -> Result<(), Error> {
-        // Get the block info and transactions
+        // 取出 block info 和交易序列，后续按 batch 边界重建 digest。
         let block_info = self.block.clone();
         let transactions = self.transaction_payload.transactions();
 
-        // Collect batch infos from proofs and inline batches based on payload type
-        // We collect owned BatchInfo values to avoid lifetime issues
+        // 根据 payload 类型收集 proof batches 与 inline/opt batches。
+        // 这里收集 owned BatchInfo，避免 match 分支中的生命周期互相牵连。
         let (proof_batch_infos, inline_batch_infos) = match &self.transaction_payload {
             BlockTransactionPayload::OptQuorumStoreV2(payload, inline_batches) => {
                 let proofs: Vec<_> = payload
@@ -1101,7 +1120,7 @@ impl BlockPayload {
         let num_payload_proofs = proof_batch_infos.len();
         let num_opt_and_inline_batches = inline_batch_infos.len();
 
-        // Gather the transactions for each payload batch
+        // 按 proof batch 的 num_txns 从交易序列中切分交易。
         let mut batches_and_transactions: Vec<(BatchInfo, Vec<SignedTransaction>)> = vec![];
         let mut transactions_iter = transactions.into_iter();
 
@@ -1121,7 +1140,7 @@ impl BlockPayload {
             }
         }
 
-        // Gather the transactions for each inline batch
+        // 按 inline/opt batch 的 num_txns 从交易序列中切分交易。
         for batch_info in &inline_batch_infos {
             match reconstruct_batch(&block_info, &mut transactions_iter, batch_info, false) {
                 Ok(Some(batch_transactions)) => {
@@ -1143,7 +1162,7 @@ impl BlockPayload {
             }
         }
 
-        // Verify all the reconstructed batches (in parallel)
+        // 并行校验所有重建 batch 的 digest。
         batches_and_transactions
             .into_par_iter()
             .with_min_len(2)
@@ -1155,7 +1174,7 @@ impl BlockPayload {
                 ))
             })?;
 
-        // Verify that there are no transactions remaining (all transactions should be consumed)
+        // 所有交易都必须被 batch 消耗，剩余交易表示 payload 和 batch 元数据不一致。
         let remaining_transactions = transactions_iter.as_slice();
         if !remaining_transactions.is_empty() {
             return Err(Error::InvalidMessageError(format!(
@@ -1169,13 +1188,15 @@ impl BlockPayload {
         Ok(()) // All digests match
     }
 
-    /// Verifies that the block payload proofs are correctly signed according
-    /// to the current epoch state. Returns an error if the data is invalid.
+    /// 按当前 epoch state 校验 block payload proofs 的签名。
+    ///
+    /// 这一步是 publisher/observer 的信任边界：网络发送者不能仅靠连接身份被信任，
+    /// ProofOfStore 必须由当前 epoch verifier 验签通过。
     pub fn verify_payload_signatures(&self, epoch_state: &EpochState) -> Result<(), Error> {
-        // Create a dummy proof cache to verify the proofs
+        // 创建 proof cache 用于批量验签。
         let proof_cache = ProofCache::new(1);
 
-        // Verify each of the proof signatures (in parallel)
+        // 并行校验每个 proof 签名。
         if let Ok(payload_proofs) = self.transaction_payload.payload_proofs() {
             let validator_verifier = &epoch_state.verifier;
             payload_proofs
@@ -1207,23 +1228,22 @@ impl BlockPayload {
     }
 }
 
-/// Reconstructs the batch using the given transactions and the
-/// expected batch info. If `skip_expired_batches` is true
-/// then reconstruction will be skipped if the batch is expired.
+/// 使用交易序列和期望 batch info 重建 batch。
+///
+/// `skip_expired_batches` 为 true 且 batch 已过期时跳过重建，因为 QS 过期 batch 的
+/// 交易不会随 payload 发送；inline batch 不能走该跳过路径。
 fn reconstruct_batch(
     block_info: &BlockInfo,
     transactions_iter: &mut IntoIter<SignedTransaction>,
     expected_batch_info: &BatchInfo,
     skip_expired_batches: bool,
 ) -> Result<Option<Vec<SignedTransaction>>, Error> {
-    // If the batch is expired we should skip reconstruction (as the
-    // transactions for the expired batch won't be sent in the payload).
-    // Note: this should only be required for QS batches (not inline batches).
+    // QS batch 过期时不应再期待交易内容；inline batch 不应被跳过。
     if skip_expired_batches && block_info.timestamp_usecs() > expected_batch_info.expiration() {
         return Ok(None);
     }
 
-    // Gather the transactions for the batch
+    // 按 batch 声明的交易数量从迭代器中取出交易。
     let mut batch_transactions = vec![];
     for i in 0..expected_batch_info.num_txns() {
         let batch_transaction = match transactions_iter.next() {
@@ -1241,16 +1261,16 @@ fn reconstruct_batch(
     Ok(Some(batch_transactions))
 }
 
-/// Verifies the batch digest using the given transactions and the expected batch info
+/// 使用给定交易和期望 batch info 校验 batch digest。
 fn verify_batch(
     expected_batch_info: &BatchInfo,
     batch_transactions: Vec<SignedTransaction>,
 ) -> Result<(), Error> {
-    // Calculate the batch digest
+    // 用 author 和交易内容重新计算 batch digest。
     let batch_payload = BatchPayload::new(expected_batch_info.author(), batch_transactions);
     let batch_digest = batch_payload.hash();
 
-    // Verify the reconstructed digest against the expected digest
+    // 将重建 digest 与 ProofOfStore/inline batch 中声明的 digest 对比。
     let expected_digest = expected_batch_info.digest();
     if batch_digest != *expected_digest {
         return Err(Error::InvalidMessageError(format!(

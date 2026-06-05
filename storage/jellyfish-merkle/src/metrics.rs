@@ -7,6 +7,7 @@ use aptos_metrics_core::{
 };
 use once_cell::sync::Lazy;
 
+// JMT 指标只用于观测编码体积、叶子数量和删除次数；这些计数不参与树正确性或提交边界。
 pub static APTOS_JELLYFISH_LEAF_ENCODED_BYTES: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_jellyfish_leaf_encoded_bytes",

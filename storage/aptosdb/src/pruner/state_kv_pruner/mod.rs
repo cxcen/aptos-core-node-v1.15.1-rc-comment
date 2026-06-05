@@ -28,14 +28,26 @@ use std::{
     sync::{atomic::Ordering, Arc},
 };
 
-/// Responsible for pruning state kv db.
+/// state kv 数据裁剪器。
+///
+/// 该 pruner 删除 stale state value 索引指向的旧状态值。metadata pruner 负责记录整体 progress，
+/// shard pruner 负责各 RocksDB 分片内的实际删除；所有分片追平同一目标后，整体 progress 才推进。
 pub(crate) struct StateKvPruner {
-    /// Keeps track of the target version that the pruner needs to achieve.
+    /// pruner 需要追到的目标版本。
+    ///
+    /// manager 和 worker 并发访问该原子值；`SeqCst` 让目标推进与 progress 观察保持统一顺序，
+    /// 便于关闭和测试等待判断，不用于同步 RocksDB 内部写入。
     target_version: AtomicVersion,
+    /// 已完成裁剪的整体 progress。
+    ///
+    /// 只有 metadata 和全部 shard 删除成功后才推进；`SeqCst` 仅协调线程间可见顺序。
     progress: AtomicVersion,
+    /// 指标和日志使用的 pruner 名称，区分 hot/cold state kv。
     name: &'static str,
 
+    /// 记录 state kv pruner progress 的 metadata pruner。
     metadata_pruner: StateKvMetadataPruner,
+    /// 每个 state kv shard 对应的实际数据删除器。
     shard_pruners: Vec<StateKvShardPruner>,
 }
 

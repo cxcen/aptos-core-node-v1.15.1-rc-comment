@@ -35,7 +35,7 @@ impl HealthCheckData {
     }
 }
 
-/// HealthChecker's view into networking
+/// HealthChecker 访问网络层和健康状态存储的接口。
 pub struct HealthCheckNetworkInterface<NetworkClient> {
     health_check_data: RwLock<HashMap<PeerId, HealthCheckData>>,
     network_client: NetworkClient,
@@ -53,21 +53,16 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg>>
         }
     }
 
-    // TODO: migrate this over to the network client once we
-    // deduplicate the work.
-    /// Returns all connected peers
+    // TODO: NetworkClient 支持对应接口后，将这条路径迁移过去。
     pub fn connected_peers(&self) -> Vec<PeerId> {
         self.health_check_data.read().keys().cloned().collect()
     }
 
-    /// Disconnect a peer, and keep track of the associated state
-    /// Note: This removes the peer outright for now until we add GCing, and historical state management
     pub async fn disconnect_peer(
         &mut self,
         peer_network_id: PeerNetworkId,
         disconnect_reason: DisconnectReason,
     ) -> Result<(), Error> {
-        // Possibly already disconnected, but try anyways
         let _ = self.update_connection_state(peer_network_id, ConnectionState::Disconnecting);
         let result = self
             .network_client
@@ -80,7 +75,7 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg>>
         result
     }
 
-    /// Update connection state of peer globally
+    /// 更新全局 peer 连接状态。
     fn update_connection_state(
         &self,
         peer_network_id: PeerNetworkId,
@@ -91,7 +86,7 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg>>
             .update_connection_state(peer_network_id, state)
     }
 
-    /// Creates and saves new peer health data for the specified peer
+    /// 为指定 peer 创建或更新健康检查状态。
     pub fn create_peer_and_health_data(&mut self, peer_id: PeerId, round: u64) {
         self.health_check_data
             .write()
@@ -100,13 +95,12 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg>>
             .or_insert_with(|| HealthCheckData::new(round));
     }
 
-    /// Removes the peer and any associated health data
+    /// 移除 peer 及其健康检查状态。
     pub fn remove_peer_and_health_data(&mut self, peer_id: &PeerId) {
         self.health_check_data.write().remove(peer_id);
     }
 
-    /// Increments the number of failures for the specified round.
-    /// If the round is in the past, nothing is done.
+    /// 增加指定 round 的失败次数；如果传入 round 落后于已记录状态，则忽略。
     pub fn increment_peer_round_failure(&mut self, peer_id: PeerId, round: u64) {
         if let Some(health_check_data) = self.health_check_data.write().get_mut(&peer_id) {
             if health_check_data.round <= round {
@@ -115,16 +109,14 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg>>
         }
     }
 
-    /// Resets the number of peer failures for the given peer.
-    /// If the peer is not found, nothing is done.
+    /// 清零指定 peer 的失败次数；peer 不存在时忽略。
     pub fn reset_peer_failures(&mut self, peer_id: PeerId) {
         if let Some(health_check_data) = self.health_check_data.write().get_mut(&peer_id) {
             health_check_data.failures = 0;
         }
     }
 
-    /// Resets the state if the given round is newer than the
-    /// currently stored round. Otherwise, nothing is done.
+    /// 当传入 round 更新时，推进 peer 状态并清零失败次数；旧 round 会被忽略。
     pub fn reset_peer_round_state(&mut self, peer_id: PeerId, round: u64) {
         if let Some(health_check_data) = self.health_check_data.write().get_mut(&peer_id) {
             if round > health_check_data.round {
@@ -134,7 +126,7 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg>>
         }
     }
 
-    /// Returns the number of peer failures currently recorded
+    /// 返回当前记录的 peer 失败次数。
     pub fn get_peer_failures(&self, peer_id: PeerId) -> Option<u64> {
         self.health_check_data
             .read()
@@ -146,7 +138,7 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg>>
         self.network_client.get_peers_and_metadata()
     }
 
-    // TODO: we shouldn't need to expose this
+    // TODO: 收敛上层调用后不应再暴露这个底层句柄。
     pub fn network_client(&self) -> NetworkClient {
         self.network_client.clone()
     }

@@ -31,31 +31,37 @@ pub enum Error {
     UnexpectedErrorEncountered(String),
 }
 
-/// The interface between state sync and consensus, or consensus observer.
-/// This allows callers to send notifications to state sync.
+/// consensus 或 consensus observer 向 state sync 发送通知的接口。
+///
+/// 这些调用只表达“上游需要 state sync 处理某个同步边界”：commit 通知需要 state sync
+/// 交付事件和推进内部状态；duration/target 同步请求要求 state sync 至少尝试同步到指定
+/// 时间或 ledger info。最终是否提交仍由 state sync driver 与 storage/executor 决定。
 #[async_trait]
 pub trait ConsensusNotificationSender: Send + Sync {
-    /// Notify state sync of newly committed transactions and subscribable events.
+    /// 通知 state sync 有新提交交易和可订阅事件。
     async fn notify_new_commit(
         &self,
         transactions: Vec<Transaction>,
         subscribable_events: Vec<ContractEvent>,
     ) -> Result<(), Error>;
 
-    /// Notifies state sync to synchronize storage for at least the specified duration,
-    /// and returns the latest synced ledger info. Note that state sync may synchronize
-    /// for much longer than the specified duration, e.g., if the node is very far behind.
+    /// 请求 state sync 至少同步指定时长，并返回最新已同步 ledger info。
+    ///
+    /// 如果节点落后很多，state sync 可以运行超过该时长；duration 是最小努力窗口，不是硬停止
+    /// 边界。
     async fn sync_for_duration(
         &self,
         duration: Duration,
     ) -> Result<LedgerInfoWithSignatures, Error>;
 
-    /// Notify state sync to synchronize storage to the specified target.
+    /// 请求 state sync 同步到指定目标 ledger info。
     async fn sync_to_target(&self, target: LedgerInfoWithSignatures) -> Result<(), Error>;
 }
 
-/// This method returns a (ConsensusNotifier, ConsensusNotificationListener) pair that
-/// can be used to allow consensus, or consensus observer, to communicate with state sync.
+/// 创建 consensus/observer 与 state sync 之间的通知端点对。
+///
+/// notifier 交给 consensus 或 observer；listener 交给 state sync driver。commit 通知使用
+/// oneshot 回包，使 consensus 可以等待 state sync 明确 ack 或超时。
 pub fn new_consensus_notifier_listener_pair(
     timeout_ms: u64,
 ) -> (ConsensusNotifier, ConsensusNotificationListener) {
@@ -67,12 +73,12 @@ pub fn new_consensus_notifier_listener_pair(
     (consensus_notifier, consensus_listener)
 }
 
-/// The component responsible for sending notifications and requests to state sync
+/// 向 state sync 发送通知和同步请求的句柄。
 #[derive(Clone, Debug)]
 pub struct ConsensusNotifier {
     notification_sender: mpsc::UnboundedSender<ConsensusNotification>,
 
-    /// Timeout for state sync to respond when handling a commit notification
+    /// state sync 处理 commit notification 时的回包超时。
     commit_timeout_ms: u64,
 }
 
@@ -95,17 +101,17 @@ impl ConsensusNotificationSender for ConsensusNotifier {
         transactions: Vec<Transaction>,
         subscribable_events: Vec<ContractEvent>,
     ) -> Result<(), Error> {
-        // Only send a notification if transactions have been committed
+        // 空 commit 不需要唤醒 state sync；没有交易就没有事件和版本边界需要确认。
         if transactions.is_empty() {
             return Ok(());
         }
 
-        // Create a consensus commit notification
+        // commit notification 携带 oneshot callback，consensus 需要等待 state sync ack。
         let (notification, callback_receiver) =
             ConsensusCommitNotification::new(transactions, subscribable_events);
         let commit_notification = ConsensusNotification::NotifyCommit(notification);
 
-        // Send the notification to state sync
+        // 发送失败表示 state sync listener 已关闭或未启动，上游必须把它视为通知失败。
         if let Err(error) = self
             .notification_sender
             .clone()
@@ -118,7 +124,7 @@ impl ConsensusNotificationSender for ConsensusNotifier {
             )));
         }
 
-        // Handle any responses or a timeout
+        // commit 路径有显式超时，避免 consensus 永久等待 state sync 回包。
         if let Ok(response) = timeout(
             Duration::from_millis(self.commit_timeout_ms),
             callback_receiver,
@@ -141,11 +147,11 @@ impl ConsensusNotificationSender for ConsensusNotifier {
         &self,
         duration: Duration,
     ) -> Result<LedgerInfoWithSignatures, Error> {
-        // Create a consensus sync duration notification
+        // duration 请求同样通过 oneshot 回包返回最新同步到的 ledger info。
         let (notification, callback_receiver) = ConsensusSyncDurationNotification::new(duration);
         let sync_duration_notification = ConsensusNotification::SyncForDuration(notification);
 
-        // Send the notification to state sync
+        // 发送失败说明 state sync 端点已断开。
         if let Err(error) = self
             .notification_sender
             .clone()
@@ -158,7 +164,7 @@ impl ConsensusNotificationSender for ConsensusNotifier {
             )));
         }
 
-        // Process the response
+        // duration 请求成功时必须带回最新 ledger info，否则调用方无法判断同步进度。
         match callback_receiver.await {
             Ok(response) => match response.get_result() {
                 Ok(_) => response.get_latest_synced_ledger_info().ok_or_else(|| {
@@ -179,11 +185,11 @@ impl ConsensusNotificationSender for ConsensusNotifier {
     }
 
     async fn sync_to_target(&self, target: LedgerInfoWithSignatures) -> Result<(), Error> {
-        // Create a consensus sync target notification
+        // target 请求只需要确认 state sync 是否处理成功。
         let (notification, callback_receiver) = ConsensusSyncTargetNotification::new(target);
         let sync_target_notification = ConsensusNotification::SyncToTarget(notification);
 
-        // Send the notification to state sync
+        // 发送失败说明 state sync 端点已断开。
         if let Err(error) = self
             .notification_sender
             .clone()
@@ -196,7 +202,7 @@ impl ConsensusNotificationSender for ConsensusNotifier {
             )));
         }
 
-        // Process the response
+        // 等待 state sync 对目标同步请求的最终处理结果。
         match callback_receiver.await {
             Ok(response) => response.get_result(),
             Err(error) => Err(Error::UnexpectedErrorEncountered(format!(
@@ -207,7 +213,10 @@ impl ConsensusNotificationSender for ConsensusNotifier {
     }
 }
 
-/// The component responsible for handling consensus or consensus observer notifications
+/// state sync 侧消费 consensus 或 consensus observer 通知的 listener。
+///
+/// listener 实现 `Stream`，driver 通过 `poll_next` 获取通知；当所有 notifier 被 drop 后，
+/// 底层 mpsc 会终止，`FusedStream::is_terminated()` 反映关闭状态。
 #[derive(Debug)]
 pub struct ConsensusNotificationListener {
     notification_receiver: mpsc::UnboundedReceiver<ConsensusNotification>,
@@ -220,7 +229,7 @@ impl ConsensusNotificationListener {
         }
     }
 
-    /// Sends the specified result to the given callback
+    /// 把处理结果写回通知携带的 oneshot callback。
     fn send_result_to_callback(
         &self,
         callback: oneshot::Sender<ConsensusNotificationResponse>,
@@ -231,7 +240,7 @@ impl ConsensusNotificationListener {
             .map_err(|error| Error::UnexpectedErrorEncountered(format!("{:?}", error)))
     }
 
-    /// Respond to the commit notification
+    /// 回复 commit notification。
     pub fn respond_to_commit_notification(
         &self,
         consensus_commit_notification: ConsensusCommitNotification,
@@ -240,25 +249,25 @@ impl ConsensusNotificationListener {
         self.send_result_to_callback(consensus_commit_notification.callback, result)
     }
 
-    /// Respond to the sync duration notification
+    /// 回复 duration 同步请求。
     pub fn respond_to_sync_duration_notification(
         &self,
         sync_duration_notification: ConsensusSyncDurationNotification,
         result: Result<(), Error>,
         latest_synced_ledger_info: Option<LedgerInfoWithSignatures>,
     ) -> Result<(), Error> {
-        // Create a new response with the result and latest synced ledger info
+        // duration 请求需要在成功时附带最新同步 ledger info。
         let response =
             ConsensusNotificationResponse::new_with_ledger_info(result, latest_synced_ledger_info);
 
-        // Send the response to the callback
+        // oneshot 发送失败通常表示请求方已经超时或 drop。
         sync_duration_notification
             .callback
             .send(response)
             .map_err(|error| Error::UnexpectedErrorEncountered(format!("{:?}", error)))
     }
 
-    /// Respond to the sync target notification
+    /// 回复 target 同步请求。
     pub fn respond_to_sync_target_notification(
         &self,
         sync_target_notification: ConsensusSyncTargetNotification,
@@ -272,6 +281,8 @@ impl Stream for ConsensusNotificationListener {
     type Item = ConsensusNotification;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // listener 没有自引用字段，pin 可直接投影到底层 mpsc receiver。receiver 负责注册 wake，
+        // 并在所有 notifier drop 后返回 `None`。
         Pin::new(&mut self.get_mut().notification_receiver).poll_next(cx)
     }
 }
@@ -289,7 +300,10 @@ pub enum ConsensusNotification {
     SyncToTarget(ConsensusSyncTargetNotification),
 }
 
-/// A commit notification to notify state sync of new commits
+/// 通知 state sync 有新 commit 的消息。
+///
+/// `transactions` 和 `subscribable_events` 由 consensus 已提交结果派生；state sync 处理后
+/// 必须通过 callback 回包，解除上游等待。
 #[derive(Debug)]
 pub struct ConsensusCommitNotification {
     transactions: Vec<Transaction>,
@@ -312,18 +326,18 @@ impl ConsensusCommitNotification {
         (commit_notification, callback_receiver)
     }
 
-    /// Returns a reference to the transactions
+    /// 返回提交交易列表引用。
     pub fn get_transactions(&self) -> &Vec<Transaction> {
         &self.transactions
     }
 
-    /// Returns a reference to the subscribable events
+    /// 返回可订阅事件列表引用。
     pub fn get_subscribable_events(&self) -> &Vec<ContractEvent> {
         &self.subscribable_events
     }
 }
 
-/// The response returned by state sync for a consensus or consensus observer notification
+/// state sync 对 consensus/observer 通知的回包。
 #[derive(Debug)]
 pub struct ConsensusNotificationResponse {
     result: Result<(), Error>,
@@ -335,7 +349,7 @@ impl ConsensusNotificationResponse {
         Self::new_with_ledger_info(result, None)
     }
 
-    /// Returns a new response with the given result and latest synced ledger info
+    /// 构造带处理结果和可选最新同步 ledger info 的回包。
     pub fn new_with_ledger_info(
         result: Result<(), Error>,
         latest_synced_ledger_info: Option<LedgerInfoWithSignatures>,
@@ -346,18 +360,18 @@ impl ConsensusNotificationResponse {
         }
     }
 
-    /// Returns a copy of the result
+    /// 返回处理结果副本。
     pub fn get_result(&self) -> Result<(), Error> {
         self.result.clone()
     }
 
-    /// Returns a copy of the latest synced ledger info
+    /// 返回最新同步 ledger info 副本。
     pub fn get_latest_synced_ledger_info(&self) -> Option<LedgerInfoWithSignatures> {
         self.latest_synced_ledger_info.clone()
     }
 }
 
-/// A notification for state sync to synchronize for the specified duration
+/// 请求 state sync 至少同步指定时长的通知。
 #[derive(Debug)]
 pub struct ConsensusSyncDurationNotification {
     duration: Duration,
@@ -372,13 +386,13 @@ impl ConsensusSyncDurationNotification {
         (notification, callback_receiver)
     }
 
-    /// Returns the duration of the notification
+    /// 返回请求的同步时长。
     pub fn get_duration(&self) -> Duration {
         self.duration
     }
 }
 
-/// A notification for state sync to synchronize to the given target
+/// 请求 state sync 同步到指定目标 ledger info 的通知。
 #[derive(Debug)]
 pub struct ConsensusSyncTargetNotification {
     target: LedgerInfoWithSignatures,
@@ -395,7 +409,7 @@ impl ConsensusSyncTargetNotification {
         (notification, callback_receiver)
     }
 
-    /// Returns a reference to the target of the notification
+    /// 返回同步目标 ledger info 引用。
     pub fn get_target(&self) -> &LedgerInfoWithSignatures {
         &self.target
     }

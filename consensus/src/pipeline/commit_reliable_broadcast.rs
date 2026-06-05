@@ -20,21 +20,24 @@ use std::{
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-/// Network message for the pipeline phase
+/// pipeline phase 使用的网络消息。
 pub enum CommitMessage {
-    /// Vote on execution result
+    /// 对执行结果投票。
+    /// commit vote 是对本地执行结果的签名，不是 commit decision；需要聚合到 quorum 后才能提交。
     Vote(CommitVote),
-    /// Quorum proof on execution result
+    /// 执行结果上的 quorum proof。
+    /// commit decision 携带聚合证明，接收方仍要校验 epoch、block info 和签名权重。
     Decision(CommitDecision),
-    /// Ack on either vote or decision
+    /// 对 vote 或 decision 的 ACK。
     Ack(()),
-    /// Nack is non-acknowledgement, we got your message, but it was bad/we were bad
+    /// NACK 表示消息已收到但无法接受，可能是消息无效或本地状态不匹配。
     Nack,
 }
 
 impl CommitMessage {
-    /// Verify the signatures on the message
+    /// 校验消息上的签名。
     pub fn verify(&self, sender: Author, verifier: &ValidatorVerifier) -> anyhow::Result<()> {
+        // Ack/Nack 只作为 reliable broadcast RPC 响应使用，不应作为入站 commit message 参与状态推进。
         match self {
             CommitMessage::Vote(vote) => {
                 let _timer = counters::VERIFY_MSG
@@ -65,6 +68,7 @@ impl CommitMessage {
 impl RBMessage for CommitMessage {}
 
 pub struct AckState {
+    /// 还未 ACK 本轮 reliable broadcast 的 validator 集合；全部移除后广播任务完成。
     validators: Mutex<HashSet<Author>>,
 }
 
@@ -90,7 +94,7 @@ impl BroadcastStatus<CommitMessage> for Arc<AckState> {
                 bail!("unexected Decision reply to broadcast");
             },
             CommitMessage::Ack(_) => {
-                // okay! continue
+                // 收到 ACK 只表示对端接受了 RPC 消息，不表示对端已经提交 ledger。
             },
             CommitMessage::Nack => {
                 bail!("unexected Nack reply to broadcast");

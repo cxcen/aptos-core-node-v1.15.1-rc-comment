@@ -35,7 +35,7 @@ impl MixedPayloadClient {
         }
     }
 
-    /// When enabled in smoke tests, generate 2 random validator transactions, 1 valid, 1 invalid.
+    /// smoke test 开启时生成 2 笔随机 validator transaction：1 笔有效、1 笔无效。
     fn extra_test_only_vtxns(&self) -> Vec<ValidatorTransaction> {
         fail_point!("mixed_payload_client::extra_test_only_vtxns", |_| {
             use aptos_types::dkg::{DKGTranscript, DKGTranscriptMetadata};
@@ -60,7 +60,7 @@ impl PayloadClient for MixedPayloadClient {
         params: PayloadPullParameters,
         validator_txn_filter: TransactionFilter,
     ) -> anyhow::Result<(Vec<ValidatorTransaction>, Payload), QuorumStoreError> {
-        // Pull validator txns first.
+        // 先拉取 validator txn；它们会占用 proposal 的交易数和字节预算。
         let validator_txn_pull_timer = Instant::now();
         let mut validator_txns = self
             .validator_txn_pool_client
@@ -88,7 +88,7 @@ impl PayloadClient for MixedPayloadClient {
         validator_txns.extend(self.extra_test_only_vtxns());
 
         debug!("num_validator_txns={}", validator_txns.len());
-        // Update constraints with validator txn pull results.
+        // 根据 validator txn 的拉取结果更新留给用户 payload 的约束。
         let mut user_txn_pull_params = params;
         user_txn_pull_params.max_txns -= vtxn_size;
         user_txn_pull_params.max_txns_after_filtering -= validator_txns.len() as u64;
@@ -97,7 +97,7 @@ impl PayloadClient for MixedPayloadClient {
             .max_poll_time
             .saturating_sub(validator_txn_pull_timer.elapsed());
 
-        // Pull user payload.
+        // 再拉取用户 payload；来源可能是 mempool 或 Quorum Store。
         let user_payload = self.user_payload_client.pull(user_txn_pull_params).await?;
 
         Ok((validator_txns, user_payload))

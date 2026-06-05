@@ -14,19 +14,19 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Estimated per-txn size minus the raw transaction
+/// 单笔交易除原始交易字节外，在 core mempool 和索引中额外占用的估算大小。
 pub const TXN_FIXED_ESTIMATED_BYTES: usize = size_of::<MempoolTransaction>();
 
 #[derive(Clone, Debug)]
 pub struct MempoolTransaction {
     pub txn: SignedTransaction,
-    // System expiration time of the transaction. It should be removed from mempool by that time.
+    // 系统 TTL 到期时间；到期后由 GC 从主存储和所有派生索引中一起删除。
     pub expiration_time: Duration,
     pub ranking_score: u64,
     pub timeline_state: TimelineState,
     pub insertion_info: InsertionInfo,
     pub was_parked: bool,
-    // The priority of this node for the sender of this transaction.
+    // 本节点对该发送方 bucket 的广播优先级，用于 shared mempool 的 Primary/Failover 传播选择。
     pub priority_of_sender: Option<BroadcastPeerPriority>,
 }
 
@@ -74,35 +74,31 @@ impl MempoolTransaction {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Hash, Serialize)]
 pub enum TimelineState {
-    // The transaction is ready for broadcast.
-    // Associated integer represents it's position in the log of such transactions.
+    // 交易可被 shared mempool 广播；内部整数是它在 timeline 日志中的位置。
     Ready(u64),
-    // Transaction is not yet ready for broadcast, but it might change in a future.
+    // 交易暂不可广播，通常是在同账户序列上还缺少更低序列号；commit/reject 后可能被唤醒。
     NotReady,
-    // Transaction will never be qualified for broadcasting.
-    // Currently we don't broadcast transactions originated on other peers.
+    // 交易永不参与本节点广播。当前不会再次广播来自其它 validator peer 的交易。
     NonQualified,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum SubmittedBy {
-    /// The transaction was received from a client REST API submission, rather than a mempool
-    /// broadcast. This can be used as the time a transaction first entered the network,
-    /// to measure end-to-end latency within the entire network. However, if a transaction is
-    /// submitted to multiple nodes (by the client) then the end-to-end latency measured will not
-    /// be accurate (the measured value will be lower than the correct value).
+    /// 交易来自客户端 REST API 提交，而不是 mempool 广播。
+    ///
+    /// 这个时间点可近似表示交易第一次进入网络，用于衡量全网端到端延迟。但如果客户端同时提交到多个节点，
+    /// 指标会把较晚节点看到的副本也当成“首次进入”，从而低估真实延迟。
     Client,
-    /// The transaction was received from a downstream peer, i.e., not a client or a peer validator.
-    /// At a validator, a transaction from downstream can be used as the time a transaction first
-    /// entered the validator network, to measure end-to-end latency within the validator network.
-    /// However, if a transaction enters via multiple validators (due to duplication outside of the
-    /// validator network) then the validator end-to-end latency measured will not be accurate
-    /// (the measured value will be lower than the correct value).
+    /// 交易来自下游 peer，也就是既不是本地客户端，也不是同层 validator peer。
+    ///
+    /// 对 validator 来说，这可近似表示交易进入 validator network 的时间，用于衡量 validator 网络内延迟。
+    /// 如果交易在 validator 网络外已经被复制并从多个 validator 入口进入，该指标同样会低估真实延迟。
     Downstream,
-    /// The transaction was received at a validator from another validator, rather than from the
-    /// downstream VFN. This transaction should not be used to measure end-to-end latency within the
-    /// validator network (see Downstream).
-    /// Note, with Quorum Store enabled, no transactions will be classified as PeerValidator.
+    /// validator 从另一个 validator 收到的交易，而不是从下游 VFN 收到。
+    ///
+    /// 这类交易已经在 validator network 内传播过，不应用来衡量“进入 validator network”的端到端延迟。
+    /// 启用 Quorum Store 后，validator 间交易传播由 Quorum Store 拉取边界承接，不会再归类为
+    /// `PeerValidator`。
     PeerValidator,
 }
 
@@ -184,7 +180,7 @@ mod test {
         )
     }
 
-    /// Creates a signed transaction
+    /// 创建测试用签名交易。
     fn create_test_transaction(
         replay_protector: ReplayProtector,
         code_bytes: Vec<u8>,

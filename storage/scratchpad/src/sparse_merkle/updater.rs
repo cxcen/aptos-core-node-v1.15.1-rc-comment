@@ -28,19 +28,25 @@ type Result<T> = std::result::Result<T, UpdateError>;
 type InMemSubTree = super::node::SubTree;
 type InMemInternal = InternalNode;
 
+/// 更新过程中对子树的内存态描述。
+///
+/// 它比 `SubTree` 多保存了可直接递归使用的节点类型信息；当节点已降级为 weak 或只来自
+/// proof hash 时，会先表示为 `Unknown`，等真正需要下探时再通过 proof 展开。
 #[derive(Clone)]
 enum InMemSubTreeInfo {
+    /// 已在内存中的 internal node。
     Internal {
         subtree: InMemSubTree,
         node: InMemInternal,
     },
+    /// 已在内存中的 leaf，同时缓存 leaf key 便于比较。
     Leaf {
         subtree: InMemSubTree,
         key: HashValue,
     },
-    Unknown {
-        subtree: InMemSubTree,
-    },
+    /// 只有 root hash、没有内存节点的非空子树。
+    Unknown { subtree: InMemSubTree },
+    /// 空子树。
     Empty,
 }
 
@@ -90,8 +96,7 @@ impl InMemSubTreeInfo {
     }
 
     fn combine(left: Self, right: Self, generation: u64) -> Self {
-        // If there's a only leaf in the subtree,
-        // rollup the leaf, otherwise create an internal node.
+        // 如果合并后子树中只有一个 leaf，保持 leaf 上卷；否则创建新的 internal node。
         match (&left, &right) {
             (Self::Empty, Self::Empty) => Self::Empty,
             (Self::Leaf { .. }, Self::Empty) => left,
@@ -103,11 +108,15 @@ impl InMemSubTreeInfo {
 
 #[derive(Clone)]
 enum PersistedSubTreeInfo {
+    /// proof 路径上的 internal 位置，需要继续沿查询 key 展开。
     ProofPathInternal { proof: SparseMerkleProofExt },
+    /// proof 中的 sibling hash；它代表已持久化但当前更新不需要展开的子树。
     ProofSibling { hash: HashValue },
+    /// proof 底部的 leaf。
     Leaf { leaf: SparseMerkleLeafNode },
 }
 
+/// 子树信息来源：内存 scratchpad 或底层 storage proof。
 #[derive(Clone)]
 enum SubTreeInfo {
     InMem(InMemSubTreeInfo),
@@ -152,6 +161,8 @@ impl SubTreeInfo {
         depth: usize,
         proof_reader: &impl ProofRead,
     ) -> Result<Self> {
+        // unknown subtree 必须通过某个后代 key 的 proof 展开；proof 深度不足说明调用方没有
+        // 提供足够的 storage 边界信息。
         let proof = proof_reader
             .get_proof(a_descendant_key, depth)
             .ok_or(UpdateError::MissingProof)?;
@@ -177,15 +188,9 @@ impl SubTreeInfo {
                         })
                     },
                     NodeInner::Leaf(leaf_node) => {
-                        // Create a new leaf node at the new generation.
-                        // This is only necessary when this leaf node moves its position on the tree,
-                        // either because the leaf is "split" and moved down or moved up due to
-                        // deletion.
-                        // In contrast, if the node didn't move, a subtree.weak()
-                        // should suffice, since it becomes "unknown" if persisted and pruned,
-                        // and a proof from the DB in that case will reveal its information
-                        // (since the position didn't change.) For the sake of simplicity we always
-                        // create a new leaf here.
+                        // 将 leaf 重新创建在新 generation。严格来说只有 leaf 因 split 下移或
+                        // 删除上移时才需要重建；未移动时 weak subtree 也足够。这里统一重建，
+                        // 使后续位置变化和持久化后 proof 回填逻辑更简单。
                         let node =
                             Node::new_leaf(*leaf_node.key(), *leaf_node.value_hash(), generation);
                         let subtree = InMemSubTree::NonEmpty {
@@ -222,6 +227,7 @@ impl SubTreeInfo {
         generation: u64,
     ) -> Result<(Self, Self)> {
         let myself = if self.is_unknown() {
+            // 下探 unknown subtree 前，必须用 proof 把当前 depth 的左右 child 边界恢复出来。
             SubTreeInfo::from_persisted(a_descendent_key, depth, proof_reader)?
         } else {
             self
@@ -235,9 +241,8 @@ impl SubTreeInfo {
                     swap_if(myself, SubTreeInfo::new_empty(), key.bit(depth))
                 },
                 InMemSubTreeInfo::Internal { node, .. } => (
-                    // n.b. When we recurse into either side, the updates can be empty, where the
-                    // specific type of the in-mem node is irrelevant, so the parsing of it can be
-                    // lazy. But the saving seem not worth the complexity.
+                    // 即使某侧没有 update，也仍把内存节点解析成左右子树；这样递归终止时可
+                    // 直接 materialize，避免在空更新路径上再做延迟分支。
                     SubTreeInfo::from_in_mem(&node.left, generation),
                     SubTreeInfo::from_in_mem(&node.right, generation),
                 ),
@@ -286,9 +291,13 @@ impl SubTreeInfo {
 }
 
 pub struct SubTreeUpdater<'a, K, V> {
+    /// 当前递归深度，单位是 bit。
     depth: usize,
+    /// 当前子树的信息，可能来自内存，也可能来自 proof。
     info: SubTreeInfo,
+    /// 已按 key hash 排序、且都属于当前子树的更新。
     updates: &'a [(K, Option<V>)],
+    /// 新生成节点所属 generation。
     generation: u64,
 }
 
@@ -303,6 +312,7 @@ where
         proof_reader: &'a impl ProofRead,
         generation: u64,
     ) -> Result<InMemSubTree> {
+        // update 入口不持久化节点，只生成新的内存 subtree；调用方负责把 tree freeze/prune。
         let updater = Self {
             depth: 0,
             info: SubTreeInfo::from_in_mem(&root, generation),
@@ -313,9 +323,9 @@ where
     }
 
     fn run(self, proof_reader: &impl ProofRead) -> Result<InMemSubTreeInfo> {
-        // Limit total tasks that are potentially sent to other threads.
+        // 限制可能派发到其他线程的总深度，避免在稀疏路径上产生过多 Rayon 任务。
         const MAX_PARALLELIZABLE_DEPTH: usize = 8;
-        // No point to introduce Rayon overhead if work is small.
+        // 更新数量太小时 Rayon 开销大于收益。
         const MIN_PARALLELIZABLE_SIZE: usize = 2;
 
         let generation = self.generation;
@@ -339,6 +349,10 @@ where
     }
 
     fn maybe_end_recursion(self) -> Result<MaybeEndRecursion<InMemSubTreeInfo, Self>> {
+        // 递归终止条件：
+        // - 没有 update：保留原子树；
+        // - 单个 update 命中空/leaf：直接插入、替换或删除；
+        // - 其他情况继续向左右子树分裂。
         Ok(match self.updates.len() {
             0 => MaybeEndRecursion::End(self.info.materialize(self.generation)),
             1 => {
@@ -398,6 +412,7 @@ where
     }
 
     fn into_children(self, proof_reader: &impl ProofRead) -> Result<(Self, Self)> {
+        // updates 已排序，partition 返回当前 bit 上左/右子树的稳定切分点。
         let pivot = partition(self.updates, self.depth);
         let (left_updates, right_updates) = self.updates.split_at(pivot);
         let generation = self.generation;

@@ -10,21 +10,19 @@ use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// After executing a special transaction indicates a change to the next epoch, consensus
-/// and networking get the new list of validators, their keys, and their voting power.  Consensus
-/// has a public key to validate signed messages and networking will has public identity
-/// keys for creating secure channels of communication between validators.  The validators and
-/// their public keys and voting power may or may not change between epochs.
+/// 执行表示进入下一 epoch 的特殊交易后，共识和网络层会获得新的验证者列表、密钥和投票权重。
+///
+/// 共识使用公钥验证签名消息，网络层使用公开身份密钥在验证者之间建立安全通信通道。验证者、
+/// 其公钥和投票权重在不同 epoch 之间可能变化，也可能保持不变。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct ValidatorInfo {
-    // The validator's account address. AccountAddresses are initially derived from the account
-    // auth pubkey; however, the auth key can be rotated, so one should not rely on this
-    // initial property.
+    // 验证者账户地址。AccountAddress 最初由账户 auth pubkey 派生；但 auth key 可轮换，
+    // 因此不能依赖该初始属性。
     pub account_address: AccountAddress,
-    // Voting power of this validator
+    // 该验证者的投票权重。
     consensus_voting_power: u64,
-    // Validator config
+    // 验证者配置。
     config: ValidatorConfig,
 }
 
@@ -73,28 +71,27 @@ impl ValidatorInfo {
         }
     }
 
-    /// Returns the id of this validator (hash of the current public key of the
-    /// validator associated account address)
+    /// 返回该验证者的 ID（与验证者关联账户地址对应的当前公钥哈希）。
     pub fn account_address(&self) -> &AccountAddress {
         &self.account_address
     }
 
-    /// Returns the key for validating signed messages from this validator
+    /// 返回用于验证该验证者签名消息的公钥。
     pub fn consensus_public_key(&self) -> &bls12381::PublicKey {
         &self.config.consensus_public_key
     }
 
-    /// Returns the voting power for this validator
+    /// 返回该验证者的投票权重。
     pub fn consensus_voting_power(&self) -> u64 {
         self.consensus_voting_power
     }
 
-    /// Returns the validator's config
+    /// 返回验证者配置。
     pub fn config(&self) -> &ValidatorConfig {
         &self.config
     }
 
-    /// Returns the validator's config, consuming self
+    /// 消耗 self 并返回验证者配置。
     pub fn into_config(self) -> ValidatorConfig {
         self.config
     }

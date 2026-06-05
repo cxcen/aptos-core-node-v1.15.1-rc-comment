@@ -4,19 +4,17 @@ use anyhow::{ensure, format_err, Error, Result};
 use serde::{de::Visitor, Deserialize, Deserializer, Serialize};
 use std::{convert::TryFrom, fmt, str::FromStr};
 
-/// A registry of named chain IDs
-/// Its main purpose is to improve human readability of reserved chain IDs in config files and CLI
-/// When signing transactions for such chains, the numerical chain ID should still be used
-/// (e.g. MAINNET has numeric chain ID 1, TESTNET has chain ID 2, etc)
+/// 具名 chain ID 的注册表。
+///
+/// 主要用于提升配置文件和 CLI 中保留 chain ID 的可读性；交易签名和链上编码仍使用数值
+/// chain ID，例如 MAINNET 的数值 chain ID 为 1，TESTNET 为 2。
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum NamedChain {
-    /// Users might accidentally initialize the ChainId field to 0, hence reserving ChainId 0 for accidental
-    /// initialization.
-    /// MAINNET is the Aptos mainnet production chain and is reserved for 1
+    /// 用户可能意外把 ChainId 字段初始化为 0，因此保留 ChainId 0 表示误初始化。
+    /// MAINNET 是 Aptos mainnet 生产链，固定保留为 1。
     MAINNET = 1,
-    // Even though these CHAIN IDs do not correspond to MAINNET, changing them should be avoided since they
-    // can break test environments for various organisations.
+    // 虽然这些 CHAIN ID 不对应 MAINNET，也应避免修改；许多组织的测试环境依赖这些值。
     TESTNET = 2,
     DEVNET = 3,
     TESTING = 4,
@@ -44,7 +42,7 @@ impl NamedChain {
         match chain_id {
             1 => Ok(NamedChain::MAINNET),
             2 => Ok(NamedChain::TESTNET),
-            3 => Ok(NamedChain::DEVNET), // TODO: this is not correct and should removed. The devnet chain ID changes.
+            3 => Ok(NamedChain::DEVNET), // TODO: 这并不准确，后续应移除。devnet chain ID 会变化。
             4 => Ok(NamedChain::TESTING),
             5 => Ok(NamedChain::PREMAINNET),
             _ => Err(format!("Not a named chain. Given ID: {:?}", chain_id)),
@@ -70,23 +68,23 @@ impl FromStr for NamedChain {
     }
 }
 
-/// Note: u7 in a u8 is uleb-compatible, and any usage of this should be aware
-/// that this field maybe updated to be uleb64 in the future
+/// 注意：放在 u8 中的 u7 与 uleb 编码兼容；任何使用方都应假定该字段未来可能升级为
+/// uleb64，以免破坏编码兼容性。
 #[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct ChainId(u8);
 
 impl ChainId {
-    /// Returns true iff the chain ID matches testnet
+    /// 当且仅当 chain ID 匹配 testnet 时返回 true。
     pub fn is_testnet(&self) -> bool {
         self.matches_named_chain(NamedChain::TESTNET)
     }
 
-    /// Returns true iff the chain ID matches mainnet
+    /// 当且仅当 chain ID 匹配 mainnet 时返回 true。
     pub fn is_mainnet(&self) -> bool {
         self.matches_named_chain(NamedChain::MAINNET)
     }
 
-    /// Returns true iff the chain ID matches the given named chain
+    /// 当且仅当 chain ID 匹配给定具名链时返回 true。
     fn matches_named_chain(&self, expected_chain: NamedChain) -> bool {
         if let Ok(named_chain) = NamedChain::from_chain_id(self) {
             named_chain == expected_chain

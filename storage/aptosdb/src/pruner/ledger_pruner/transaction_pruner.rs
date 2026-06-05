@@ -119,8 +119,8 @@ impl TransactionPruner {
             .iter_with_opts::<TransactionSchema>(read_opts)?;
         iter.seek(&start)?;
 
-        // The capacity is capped by the max number of txns we prune in a single batch. It's a
-        // relatively small number set in the config, so it won't cause high memory usage here.
+        // 容量上限来自单批最多裁剪交易数，由配置控制且通常较小；预分配可减少扩容，同时不会让
+        // 后台裁剪在内存中缓存不受控的交易集合。
         let mut txns = Vec::with_capacity((end - start) as usize);
         for item in iter {
             let (version, txn) = item?;

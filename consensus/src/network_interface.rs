@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Interface between Consensus and Network layers.
+//! Consensus 与 Network 层之间的接口。
 
 use crate::{
     dag::DAGNetworkMessage,
@@ -35,79 +35,70 @@ pub use pipeline::commit_reliable_broadcast::CommitMessage;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
 
-/// Network type for consensus
+/// consensus 网络上传输的消息类型。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum ConsensusMsg {
-    /// DEPRECATED: Once this is introduced in the next release, please use
-    /// [`ConsensusMsg::BlockRetrievalRequest`](ConsensusMsg::BlockRetrievalRequest) going forward
-    /// This variant was renamed from `BlockRetrievalRequest` to `DeprecatedBlockRetrievalRequest`
-    /// RPC to get a chain of block of the given length starting from the given block id.
+    /// 已废弃：后续请使用 [`ConsensusMsg::BlockRetrievalRequest`]。
+    /// 该变体从 `BlockRetrievalRequest` 改名为 `DeprecatedBlockRetrievalRequest`，
+    /// 用于按起始 block id 拉取固定长度 block 链的旧 RPC。
     DeprecatedBlockRetrievalRequest(Box<BlockRetrievalRequestV1>),
-    /// Carries the returned blocks and the retrieval status.
+    /// 携带 block retrieval 返回的 blocks 和状态。
     BlockRetrievalResponse(Box<BlockRetrievalResponse>),
-    /// Request to get a EpochChangeProof from current_epoch to target_epoch
+    /// 请求从 current_epoch 到 target_epoch 的 EpochChangeProof。
     EpochRetrievalRequest(Box<EpochRetrievalRequest>),
-    /// ProposalMsg contains the required information for the proposer election protocol to make
-    /// its choice (typically depends on round and proposer info).
+    /// proposal 消息，携带 proposer election 和投票处理所需的信息。
     ProposalMsg(Box<ProposalMsg>),
-    /// This struct describes basic synchronization metadata.
+    /// 基础同步元数据。
     SyncInfo(Box<SyncInfo>),
-    /// A vector of LedgerInfo with contiguous increasing epoch numbers to prove a sequence of
-    /// epoch changes from the first LedgerInfo's epoch.
+    /// 连续递增 epoch 的 LedgerInfo 列表，用于证明一段 epoch change。
     EpochChangeProof(Box<EpochChangeProof>),
-    /// VoteMsg is the struct that is ultimately sent by the voter in response for receiving a
-    /// proposal.
+    /// voter 收到 proposal 后发送的 vote 消息。
     VoteMsg(Box<VoteMsg>),
-    /// CommitProposal is the struct that is sent by the validator after execution to propose
-    /// on the committed state hash root.
+    /// validator 执行后发送的 commit vote，针对 committed state hash root 投票。
     CommitVoteMsg(Box<CommitVote>),
-    /// CommitDecision is the struct that is sent by the validator after collecting no fewer
-    /// than 2f + 1 signatures on the commit proposal. This part is not on the critical path, but
-    /// it can save slow machines to quickly confirm the execution result.
+    /// validator 收集不少于 2f + 1 commit vote 后发送的 commit decision。
+    /// 它不在关键路径上，但能帮助慢节点快速确认执行结果。
     CommitDecisionMsg(Box<CommitDecision>),
-    /// Quorum Store: Send a Batch of transactions.
+    /// Quorum Store：发送交易 batch。
     BatchMsg(Box<BatchMsg<BatchInfo>>),
-    /// Quorum Store: Request the payloads of a completed batch.
+    /// Quorum Store：请求已完成 batch 的 payload。
     BatchRequestMsg(Box<BatchRequest>),
-    /// Quorum Store: Response to the batch request.
+    /// Quorum Store：batch 请求响应。
     BatchResponse(Box<Batch<BatchInfo>>),
-    /// Quorum Store: Send a signed batch digest. This is a vote for the batch and a promise that
-    /// the batch of transactions was received and will be persisted until batch expiration.
+    /// Quorum Store：发送已签名 batch digest，表示对该 batch 投票，并承诺保存到过期。
     SignedBatchInfo(Box<SignedBatchInfoMsg<BatchInfo>>),
-    /// Quorum Store: Broadcast a certified proof of store (a digest that received 2f+1 votes).
+    /// Quorum Store：广播 ProofOfStore，即收到 2f+1 票的 digest。
     ProofOfStoreMsg(Box<ProofOfStoreMsg<BatchInfo>>),
-    /// DAG protocol message
+    /// DAG 协议消息。
     DAGMessage(DAGNetworkMessage),
-    /// Commit message
+    /// commit 消息。
     CommitMessage(Box<CommitMessage>),
-    /// Randomness generation message
+    /// randomness generation 消息。
     RandGenMessage(RandGenMessage),
-    /// Quorum Store: Response to the batch request.
+    /// Quorum Store：V2 batch 请求响应。
     BatchResponseV2(Box<BatchResponse>),
-    /// OrderVoteMsg is the struct that is broadcasted by a validator on receiving quorum certificate
-    /// on a block.
+    /// validator 收到某 block 的 QC 后广播的 order vote。
     OrderVoteMsg(Box<OrderVoteMsg>),
-    /// RoundTimeoutMsg is broadcasted by a validator once it decides to timeout the current round.
+    /// validator 判定当前 round timeout 后广播的消息。
     RoundTimeoutMsg(Box<RoundTimeoutMsg>),
-    /// RPC to get a chain of block of the given length starting from the given block id, using epoch and round.
+    /// 使用 epoch/round 从给定 block id 开始拉取固定长度 block 链的 RPC。
     BlockRetrievalRequest(Box<BlockRetrievalRequest>),
-    /// OptProposalMsg contains the optimistic proposal and sync info.
+    /// optimistic proposal 及其 sync info。
     OptProposalMsg(Box<OptProposalMsg>),
-    /// Quorum Store: Send a Batch of transactions.
+    /// Quorum Store：发送带 BatchInfoExt 的交易 batch。
     BatchMsgV2(Box<BatchMsg<BatchInfoExt>>),
-    /// Quorum Store: Send a signed batch digest with BatchInfoExt. This is a vote for the batch and a promise that
-    /// the batch of transactions was received and will be persisted until batch expiration.
+    /// Quorum Store：发送带 BatchInfoExt 的已签名 batch digest，表示投票并承诺保存到过期。
     SignedBatchInfoMsgV2(Box<SignedBatchInfoMsg<BatchInfoExt>>),
-    /// Quorum Store: Broadcast a certified proof of store (a digest that received 2f+1 votes) with BatchInfoExt.
+    /// Quorum Store：广播带 BatchInfoExt 的 ProofOfStore。
     ProofOfStoreMsgV2(Box<ProofOfStoreMsg<BatchInfoExt>>),
-    /// Secret share message: Used to share secrets per consensus round
+    /// Secret share 消息：用于每个 consensus round 的 secret sharing。
     SecretShareMsg(SecretShareNetworkMessage),
 }
 
-/// Network type for consensus
+/// consensus 网络消息辅助方法。
 impl ConsensusMsg {
-    /// ConsensusMsg type in string
-    /// TODO @bchocho @hariria can remove after all nodes upgrade to release with enum BlockRetrievalRequest (not struct)
+    /// 返回 `ConsensusMsg` 类型名字符串。
+    /// TODO @bchocho @hariria: 所有节点升级到使用 enum `BlockRetrievalRequest` 后可移除旧分支。
     pub fn name(&self) -> &str {
         match self {
             ConsensusMsg::DeprecatedBlockRetrievalRequest(_) => "DeprecatedBlockRetrievalRequest",
@@ -140,27 +131,24 @@ impl ConsensusMsg {
     }
 }
 
-/// The interface from Consensus to Networking layer.
+/// Consensus 调用 Networking layer 的接口。
 ///
-/// This is a thin wrapper around a `NetworkClient<ConsensusMsg>`, so it is easy
-/// to clone and send off to a separate task. For example, the rpc requests
-/// return Futures that encapsulate the whole flow, from sending the request to
-/// remote, to finally receiving the response and deserializing. It therefore
-/// makes the most sense to make the rpc call on a separate async task, which
-/// requires the `ConsensusNetworkClient` to be `Clone` and `Send`.
+/// 它是 `NetworkClient<ConsensusMsg>` 的薄包装，便于 clone 后交给独立 task。
+/// RPC 返回的 future 封装了从发送请求、接收响应到反序列化的完整流程，因此通常应在
+/// 单独 async task 中调用；这要求 `ConsensusNetworkClient` 可 `Clone` 且 `Send`。
 #[derive(Clone)]
 pub struct ConsensusNetworkClient<NetworkClient> {
     network_client: NetworkClient,
 }
 
-/// Supported protocols in preferred order (from highest priority to lowest).
+/// 支持的 RPC 协议，按优先级从高到低排列。
 pub const RPC: &[ProtocolId] = &[
     ProtocolId::ConsensusRpcCompressed,
     ProtocolId::ConsensusRpcBcs,
     ProtocolId::ConsensusRpcJson,
 ];
 
-/// Supported protocols in preferred order (from highest priority to lowest).
+/// 支持的 direct-send 协议，按优先级从高到低排列。
 pub const DIRECT_SEND: &[ProtocolId] = &[
     ProtocolId::ConsensusDirectSendCompressed,
     ProtocolId::ConsensusDirectSendBcs,
@@ -168,18 +156,18 @@ pub const DIRECT_SEND: &[ProtocolId] = &[
 ];
 
 impl<NetworkClient: NetworkClientInterface<ConsensusMsg>> ConsensusNetworkClient<NetworkClient> {
-    /// Returns a new consensus network client
+    /// 创建新的 consensus network client。
     pub fn new(network_client: NetworkClient) -> Self {
         Self { network_client }
     }
 
-    /// Send a single message to the destination peer
+    /// 向单个目标 peer 发送消息。
     pub fn send_to(&self, peer: PeerId, message: ConsensusMsg) -> Result<(), Error> {
         let peer_network_id = self.get_peer_network_id_for_peer(peer);
         self.network_client.send_to_peer(message, peer_network_id)
     }
 
-    /// Send a single message to the destination peers
+    /// 向多个目标 peers 发送同一消息。
     pub fn send_to_many(&self, peers: Vec<PeerId>, message: ConsensusMsg) -> Result<(), Error> {
         let peer_network_ids: Vec<PeerNetworkId> = peers
             .into_iter()
@@ -188,7 +176,7 @@ impl<NetworkClient: NetworkClientInterface<ConsensusMsg>> ConsensusNetworkClient
         self.network_client.send_to_peers(message, peer_network_ids)
     }
 
-    /// Send a RPC to the destination peer
+    /// 向目标 peer 发送 RPC。
     pub async fn send_rpc(
         &self,
         peer: PeerId,
@@ -230,8 +218,7 @@ impl<NetworkClient: NetworkClientInterface<ConsensusMsg>> ConsensusNetworkClient
             .collect())
     }
 
-    // TODO: we shouldn't need to expose this. Migrate the code to handle
-    // peer and network ids.
+    // TODO: 这里不应暴露固定映射；后续迁移调用方直接处理 peer 与 network id。
     fn get_peer_network_id_for_peer(&self, peer: PeerId) -> PeerNetworkId {
         PeerNetworkId::new(NetworkId::Validator, peer)
     }

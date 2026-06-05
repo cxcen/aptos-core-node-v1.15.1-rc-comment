@@ -51,7 +51,7 @@ use std::{clone::Clone, cmp::min, fmt::Display, sync::Arc, time::Duration};
 use tokio::{time, time::timeout};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-/// Why state sync was triggered in need_sync_for_ledger_info.
+/// `need_sync_for_ledger_info` 触发 state sync 的原因。
 pub struct StateSyncTriggerReason {
     pub block_status: BlockStatus,
     pub commit_gap: bool,
@@ -59,13 +59,13 @@ pub struct StateSyncTriggerReason {
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum BlockStatus {
-    /// Block exists in the tree — sync triggered only by commit gap
+    /// block 已在树中，只有 commit gap 会触发同步。
     InTree,
-    /// Block not in tree and not in pending buffer at all
+    /// block 既不在树中，也不在 pending buffer 中。
     NotReceived,
-    /// Block not in tree but opt block exists in pending (received but not yet converted)
+    /// block 不在树中，但对应 optimistic block 已在 pending 中，尚未转换。
     OptBlockPending,
-    /// Block not in tree but regular block exists in pending (received but not yet inserted)
+    /// block 不在树中，但普通 block 已在 pending 中，尚未插入。
     RegularBlockPending,
 }
 
@@ -81,7 +81,7 @@ impl BlockStatus {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-/// Whether we need to do block retrieval if we want to insert a Quorum Cert.
+/// 插入 QC 前是否需要先通过网络补齐对应 block。
 pub enum NeedFetchResult {
     QCRoundBeforeRoot,
     QCAlreadyExist,
@@ -90,8 +90,9 @@ pub enum NeedFetchResult {
 }
 
 impl BlockStore {
-    /// Check if we're far away from this ledger info and need to sync.
-    /// Returns the trigger reason if sync is needed, or None if not.
+    /// 判断本地 ordered/commit 边界是否落后于目标 LI，需要触发 state sync。
+    ///
+    /// 需要同步时返回触发原因；不需要时返回 `None`。
     pub fn need_sync_for_ledger_info(
         &self,
         li: &LedgerInfoWithSignatures,
@@ -105,9 +106,8 @@ impl BlockStore {
         let block_not_in_tree =
             ordered_root_round < commit_round && !self.block_exists(commit_block_id);
 
-        // If block is not in the tree, check the pending_blocks buffer to determine
-        // the block status and whether to skip sync. The block may have been received
-        // (via opt proposal) but not yet inserted into the block tree.
+        // 如果 block 不在树中，继续检查 pending buffer。该 block 可能已经通过
+        // optimistic proposal 或普通 proposal 到达，只是尚未进入 BlockStore。
         let block_status = if block_not_in_tree {
             let pending = self.pending_blocks.lock();
             if pending.has_regular_block_at_round(commit_round) {
@@ -125,8 +125,8 @@ impl BlockStore {
 
         let block_not_exist = matches!(block_status, BlockStatus::NotReceived);
 
-        // Skip sync if the block is in the pending buffer, or if the gap is small
-        // enough that the block is likely in-flight from an optimistic proposal.
+        // 如果 block 已在 pending 中，或 gap 小到很可能只是 optimistic proposal
+        // 还在路上，则暂不触发昂贵的 state sync。
         let gap = commit_round.saturating_sub(ordered_root_round);
         let skip_small_gap = block_not_exist
             && self
@@ -141,10 +141,8 @@ impl BlockStore {
             let mut status_guard = pre_commit_status.lock();
             let commit_gap = status_guard.round() < min_commit_round;
             if need_sync || commit_gap {
-                // pause the pre_commit so that pre_commit task doesn't over-commit
-                // it can still commit if it receives the LI previously forwarded,
-                // but it won't exceed the LI here
-                // it'll resume after state sync is done
+                // 暂停 pre_commit，防止 pre_commit task 在 state sync 期间继续越过目标 LI。
+                // 如果它已经收到之前转发的 LI，仍可提交到那个边界；state sync 完成后恢复。
                 status_guard.pause();
                 Some(StateSyncTriggerReason {
                     block_status,
@@ -187,8 +185,7 @@ impl BlockStore {
         }
     }
 
-    /// Checks if quorum certificate can be inserted in block store without RPC
-    /// Returns the enum to indicate the detailed status.
+    /// 判断 QC 是否能不经 RPC 直接插入 BlockStore，并返回详细状态。
     pub fn need_fetch_for_quorum_cert(&self, qc: &QuorumCert) -> NeedFetchResult {
         if qc.certified_block().round() < self.ordered_root().round() {
             return NeedFetchResult::QCRoundBeforeRoot;
@@ -205,20 +202,20 @@ impl BlockStore {
         NeedFetchResult::NeedFetch
     }
 
-    /// Fetches dependencies for given sync_info.quorum_cert
-    /// If gap is large, performs state sync using sync_to_highest_ordered_cert
-    /// Inserts sync_info.quorum_cert into block store as the last step
+    /// 为 `sync_info` 中的证书补齐依赖。
+    ///
+    /// gap 较大时会先执行 fast-forward state sync，最后才把 `sync_info` 的 QC/OC
+    /// 插入 BlockStore，确保 block、QC 和执行边界按可恢复顺序推进。
     pub async fn add_certs(
         &self,
         sync_info: &SyncInfo,
         mut retriever: BlockRetriever,
     ) -> anyhow::Result<()> {
-        // When the local ordered round is very old than the received sync_info, this function will
-        // (1) resets the block store with highest commit cert = sync_info.highest_quorum_cert()
-        // (2) insert all the blocks between (inclusive) highest_commit_cert.commit_info().id() to
-        // highest_quorum_cert.certified_block().id() into the block store and storage
-        // (3) insert the quorum cert for all the above blocks into the block store and storage
-        // (4) executes all the blocks that are ordered while inserting the above quorum certs
+        // 如果本地 ordered round 明显落后，下面的同步会：
+        // 1. 用收到的最高 commit cert 作为恢复目标重建 BlockStore；
+        // 2. 拉取并持久化从 commit 目标到最高 QC certified block 之间的块；
+        // 3. 持久化这些块对应的 QC；
+        // 4. 插入 QC 时触发应执行的 ordered blocks。
         self.sync_to_highest_quorum_cert(
             sync_info.highest_quorum_cert().clone(),
             sync_info.highest_commit_cert().clone(),
@@ -232,24 +229,20 @@ impl BlockStore {
         )
         .await;
 
-        // The insert_ordered_cert(order_cert) function call expects that order_cert.commit_info().id() block
-        // is already stored in block_store. So, we first call insert_quorum_cert(highest_quorum_cert).
-        // This call will ensure that the highest ceritified block along with all its ancestors are inserted
-        // into the block store.
+        // `insert_ordered_cert` 要求 `ordered_cert.commit_info().id()` 对应的块已在
+        // BlockStore 中。因此先插入最高 QC，借此补齐最高 certified block 及其祖先。
         self.insert_quorum_cert(sync_info.highest_quorum_cert(), &mut retriever)
             .await?;
 
-        // Even though we inserted the highest_quorum_cert (and its ancestors) in the above step,
-        // we still need to insert ordered cert explicitly. This will send the highest ordered block
-        // to execution.
+        // 上一步只保证 QC 及其祖先存在；ordered cert 仍需显式插入，才能把最高
+        // ordered block 送入执行层。
         if self.order_vote_enabled {
             self.insert_ordered_cert(&sync_info.highest_ordered_cert())
                 .await?;
         } else {
-            // When order votes are disabled, the highest_ordered_cert().certified_block().id() need not be
-            // one of the ancestors of highest_quorum_cert.certified_block().id() due to forks. So, we call
-            // insert_quorum_cert instead of insert_ordered_cert as in the above case. This will ensure that
-            // highest_ordered_cert().certified_block().id() is inserted the block store.
+            // order vote 关闭时，fork 可能让 highest_ordered_cert 的 certified block
+            // 不是 highest_quorum_cert certified block 的祖先。因此这里按 QC 路径插入，
+            // 确保该 block 也进入 BlockStore。
             self.insert_quorum_cert(
                 &self
                     .highest_ordered_cert()
@@ -295,9 +288,8 @@ impl BlockStore {
         Ok(())
     }
 
-    // Before calling this function, we need to maintain an invariant that ordered_cert.commit_info().id()
-    // is already in the block store. So, currently insert_ordered_cert calls are preceded by insert_quorum_cert calls
-    // to ensure this.
+    // 调用前必须保证 `ordered_cert.commit_info().id()` 已在 BlockStore 中。
+    // 当前所有调用都会先走 `insert_quorum_cert` 来维持该不变量。
     pub async fn insert_ordered_cert(
         &self,
         ordered_cert: &WrappedLedgerInfo,
@@ -321,10 +313,10 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Insert the quorum certificate separately from the block, used to split the processing of
-    /// updating the consensus state(with qc) and deciding whether to vote(with block)
-    /// The missing ancestors are going to be retrieved from the given peer. If a given peer
-    /// fails to provide the missing ancestors, the qc is not going to be added.
+    /// 在 block 之外单独补齐并插入 QC。
+    ///
+    /// 这把“用 QC 更新本地共识进度”和“用 block 决定是否投票”拆开处理。
+    /// 缺失祖先会从指定 peer 拉取；如果 peer 无法提供完整链路，该 QC 不会写入。
     async fn fetch_quorum_cert(
         &self,
         qc: QuorumCert,
@@ -350,12 +342,12 @@ impl BlockStore {
                         .get_voters(&retriever.validator_addresses()),
                 )
                 .await?;
-            // retrieve_blocks_in_range guarantees that blocks has exactly 1 element
+            // `retrieve_blocks_in_range` 在这里保证正好返回 1 个 block。
             let block = blocks.remove(0);
             retrieve_qc = block.quorum_cert().clone();
             pending.push(block);
         }
-        // insert the qc <- block pair
+        // 从祖先到目标依次插入 `qc <- block` 对。
         while let Some(block) = pending.pop() {
             let block_qc = block.quorum_cert().clone();
             self.insert_single_quorum_cert(block_qc)?;
@@ -364,13 +356,12 @@ impl BlockStore {
         self.insert_single_quorum_cert(qc)
     }
 
-    /// Check the highest ordered cert sent by peer to see if we're behind and start a fast
-    /// forward sync if the committed block doesn't exist in our tree.
-    /// It works as follows:
-    /// 1. request the gap blocks from the peer (from highest_ledger_info to highest_ordered_cert)
-    /// 2. We persist the gap blocks to storage before start sync to ensure we could restart if we
-    /// crash in the middle of the sync.
-    /// 3. We prune the old tree and replace with a new tree built with the 3-chain.
+    /// 检查 peer 发来的最高证书；如果本地缺少其 commit block，则启动 fast-forward sync。
+    ///
+    /// 流程：
+    /// 1. 从 peer 拉取本地 LI 到最高证书之间的 gap blocks；
+    /// 2. 在 state sync 前先持久化 gap blocks，保证中途崩溃后可恢复；
+    /// 3. 剪掉旧树，并用恢复出的 3-chain 重建新树。
     async fn sync_to_highest_quorum_cert(
         &self,
         highest_quorum_cert: QuorumCert,
@@ -441,7 +432,7 @@ impl BlockStore {
         Ok(())
     }
 
-    // If execution pool is enabled, use round based block retrieval, else use target block id
+    // execution pool 开启时按 round 拉取窗口；关闭时按目标 block id 拉取。
     pub(crate) fn generate_target_block_retrieval_payload_and_num_blocks<'a>(
         highest_quorum_cert: &'a QuorumCert,
         highest_commit_cert: &'a WrappedLedgerInfo,
@@ -467,7 +458,7 @@ impl BlockStore {
                     highest_commit_cert.ledger_info().ledger_info().round(),
                     window_size,
                 )
-                .max(1); // Never retrieve genesis block
+                .max(1); // 不拉取 genesis block。
                 let num_blocks = highest_quorum_cert.certified_block().round() - target_round + 1;
                 info!(
                     "[FastForwardSync] with window_size: {}, target_round: {}, num_blocks: {}",
@@ -503,7 +494,7 @@ impl BlockStore {
                 window_size,
             );
 
-        // although unlikely, we might wrap num_blocks around on a 32-bit machine
+        // 虽然概率很低，32 位机器上仍需避免 `num_blocks` 转 usize 时溢出。
         assert!(num_blocks < usize::MAX as u64);
 
         BLOCKS_FETCHED_FROM_NETWORK_WHILE_FAST_FORWARD_SYNC.inc_by(num_blocks);
@@ -527,9 +518,9 @@ impl BlockStore {
         );
 
         if !order_vote_enabled {
-            // TODO: this is probably still necessary, but need to think harder, it's pretty subtle
-            // check if highest_commit_cert comes from a fork
-            // if so, we need to fetch it's block as well, to have a proof of commit.
+            // TODO: 这里大概率仍然必要，但 fork 情况较细，需要继续验证。
+            // 如果 `highest_commit_cert` 来自 fork，需要额外拉取它认证的块，
+            // 这样本地才持有完整提交证明。
             let highest_commit_certified_block =
                 highest_commit_cert.certified_block(order_vote_enabled)?;
             if !blocks
@@ -542,7 +533,7 @@ impl BlockStore {
                 );
                 BLOCKS_FETCHED_FROM_NETWORK_WHILE_FAST_FORWARD_SYNC.inc_by(1);
 
-                // Only retrieving one block here, we can simply use TargetBlockRetrieval::TargetBlockId
+                // 这里只拉取一个 block，直接使用 `TargetBlockRetrieval::TargetBlockId`。
                 let target_block_retrieval_payload =
                     TargetBlockRetrieval::TargetBlockId(highest_commit_certified_block.id());
                 let mut additional_blocks = retriever
@@ -589,7 +580,7 @@ impl BlockStore {
             }
         }
 
-        // Check early that recovery will succeed, and return before corrupting our state in case it will not.
+        // 先用克隆数据验证恢复一定能成功；如果不成功，提前返回，避免破坏本地状态。
         LedgerRecoveryData::new(highest_commit_cert.ledger_info().clone())
             .find_root(
                 &mut blocks.clone(),
@@ -598,7 +589,7 @@ impl BlockStore {
                 window_size,
             )
             .with_context(|| {
-                // for better readability
+                // 为错误信息排序，便于排查恢复数据缺口。
                 quorum_certs.sort_by_key(|qc| qc.certified_block().round());
                 format!(
                     "\nRoot: {:?}\nBlocks in db: {}\nQuorum Certs in db: {}\n",
@@ -617,8 +608,8 @@ impl BlockStore {
             })?;
 
         storage.save_tree(blocks.clone(), quorum_certs.clone())?;
-        // abort any pending executor tasks before entering state sync
-        // with zaptos, things can run before hitting buffer manager
+        // 进入 state sync 前取消所有待完成 executor 任务。zaptos 下部分任务可能在到达
+        // buffer manager 前已经运行，必须在 reset/rebuild 前统一终止。
         if let Some(block_store) = maybe_block_store {
             monitor!(
                 "abort_pipeline_for_state_sync",
@@ -629,8 +620,8 @@ impl BlockStore {
             .sync_to_target(highest_commit_cert.ledger_info().clone())
             .await?;
 
-        // we do not need to update block_tree.highest_commit_decision_ledger_info here
-        // because the block_tree is going to rebuild itself.
+        // 这里不需要直接更新 block tree 的 highest commit decision；
+        // 后续会从持久化数据重新构建 block tree。
 
         let recovery_data = match storage.start(order_vote_enabled, window_size) {
             LivenessStorageData::FullRecoveryData(recovery_data) => recovery_data,
@@ -640,13 +631,13 @@ impl BlockStore {
         Ok(recovery_data)
     }
 
-    /// Fast forward in the decoupled-execution pipeline if the block exists there
+    /// 如果目标 block 已在 decoupled execution pipeline 中，则转发 commit proof 推进它。
     async fn sync_to_highest_commit_cert(
         &self,
         ledger_info: &LedgerInfoWithSignatures,
         network: Arc<NetworkSender>,
     ) {
-        // if the block exists between commit root and ordered root
+        // 只有目标 block 位于 commit root 与 ordered root 之间时才需要转发。
         if self.commit_root().round() < ledger_info.commit_info().round()
             && self.block_exists(ledger_info.commit_info().id())
             && self.ordered_root().round() >= ledger_info.commit_info().round()
@@ -706,12 +697,10 @@ impl BlockStore {
         Box::new(BlockRetrievalResponse::new(status, blocks))
     }
 
-    /// Retrieve a n chained blocks from the block store starting from
-    /// an initial parent id, returning with <n (as many as possible) if
-    /// id or its ancestors can not be found.
+    /// 从初始 block id 开始，沿 parent link 返回最多 n 个连续块。
     ///
-    /// The current version of the function is not really async, but keeping it this way for
-    /// future possible changes.
+    /// 如果 id 或祖先缺失，返回少于 n 个可用块。当前实现本身不需要 await，
+    /// 但保持 async 签名以兼容未来的异步读取。
     pub async fn process_block_retrieval(
         &self,
         request: IncomingBlockRetrievalRequest,
@@ -730,7 +719,9 @@ impl BlockStore {
     }
 }
 
-/// BlockRetriever is used internally to retrieve blocks
+/// BlockStore 内部使用的 block 拉取器。
+///
+/// 它优先监听 `PendingBlocks` 中的本地乱序块；本地超时后再向 peer 发起 RPC。
 pub struct BlockRetriever {
     network: Arc<NetworkSender>,
     preferred_peer: Author,
@@ -739,7 +730,9 @@ pub struct BlockRetriever {
     pending_blocks: Arc<Mutex<PendingBlocks>>,
 }
 
-/// When execution pool is on, use `TargetRound` variant, otherwise use `TargetBlockId`
+/// block retrieval 的目标表达方式。
+///
+/// execution pool 开启时使用 `TargetRound`，关闭时使用 `TargetBlockId`。
 #[derive(Clone, Copy, Debug)]
 pub enum TargetBlockRetrieval {
     TargetBlockId(HashValue),
@@ -854,7 +847,7 @@ impl BlockRetriever {
                         }
                     },
                     _ = interval.tick() => {
-                        // send batch request to a set of peers of size request_num_peers (or 1 for the first time)
+                        // 向一组 peer 发送批量请求；第一次只请求 preferred peer。
                         let next_peers = if cur_retry < num_retries {
                             let first_attempt = cur_retry == 0;
                             cur_retry += 1;
@@ -894,15 +887,12 @@ impl BlockRetriever {
         })
     }
 
-    /// Retrieve n blocks for given block_id from peers
+    /// 从 peers 拉取给定 `block_id` 开始的 n 个连续 blocks。
     ///
-    /// Returns Result with Vec that if succeeded. This method will
-    /// continue until the quorum certificate members all fail to return the missing chain.
+    /// 成功时返回 block 向量。该方法会持续尝试，直到 QC 成员都无法返回缺失链路。
     ///
-    /// The first attempt of block retrieval will always be sent to preferred_peer to allow the
-    /// leader to drive quorum certificate creation The other peers from the quorum certificate
-    /// will be randomly tried next.  If all members of the quorum certificate are exhausted, an
-    /// error is returned
+    /// 第一次请求总是发给 `preferred_peer`，让 leader 能推动 QC 创建；之后随机尝试
+    /// QC 中的其他 peers。如果所有成员都耗尽仍未成功，则返回错误。
     async fn retrieve_blocks(
         &mut self,
         block_id: HashValue,
@@ -933,7 +923,7 @@ impl BlockRetriever {
             bail!("Failed to fetch block {}: no peers available", block_id);
         }
         while progress < num_blocks {
-            // in case this is the last retrieval
+            // 最后一轮拉取时，batch size 不能超过剩余数量。
             retrieve_batch_size = min(retrieve_batch_size, num_blocks - progress);
 
             info!(
@@ -951,7 +941,7 @@ impl BlockRetriever {
                 .await;
             match response {
                 Ok(result) if matches!(result.status(), BlockRetrievalStatus::Succeeded) => {
-                    // extend the result blocks
+                    // 将本批返回 blocks 追加到结果中。
                     let batch = result.blocks().clone();
                     progress += batch.len() as u64;
                     last_block_id = batch.last().expect("Batch should not be empty").parent_id();
@@ -960,7 +950,7 @@ impl BlockRetriever {
                 Ok(result)
                     if matches!(result.status(), BlockRetrievalStatus::SucceededWithTarget) =>
                 {
-                    // if we found the target, end the loop
+                    // 已找到目标 block/round，结束循环。
                     let batch = result.blocks().clone();
                     result_blocks.extend(batch);
                     break;
@@ -976,7 +966,7 @@ impl BlockRetriever {
             }
         }
 
-        // Confirm retrieval hit the first block we care about
+        // 确认返回链路的第一个 block 正是请求起点。
         assert_eq!(
             result_blocks.first().expect("blocks are empty").id(),
             block_id,
@@ -985,8 +975,8 @@ impl BlockRetriever {
             result_blocks.first().expect("blocks are empty").id(),
         );
 
-        // Confirm retrieval hit the last block/round we care about
-        // Slightly different logic if using execution pool and not
+        // 确认返回链路到达目标 block/round。execution pool 开启时按 round 判断，
+        // 关闭时按 block id 判断。
         match target_block_retrieval_payload {
             TargetBlockRetrieval::TargetBlockId(target_block_id) => {
                 ensure!(
@@ -1013,7 +1003,7 @@ impl BlockRetriever {
         Ok(result_blocks)
     }
 
-    /// Retrieve chain of n blocks for given QC
+    /// 为给定 QC 拉取长度为 n 的 block 链。
     async fn retrieve_blocks_in_range(
         &mut self,
         initial_block_id: HashValue,
@@ -1035,8 +1025,7 @@ impl BlockRetriever {
         assert!(!peers.is_empty(), "pick_peer on empty peer list");
 
         if first_atempt {
-            // remove preferred_peer if its in list of peers
-            // (strictly speaking it is not required to be there)
+            // 如果 preferred peer 位于候选列表中，先移除它；严格来说它不一定在列表里。
             for i in 0..peers.len() {
                 if peers[i] == self.preferred_peer {
                     peers.remove(i);

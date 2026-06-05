@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Aptos VM 到通用 Block-STM 执行器的适配层。
+//!
+//! 本模块把 VM 的 `VMOutput` 包装成 Block-STM 可校验、可物化的输出类型。Block-STM 负责推测
+//! 调度和冲突检测；这里负责在物化前后暴露资源写集、delayed field、事件、module 写入和
+//! speculative log flush。输出被物化后会从 `vm_output` 转移到 `committed_output`，避免同一份
+//! 写集被重复消费。
+
 pub(crate) mod vm_wrapper;
 
 use crate::counters::{BLOCK_EXECUTOR_CONCURRENCY, BLOCK_EXECUTOR_EXECUTE_BLOCK_SECONDS};
@@ -53,8 +60,12 @@ use std::{
 use triomphe::Arc as TriompheArc;
 use vm_wrapper::AptosExecutorTask;
 
-/// Output type wrapper used by block executor. VM output is stored first, then
-/// transformed into TransactionOutput type that is returned.
+/// block executor 使用的交易输出包装。
+///
+/// 推测执行刚结束时只保存 `VMOutput`。Block-STM 完成 delayed field、aggregator 和资源组物化
+/// 后，会把它消费并写入 `committed_output`。因此调用方必须按阶段访问：物化前通过
+/// `BeforeMaterializationGuard` 读 VM 输出，物化后通过 `AfterMaterializationGuard` 读最终
+/// `TransactionOutput`。
 #[derive(Debug)]
 pub struct AptosTransactionOutput {
     vm_output: Option<VMOutput>,
@@ -72,9 +83,9 @@ impl AptosTransactionOutput {
     fn take_output(mut self) -> TransactionOutput {
         match self.committed_output.take() {
             Some(output) => output,
-            // TODO: revisit whether we should always get it via committed, or o.w. create a
-            // dedicated API without creating empty data structures.
-            // This is currently used because we do not commit skip_output() transactions.
+            // TODO：理想情况下所有路径都应从 `committed_output` 取值，或为 skip output 提供
+            // 专门 API，避免为了未提交交易构造空数据结构。当前保留该分支是因为
+            // `skip_output()` 交易不会进入 commit 物化流程。
             None => self
                 .vm_output
                 .take()
@@ -104,7 +115,11 @@ impl<'a> AfterMaterializationOutput<SignatureVerifiedTransaction>
     }
 }
 
-/// Before materialization guard wrapper that holds a read lock.
+/// 物化前读取 `VMOutput` 的 guard。
+///
+/// guard 只借用尚未消费的 `vm_output`，用于 Block-STM 收集写摘要、资源组、delayed field 和
+/// 事件。调用方不能在 `incorporate_materialized_txn_output()` 消费 `vm_output` 后再持有或使用
+/// 这些引用。
 pub struct BeforeMaterializationGuard<'a> {
     guard: &'a VMOutput,
 }
@@ -142,9 +157,8 @@ impl BeforeMaterializationOutput<SignatureVerifiedTransaction> for BeforeMateria
                 },
                 AbstractResourceWriteOp::InPlaceDelayedFieldChange(_)
                 | AbstractResourceWriteOp::ResourceGroupInPlaceDelayedFieldChange(_) => {
-                    // No conflicts on resources from in-place delayed field changes.
-                    // Delayed fields conflicts themselves are handled via
-                    // delayed_field_change_set below.
+                    // 原地 delayed field 变更不在资源 key 层面产生普通写冲突；真正的 delayed
+                    // field 依赖由下面的 `delayed_field_change_set` 单独注册。
                 },
             }
         }
@@ -156,7 +170,8 @@ impl BeforeMaterializationOutput<SignatureVerifiedTransaction> for BeforeMateria
         writes
     }
 
-    // TODO: get rid of the cloning data-structures in the following APIs.
+    // TODO：这些接口仍会克隆较大的数据结构。后续应让 Block-STM 直接消费借用视图，减少物化前
+    // 的内存分配。
     fn resource_group_write_set(
         &self,
     ) -> HashMap<
@@ -236,7 +251,7 @@ impl BeforeMaterializationOutput<SignatureVerifiedTransaction> for BeforeMateria
         Ok(())
     }
 
-    /// More efficient implementation to avoid unnecessarily cloning inner_ops.
+    /// 更高效地提取资源组 metadata 写入，避免克隆完整 `inner_ops`。
     fn resource_group_metadata_ops(&self) -> Vec<(StateKey, WriteOp)> {
         self.guard
             .resource_write_set()
@@ -273,22 +288,22 @@ impl BeforeMaterializationOutput<SignatureVerifiedTransaction> for BeforeMateria
             .collect()
     }
 
-    /// Should never be called after incorporating materialized output, as that consumes vm_output.
+    /// 返回 module 写集；物化消费 `vm_output` 后不得再调用。
     fn module_write_set(&self) -> &BTreeMap<StateKey, ModuleWrite<WriteOp>> {
         self.guard.module_write_set()
     }
 
-    /// Should never be called after incorporating materialized output, as that consumes vm_output.
+    /// 返回 aggregator v1 写集；物化消费 `vm_output` 后不得再调用。
     fn aggregator_v1_write_set(&self) -> BTreeMap<StateKey, WriteOp> {
         self.guard.aggregator_v1_write_set().clone()
     }
 
-    /// Should never be called after incorporating materialized output, as that consumes vm_output.
+    /// 返回 aggregator v1 delta；物化消费 `vm_output` 后不得再调用。
     fn aggregator_v1_delta_set(&self) -> BTreeMap<StateKey, DeltaOp> {
         self.guard.aggregator_v1_delta_set().clone()
     }
 
-    /// Should never be called after incorporating materialized output, as that consumes vm_output.
+    /// 返回 delayed field 变更集；物化消费 `vm_output` 后不得再调用。
     fn delayed_field_change_set(&self) -> BTreeMap<DelayedFieldID, DelayedChange<DelayedFieldID>> {
         self.guard.delayed_field_change_set().clone()
     }
@@ -325,17 +340,16 @@ impl BeforeMaterializationOutput<SignatureVerifiedTransaction> for BeforeMateria
             .collect()
     }
 
-    /// Should never be called after incorporating materialized output, as that consumes vm_output.
+    /// 返回事件及 layout；物化消费 `vm_output` 后不得再调用。
     fn get_events(&self) -> Vec<(ContractEvent, Option<MoveTypeLayout>)> {
         self.guard.events().to_vec()
     }
 
-    // For legacy interfaces, there are more efficient alternatives in BlockSTMv2.
-    // For now we do get the benefits of comparing different implementations.
-    // TODO: consider adjusting sequential execution and BlockSTMv1 to use the superior
-    // patterns and remove these legacy interfaces (needs to be done carefully).
+    // 这些 legacy 接口主要服务 BlockSTMv1；BlockSTMv2 已有更高效的路径。暂时保留它们可以
+    // 对比不同实现的行为。若要迁移 sequential execution 和 BlockSTMv1，需要谨慎保持输出
+    // 顺序、资源组冲突和 delayed field 语义一致。
     //
-    // Internally clones and also allocates a new vector. Used for BlockSTMv1 only.
+    // 该函数内部会克隆并分配新 vector，仅供 BlockSTMv1 使用。
     fn legacy_v1_resource_group_tags(&self) -> Vec<(StateKey, HashSet<StructTag>)> {
         self.guard
             .resource_write_set()
@@ -363,8 +377,10 @@ impl BlockExecutorTransactionOutput for AptosTransactionOutput {
         &self.committed_output
     }
 
-    /// Execution output for transactions that comes after SkipRest signal or when there was a
-    /// problem creating the output (e.g. group serialization issue).
+    /// 为 `SkipRest` 之后的交易或输出构造失败场景生成占位输出。
+    ///
+    /// 这些交易不会被当作成功执行提交；`Retry` 状态让上层知道当前块剩余部分需要在新的执行
+    /// 边界重新处理。
     fn skip_output() -> Self {
         Self::new(VMOutput::empty_with_status(TransactionStatus::Retry))
     }
@@ -431,7 +447,8 @@ impl BlockExecutorTransactionOutput for AptosTransactionOutput {
         materialized_resource_write_set: Vec<(StateKey, WriteOp)>,
         materialized_events: Vec<ContractEvent>,
     ) -> Result<Trace, PanicError> {
-        // Before creating the output, extract the trace for replay.
+        // 创建最终 `TransactionOutput` 前先取出 trace，供 replay/调试使用。随后 `vm_output`
+        // 被消费，后续只能通过 `committed_output` 访问物化结果。
         let mut vm_output = self
             .vm_output
             .take()
@@ -469,7 +486,8 @@ impl BlockExecutorTransactionOutput for AptosTransactionOutput {
         );
     }
 
-    // Used only by the sequential execution, does not set committed_output.
+    // 仅顺序执行路径使用；它只在原 `VMOutput` 上物化 aggregator v1，不设置
+    // `committed_output`。
     fn legacy_sequential_materialize_agg_v1(
         &mut self,
         view: &impl TAggregatorV1View<Identifier = StateKey>,
@@ -517,8 +535,8 @@ impl<
 
         let num_txns = signature_verified_block.num_txns();
         if state_view.id() != StateViewId::Miscellaneous {
-            // Speculation is disabled in Miscellaneous context, which is used by testing and
-            // can even lead to concurrent execute_block invocations, leading to errors on flush.
+            // `Miscellaneous` 上下文用于测试，可能并发调用 `execute_block`；该场景关闭
+            // speculative logs，避免多个测试执行块同时 flush 同一全局日志缓冲。
             init_speculative_logs(num_txns);
         }
 
@@ -550,12 +568,12 @@ impl<
                     .map(|output| output.take_output())
                     .collect();
 
-                // Flush the speculative logs of the committed transactions.
+                // 只 flush 已提交前缀的 speculative logs。`Retry` 及其后的交易会在新的执行边界
+                // 重跑，不能把这次推测日志当作最终提交日志。
                 let pos = output_vec.partition_point(|o| !o.status().is_retry());
 
                 if state_view.id() != StateViewId::Miscellaneous {
-                    // Speculation is disabled in Miscellaneous context, which is used by testing and
-                    // can even lead to concurrent execute_block invocations, leading to errors on flush.
+                    // 测试用 `Miscellaneous` 上下文关闭 speculative logs；见初始化处说明。
                     flush_speculative_logs(pos);
                 }
 
@@ -573,5 +591,5 @@ impl<
     }
 }
 
-// Same as AptosBlockExecutorWrapper with AptosExecutorTask
+/// 使用 `AptosExecutorTask` 的标准 VM block executor 包装类型。
 pub type AptosVMBlockExecutorWrapper = AptosBlockExecutorWrapper<AptosExecutorTask>;

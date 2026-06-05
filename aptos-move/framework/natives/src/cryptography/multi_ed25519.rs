@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! MultiEd25519 native。
+//!
+//! MultiEd25519 public key 是 t-out-of-n 子公钥集合。native 会逐个对子公钥做 Edwards
+//! 点解压和 small-order 检查，并按实际检查数量扣 gas；任何子公钥、签名或阈值格式
+//! 不合法都返回 `false`，不触发 VM invariant。测试 helper 的密钥生成/签名失败才用
+//! Move internal abort code。
+
 #[cfg(feature = "testing")]
 use aptos_crypto::ed25519::{Ed25519PrivateKey, Ed25519PublicKey};
 #[cfg(feature = "testing")]
@@ -28,17 +35,17 @@ use rand_core::OsRng;
 use smallvec::{smallvec, SmallVec};
 use std::{collections::VecDeque, convert::TryFrom};
 
-/// Equivalent to `std::errors::internal(1)` in Move.
+/// 等价于 Move 中的 `std::errors::internal(1)`。
 #[cfg(feature = "testing")]
 const E_MULTI_ED25519_SK_CREATE_FAILED: u64 = 0x0A_0001;
-/// Equivalent to `std::errors::internal(2)` in Move.
+/// 等价于 Move 中的 `std::errors::internal(2)`。
 #[cfg(feature = "testing")]
 const E_MULTI_ED25519_PK_CREATE_FAILED: u64 = 0x0A_0002;
-/// Equivalent to `std::errors::internal(3)` in Move.
+/// 等价于 Move 中的 `std::errors::internal(3)`。
 #[cfg(feature = "testing")]
 const E_MULTI_ED25519_SK_DESERIALIZATION_FAILED: u64 = 0x0A_0003;
 
-/// See `public_key_validate_v2_internal` comments in `multi_ed25519.move`.
+/// 语义与 `multi_ed25519.move` 中 `public_key_validate_v2_internal` 注释保持一致。
 fn native_public_key_validate_v2(
     context: &mut SafeNativeContext,
     ty_args: &[Type],
@@ -51,7 +58,7 @@ fn native_public_key_validate_v2(
 
     context.charge(ED25519_BASE)?;
 
-    // Checks that these bytes correctly-encode a t-out-of-n MultiEd25519 PK
+    // 检查字节是否编码了合法的 t-out-of-n MultiEd25519 public key。
     let (_, num_sub_pks) = match multi_ed25519::check_and_get_threshold(
         &pks_bytes,
         ed25519::ED25519_PUBLIC_KEY_LENGTH,
@@ -96,17 +103,17 @@ fn num_valid_subpks(
     context: &mut SafeNativeContext,
     pks_bytes: Vec<u8>,
 ) -> SafeNativeResult<usize> {
-    // Go through all sub-PKs and check that (1) they are valid points and (2) they are NOT small order points.
+    // 逐个检查子公钥：(1) 必须是合法曲线点；(2) 不能是 small-order 点。
     let mut num_valid = 0;
 
     for chunk in pks_bytes.chunks_exact(ED25519_PUBLIC_KEY_LENGTH) {
-        // First, we charge for the work.
+        // 先按一次子公钥反序列化和 small-order 检查扣 gas。
         context.charge(
             (ED25519_PER_PUBKEY_DESERIALIZE + ED25519_PER_PUBKEY_SMALL_ORDER_CHECK)
                 * NumArgs::new(1),
         )?;
 
-        // Then, we do the work.
+        // 再执行曲线点解压和 small-order 检查；失败时停止，最终返回 false。
         match <[u8; ED25519_PUBLIC_KEY_LENGTH]>::try_from(chunk) {
             Ok(slice) => {
                 if CompressedEdwardsY(slice)

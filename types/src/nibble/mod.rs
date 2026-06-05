@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-//! `Nibble` represents a four-bit unsigned integer.
+//! `Nibble` 表示四位无符号整数。
 
 pub mod nibble_path;
 
@@ -13,7 +13,10 @@ use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The hardcoded maximum height of a state merkle tree in nibbles.
+/// 状态 Merkle 树以 nibble 为单位的硬编码最大高度。
+///
+/// 一个 [`HashValue`] 有 32 字节，每字节包含 2 个 nibble，因此 Jellyfish Merkle Tree
+/// 根到叶子的最大高度为 `HashValue::LENGTH * 2`。
 pub const ROOT_NIBBLE_HEIGHT: usize = HashValue::LENGTH * 2;
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]

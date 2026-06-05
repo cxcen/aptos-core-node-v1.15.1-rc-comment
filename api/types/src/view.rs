@@ -10,13 +10,16 @@ use move_core_types::{
 use poem_openapi::Object;
 use serde::{Deserialize, Serialize};
 
-/// View request for the Move View Function API
+/// Move View Function API 的请求体。
+///
+/// `arguments` 是 REST JSON 表示，后续会按 `function` 的 ABI 和 `type_arguments` 转换为 VM
+/// 可执行参数；该 JSON 表示不等同于内部 BCS 参数本身。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct ViewRequest {
     pub function: EntryFunctionId,
-    /// Type arguments of the function
+    /// 函数的 type arguments。
     pub type_arguments: Vec<MoveType>,
-    /// Arguments of the function
+    /// 函数的 JSON arguments。
     pub arguments: Vec<serde_json::Value>,
 }
 

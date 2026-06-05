@@ -28,8 +28,10 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use move_core_types::vm_status::VMStatus;
 use std::{sync::Arc, thread};
 
-/// Executor service that runs on local machine and waits for commands from the coordinator and executes
-/// them in parallel.
+/// 在本机运行的 executor service。
+///
+/// 每个 service 等待 coordinator 下发 sub-block，使用本 shard 线程池并行执行，然后把按 round
+/// 分组的 `TransactionOutput` 回传。它不负责提交输出，Drop 时只发送 Stop 并等待线程退出。
 pub struct LocalExecutorService<S: StateView + Sync + Send + 'static> {
     join_handle: Option<thread::JoinHandle<()>>,
     phantom: std::marker::PhantomData<S>,
@@ -68,7 +70,7 @@ impl<S: StateView + Sync + Send + 'static> LocalExecutorService<S> {
             cross_shard_tx.clone(),
             cross_shard_rx,
         ));
-        // Limit the number of global executor threads to 32 as parallel execution doesn't scale well beyond that.
+        // global executor 线程数限制为 32；更高并行度当前扩展性有限。
         let executor_threads = num_cpus::get().min(32);
         let global_executor = GlobalExecutor::new(cross_shard_client, executor_threads);
         (global_executor, cross_shard_tx)
@@ -89,9 +91,8 @@ impl<S: StateView + Sync + Send + 'static> LocalExecutorService<S> {
             Vec<Sender<Result<Vec<Vec<TransactionOutput>>, VMStatus>>>,
             Vec<Receiver<Result<Vec<Vec<TransactionOutput>>, VMStatus>>>,
         ) = (0..num_shards).map(|_| unbounded()).unzip();
-        // We need to create channels for each shard and each round. This is needed because individual
-        // shards might send cross shard messages to other shards that will be consumed in different rounds.
-        // Having a single channel per shard will cause a shard to receiver messages that is not intended in the current round.
+        // 为每个 shard 的每个 round 单独创建通道。不同 shard 可能发送给未来 round 消费的跨 shard
+        // 消息；若每个 shard 只有一个通道，当前 round 可能收到不属于自己的消息。
         let (cross_shard_msg_txs, cross_shard_msg_rxs): (
             Vec<Vec<Sender<CrossShardMsg>>>,
             Vec<Vec<Receiver<CrossShardMsg>>>,
@@ -128,9 +129,9 @@ impl<S: StateView + Sync + Send + 'static> LocalExecutorService<S> {
 }
 
 pub struct LocalExecutorClient<S: StateView + Sync + Send + 'static> {
-    // Channels to send execute block commands to the executor shards.
+    // 向 executor shard 发送执行命令的通道。
     command_txs: Vec<Sender<ExecutorShardCommand<S>>>,
-    // Channels to receive execution results from the executor shards.
+    // 从 executor shard 接收执行结果的通道。
     result_rxs: Vec<Receiver<Result<Vec<Vec<TransactionOutput>>, VMStatus>>>,
     executor_services: Vec<LocalExecutorService<S>>,
     global_executor: GlobalExecutor<S>,
@@ -200,10 +201,8 @@ impl<S: StateView + Sync + Send + 'static> ExecutorClient<S> for LocalExecutorCl
                 .unwrap();
         }
 
-        // This means that we are executing the global transactions concurrently with the individual shards but the
-        // global transactions will be blocked for cross shard transaction results. This hopefully will help with
-        // finishing the global transactions faster but we need to evaluate if this causes thread contention. If it
-        // does, then we can simply move this call to the end of the function.
+        // global transaction 与各 shard 并发执行；当它读取跨 shard 结果时会阻塞等待。
+        // 这样通常能更早完成 global 输出，但仍需评估线程竞争；若竞争明显，可把该调用移到函数末尾。
         let mut global_output = self.global_executor.execute_global_txns(
             global_txns,
             state_view.as_ref(),
@@ -231,7 +230,7 @@ impl<S: StateView + Sync + Send + 'static> Drop for LocalExecutorClient<S> {
             let _ = command_tx.send(ExecutorShardCommand::Stop);
         }
 
-        // wait for join handles to finish
+        // 等待所有 shard 线程处理 Stop 并退出。
         for executor_service in self.executor_services.iter_mut() {
             let _ = executor_service.join_handle.take().unwrap().join();
         }
@@ -240,7 +239,7 @@ impl<S: StateView + Sync + Send + 'static> Drop for LocalExecutorClient<S> {
 
 pub struct LocalCoordinatorClient<S> {
     command_rx: Receiver<ExecutorShardCommand<S>>,
-    // Channel to send execution results to the coordinator.
+    // 向 coordinator 发送执行结果的通道。
     result_tx: Sender<Result<Vec<Vec<TransactionOutput>>, VMStatus>>,
 }
 
@@ -266,11 +265,11 @@ impl<S: StateView + Sync + Send + 'static> CoordinatorClient<S> for LocalCoordin
     }
 }
 
-/// A cross shard client used by the global shard to receive cross-shard messages from other shards.
+/// global shard 使用的 cross shard client，用于接收其他 shard 发来的写入消息。
 pub struct GlobalCrossShardClient {
-    // Sender of global cross-shard message, used for sending Stop message to self.
+    // global cross-shard 消息发送端，也用于向自身发送 Stop 消息。
     global_message_tx: Sender<CrossShardMsg>,
-    // The receiver of cross-shard messages from other shards
+    // 接收其他 shard 的 cross-shard 消息。
     global_message_rx: Receiver<CrossShardMsg>,
 }
 
@@ -303,9 +302,9 @@ impl CrossShardClient for GlobalCrossShardClient {
 
 pub struct LocalCrossShardClient {
     global_message_tx: Sender<CrossShardMsg>,
-    // The senders of cross-shard messages to other shards per round.
+    // 按 round 划分的、发往其他 shard 的 cross-shard 消息发送端。
     message_txs: Vec<Vec<Sender<CrossShardMsg>>>,
-    // The receivers of cross shard messages from other shards per round.
+    // 按 round 划分的、接收其他 shard cross-shard 消息的接收端。
     message_rxs: Vec<Receiver<CrossShardMsg>>,
 }
 

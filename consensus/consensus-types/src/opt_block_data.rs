@@ -18,7 +18,8 @@ use std::{
 };
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, CryptoHasher)]
-/// Same as BlockData, without QC and with parent id
+/// Optimistic proposal 使用的轻量区块数据。
+/// 它类似 `BlockData`，但不携带父 QC，而是显式携带父 `BlockInfo` 和祖父 QC。
 pub struct OptBlockData {
     pub epoch: u64,
     pub round: Round,
@@ -106,7 +107,7 @@ impl OptBlockData {
 
         let current_ts = duration_since_epoch();
 
-        // we can say that too far is 5 minutes in the future
+        // 当前实现把“过远的未来时间戳”定义为超过本地时钟 5 分钟。
         const TIMEBOUND: u64 = 300_000_000;
         ensure!(
             self.timestamp_usecs() <= (current_ts.as_micros() as u64).saturating_add(TIMEBOUND),

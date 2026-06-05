@@ -44,17 +44,15 @@ impl BlockRetrievalRequest {
     }
 }
 
-/// RPC to get a chain of block of the given length starting from the given block id.
-/// TODO @bchocho @hariria fix comment after all nodes upgrade to release with enum BlockRetrievalRequest (not struct)
+/// 从指定 block id 开始，通过 RPC 拉取给定长度的区块链片段。
+/// TODO @bchocho @hariria: 全网升级到枚举版 `BlockRetrievalRequest` 后更新该兼容说明。
 ///
-/// NOTE:
-/// 1. The [`BlockRetrievalRequest`](BlockRetrievalRequest) struct was renamed to
-///    [`BlockRetrievalRequestV1`](BlockRetrievalRequestV1) and deprecated
-/// 2. [`BlockRetrievalRequest`](BlockRetrievalRequest) enum was introduced to replace the old
-///    [`BlockRetrievalRequest`](BlockRetrievalRequest) struct
+/// 兼容说明：
+/// 1. 旧的 [`BlockRetrievalRequest`](BlockRetrievalRequest) struct 已改名为
+///    [`BlockRetrievalRequestV1`](BlockRetrievalRequestV1)，并进入 deprecated 状态。
+/// 2. 新增 [`BlockRetrievalRequest`](BlockRetrievalRequest) enum 来替代旧 struct。
 ///
-/// Please use the [`BlockRetrievalRequest`](BlockRetrievalRequest) enum going forward once this enum
-/// is introduced in the next release
+/// 该 enum 在下一版本引入后，后续调用方应使用 [`BlockRetrievalRequest`](BlockRetrievalRequest)。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BlockRetrievalRequestV1 {
     block_id: HashValue,
@@ -110,7 +108,7 @@ impl fmt::Display for BlockRetrievalRequestV1 {
     }
 }
 
-/// RPC to get a chain of block of the given length starting from the given block id.
+/// 从指定 block id 开始，通过 RPC 拉取给定长度的区块链片段。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BlockRetrievalRequestV2 {
     block_id: HashValue,
@@ -147,8 +145,8 @@ impl BlockRetrievalRequestV2 {
         self.target_round
     }
 
-    /// The window start block is either exactly at the target round, or it is at a higher round
-    /// and its parent is at a lower round than the target round.
+    /// 判断区块是否为目标 round 的窗口起点。
+    /// 起点要么正好位于目标 round，要么自身 round 更高且父区块 round 低于目标 round。
     pub fn is_window_start_block(&self, block: &Block) -> bool {
         block.round() == self.target_round()
             || (block.round() > self.target_round()
@@ -168,17 +166,17 @@ impl fmt::Display for BlockRetrievalRequestV2 {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum BlockRetrievalStatus {
-    // Successfully fill in the request.
+    // 请求被完整满足。
     Succeeded,
-    // Can not find the block corresponding to block_id.
+    // 找不到 `block_id` 对应的区块。
     IdNotFound,
-    // Can not find enough blocks but find some.
+    // 找到部分区块，但数量不足。
     NotEnoughBlocks,
-    // Successfully found the target,
+    // 成功找到目标区块或目标窗口。
     SucceededWithTarget,
 }
 
-/// Carries the returned blocks and the retrieval status.
+/// 区块拉取响应，包含返回的区块列表和状态码。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BlockRetrievalResponse {
     status: BlockRetrievalStatus,

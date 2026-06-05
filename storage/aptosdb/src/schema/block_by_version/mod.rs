@@ -1,13 +1,16 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for an index to help us fine out which block a
-//! ledger version is in, by storing a block_start_version <-> block_height pair.
+//! 本模块定义从 block 起始版本到 block height 的索引 schema。
 //!
 //! ```text
 //! |<--------key-------->|<---value---->|
 //! | block_start_version | block_height |
 //! ```
+//!
+//! key 只记录每个 block 的起始版本，调用方通过按版本 seek/迭代定位某个 ledger version
+//! 所在 block。整数均用 big-endian 编码，不能改成变长或 little-endian，否则会破坏范围
+//! 查询的排序语义。
 
 use crate::schema::{ensure_slice_len_eq, BLOCK_BY_VERSION_CF_NAME};
 use anyhow::Result;

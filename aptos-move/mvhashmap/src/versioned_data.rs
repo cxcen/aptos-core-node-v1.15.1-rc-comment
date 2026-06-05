@@ -1,6 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 普通资源的多版本数据结构。
+//!
+//! 每个 access path 对应一条按交易 index 排序的版本链。并行执行时，交易读取自己 index 之前的最新
+//! 非 estimate entry；写入或删除更低 index entry 时，会把已经登记在旧 entry 上的更高 index 读依赖
+//! 取出并做 push validation，失败的依赖交给 scheduler abort。
+//!
+//! 该模块只维护单 key 内部的版本可见性和依赖迁移；跨 key 的串行一致性由 Block-STM 读集校验保证。
+
 use crate::{
     registered_dependencies::{
         check_lowest_dependency_idx, take_dependencies, RegisteredReadDependencies,
@@ -30,45 +38,55 @@ use triomphe::Arc;
 pub(crate) const FLAG_DONE: bool = false;
 pub(crate) const FLAG_ESTIMATE: bool = true;
 
-/// Every entry in shared multi-version data-structure has an "estimate" flag
-/// and some content.
-/// TODO: can remove pub(crate) once aggregator V1 is deprecated.
+/// 共享多版本结构中的单个 entry。
+///
+/// 每个 entry 包含实际内容和 estimate 标记。estimate 表示该写入来自未来 incarnation 的估计值，
+/// v1 读取遇到它时需要等待依赖；v2 不应把 entry 标成 estimate。
+/// TODO：AggregatorV1 废弃后可移除 `pub(crate)`。
 pub(crate) struct Entry<V> {
-    /// Actual contents.
+    /// entry 的实际内容。
     pub(crate) value: V,
 
-    /// Used to mark the entry as a "write estimate". Stored as an atomic so
-    /// marking an estimate can proceed w. read lock.
+    /// 标记该 entry 是否为 write estimate。
+    ///
+    /// 使用原子是为了在只持有读访问时也能标记 estimate。`Relaxed` 足够，因为该标志只影响调度选择，
+    /// 内容可见性由 `DashMap` entry guard 和版本链访问保证。
     flag: AtomicBool,
 }
 
-/// Represents the content of a single entry in multi-version data-structure.
+/// 多版本结构中单个 entry 的内容。
 enum EntryCell<V> {
-    /// Recorded in the shared multi-version data-structure for each write. It
-    /// has: 1) Incarnation number of the transaction that wrote the entry (note
-    /// that TxnIndex is part of the key and not recorded here), 2) actual data
-    /// stored in a shared pointer (to ensure ownership and avoid clones).
+    /// 某笔交易写入的资源值。
+    ///
+    /// `TxnIndex` 存在外层 `BTreeMap` key 中，这里只保存 incarnation、实际值和读取依赖集合。
+    /// 值通过 `Arc` 间接持有，避免在校验和迁移依赖时克隆大对象。
     ResourceWrite {
         incarnation: Incarnation,
         value_with_layout: ValueWithLayout<V>,
         dependencies: Mutex<RegisteredReadDependencies>,
     },
 
-    /// Recorded in the shared multi-version data-structure for each delta.
-    /// Option<u128> is a shortcut to aggregated value (to avoid traversing down
-    /// beyond this index), which is created after the corresponding txn is committed.
+    /// AggregatorV1 delta entry。
+    ///
+    /// `Option<u128>` 是提交后记录的物化快捷值；存在时，后续读取不必继续向更低 index 遍历 delta 链。
     Delta(DeltaOp, Option<u128>),
 }
 
-/// A versioned value internally is represented as a BTreeMap from indices of
-/// transactions that update the given access path & the corresponding entries.
+/// 单个 access path 的版本链。
+///
+/// key 是 `ShiftedTxnIndex`，value 是带 cache padding 的 entry。`BTreeMap` 允许读取时快速找出
+/// 小于当前交易 index 的最后一个可见版本。
 struct VersionedValue<V> {
     versioned_map: BTreeMap<ShiftedTxnIndex, CachePadded<Entry<EntryCell<V>>>>,
 }
 
-/// Maps each key (access path) to an internal versioned value representation.
+/// 从 access path 映射到内部版本链。
 pub struct VersionedData<K, V> {
     values: DashMap<K, VersionedValue<V>>,
+    // storage/pre-block base values 的近似内存占用。
+    //
+    // 该计数只用于统计和执行后报告，不作为读取可见性、依赖迁移或提交顺序的同步对象。
+    // 版本链内容由 `DashMap` entry guard、`BTreeMap` 顺序和 Block-STM 调度校验保证。
     total_base_value_size: AtomicU64,
 }
 
@@ -106,9 +124,7 @@ impl<V> Entry<V> {
 }
 
 impl<V> Entry<EntryCell<V>> {
-    // The entry must be a delta, will record the provided value as a base value
-    // shortcut (the value in storage before block execution). If a value was already
-    // recorded, the new value is asserted for equality.
+    // 当前 entry 必须是 delta。这里记录对应的物化快捷值；如果已经记录过，必须与新值一致。
     fn record_delta_shortcut(&mut self, value: u128) {
         use crate::versioned_data::EntryCell::Delta;
 
@@ -132,16 +148,12 @@ impl<V: TransactionWrite> Default for VersionedValue<V> {
     }
 }
 
-// TODO(BlockSTMv2): remove TransactionWrite trait requirement from V, even if
-// AggregatorV1 code is not removed by definining a more specialized trait that can
-// runtime assert in other variants. Add other variants to stored cells that allow
-// storing group metadata and group size together at the group key (currently metadata
-// is stored in a fake write entry, and group size is stored in MVGroupData map).
+// TODO(BlockSTMv2)：即使暂不删除 AggregatorV1，也可通过更专门的 trait 移除 `V: TransactionWrite`
+// 要求，并在不支持的变体上运行时断言。也应考虑增加新的 cell 变体，把资源组 metadata 和 size 一起
+// 存在 group key 下；当前 metadata 用伪写 entry 表示，group size 存在 `MVGroupData` 中。
 impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
-    // Extracts read dependencies from the data-structure that are affected by a write
-    // of 'data' at 'txn_idx'. Some of these dependencies that remain valid can be
-    // relocated by a caller to a different (new) entry in the data-structure. The
-    // boolean flag indicates whether the dependency is still valid after the write.
+    // 取出会受 `txn_idx` 处新写入影响的读依赖，并判断这些依赖在新值下是否仍有效。
+    // 若仍有效，调用方可把依赖迁移到新 entry；返回的 bool 表示 push validation 是否通过。
     fn split_off_affected_read_dependencies<const ONLY_COMPARE_METADATA: bool>(
         &self,
         txn_idx: TxnIndex,
@@ -151,23 +163,21 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
         let mut affected_deps = BTreeMap::new();
         let mut still_valid = false;
 
-        // Look at entries at or below txn_idx, which is where all the affected
-        // dependencies may be stored. Here, for generality, we assume that there
-        // may also be an entry at txn_idx, which could be getting overwritten,
-        // in which case all of its dependencies would be considered affected.
+        // 只需查看 `txn_idx` 及以下的最后一个 entry，因为受影响读依赖只可能登记在那里。
+        // 为了覆盖重写同一 index 的情况，也把等于 `txn_idx` 的 entry 视为可能被覆盖，其依赖全部受影响。
         if let Some((_, entry)) = self
             .versioned_map
             .range(..=ShiftedTxnIndex::new(txn_idx))
             .next_back()
         {
-            // Non-exchanged format is default validation failure.
+            // 未完成 exchange 的值无法可靠比较，默认校验失败。
             if let EntryCell::ResourceWrite {
                 incarnation: _,
                 value_with_layout,
                 dependencies,
             } = &entry.value
             {
-                // Take dependencies above txn_idx
+                // 只取出更高 index 的读依赖。
                 affected_deps = dependencies.lock().split_off(txn_idx + 1);
                 if !affected_deps.is_empty() {
                     if let ValueWithLayout::Exchanged(
@@ -188,11 +198,12 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
         (affected_deps, still_valid)
     }
 
-    /// Handle dependencies from a removed entry by validating against the next (lower) entry.
-    /// The caller MUST ensure that the entry at txn_idx has been removed from versioned_map
-    /// before calling this method. If the lower entry does not exist, all dependencies are
-    /// considered invalidated. A re-execution of the read can then create a baseline sentinel
-    /// entry, if needed. Data is the value that was stored in the removed entry.
+    /// 处理被删除 entry 上的读依赖。
+    ///
+    /// 调用方必须先从 `versioned_map` 删除 `txn_idx` 对应 entry，再调用本函数。若存在下一个更低 entry，
+    /// 会把删除 entry 的值与更低 entry 做 push validation；通过的依赖迁移到更低 entry，失败的依赖返回给
+    /// 调用方。若不存在更低 entry，则所有依赖都视为 invalidated；后续重执行读取时可按需创建 baseline
+    /// sentinel entry。
     fn handle_removed_dependencies<const ONLY_COMPARE_METADATA: bool>(
         &mut self,
         txn_idx: TxnIndex,
@@ -200,7 +211,7 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
         removed_data: &Arc<V>,
         removed_maybe_layout: &Option<Arc<MoveTypeLayout>>,
     ) -> Result<BTreeMap<TxnIndex, Incarnation>, PanicError> {
-        // If we have dependencies and a next (lower) entry exists, validate against it.
+        // 只有依赖非空且存在更低 entry 时，才可能迁移依赖。
         if !dependencies.is_empty() {
             if let Some((idx, next_lower_entry)) = self
                 .versioned_map
@@ -213,7 +224,7 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
                     "Entry at txn_idx must be removed before calling handle_removed_dependencies"
                 );
 
-                // Non-exchanged format is default validation failure.
+                // 只有 `Exchanged` 格式可比较；其他格式默认校验失败并返回依赖。
                 if let EntryCell::ResourceWrite {
                     incarnation: _,
                     value_with_layout: ValueWithLayout::Exchanged(entry_value, entry_maybe_layout),
@@ -238,7 +249,8 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
         Ok(dependencies)
     }
 
-    // 'maybe_reader_incarnation' is None for BlockSTMv1 and always set for BlockSTMv2.
+    // `maybe_reader_incarnation` 在 BlockSTMv1 中为 `None`，在 BlockSTMv2 读取时必须为 `Some`，
+    // 以便记录读依赖。
     fn read(
         &self,
         reader_txn_idx: TxnIndex,
@@ -251,9 +263,8 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
             .versioned_map
             .range(ShiftedTxnIndex::zero_idx()..ShiftedTxnIndex::new(reader_txn_idx));
 
-        // If read encounters a delta, it must traverse the block of transactions
-        // (top-down) until it encounters a write or reaches the end of the block.
-        // During traversal, all aggregator deltas have to be accumulated together.
+        // 读取遇到 delta 时，需要从当前 index 向下遍历，直到遇到真实写入或到达块前状态。
+        // 遍历期间所有 aggregator delta 必须合并到同一个 accumulator 中。
         let mut accumulator: Option<Result<DeltaOp, ()>> = None;
         while let Some((idx, entry)) = iter.next_back() {
             if entry.is_estimate() {
@@ -261,7 +272,7 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
                     maybe_reader_incarnation.is_none(),
                     "Entry must not be marked as estimate for BlockSTMv2"
                 );
-                // Found a dependency.
+                // 遇到 estimate，说明读取依赖于更低 index 的未来稳定输出。
                 return Err(Dependency(
                     idx.idx().expect("May not depend on storage version"),
                 ));
@@ -276,15 +287,15 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
                     },
                     None,
                 ) => {
-                    // Record the read dependency (only in V2 case, not to add contention to V1).
+                    // 只在 v2 路径记录读依赖，避免给 v1 增加锁竞争。
                     if let Some(reader_incarnation) = maybe_reader_incarnation {
-                        // TODO(BlockSTMv2): convert to PanicErrors after MVHashMap refactoring.
+                        // TODO(BlockSTMv2)：MVHashMap 重构后改成返回 `PanicError`。
                         assert_ok!(dependencies
                             .lock()
                             .insert(reader_txn_idx, reader_incarnation));
                     }
 
-                    // Resolve to the write if no deltas were applied in between.
+                    // 中间没有 delta 时，直接解析为该版本写入。
                     return Ok(Versioned(
                         idx.idx().map(|idx| (idx, *incarnation)),
                         value_with_layout.clone(),
@@ -294,34 +305,32 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
                     EntryCell::ResourceWrite {
                         incarnation,
                         value_with_layout,
-                        // We ignore dependencies here because accumulator is set, i.e.
-                        // we are dealing with AggregatorV1 flow w.o. push validation.
+                        // accumulator 已存在，说明处于不带 push validation 的 AggregatorV1 流程；
+                        // 这里不记录依赖。
                         dependencies: _,
                     },
                     Some(accumulator),
                 ) => {
-                    // Deltas were applied. We must deserialize the value
-                    // of the write and apply the aggregated delta accumulator.
+                    // 已累积 delta，必须把写入值反序列化为 aggregator value，再应用累积 delta。
                     let value = value_with_layout.extract_value_no_layout();
                     return match value
                         .as_u128()
                         .expect("Aggregator value must deserialize to u128")
                     {
                         None => {
-                            // Resolve to the write if the WriteOp was deletion
-                            // (MoveVM will observe 'deletion'). This takes precedence
-                            // over any speculative delta accumulation errors on top.
+                            // 若写入是 deletion，则直接返回该写入，让 MoveVM 观察到删除。
+                            // deletion 优先于上层任何推测 delta 累积错误。
                             Ok(Versioned(
                                 idx.idx().map(|idx| (idx, *incarnation)),
                                 value_with_layout.clone(),
                             ))
                         },
                         Some(value) => {
-                            // Panics if the data can't be resolved to an aggregator value.
+                            // 若数据不能解析为 aggregator value，上面的 `expect` 会触发错误。
                             accumulator
                                 .map_err(|_| DeltaApplicationFailure)
                                 .and_then(|a| {
-                                    // Apply accumulated delta to resolve the aggregator value.
+                                    // 应用累积 delta，得到最终 aggregator value。
                                     a.apply_to(value)
                                         .map(Resolved)
                                         .map_err(|_| DeltaApplicationFailure)
@@ -334,7 +343,7 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
                         return accumulator
                             .map_err(|_| DeltaApplicationFailure)
                             .and_then(|a| {
-                                // Apply accumulated delta to resolve the aggregator value.
+                                // 应用累积 delta，得到最终 aggregator value。
                                 a.apply_to(*shortcut_value)
                                     .map(Resolved)
                                     .map_err(|_| DeltaApplicationFailure)
@@ -342,10 +351,8 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
                     }
 
                     *accumulator = accumulator.and_then(|mut a| {
-                        // Read hit a delta during traversing the block and aggregating
-                        // other deltas. Merge two deltas together. If Delta application
-                        // fails, we record an error, but continue processing (to e.g.
-                        // account for the case when the aggregator was deleted).
+                        // 遍历期间又遇到 delta，将其并入 accumulator。若合并失败，先记录错误并继续向下找，
+                        // 因为更低位置可能有 deletion，使最终读取应解析为 deletion。
                         if a.merge_with_previous_delta(*delta).is_err() {
                             Err(())
                         } else {
@@ -358,16 +365,13 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
                         return Ok(Resolved(*shortcut_value));
                     }
 
-                    // Read hit a delta and must start accumulating.
-                    // Initialize the accumulator and continue traversal.
+                    // 第一次遇到 delta，初始化 accumulator 并继续向下遍历。
                     accumulator = Some(Ok(*delta))
                 },
             }
         }
 
-        // It can happen that while traversing the block and resolving
-        // deltas the actual written value has not been seen yet (i.e.
-        // it is not added as an entry to the data-structure).
+        // 遍历并解析 delta 时可能尚未看到实际写入值，也就是 base entry 尚未加入该数据结构。
         match accumulator {
             Some(Ok(accumulator)) => Err(Unresolved(accumulator)),
             Some(Err(_)) => Err(DeltaApplicationFailure),
@@ -376,9 +380,8 @@ impl<V: TransactionWrite + PartialEq> VersionedValue<V> {
     }
 }
 
-// Helper function to perform push validation whereby a read of an entry containing
-// prev_value with prev_maybe_layout would now be reading an entry containing new_value
-// with new_maybe_layout.
+// push validation 辅助函数：判断原本读取 `prev_value/prev_maybe_layout` 的依赖，
+// 在新写入 `new_value/new_maybe_layout` 后是否仍能保持有效。
 fn compare_values_and_layouts<
     const ONLY_COMPARE_METADATA: bool,
     V: TransactionWrite + PartialEq,
@@ -388,19 +391,17 @@ fn compare_values_and_layouts<
     prev_maybe_layout: Option<&Arc<MoveTypeLayout>>,
     new_maybe_layout: Option<&Arc<MoveTypeLayout>>,
 ) -> bool {
-    // ONLY_COMPARE_METADATA is a const static flag that indicates that these entries are
-    // versioning metadata only, and not the actual value (Currently, only used for versioning
-    // resource group metadata). Hence, validation is only performed on the metadata.
+    // `ONLY_COMPARE_METADATA` 表示这些 entry 只用于版本化 metadata，而不是实际资源值。
+    // 当前仅用于资源组 metadata，因此只比较 metadata。
     if ONLY_COMPARE_METADATA {
         prev_value.as_state_value_metadata() == new_value.as_state_value_metadata()
     } else {
-        // Layouts pass validation only if they are both None. Otherwise, validation pessimistically
-        // fails. This is a simple logic that avoids potentially costly layout comparisons.
+        // 只有两边 layout 都为 `None` 时才做值比较；存在 layout 时保守判定失败，避免昂贵或不完整的
+        // layout 深比较。
         prev_maybe_layout.is_none() && new_maybe_layout.is_none() && prev_value == new_value
     }
-    // TODO(BlockSTMv2): optimize layout validation (potentially based on size, or by having
-    // a more efficient representation. Optimizing value validation by having a configurable
-    // size threshold above which validation can automatically pessimistically fail.
+    // TODO(BlockSTMv2)：优化 layout validation，例如基于 size 或更高效表示；也可给 value validation
+    // 加可配置 size 阈值，超过后自动保守失败。
 }
 
 impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedData<K, V> {
@@ -416,6 +417,7 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
     }
 
     pub(crate) fn total_base_value_size(&self) -> u64 {
+        // `Relaxed` 只读取统计值；不发布 base value，也不与版本链写入建立 happens-before。
         self.total_base_value_size.load(Ordering::Relaxed)
     }
 
@@ -427,16 +429,15 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
         );
     }
 
-    /// Mark an entry from transaction 'txn_idx' at access path 'key' as an estimated write
-    /// (for future incarnation). Will panic if the entry is not in the data-structure.
-    /// Use the Equivalent trait for key lookup. This avoids having to clone the key when
-    /// only a reference is needed.
+    /// 将指定 key 和 `txn_idx` 的 entry 标记为未来 incarnation 的 estimate 写入。
+    ///
+    /// 对应 entry 必须已经存在，否则 panic。接口使用 `Equivalent` 做 key lookup，避免调用方只有引用时
+    /// 被迫克隆完整 key。
     pub fn mark_estimate<Q>(&self, key: &Q, txn_idx: TxnIndex)
     where
         Q: Equivalent<K> + Hash,
     {
-        // Use dashmap's get method which accepts a reference when Borrow is implemented
-        // The equivalent crate automatically implements the right traits.
+        // `DashMap::get` 可在 `Borrow`/`Equivalent` 关系满足时接受引用；`equivalent` crate 提供相应 trait。
         let v = self.values.get(key).expect("Path must exist");
         v.versioned_map
             .get(&ShiftedTxnIndex::new(txn_idx))
@@ -444,13 +445,14 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
             .mark_estimate();
     }
 
-    /// Delete an entry from transaction 'txn_idx' at access path 'key'. Will panic
-    /// if the corresponding entry does not exist.
+    /// 删除指定 key 和 `txn_idx` 的 entry。
+    ///
+    /// v1 路径只做物理删除，不迁移读依赖；对应 entry 不存在会 panic。
     pub fn remove<Q>(&self, key: &Q, txn_idx: TxnIndex)
     where
         Q: Equivalent<K> + Hash,
     {
-        // TODO: investigate logical deletion.
+        // TODO：评估逻辑删除是否能减少依赖迁移和 map 修改成本。
         let mut v = self.values.get_mut(key).expect("Path must exist");
         assert_some!(
             v.versioned_map.remove(&ShiftedTxnIndex::new(txn_idx)),
@@ -458,9 +460,10 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
         );
     }
 
-    /// Delete an entry from transaction 'txn_idx' at access path 'key' for BlockSTMv2.
-    /// Returns read dependencies from the entry that are no longer valid, panics if
-    /// the entry does not exist.
+    /// v2 路径删除指定 key 和 `txn_idx` 的 entry。
+    ///
+    /// 删除后会把该 entry 上的读取依赖与下一个更低 entry 做 push validation；仍然有效的依赖迁移，
+    /// 失效的依赖返回给调用方用于 abort。key 或 entry 不存在表示调度不变量损坏，返回 `PanicError`。
     pub fn remove_v2<Q, const ONLY_COMPARE_METADATA: bool>(
         &self,
         key: &Q,
@@ -473,7 +476,7 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
             code_invariant_error(format!("Path must exist for remove_v2: {:?}", key))
         })?;
 
-        // Get the entry to be removed
+        // 先取出待删除 entry，后续迁移依赖时才能保证同 index entry 已不存在。
         let removed_entry = v
             .versioned_map
             .remove(&ShiftedTxnIndex::new(txn_idx))
@@ -511,8 +514,7 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
         }
     }
 
-    // Fetches data but does not record a read dependency. This is used for BlockSTMv1
-    // or for BlockSTMv2 post-commit final (for safety) validation.
+    // 读取数据但不记录读依赖。用于 BlockSTMv1，或 BlockSTMv2 post-commit 的最终安全校验。
     pub fn fetch_data_no_record<Q>(
         &self,
         key: &Q,
@@ -527,10 +529,9 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
             .unwrap_or(Err(MVDataError::Uninitialized))
     }
 
-    // Fetches data and records a read dependency. This is used for BlockSTMv2 reads.
-    // TODO(BlockSTMv2): Have a dispatch or dedicated interfaces for reading data,
-    // metadata, size, and exists predicate. Return the appropriately cast value, record
-    // the kind of each read dependency, then validate accordingly on write / removal.
+    // 读取数据并记录读依赖。用于 BlockSTMv2 执行期读取。
+    // TODO(BlockSTMv2)：为 data、metadata、size、exists predicate 建立分派或专用接口，
+    // 返回已转换的值，同时记录每条依赖的读取种类，再在写入/删除时按种类校验。
     pub fn fetch_data_and_record_dependency<Q>(
         &self,
         key: &Q,
@@ -546,17 +547,19 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
             .unwrap_or(Err(MVDataError::Uninitialized))
     }
 
-    // The caller needs to repeat the read after set_base_value (concurrent caller might have
-    // exchanged and stored a different delayed field ID).
+    // 调用方在 `set_base_value()` 后必须重新读取，因为并发调用方可能已经完成 delayed field identifier
+    // exchange 并写入了不同的 base value 表示。
     pub fn set_base_value(&self, key: K, base_value_with_layout: ValueWithLayout<V>) {
         let mut v = self.values.entry(key).or_default();
-        // For base value, incarnation is irrelevant, and is always set to 0.
+        // base value 对应 storage/pre-block 版本，incarnation 无意义，固定为 0。
 
         use btree_map::Entry::*;
         use ValueWithLayout::*;
         match v.versioned_map.entry(ShiftedTxnIndex::zero_idx()) {
             Vacant(vacant_entry) => {
                 if let Some(base_size) = base_value_with_layout.bytes_len() {
+                    // 只在首次插入 base value 时累计近似大小。`Relaxed` 足够，因为该计数不驱动
+                    // 读写正确性，重复插入由 `BTreeMap` vacant/occupied 状态控制。
                     self.total_base_value_size
                         .fetch_add(base_size as u64, Ordering::Relaxed);
                 }
@@ -576,20 +579,19 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
                     assert!(*incarnation == 0);
                     match (existing_value_with_layout, &base_value_with_layout) {
                         (RawFromStorage(existing_value), RawFromStorage(base_value)) => {
-                            // Base value from storage needs to be identical
-                            // Assert the length of bytes for efficiency (instead of full equality)
+                            // 两个调用都只提供了存储原始值；为效率只比较 bytes 长度而不做完整值比较。
                             assert!(
                                 base_value.bytes().map(|b| b.len())
                                     == existing_value.bytes().map(|b| b.len())
                             );
                         },
                         (Exchanged(_, _), RawFromStorage(_)) => {
-                            // Stored value contains more info, nothing to do.
+                            // 已存值携带更多信息，保留现有 exchanged 表示。
                         },
                         (RawFromStorage(_), Exchanged(_, _)) => {
-                            // Received more info, update, but keep the same dependencies.
-                            // TODO(BlockSTMv2): Once we support dependency kind, here we could check
-                            // that carried over dependencies can be only size & metadata.
+                            // 新值携带更多信息，替换 value 但保留已有读依赖。
+                            // TODO(BlockSTMv2)：支持 dependency kind 后，可检查迁移过来的依赖是否只来自
+                            // size/metadata 读取。
                             o.insert(CachePadded::new(new_write_entry(
                                 0,
                                 base_value_with_layout,
@@ -600,14 +602,9 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
                             Exchanged(existing_value, existing_layout),
                             Exchanged(base_value, base_layout),
                         ) => {
-                            // base value may have already been provided by another transaction
-                            // executed simultaneously and asking for the same resource.
-                            // Value from storage must be identical, but then delayed field
-                            // identifier exchange could've modified it.
-                            //
-                            // If maybe_layout is None, they are required to be identical
-                            // If maybe_layout is Some, there might have been an exchange
-                            // Assert the length of bytes for efficiency (instead of full equality)
+                            // 另一个并发交易可能已经为同一资源提供 base value。来自存储的值必须一致，
+                            // 但 delayed field identifier exchange 可能改变 bytes。若 layout 为 `None`，
+                            // 两边表示应一致；若 layout 为 `Some`，允许已发生 exchange。为效率只检查长度。
                             assert_eq!(existing_layout.is_some(), base_layout.is_some());
                             if existing_layout.is_none() {
                                 assert_eq!(
@@ -629,22 +626,18 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
         value: ValueWithLayout<V>,
         dependencies: BTreeMap<TxnIndex, Incarnation>,
     ) -> Result<(), PanicError> {
-        // Clone is cheap here: ValueWithLayout only contains Arc references,
-        // so cloning is just atomic reference count increments (O(1)).
+        // `ValueWithLayout` 只包含 `Arc` 引用，clone 只增加原子引用计数，成本为 O(1)。
         let value_clone = value.clone();
         let prev_entry = versioned_values.versioned_map.insert(
             ShiftedTxnIndex::new(txn_idx),
             CachePadded::new(new_write_entry(incarnation, value, dependencies)),
         );
 
-        // Check that the previous entry for txn_idx, if present, had lower incarnation.
-        // This invariant ensures we never regress to an older incarnation.
+        // 如果同一 `txn_idx` 已有 entry，旧 entry 的 incarnation 必须更低，防止版本回退。
         //
-        // Special case for incarnation 0: Pre-write optimization may write the same key-value
-        // at incarnation 0 before execution starts. When execution later writes the same value
-        // at incarnation 0, we allow this as long as the values are identical and neither has
-        // a layout. Values with layouts (delayed fields) require special handling and cannot
-        // be safely compared this way.
+        // incarnation 0 有一个特例：pre-write 优化可能在执行开始前写入相同 key/value；执行后又以
+        // incarnation 0 写入相同值时，只要两边都不携带 layout 且值相同即可接受。包含 delayed field 的
+        // layout 值需要额外处理，不能用该简单比较。
         if let Some(entry) = prev_entry {
             if let EntryCell::ResourceWrite {
                 incarnation: prev_incarnation,
@@ -652,13 +645,10 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
                 ..
             } = &entry.value
             {
-                // For BlockSTMv1, the dependencies are always empty.
-                // TODO(BlockSTMv2): when AggregatorV1 is deprecated, we can assert that
-                // prev_dependencies is empty: they must have been drained beforehand
-                // (into dependencies) if there was an entry at the same index before.
+                // BlockSTMv1 中依赖集合总为空。TODO(BlockSTMv2)：AggregatorV1 废弃后可断言
+                // 旧依赖为空，因为同 index 旧 entry 的依赖应已提前 drain 并并入新 dependencies。
                 if *prev_incarnation >= incarnation {
-                    // At incarnation 0, allow overwrite if values match and neither has a layout.
-                    // This supports the pre-write optimization where we pre-populate MVHashMap.
+                    // incarnation 0 的 pre-write 优化允许相同无 layout 值覆盖。
                     if incarnation == 0
                         && !prev_value.has_layout()
                         && !value_clone.has_layout()
@@ -667,7 +657,7 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
                         return Ok(());
                     }
 
-                    // Determine the error cause for a more descriptive message.
+                    // 细分错误原因，便于定位是 pre-write 不匹配还是 incarnation 回退。
                     let error_cause = if incarnation == 0 && *prev_incarnation == 0 {
                         if prev_value.has_layout() || value_clone.has_layout() {
                             "pre-write mismatch: values have layouts that cannot be compared"
@@ -706,8 +696,10 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
         )
     }
 
-    /// Write a value at a given key (and version) for BlockSTMv2.
-    /// Returns invalidated affected read dependencies (dependencies that failed push validation).
+    /// v2 路径写入指定 key 和版本的资源值。
+    ///
+    /// 写入前会取出受影响读依赖并做 push validation。校验通过的依赖会保留在新 entry；
+    /// 校验失败的依赖返回给调用方，用于 abort 对应交易。
     pub fn write_v2<const ONLY_COMPARE_METADATA: bool>(
         &self,
         key: K,
@@ -724,12 +716,10 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
                 &maybe_layout,
             );
 
-        // Asserted (local, easily checkable invariant), since affected dependencies are obtained
-        // by calling split_off at txn_idx + 1.
+        // 局部可检查不变量：受影响依赖来自 `split_off(txn_idx + 1)`，因此最低依赖必须大于当前 `txn_idx`。
         assert!(check_lowest_dependency_idx(&affected_dependencies, txn_idx).is_ok());
 
-        // If validation passed, keep the dependencies (pass to write_impl), o.w. return them
-        // (invalidated read dependencies) to the caller.
+        // 校验通过则把依赖迁移到新 entry；校验失败则返回给调用方作为 invalidated read dependencies。
         let (deps_to_retain, deps_to_return) = if validation_passed {
             (affected_dependencies, BTreeMap::new())
         } else {
@@ -747,9 +737,10 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
         Ok(deps_to_return)
     }
 
-    /// Versioned write of metadata at a given resource group key (and version). Returns true
-    /// if the previously stored metadata has changed as observed by later transactions (e.g.
-    /// metadata of a deletion can never be observed by later transactions).
+    /// 在资源组 key 上写入版本化 metadata。
+    ///
+    /// 返回值表示更高 index 交易可观察到的 metadata 是否发生变化。例如 deletion 的 metadata 不会被
+    /// 后续交易观察到，因此比较时只关注可见 metadata。
     pub fn write_metadata(
         &self,
         key: K,
@@ -769,7 +760,7 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
             )),
         );
 
-        // Changes versioned metadata that was stored.
+        // 与已存版本化 metadata 比较，判断是否改变了后续交易可见结果。
         prev_entry.is_none_or(|entry| -> bool {
             if let EntryCell::ResourceWrite {
                 value_with_layout: existing_value_with_layout,
@@ -786,17 +777,15 @@ impl<K: Hash + Clone + Debug + Eq, V: TransactionWrite + PartialEq> VersionedDat
         })
     }
 
-    /// When a transaction is committed, this method can be called for its delta outputs to add
-    /// a 'shortcut' to the corresponding materialized aggregator value, so any subsequent reads
-    /// do not have to traverse below the index. It must be guaranteed by the caller that the
-    /// data recorded below this index will not change after the call, and that the corresponding
-    /// transaction has indeed produced a delta recorded at the given key.
+    /// 在交易提交时为其 delta 输出记录物化快捷值。
     ///
-    /// If the result is Err(op), it means the base value to apply DeltaOp op hadn't been set.
+    /// 调用方必须保证该 index 之下的数据在调用后不会再变化，并且该交易确实在给定 key 上产生了 delta。
+    /// 成功后，后续读取不必继续向该 index 以下遍历。若返回 `Err(op)`，表示应用该 `DeltaOp` 所需的
+    /// base value 尚未设置。
     pub fn materialize_delta(&self, key: &K, txn_idx: TxnIndex) -> Result<u128, DeltaOp> {
         let mut v = self.values.get_mut(key).expect("Path must exist");
 
-        // +1 makes sure we include the delta from txn_idx.
+        // `txn_idx + 1` 确保读取包含当前交易自己的 delta。
         match v.read(txn_idx + 1, None) {
             Ok(MVDataOutput::Resolved(value)) => {
                 v.versioned_map
@@ -919,7 +908,7 @@ mod tests {
     ) {
         let mut v = VersionedValue::<TestValueWithMetadata>::default();
 
-        // Setup: Create some writes with dependencies.
+        // 构造带依赖的写入 entry。
         let deps_idx0 = BTreeMap::from([(1, 0), (2, 0)]);
         let deps_idx7 = BTreeMap::from([(8, 1), (9, 0), (10, 1)]);
 
@@ -940,21 +929,20 @@ mod tests {
             )),
         );
 
-        // Add some dependencies via read() calls.
-        let _ = v.read(3, Some(0)); // This adds (3, 0) to latest write <= 3 (write at idx 0).
-        let _ = v.read(3, Some(1)); // Add another incarnation of txn 3.
-        let _ = v.read(7, Some(1)); // This adds (7, 1) to write at idx 0.
-                                    // TODO: when using PanicErrors, check is_ok(), and is_err() when adding duplicate or
-                                    // outdated incarnation.
-        let _ = v.read(10, Some(2)); // Only the latest added (higher) incarnations must be recorded.
+        // 通过 read 调用登记一些读依赖。
+        let _ = v.read(3, Some(0)); // 将 `(3, 0)` 加到最新 `<= 3` 写入，也就是 idx 0 写入。
+        let _ = v.read(3, Some(1)); // 为交易 3 记录另一个 incarnation。
+        let _ = v.read(7, Some(1)); // 将 `(7, 1)` 加到 idx 0 写入。
+                                    // TODO：改用 `PanicError` 后，检查重复或过期 incarnation 时的 `is_ok()` / `is_err()`。
+        let _ = v.read(10, Some(2)); // 只应记录最新的更高 incarnation。
 
-        // Get pre-call state of dependencies.
+        // 保存调用前的依赖状态。
         let mut recorded_deps_idx0 =
             get_deps_from_entry(v.versioned_map.get(&ShiftedTxnIndex::new(0)).unwrap());
         let mut recorded_deps_idx7 =
             get_deps_from_entry(v.versioned_map.get(&ShiftedTxnIndex::new(7)).unwrap());
 
-        // Get the actual dependencies and verify they match expected.
+        // 取出实际受影响依赖，并验证与期望一致。
         let (affected_deps, validation_passed) = v.split_off_affected_read_dependencies::<false>(
             idx,
             &Arc::new(TestValueWithMetadata::new(10, 100)),
@@ -969,7 +957,7 @@ mod tests {
             "Validation result doesn't match expected."
         );
 
-        // Verify that the remaining dependencies in entries match what we expect.
+        // 验证 entry 中剩余依赖与期望一致。
         if idx < 7 {
             let (remaining_deps, _) = v.split_off_affected_read_dependencies::<false>(
                 6,
@@ -1055,13 +1043,13 @@ mod tests {
     fn test_value_metadata_layout_comparison() {
         macro_rules! test_metadata_layout_case {
             ($only_compare_metadata:expr) => {
-                // Test all combinations of value/metadata/layout comparison parameters
+                // 覆盖 value、metadata、layout 比较参数的所有组合。
                 for same_value in [true, false] {
                     for same_metadata in [true, false] {
                         for no_layouts in [true, false] {
                             let mut v = VersionedValue::<TestValueWithMetadata>::default();
 
-                            // Setup: Create a write with value 10, metadata 100 and one dependency
+                            // 构造 value=10、metadata=100 且带一个依赖的写入。
                             let deps = BTreeMap::from([(1, 0)]);
                             let layout = if no_layouts { None } else { Some(Arc::new(MoveTypeLayout::Bool)) };
                             v.versioned_map.insert(
@@ -1069,27 +1057,27 @@ mod tests {
                                 CachePadded::new(new_write_entry(0, ValueWithLayout::Exchanged(Arc::new(TestValueWithMetadata::new(10, 100)), layout), deps)),
                             );
 
-                            // Create test value based on parameters
+                            // 按参数构造测试值。
                             let test_value = TestValueWithMetadata::new(
                                 if same_value { 10 } else { 20 },
                                 if same_metadata { 100 } else { 200 }
                             );
 
-                            // Compute expected validation result
+                            // 计算期望校验结果。
                             let expected_validation = if $only_compare_metadata {
                                 same_metadata
                             } else {
                                 same_value && same_metadata && no_layouts
                             };
 
-                            // Test split_off_affected_read_dependencies
+                            // 测试 `split_off_affected_read_dependencies`。
                             let (deps, validation_passed) = v.split_off_affected_read_dependencies::<{ $only_compare_metadata }>(
                                 0,
                                 &Arc::new(test_value.clone()),
                                 &None,
                             );
 
-                            // Verify results
+                            // 验证校验结果和返回依赖。
                             assert_eq!(
                                 validation_passed,
                                 expected_validation,
@@ -1103,7 +1091,7 @@ mod tests {
                                 same_value, same_metadata, $only_compare_metadata, no_layouts
                             );
 
-                            // Test handle_removed_dependencies
+                            // 测试 `handle_removed_dependencies`。
                             let remaining_deps = v.handle_removed_dependencies::<{ $only_compare_metadata }>(
                                 1,
                                 BTreeMap::from([(2, 0)]),
@@ -1113,11 +1101,11 @@ mod tests {
 
                             if expected_validation {
                                 assert!(remaining_deps.is_empty());
-                                // Verify that (2,0) is recorded in 0-th entry
+                                // 验证 `(2, 0)` 已记录到第 0 个 entry。
                                 assert_eq!(get_deps_from_entry(v.versioned_map.get(&ShiftedTxnIndex::new(0)).unwrap()), BTreeMap::from([(2, 0)]));
                             } else {
                                 assert_eq!(remaining_deps, BTreeMap::from([(2, 0)]));
-                                // Verify that dependencies are empty in 0-th entry
+                                // 验证第 0 个 entry 中依赖为空。
                                 assert_eq!(get_deps_from_entry(v.versioned_map.get(&ShiftedTxnIndex::new(0)).unwrap()).len(), 0);
                             }
                         }
@@ -1126,7 +1114,7 @@ mod tests {
             };
         }
 
-        // Test both cases
+        // 同时测试仅比较 metadata 和完整比较两种模式。
         test_metadata_layout_case!(true);
         test_metadata_layout_case!(false);
     }
@@ -1135,7 +1123,7 @@ mod tests {
     fn test_same_layout_validation_fails() {
         let mut v = VersionedValue::<TestValueWithMetadata>::default();
 
-        // Setup: Create a write with value 10, metadata 100 and layout Some(Bool)
+        // 构造 value=10、metadata=100、layout=Some(Bool) 的写入。
         let deps = BTreeMap::from([(1, 0)]);
         let layout = Some(Arc::new(MoveTypeLayout::Bool));
         v.versioned_map.insert(
@@ -1150,17 +1138,17 @@ mod tests {
             )),
         );
 
-        // Create test value with same value, metadata, and layout
+        // 构造 value、metadata、layout 都相同的测试值。
         let test_value = TestValueWithMetadata::new(10, 100);
 
-        // Test split_off_affected_read_dependencies with ONLY_COMPARE_METADATA = false
+        // 使用 `ONLY_COMPARE_METADATA = false` 测试依赖分离。
         let (deps, validation_passed) = v.split_off_affected_read_dependencies::<false>(
             0,
             &Arc::new(test_value.clone()),
             &layout,
         );
 
-        // Validation should fail because both layouts are Some, even though they're identical
+        // 即使 layout 相同，只要双方都是 `Some`，当前保守策略也应判定失败。
         assert!(
             !validation_passed,
             "Validation should fail when both layouts are Some, even if identical"
@@ -1171,7 +1159,7 @@ mod tests {
             "Dependencies should be returned"
         );
 
-        // Test handle_removed_dependencies
+        // 测试删除 entry 后的依赖处理。
         let remaining_deps = v
             .handle_removed_dependencies::<false>(
                 1,
@@ -1186,7 +1174,7 @@ mod tests {
             BTreeMap::from([(2, 0)]),
             "Dependencies should be returned when validation fails"
         );
-        // Verify that dependencies are empty in 0-th entry (invalidated)
+        // 校验失败后，第 0 个 entry 中依赖应被清空。
         assert_eq!(
             get_deps_from_entry(v.versioned_map.get(&ShiftedTxnIndex::new(0)).unwrap()).len(),
             0,
@@ -1200,25 +1188,25 @@ mod tests {
             ($only_compare_metadata:expr) => {
                 let mut v = VersionedValue::<TestValueWithMetadata>::default();
 
-                // Setup: Create a write with RawFromStorage value and one dependency
+                // 构造带 `RawFromStorage` 值和一个依赖的写入。
                 let deps = BTreeMap::from([(1, 0)]);
                 v.versioned_map.insert(
                     ShiftedTxnIndex::new(0),
                     CachePadded::new(new_write_entry(0, ValueWithLayout::RawFromStorage(Arc::new(TestValueWithMetadata::new(10, 100))), deps)),
                 );
 
-                // Test split_off_affected_read_dependencies with Exchanged value
+                // 用 `Exchanged` 新值测试依赖分离。
                 let (deps, validation_passed) = v.split_off_affected_read_dependencies::<{ $only_compare_metadata }>(
                     0,
                     &Arc::new(TestValueWithMetadata::new(10, 100)),
                     &None,
                 );
 
-                // Verify results - validation should fail even with same value and metadata
+                // 即使 value 和 metadata 相同，与 `RawFromStorage` 比较也应保守失败。
                 assert!(!validation_passed, "Validation should fail when comparing with RawFromStorage (only_compare_metadata={})", $only_compare_metadata);
                 assert_eq!(deps, BTreeMap::from([(1, 0)]), "Dependencies should be returned even when validation fails (only_compare_metadata={})", $only_compare_metadata);
 
-                // Test handle_removed_dependencies
+                // 测试删除 entry 后的依赖处理。
                 let remaining_deps = v.handle_removed_dependencies::<{ $only_compare_metadata }>(
                     1,
                     BTreeMap::from([(2, 0)]),
@@ -1226,7 +1214,7 @@ mod tests {
                     &None,
                 ).unwrap();
 
-                // Verify that dependencies are not passed and returned
+                // 校验失败时，依赖不应迁移到更低 entry，而应返回给调用方。
                 assert_eq!(
                     remaining_deps,
                     BTreeMap::from([(2, 0)]),
@@ -1242,7 +1230,7 @@ mod tests {
             };
         }
 
-        // Test both cases
+        // 同时测试仅比较 metadata 和完整比较两种模式。
         test_raw_from_storage_case!(true);
         test_raw_from_storage_case!(false);
     }
@@ -1254,7 +1242,7 @@ mod tests {
     fn test_handle_removed_dependencies_panic() {
         let mut v = VersionedValue::<TestValueWithMetadata>::default();
 
-        // Setup: Create a write entry
+        // 构造一个写入 entry。
         v.versioned_map.insert(
             ShiftedTxnIndex::new(0),
             CachePadded::new(new_write_entry(
@@ -1277,7 +1265,7 @@ mod tests {
     fn test_remove_v2_storage_version() {
         let mut v = VersionedValue::<TestValueWithMetadata>::default();
 
-        // Setup: Create an irrelevant (higher index) write entry.
+        // 构造一个无关的更高 index 写入 entry。
         v.versioned_map.insert(
             ShiftedTxnIndex::new(3),
             CachePadded::new(new_write_entry(
@@ -1309,7 +1297,7 @@ mod tests {
             .unwrap()
         );
 
-        // Now insert a new entry at index 0 that will retain the dependencies.
+        // 插入 index 0 的新 entry，用于接收仍有效的依赖。
         v.versioned_map.insert(
             ShiftedTxnIndex::new(0),
             CachePadded::new(new_write_entry(
@@ -1334,15 +1322,15 @@ mod tests {
             dependency_2_0
         );
 
-        // Error since storage version contains a dependency for txn 2, but the call implies
-        // there was (now removed) entry at idx 1.
+        // 调用语义表示 idx 1 的 entry 已被删除，但 storage version 中已有交易 2 的依赖；
+        // 这会破坏 index 分隔不变量，因此应报错。
         assert_err!(v.handle_removed_dependencies::<false>(
             1,
             dependency_2_0.clone(),
             &Arc::new(TestValueWithMetadata::new(10, 100)),
             &None,
         ));
-        // Error if removed dependencies contain a smaller or equal idx than itself.
+        // 被删除 entry 的依赖若包含小于等于自身 index 的交易，也应报错。
         assert_err!(v.handle_removed_dependencies::<false>(
             2,
             dependency_2_0,
@@ -1392,7 +1380,7 @@ mod tests {
 
         let scenario = FailScenario::setup();
         assert!(fail::has_failpoints());
-        // Failpoint returns 10 as bytes length.
+        // failpoint 将 bytes 长度固定返回为 10。
         fail::cfg("value_with_layout_bytes_len", "return").unwrap();
         assert!(!fail::list().is_empty());
 
@@ -1484,7 +1472,7 @@ mod tests {
     fn test_remove_v2_err_no_entry() {
         let versioned_data = VersionedData::<(), TestValueWithMetadata>::empty();
 
-        // Add an entry at index 0
+        // 在 index 0 添加 entry。
         versioned_data
             .write(
                 (),
@@ -1495,7 +1483,7 @@ mod tests {
             )
             .unwrap();
 
-        // Try to remove a non-existent entry at index 1
+        // 尝试删除不存在的 index 1 entry。
         assert_err!(versioned_data.remove_v2::<_, false>(&(), 1));
         assert_err!(versioned_data.remove_v2::<_, true>(&(), 1));
     }

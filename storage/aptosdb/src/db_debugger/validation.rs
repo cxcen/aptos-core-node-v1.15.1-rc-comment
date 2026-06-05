@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 对比本地 AptosDB 和 internal indexer DB 的一致性检查。
+//!
+//! 该模块面向离线运维验证：读取 AptosDB 中的 transactions/events/state KV，再检查
+//! internal indexer DB 是否有对应索引。它会大量扫描本地数据，并在不一致时 panic/返回错误；
+//! 不属于线上 storage API、共识或 state sync 路径，也不会自动修复 indexer DB。
+
 use crate::{
     schema::state_value_by_key_hash::StateValueByKeyHashSchema, state_kv_db::StateKvDb, AptosDB,
 };
@@ -28,17 +34,21 @@ use clap::Parser;
 
 #[derive(Parser, Debug)]
 pub struct ValidationArgs {
+    /// AptosDB 根目录。
     #[clap(short, long)]
     pub db_root_path: String,
 
+    /// internal indexer DB 根目录。
     #[clap(short, long)]
     pub internal_indexer_db_path: String,
 
+    /// 要验证到的最大 ledger version；实际会与本地 synced version 取较小值。
     #[clap(short, long)]
     pub target_version: u64,
 }
 #[derive(clap::Subcommand)]
 pub enum Cmd {
+    /// 校验 internal indexer DB 是否覆盖 AptosDB 中的 state keys、transactions 和 events。
     ValidateIndexerDB(ValidationArgs),
 }
 
@@ -59,6 +69,7 @@ pub fn validate_db_data(
     internal_indexer_db_path: &Path,
     mut target_ledger_version: u64,
 ) -> Result<()> {
+    // 使用固定线程数并行扫描本地 DB；这是 CLI 诊断流程，不应嵌入生产服务。
     let num_threads = 30;
     ThreadPoolBuilder::new()
         .num_threads(num_threads)
@@ -87,7 +98,7 @@ pub fn validate_db_data(
         start_version, target_ledger_version
     );
 
-    // Calculate ranges and split into chunks
+    // 计算 ranges 并拆分成 chunks。
     let ranges: Vec<(u64, u64)> = (start_version..target_ledger_version)
         .step_by(batch_size as usize)
         .map(|start| {
@@ -96,7 +107,7 @@ pub fn validate_db_data(
         })
         .collect();
 
-    // Process each chunk in parallel
+    // 并行处理每个 chunk。
     ranges.into_par_iter().for_each(|(start, end)| {
         let num_of_txns = end - start;
         println!("Validating transactions from {} to {}", start, end);
@@ -128,7 +139,7 @@ pub fn verify_state_kvs(
         /* delete_on_restart = */ false,
     )?;
 
-    //read all statekeys from internal db and store them in mem
+    // 从 internal db 读取所有 statekeys 并存入内存，后续只检查 AptosDB 中的 key hash 是否存在。
     let mut all_internal_keys = HashSet::new();
     let mut iter = internal_db.iter::<StateKeysSchema>()?;
     iter.seek_to_first();
@@ -157,6 +168,7 @@ pub fn verify_batch_txn_events(
     internal_db: &DB,
     start_version: u64,
 ) -> Result<()> {
+    // 同一个 transaction chunk 同时验证 account transaction index 和 event indexes。
     verify_transactions(txns, internal_db, start_version)?;
     verify_events(txns, internal_db, start_version)
 }
@@ -168,7 +180,7 @@ fn verify_state_kv(
 ) -> Result<()> {
     let read_opts = ReadOptions::default();
     let mut iter = shard.iter_with_opts::<StateValueByKeyHashSchema>(read_opts)?;
-    // print a message every 10k keys
+    // 每处理一段 keys 打印一条消息，便于长时间扫描时观察进度。
     let mut counter = 0;
     iter.seek_to_first();
     let mut missing_keys = 0;
@@ -177,7 +189,7 @@ fn verify_state_kv(
         if version > target_ledger_version {
             continue;
         }
-        // check if the state key hash is present in the internal db
+        // 检查 state key hash 是否存在于 internal db。这里只校验索引覆盖，不读取 state value 内容。
         if !all_internal_keys.contains(&state_key_hash) {
             missing_keys += 1;
             println!(
@@ -202,6 +214,7 @@ fn verify_transactions(
     internal_indexer_db: &DB,
     start_version: u64,
 ) -> Result<()> {
+    // 只对 UserTransaction 检查 sender/sequence_number 到 version 的 indexer 映射。
     for (idx, txn) in transaction_list
         .get_transaction_list_with_proof()
         .transactions
@@ -285,6 +298,7 @@ fn verify_events(
     internal_indexer_db: &DB,
     start_version: u64,
 ) -> Result<()> {
+    // 对 V1 events 同时检查 by-version 和 by-key 两套索引。
     let mut version = start_version;
     match &transaction_list.get_transaction_list_with_proof().events {
         None => {

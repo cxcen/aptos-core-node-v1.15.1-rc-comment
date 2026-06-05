@@ -1,9 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-////////////////////////////////////////////////////////////
-// Types for Secret Sharing
-////////////////////////////////////////////////////////////
+//! 加密交易解密路径使用的 secret sharing 公共类型。
+//!
+//! share、digest 和 decryption key 都绑定 `(epoch, round, block_id, digest)`。
+//! validator 必须先用 `SecretShareConfig` 中对应 author 的 verification key 验证
+//! share，再按阈值聚合；未验证或跨 round 的 share 不能参与重构。
 
 use crate::{account_address::AccountAddress, validator_verifier::ValidatorVerifier};
 use aptos_batch_encryption::{
@@ -29,6 +31,7 @@ pub type DecryptionKey = <FPTXWeighted as BatchThresholdEncryption>::DecryptionK
 
 pub type Author = AccountAddress;
 
+/// secret share 所绑定的 block/round 上下文。
 #[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SecretShareMetadata {
     pub epoch: u64,
@@ -56,6 +59,7 @@ impl SecretShareMetadata {
     }
 }
 
+/// 单个 validator 产生的 secret share。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SecretShare {
     pub author: Author,
@@ -93,6 +97,7 @@ impl SecretShare {
         dec_shares: impl Iterator<Item = &'a SecretShare>,
         config: &SecretShareConfig,
     ) -> anyhow::Result<DecryptionKey> {
+        // 调用方应只传入已校验且 metadata 一致的 share；这里按阈值取足够数量用于重构。
         let threshold = config.threshold();
         let shares: Vec<SecretKeyShare> = dec_shares
             .map(|dec_share| dec_share.share.clone())
@@ -127,6 +132,7 @@ impl SecretShare {
     }
 }
 
+/// 聚合得到的解密 key 及其 metadata。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SecretSharedKey {
     pub metadata: SecretShareMetadata,
@@ -139,7 +145,10 @@ impl SecretSharedKey {
     }
 }
 
-/// This is temporary and meant to change in future PRs
+/// secret sharing 的本地验证和聚合配置。
+///
+/// 该结构把当前 epoch 的 `ValidatorVerifier`、digest key、master secret share、
+/// verification keys、阈值配置与加密公钥绑定在一起。后续 PR 可能调整其形态。
 #[derive(Clone)]
 pub struct SecretShareConfig {
     validator: Arc<ValidatorVerifier>,

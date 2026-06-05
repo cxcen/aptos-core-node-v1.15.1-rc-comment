@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! DAG 持久化接口和 commit event 数据。
+//!
+//! storage 负责 pending node、vote、certified node、commit history 和最新 LedgerInfo 的恢复边界。
+//! 调用方仍需在读取后重新执行 epoch、round、签名和 DAG 连续性校验。
+
 use super::{types::Vote, NodeId};
 use crate::dag::{CertifiedNode, Node};
 use aptos_consensus_types::common::{Author, Round};
@@ -45,6 +50,10 @@ impl CommitEvent {
     }
 }
 
+/// DAG 子协议所需的持久化抽象。
+///
+/// `save_pending_node` 支持本地 proposal crash 恢复，`save_vote` 防止同一 `(round, author)`
+/// 重启后重复签名，`save_certified_node` 支持 DAG store 重建。
 pub trait DAGStorage: Send + Sync {
     fn save_pending_node(&self, node: &Node) -> anyhow::Result<()>;
 

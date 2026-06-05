@@ -1,21 +1,17 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file is where we apply a number of traits that allow us to use these
-//! traits with Poem. For more information on how these macros work, see the
-//! documentation within `crates/aptos-openapi`.
+//! 本文件集中应用让这些 API 类型可被 Poem 使用的一组 traits。关于这些宏的工作方式，
+//! 见 `crates/aptos-openapi` 中的文档。
 //!
-//! In some cases we use these derives because the underlying types are not
-//! expressible via OpenAPI, e.g. Address. In other cases, we use them because
-//! we do not want to use the default serialization of the types, but instead
-//! serialize them as strings, e.g. EntryFunctionId.
+//! 有些 derive 是因为底层类型无法直接用 OpenAPI 表达，例如 Address；另一些是因为不希望使用
+//! 类型默认序列化，而是要把它们序列化为字符串，例如 EntryFunctionId。
 //!
-//! For potential future improvements here, see:
+//! 未来可能的改进见：
 //! <https://github.com/aptos-labs/aptos-core/issues/2319>
 
-// READ ME: You'll see that some of the examples (specifically those for hex
-// strings) have a space at the end. This is necessary to make sure the UI
-// displays the example value correctly. See more here:
+// READ ME: 部分示例，特别是 hex string 示例，末尾会有一个空格。这是为了确保 UI
+// 能正确展示示例值。更多背景见：
 // https://github.com/aptos-labs/aptos-core/pull/2703
 
 use crate::{

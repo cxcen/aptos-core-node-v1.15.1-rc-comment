@@ -12,8 +12,10 @@ use rand::{CryptoRng, Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// TODO: either make a separate RealDKG and make this test-only,
-/// or rename it and replace its implementation with the real one.
+/// Dummy DKG 实现，用于测试和占位，不提供真实 DKG 安全性。
+///
+/// TODO: 要么拆出单独的 RealDKG 并将该实现限制为 test-only，
+/// 要么重命名该类型并用真实实现替换当前逻辑。
 #[derive(Debug)]
 pub struct DummyDKG {}
 

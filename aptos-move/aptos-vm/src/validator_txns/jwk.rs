@@ -39,12 +39,12 @@ use std::collections::HashMap;
 
 #[derive(Debug)]
 enum ExpectedFailure {
-    // Move equivalent: `errors::invalid_argument(*)`
+    // 对应 Move：`errors::invalid_argument(*)`。
     IncorrectVersion = 0x010103,
     MultiSigVerificationFailed = 0x010104,
     NotEnoughVotingPower = 0x010105,
 
-    // Move equivalent: `errors::invalid_state(*)`
+    // 对应 Move：`errors::invalid_state(*)`。
     MissingResourceValidatorSet = 0x30101,
     MissingResourceObservedJWKs = 0x30102,
 }
@@ -76,7 +76,7 @@ impl AptosVM {
                 Ok((vm_status, vm_output))
             },
             Err(Expected(failure)) => {
-                // Pretend we are inside Move, and expected failures are like Move aborts.
+                // 预期失败按 Move abort 呈现，保持 validator transaction 与链上 Move 错误语义一致。
                 debug!("Processing dkg transaction expected failure: {:?}", failure);
                 Ok((
                     VMStatus::MoveAbort {
@@ -105,7 +105,7 @@ impl AptosVM {
         session_id: SessionId,
         update: jwks::QuorumCertifiedUpdate,
     ) -> Result<(VMStatus, VMOutput), ExecutionFailure> {
-        // Load resources.
+        // 加载链上 validator set 与 observed JWKs；缺失资源按预期 Move abort 处理。
         let validator_set =
             ValidatorSet::fetch_config(resolver).ok_or(Expected(MissingResourceValidatorSet))?;
         let observed_jwks =
@@ -124,24 +124,24 @@ impl AptosVM {
             multi_sig,
         } = update;
 
-        // Check version.
+        // 检查版本必须严格递增，防止重放旧 JWK update 或跳过中间版本。
         if on_chain.version + 1 != observed.version {
             return Err(Expected(IncorrectVersion));
         }
 
         let authors = multi_sig.get_signers_addresses(&verifier.get_ordered_account_addresses());
 
-        // Check voting power.
+        // 检查签名者投票权，确保 update 由当前 validator quorum 认证。
         verifier
             .check_voting_power(authors.iter(), true)
             .map_err(|_| Expected(NotEnoughVotingPower))?;
 
-        // Verify multi-sig.
+        // 验证 quorum multi-sig 与 observed payload 绑定。
         verifier
             .verify_multi_signatures(&observed, &multi_sig)
             .map_err(|_| Expected(MultiSigVerificationFailed))?;
 
-        // All verification passed. Apply the `observed`.
+        // 所有校验通过后，调用 Move 函数生成写入 observed JWKs 的系统交易输出。
         let mut gas_meter = UnmeteredGasMeter;
         let mut session = self.new_session(resolver, session_id, None);
         let args = vec![

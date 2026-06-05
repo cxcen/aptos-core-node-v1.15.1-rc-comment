@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Aggregator V1 factory native。
+//!
+//! `new_aggregator` 从 factory 引用中读取 phantom table handle，并用 session hash +
+//! 当前交易内 aggregator 数量派生唯一 key。native 只把新建 aggregator 记入
+//! `NativeAggregatorContext` 并返回 Move `Aggregator` struct；若 key 生成不满足地址
+//! 长度，则是 VM invariant violation。
+
 use crate::aggregator_natives::{helpers_v1::get_handle, NativeAggregatorContext};
 use aptos_aggregator::aggregator_v1_extension::AggregatorID;
 use aptos_crypto::hash::DefaultHasher;
@@ -35,18 +42,16 @@ fn native_new_aggregator(
 
     context.charge(AGGREGATOR_FACTORY_NEW_AGGREGATOR_BASE)?;
 
-    // Extract fields: `limit` of the new aggregator and a `phantom_handle` of
-    // the parent factory.
+    // 参数逆序弹出：先取新 aggregator 的 `limit`，再从 factory 引用读取 phantom table handle。
     let limit = safely_pop_arg!(args, u128);
     let handle = get_handle(&safely_pop_arg!(args, StructRef))?;
 
-    // Get the current aggregator data.
+    // 读取交易内 V1 aggregator 扩展状态。
     let aggregator_context = context.extensions().get::<NativeAggregatorContext>();
     let mut aggregator_data = aggregator_context.aggregator_v1_data.borrow_mut();
 
-    // Every aggregator V1 instance uses a unique key for its id. Here we can reuse
-    // the strategy from `table` implementation: taking hash of transaction and
-    // number of aggregator instances created so far.
+    // 每个 V1 aggregator 需要唯一 key。这里复用 table 的思路：hash(session_hash,
+    // 当前交易内 aggregator 数量)，保证同一交易中 deterministic 且不冲突。
     let mut hasher = DefaultHasher::new(&[0_u8; 0]);
     hasher.update(&aggregator_context.session_hash());
     hasher.update(&(aggregator_data.num_aggregators() as u32).to_be_bytes());

@@ -21,7 +21,7 @@ use std::{
 pub struct PerVersionStateUpdateRefs<'kv> {
     pub first_version: Version,
     pub num_versions: usize,
-    /// TODO(HotState): let WriteOp always carry StateSlot, so we can use &'kv StateSlot here
+    /// TODO(HotState): 让 WriteOp 始终携带 StateSlot，这里就能直接使用 `&'kv StateSlot`。
     pub shards: [Vec<(&'kv StateKey, StateUpdateRef<'kv>)>; NUM_STATE_SHARDS],
 }
 
@@ -44,7 +44,7 @@ impl<'kv> PerVersionStateUpdateRefs<'kv> {
     ) -> Self {
         let _timer = TIMER.timer_with(&["index_state_updates__per_version"]);
 
-        // Over-allocate a bit to minimize re-allocation.
+        // 适度预分配，减少构造索引过程中的重复扩容。
         let mut shards = arr![Vec::with_capacity(num_versions / 8); 16];
 
         let mut versions_seen = 0;
@@ -64,11 +64,10 @@ impl<'kv> PerVersionStateUpdateRefs<'kv> {
         Self {
             first_version,
             shards: shards.map(|mut shard| {
-                // Things are already sorted by version, but we need to sort by
-                // `(version, key_hash)` for having a canonical order within each
-                // version too. Simply sort the whole thing here.
+                // 迭代输入已经按 version 排序，但同一 version 内还需要按 key_hash 排序，
+                // 这样 hot LRU 和重启恢复都能得到稳定顺序。
                 shard.sort_by_key(|(k, u)| (u.version, *k.crypto_hash_ref()));
-                // Release over-allocated memory during construction.
+                // 构造完成后释放预分配但未使用的容量。
                 shard.shrink_to_fit();
                 shard
             }),
@@ -125,10 +124,12 @@ impl BatchedStateUpdateRefs<'_> {
 pub struct StateUpdateRefs<'kv> {
     pub per_version: PerVersionStateUpdateRefs<'kv>,
     all_checkpoint_versions: Vec<Version>,
-    /// Updates from the beginning of the block/chunk to the last checkpoint (if it exists).
+    /// 从 block/chunk 开始到最后一个 checkpoint 的更新；不存在 checkpoint 时为 `None`。
     for_last_checkpoint: Option<(PerVersionStateUpdateRefs<'kv>, BatchedStateUpdateRefs<'kv>)>,
-    /// Updates from the version after last checkpoint to last version (`None` if the last version
-    /// is a checkpoint, e.g. in a regular block).
+    /// 从最后一个 checkpoint 之后到末尾版本的更新。
+    ///
+    /// 如果最后一个版本本身就是 checkpoint，例如普通 block，则为 `None`，因为 latest
+    /// 与 last checkpoint 已经相同。
     for_latest: Option<(PerVersionStateUpdateRefs<'kv>, BatchedStateUpdateRefs<'kv>)>,
 }
 
@@ -274,19 +275,18 @@ impl<'kv> StateUpdateRefs<'kv> {
             .zip_eq(ret.shards.par_iter_mut())
             .for_each(|(shard_iter, dedupped)| {
                 for (k, u) in shard_iter {
-                    // If it's a value write op (Creation/Modification/Deletion), just insert and
-                    // overwrite the previous op.
+                    // 值写入（Creation/Modification/Deletion）决定最终状态值，直接覆盖同一
+                    // 批次中更早的 op。
                     if u.state_op.is_value_write_op() {
                         dedupped.insert(k, u);
                         continue;
                     }
 
-                    // If we see a hotness op, we check if there is a value write op with the same
-                    // key before. This is unlikely, but if it does happen (e.g. if the write
-                    // summary used to compute MakeHot is missing keys), we must discard the
-                    // hotness op to avoid overwriting the value write op.
-                    // TODO(HotState): also double check this logic for state sync later. For now
-                    // we do not output hotness ops for state sync.
+                    // 遇到 hotness op 时，需要检查同一 key 之前是否已有值写入。正常情况下很少
+                    // 同时出现；如果出现（例如用于计算 MakeHot 的 write summary 漏 key），
+                    // 必须丢弃 hotness op，避免它覆盖真正的值写入。
+                    // TODO(HotState): 后续为 state sync 再复核该逻辑。目前 state sync 不输出
+                    // hotness op。
                     match dedupped.entry(k) {
                         Entry::Occupied(mut entry) => {
                             let prev_op = &entry.get().state_op;
@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn test_regular_block() {
-        // A regular block, or a chunk that ends exactly at a block boundary.
+        // 普通 block，或者正好在 block 边界结束的 chunk。
         let v0 = write_set(&[("A", "A0")]);
         let v1 = write_set(&[("A", "A1"), ("B", "B1")]);
         let v2 = write_set(&[("C", "C2")]);
@@ -370,8 +370,7 @@ mod tests {
 
     #[test]
     fn test_chunk_with_checkpoint() {
-        // For example, the second half of a previous block and the first half of the current
-        // block.
+        // 例如包含前一个 block 的后半段和当前 block 的前半段。
         let v0 = write_set(&[("A", "A0")]);
         let v1 = write_set(&[("A", "A1"), ("B", "B1")]);
         let v2 = write_set(&[("A", "A2"), ("B", "B2")]);
@@ -400,7 +399,7 @@ mod tests {
 
     #[test]
     fn test_chunk_with_no_checkpoint() {
-        // A chunk that is the middle of a large block.
+        // 位于大 block 中间、没有 checkpoint 的 chunk。
         let v0 = write_set(&[("A", "A0"), ("B", "B0")]);
         let v1 = write_set(&[("A", "A1")]);
         let v2 = write_set(&[("C", "C2")]);
@@ -418,18 +417,17 @@ mod tests {
         verify_batching(for_latest, "C", 12, "C2");
     }
 
-    /// Each shard's per-version vec must be ordered by `(version, key_hash)`.
-    /// This is the order in which `State::update` inserts keys into
-    /// `HotStateLRU`, and must match `assemble_lru_chain` in
-    /// `storage/aptosdb/src/state_kv_db.rs`, which rebuilds the LRU on restart
-    /// by sorting loaded entries on the same tuple. Otherwise the chain
-    /// produced for same-version keys at runtime would not survive a restart.
+    /// 每个分片中的 per-version vec 必须按 `(version, key_hash)` 排序。
+    ///
+    /// `State::update` 会按这个顺序把 key 插入 `HotStateLRU`，它必须与
+    /// `storage/aptosdb/src/state_kv_db.rs` 的 `assemble_lru_chain` 保持一致。
+    /// 后者在重启后按同一 tuple 排序并重建 LRU；如果排序不一致，同版本 key 在运行时
+    /// 生成的链表就无法跨重启复原。
     #[test]
     fn test_per_version_shards_ordered_by_version_then_hash() {
-        // Use many byte-pattern keys so every shard receives multiple entries
-        // per version. `WriteSet` iterates its `BTreeMap` in `StateKey` byte
-        // order, which is essentially independent of `HashValue` order within
-        // a shard, so this meaningfully exercises the sort.
+        // 使用大量字节模式 key，让每个分片在每个 version 都收到多个条目。`WriteSet`
+        // 按 `BTreeMap` 的 `StateKey` 字节序迭代，这基本独立于分片内的 `HashValue`
+        // 顺序，因此能有效覆盖排序逻辑。
         let keys0: Vec<_> = (0..=255u8).map(|b| format!("k0_{b:02x}")).collect();
         let keys1: Vec<_> = (0..=255u8).map(|b| format!("k1_{b:02x}")).collect();
         let pairs0: Vec<_> = keys0.iter().map(|k| (k.as_str(), "v0")).collect();

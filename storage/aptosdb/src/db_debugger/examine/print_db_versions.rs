@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 打印本地 AptosDB 各子 DB 的 commit/pruner/version 进度。
+//!
+//! 这是故障排查用的只读快照，常用于比较 ledger、state KV、state Merkle 和 pruner metadata
+//! 是否存在明显错位。输出不构成修复动作，也不替代 proof 校验。
+
 use crate::{
     schema::{
         db_metadata::{DbMetadataKey, DbMetadataSchema},
@@ -36,7 +41,7 @@ impl Cmd {
         let rocksdb_config = RocksdbConfigs::default();
         let env = None;
         let block_cache = None;
-        // TODO(HotState): handle hot state merkle db and hot state kv db.
+        // TODO(HotState): 处理 hot state merkle db 和 hot state kv db。
         let (ledger_db, _hot_state_merkle_db, state_merkle_db, _hot_state_kv_db, state_kv_db) =
             AptosDB::open_dbs(
                 &StorageDirPaths::from_path(&self.db_dir),
@@ -261,12 +266,14 @@ impl Cmd {
     where
         S: Schema<Key = Version>,
     {
+        // 只看该 schema key 空间中的最后一个 version，用于定位单列数据是否落后或领先。
         let mut iter = db.iter::<S>()?;
         iter.seek_to_last();
         Ok(iter.next().transpose()?.map(|kv| kv.0))
     }
 
     fn print_metadata_items(db: &DB) -> Result<()> {
+        // 逐项打印 metadata，便于人工核对不同 DB 的进度键。
         let mut iter = db.iter::<DbMetadataSchema>()?;
         iter.seek_to_first();
         for item in iter {

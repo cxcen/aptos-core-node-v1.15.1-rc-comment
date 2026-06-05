@@ -8,6 +8,9 @@ use aptos_types::waypoint::Waypoint;
 use serde::Serialize;
 
 #[derive(Schema)]
+/// SafetyRules 结构化日志字段。
+///
+/// 日志只记录可观测状态和错误，不记录私钥或签名材料。
 pub struct SafetyLogSchema<'a> {
     name: LogEntry,
     event: LogEvent,
@@ -41,6 +44,7 @@ impl SafetyLogSchema<'_> {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// SafetyRules 日志的操作类别。
 pub enum LogEntry {
     ConsensusState,
     ConstructAndSignVoteTwoChain,
@@ -83,6 +87,7 @@ impl LogEntry {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
+/// SafetyRules 日志的事件阶段。
 pub enum LogEvent {
     Error,
     Request,

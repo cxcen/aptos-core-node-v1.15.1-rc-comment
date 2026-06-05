@@ -3,6 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+//! block executor 的推测执行树。
+//!
+//! `BlockTree` 以数据库中最新 committed ledger info 对应的 block 作为 root，保存共识尚未最终
+//! 确认的子分支。每个 `Block` 拥有自己的 `PartialStateComputeResult`，子节点通过父输出继续
+//! 构造状态视图。提交新 ledger info 后，树会把 root 移到已提交 block，并异步 drop 不再是
+//! 新 root 后代的旧分支。
+//!
+//! 不变量：
+//! - `BlockLookup` 中只保存 `Weak<Block>`，真正存活由 root/children 的 `Arc` 链决定。
+//! - `children` 只在 block lookup 锁外通过父节点互斥锁追加，避免重复插入破坏父子关系。
+//! - 调用方不能跨 `prune()` 长期保存旧分支的 `Arc` 并假定它仍参与当前执行树。
+
 #[cfg(test)]
 mod test;
 
@@ -25,9 +37,13 @@ use std::{
 };
 
 pub struct Block {
+    /// 共识 block id，root 可能是 epoch 结束 ledger info 派生出的虚拟 genesis block id。
     pub id: HashValue,
+    /// 该 block 的执行/state checkpoint/ledger update 中间结果。
     pub output: PartialStateComputeResult,
+    /// 子 block 列表，由父节点自己的锁保护；追加子节点不需要锁住整棵树。
     children: Mutex<Vec<Arc<Block>>>,
+    /// 反向索引，用于 `Drop` 时把自身 id 从 lookup 中移除。
     block_lookup: Arc<BlockLookup>,
 }
 
@@ -227,11 +243,10 @@ impl BlockTree {
         block_lookup.fetch_or_add_block(id, output, None)
     }
 
-    // Set the root to be at `ledger_info`, drop blocks that are no longer descendants of the
-    // new root.
+    // 把 root 移到 `ledger_info` 指向的已提交 block，并释放不再属于新 root 后代的推测分支。
     //
-    // Dropping happens asynchronously in another thread. A receiver is returned to the caller
-    // to wait for the dropping to fully complete (useful for tests).
+    // drop 通过后台 dropper 异步执行，避免在提交路径同步释放大块 SMT/执行输出造成长尾延迟。
+    // 返回的 receiver 只用于等待释放完成，生产提交逻辑不依赖它推进版本。
     pub fn prune(&self, ledger_info: &LedgerInfo) -> Result<Receiver<()>> {
         let committed_block_id = ledger_info.consensus_block_id();
         let last_committed_block = self.get_block(committed_block_id)?;
@@ -263,7 +278,8 @@ impl BlockTree {
             .log_generation("block_tree_base");
         let old_root = std::mem::replace(&mut *self.root.lock(), root);
 
-        // send old root to async task to drop it
+        // 将旧 root 的 `Arc` 交给异步 drop 任务。旧分支从这里开始不再由当前树 root 持有；
+        // 若测试或调用方仍保存 `Arc`，对象会延迟到最后一个引用释放后才真正 drop。
         Ok(DEFAULT_DROPPER.schedule_drop_with_waiter(old_root))
     }
 

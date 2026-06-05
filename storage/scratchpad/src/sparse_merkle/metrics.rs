@@ -8,6 +8,7 @@ use aptos_metrics_core::{
 };
 use once_cell::sync::Lazy;
 
+// scratchpad sparse merkle 指标只用于观测更新耗时和 generation 深度，不参与状态正确性。
 make_thread_local_histogram_vec!(
     pub,
     TIMER,

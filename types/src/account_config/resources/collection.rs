@@ -11,6 +11,7 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// `0x1::collection::Collection` Move 资源的 Rust 表示。
 pub struct CollectionResource {
     creator: AccountAddress,
     description: String,

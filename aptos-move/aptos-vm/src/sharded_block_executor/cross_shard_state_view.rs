@@ -13,9 +13,10 @@ use aptos_types::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// A state view for reading cross shard state values. It is backed by a state view
-/// and a hashmap of cross shard state keys. When a cross shard state value is not
-/// available in the hashmap, it will be fetched from the underlying base view.
+/// 读取跨 shard 状态值的 state view。
+///
+/// 对声明为跨 shard 依赖的 key，读取会阻塞等待远端 shard 通过 `RemoteStateValue` 推送结果；
+/// 其他 key 回退到底层 base view。该视图只在执行期提供读覆盖，不把远端值提交到本地存储。
 #[derive(Clone)]
 pub struct CrossShardStateView<'a, S> {
     cross_shard_data: HashMap<StateKey, RemoteStateValue>,
@@ -51,7 +52,7 @@ impl<'a, S: StateView + Sync + Send> CrossShardStateView<'a, S> {
             .get(state_key)
             .unwrap()
             .set_value(state_value);
-        // uncomment the following line to debug waiting count
+        // 调试等待数量时可临时打开下一行 trace。
         // trace!("waiting count for shard id {} is {}", self.shard_id, self.waiting_count());
     }
 
@@ -130,7 +131,7 @@ mod tests {
             assert_eq!(value.unwrap(), Some(state_value_clone));
         });
 
-        // Simulate some processing time before setting the value
+        // 模拟远端 shard 写入到达前的处理延迟。
         thread::sleep(Duration::from_millis(100));
 
         cross_shard_state_view.set_value(&state_key, Some(state_value));

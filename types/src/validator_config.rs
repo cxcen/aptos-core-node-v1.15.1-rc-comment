@@ -20,6 +20,7 @@ impl MoveStructType for ValidatorConfig {
 impl MoveResource for ValidatorConfig {}
 
 #[derive(Debug, Deserialize, Serialize, Clone, Eq, PartialEq, Default)]
+/// 链上 `validator_operator_config::ValidatorOperatorConfig` 资源的 Rust 表示。
 pub struct ValidatorOperatorConfigResource {
     pub human_name: Vec<u8>,
 }
@@ -33,11 +34,15 @@ impl MoveResource for ValidatorOperatorConfigResource {}
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// 验证者链上配置。
+///
+/// 网络地址字段是 BCS 序列化后的 `Vec<NetworkAddress>`，保持字节形式可以兼容链上资源、REST/API
+/// 和 indexer 对原始配置字节的读取。
 pub struct ValidatorConfig {
     pub consensus_public_key: bls12381::PublicKey,
-    /// This is an bcs serialized `Vec<NetworkAddress>`
+    /// BCS 序列化的 `Vec<NetworkAddress>`。
     pub validator_network_addresses: Vec<u8>,
-    /// This is an bcs serialized `Vec<NetworkAddress>`
+    /// BCS 序列化的 `Vec<NetworkAddress>`。
     pub fullnode_network_addresses: Vec<u8>,
     pub validator_index: u64,
 }

@@ -21,11 +21,14 @@ use tokio::time::{sleep, timeout};
 
 const NO_TXN_DELAY: u64 = 30;
 
-/// Client that pulls blocks from Quorum Store
+/// 从 Quorum Store 拉取用户 payload 的 client。
+///
+/// consensus 通过 channel 发送拉取请求，Quorum Store 负责批处理、可用性证明和本地缓存。
+/// 超时或返回空 payload 只影响本轮 proposal 构造，不直接改变已排序 block 的执行义务。
 #[derive(Clone)]
 pub struct QuorumStoreClient {
     consensus_to_quorum_store_sender: mpsc::Sender<GetPayloadCommand>,
-    /// Timeout for consensus to pull transactions from quorum store and get a response (in milliseconds)
+    /// consensus 等待 Quorum Store 响应 payload 拉取请求的超时时长（毫秒）。
     pull_timeout_ms: u64,
     wait_for_full_blocks_above_recent_fill_threshold: f32,
     wait_for_full_blocks_above_pending_blocks: usize,
@@ -69,12 +72,12 @@ impl QuorumStoreClient {
             callback,
             block_timestamp,
         });
-        // send to shared mempool
+        // 发送给 Quorum Store 后台任务。
         self.consensus_to_quorum_store_sender
             .clone()
             .try_send(req)
             .map_err(anyhow::Error::from)?;
-        // wait for response
+        // 等待 Quorum Store 返回 payload；超时由调用方视为本轮拉取失败。
         match monitor!(
             "pull_payload",
             timeout(Duration::from_millis(self.pull_timeout_ms), callback_rcv).await
@@ -105,12 +108,12 @@ impl UserPayloadClient for QuorumStoreClient {
         fail_point!("consensus::pull_payload", |_| {
             Err(anyhow::anyhow!("Injected error in pull_payload").into())
         });
-        // keep polling QuorumStore until there's payloads available or there's still pending payloads
+        // 持续轮询 Quorum Store，直到拿到 payload，或仍有 pending payload 可等待。
         let start_time = Instant::now();
         let mut empty_retries: u64 = 0;
 
         let payload = loop {
-            // Make sure we don't wait more than expected, due to thread scheduling delays/processing time consumed
+            // 扣除调度和处理已消耗的时间，避免实际等待超过配置超时。
             let done = start_time.elapsed() >= params.max_poll_time;
             let payload = self
                 .pull_internal(

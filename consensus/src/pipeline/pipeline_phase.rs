@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! pipeline 中单个无状态阶段的通用运行壳。
+//!
+//! 每个 `PipelinePhase` 从上游 channel 接收 `CountedRequest`，调用阶段处理器，再把结果送到下游。
+//! `TaskGuard` 用原子计数跟踪仍在 pipeline 内流动的任务；reset 时 buffer manager 通过该计数判断旧任务是否
+//! 已经退出。请求数据本身通过 channel/所有权传递，原子计数不承担业务数据可见性同步。
+
 use crate::{
     counters::BUFFER_MANAGER_PHASE_PROCESS_SECONDS,
     pipeline::buffer_manager::{Receiver, Sender},
@@ -29,6 +35,7 @@ struct TaskGuard {
 
 impl TaskGuard {
     fn new(counter: Arc<AtomicU64>) -> Self {
+        // `SeqCst` 让 reset 等待方以单一全局顺序观察任务进入/退出，避免关闭协调时漏看仍在运行的阶段。
         counter.fetch_add(1, Ordering::SeqCst);
         Self { counter }
     }
@@ -40,6 +47,7 @@ impl TaskGuard {
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
+        // 与创建时的 `SeqCst` 配对，表示该请求及其派生请求已经离开当前阶段生命周期。
         self.counter.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -86,7 +94,7 @@ impl<T: StatelessPipeline> PipelinePhase<T> {
     }
 
     pub async fn start(mut self) {
-        // main loop
+        // 主循环在上游 channel 关闭时自然退出；reset flag 置位后会丢弃旧请求，避免旧 epoch/round 的结果进入下游。
         while let Some(counted_req) = self.rx.next().await {
             let CountedRequest { req, guard: _guard } = counted_req;
             if self.reset_flag.load(Ordering::SeqCst) {

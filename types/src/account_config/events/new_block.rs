@@ -15,8 +15,10 @@ use move_core_types::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Struct that represents a NewBlockEvent.
-/// Should be kept in-sync with NewBlockEvent move struct in block.move.
+/// 表示 block 模块 `NewBlockEvent` 事件。
+///
+/// 必须与 `block.move` 中的 NewBlockEvent Move 结构保持同步，字段顺序和类型用于 BCS、
+/// API 和 indexer 解码。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewBlockEvent {
     pub hash: AccountAddress,
@@ -26,7 +28,7 @@ pub struct NewBlockEvent {
     pub previous_block_votes_bitvec: Vec<u8>,
     pub proposer: AccountAddress,
     pub failed_proposer_indices: Vec<u64>,
-    // usecs (microseconds)
+    // 微秒（usecs）。
     pub timestamp: u64,
 }
 
@@ -55,9 +57,7 @@ impl NewBlockEvent {
         self.proposer
     }
 
-    /// The list of indices in the validators list,
-    /// of consecutive proposers from the immediately preceeding
-    /// rounds that didn't produce a successful block
+    /// 验证者列表中的索引列表，表示紧邻此前若干 round 中未成功产块的连续 proposer。
     pub fn failed_proposer_indices(&self) -> &Vec<u64> {
         &self.failed_proposer_indices
     }
@@ -102,7 +102,9 @@ pub fn new_block_event_key() -> EventKey {
     EventKey::new(3, CORE_CODE_ADDRESS)
 }
 
-/// Should be kept in-sync with BlockResource move struct in block.move.
+/// 表示 block 模块 `BlockResource` 资源。
+///
+/// 必须与 `block.move` 中的 BlockResource Move 结构保持同步。
 #[derive(Deserialize, Serialize)]
 pub struct BlockResource {
     height: u64,

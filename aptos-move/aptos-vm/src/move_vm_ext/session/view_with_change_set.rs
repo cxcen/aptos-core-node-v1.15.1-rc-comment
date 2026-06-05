@@ -34,7 +34,11 @@ use move_vm_types::delayed_values::delayed_field_id::DelayedFieldID;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use triomphe::Arc as TriompheArc;
 
-/// Adapter to allow resolving the calls to `ExecutorView` via change set.
+/// 叠加 `VMChangeSet` 的 executor view。
+///
+/// respawned session 需要在“基础状态 + 已产生 change set”上继续读取。该适配器先查看
+/// `change_set` 中的资源、资源组、aggregator 和 delayed field，再回退到底层 executor view。
+/// 它只改变读取视图，不会把 change set 提交到存储。
 pub struct ExecutorViewWithChangeSet<'r> {
     base_executor_view: &'r dyn ExecutorView,
     base_resource_group_view: &'r dyn ResourceGroupView,
@@ -67,20 +71,19 @@ impl<'r> ExecutorViewWithChangeSet<'r> {
                     ..
                 }),
             ) => Ok(Some(write_op)),
-            Some(AbstractResourceWriteOp::InPlaceDelayedFieldChange(_)) => Ok(None), // Signal to forward
+            Some(AbstractResourceWriteOp::InPlaceDelayedFieldChange(_)) => Ok(None), // 转发到底层视图。
             Some(AbstractResourceWriteOp::WriteResourceGroup(_))
             | Some(AbstractResourceWriteOp::ResourceGroupInPlaceDelayedFieldChange(_)) => {
-                // In case this is a resource group, and feature is enabled that creates these ops,
-                // this should never be called.
-                // Call to metadata should go through get_resource_state_value_metadata(), and
-                // calls to individual tagged resources should go through resource group view trait.
+                // 若该 key 是资源组且相关 feature 已产生资源组写操作，则普通资源读取不应走到这里。
+                // metadata 应通过 `get_resource_state_value_metadata()` 读取，组内 tagged resource
+                // 应通过 resource group view trait 读取。
                 Err(code_invariant_error(format!(
                     "{} called for a resource group with key {:?}",
                     calling_fn_name, state_key
                 ))
                 .into())
             },
-            None => Ok(None), // Signal to forward
+            None => Ok(None), // 转发到底层视图。
         }
     }
 
@@ -96,7 +99,7 @@ impl<'r> ExecutorViewWithChangeSet<'r> {
             .get(group_key)
             .and_then(|abstract_write_op| match abstract_write_op {
                 WriteResourceGroup(group_write) => Some(Ok(group_write)),
-                ResourceGroupInPlaceDelayedFieldChange(_) => None, // Will become Ok(None) after transpose
+                ResourceGroupInPlaceDelayedFieldChange(_) => None, // `transpose` 后变成 `Ok(None)`。
                 Write(_) | WriteWithDelayedFields(_) | InPlaceDelayedFieldChange(_) => {
                     Some(Err(code_invariant_error(format!(
                         "Non-ResourceGroup write found in {} call for key {:?}",
@@ -146,9 +149,9 @@ impl TDelayedFieldView for ExecutorViewWithChangeSet<'_> {
                     ApplyBase::Previous(base_id) => {
                         self.base_executor_view.get_delayed_field_value(&base_id)?
                     },
-                    // For Current, call on self to include current change!
+                    // `Current` 需要递归读取自身视图，才能包含当前 change。
                     ApplyBase::Current(base_id) => {
-                        // avoid infinite loop
+                        // 避免 `Current(self)` 造成无限递归。
                         if &base_id == id {
                             return Err(code_invariant_error(format!(
                                 "Base id is Current(self) for {:?} : Apply({:?})",
@@ -261,7 +264,7 @@ impl TResourceView for ExecutorViewWithChangeSet<'_> {
             Some(AbstractResourceWriteOp::WriteResourceGroup(write_op)) => {
                 Ok(write_op.metadata_op().as_state_value_metadata())
             },
-            // We could either return from the read, or do the base read again.
+            // delayed field 原地变更没有新的 metadata，可直接回退到底层读取。
             Some(AbstractResourceWriteOp::InPlaceDelayedFieldChange(_))
             | Some(AbstractResourceWriteOp::ResourceGroupInPlaceDelayedFieldChange(_))
             | None => self
@@ -534,7 +537,7 @@ mod test {
         let aggregator_v1_delta_set =
             BTreeMap::from([(key("aggregator_delta_set"), delta_add(1, 1000))]);
 
-        // TODO[agg_v2](test): Layout hardcoded to None. Test with layout = Some(..)
+        // TODO[agg_v2](test)：当前 layout 硬编码为 None，后续补充 layout = Some(..) 的测试。
         let resource_group_write_set = BTreeMap::from([
             (
                 key("resource_group_both"),
@@ -622,5 +625,5 @@ mod test {
         );
     }
 
-    // TODO[agg_v2](test) add delayed field tests
+    // TODO[agg_v2](test)：补充 delayed field 测试。
 }

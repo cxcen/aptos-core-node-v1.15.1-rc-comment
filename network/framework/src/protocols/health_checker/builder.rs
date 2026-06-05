@@ -24,6 +24,11 @@ pub struct HealthCheckerBuilder {
 }
 
 impl HealthCheckerBuilder {
+    /// 创建 health checker 服务。
+    ///
+    /// health checker 只注册 RPC 协议：client 周期性向 peer 发送健康检查请求，入站事件由
+    /// `network_rx` 驱动。`peers_and_metadata` 让 client 在发送前按当前连接状态和协议支持
+    /// 选择目标 peer。
     pub fn new(
         network_context: NetworkContext,
         time_service: TimeService,
@@ -56,6 +61,10 @@ impl HealthCheckerBuilder {
         }
     }
 
+    /// 在指定 executor 上启动 health checker。
+    ///
+    /// service 被 `take()` 移入后台任务，drop builder 不会再影响已经启动的任务；若未调用
+    /// `start()`，service 会随 builder drop 而停止存在。
     pub fn start(&mut self, executor: &Handle) {
         if let Some(service) = self.service.take() {
             spawn_named!("[Network] HC", executor, service.start());

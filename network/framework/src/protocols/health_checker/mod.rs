@@ -1,22 +1,16 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Protocol used to ensure peer liveness
+//! 用于确认 peer 存活性的健康检查协议。
 //!
-//! The HealthChecker is responsible for ensuring liveness of all peers of a node.
-//! It does so by periodically selecting a random connected peer and sending a Ping probe. A
-//! healthy peer is expected to respond with a corresponding Pong message.
+//! HealthChecker 会周期性检查当前连接 peer，向 peer 发送 Ping 探测并期待收到带相同 nonce
+//! 的 Pong。某个 peer 连续探测失败超过阈值后，HealthChecker 会请求断开连接，并依赖
+//! ConnectivityManager 或远端重新建立连接。
 //!
-//! If a certain number of successive liveness probes for a peer fail, the HealthChecker initiates a
-//! disconnect from the peer. It relies on ConnectivityManager or the remote peer to re-establish
-//! the connection.
-//!
-//! Future Work
-//! -----------
-//! We can make a few other improvements to the health checker. These are:
-//! - Make the policy for interpreting ping failures pluggable
-//! - Use successful inbound pings as a sign of remote note being healthy
-//! - Ping a peer only in periods of no application-level communication with the peer
+//! 后续可改进方向:
+//! - 将 ping 失败解释策略抽象为可插拔策略。
+//! - 将成功收到的入站 ping 也作为远端健康信号。
+//! - 仅在一段时间没有应用层通信时才 ping 对端。
 use crate::{
     application::interface::NetworkClientInterface,
     constants::NETWORK_CHANNEL_SIZE,
@@ -54,17 +48,10 @@ mod interface;
 #[cfg(test)]
 mod test;
 
-// TODO: remove the health checker and replace it with the peer monitoring service
-
-/// The interface from Network to HealthChecker layer.
-///
-/// `HealthCheckerNetworkEvents` is a `Stream` of `HealthCheckerMsg`.
-/// (Behind the scenes, network messages are being deserialized)
+// TODO: 后续移除健康检查协议，并由 peer monitoring service 承担健康探测职责。
 pub type HealthCheckerNetworkEvents = NetworkEvents<HealthCheckerMsg>;
-
-/// Returns a network application config for the health check client and service
 pub fn health_checker_network_config() -> NetworkApplicationConfig {
-    let direct_send_protocols = vec![]; // Health checker doesn't use direct send
+    let direct_send_protocols = vec![]; // Health checker 不使用 direct send。
     let rpc_protocols = vec![ProtocolId::HealthCheckerRpc];
 
     let network_client_config =
@@ -91,33 +78,31 @@ pub struct Ping(u32);
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Pong(u32);
 
-/// The actor performing health checks by running the Ping protocol
+/// 执行 Ping/Pong 健康检查的 actor。
 pub struct HealthChecker<NetworkClient> {
     network_context: NetworkContext,
-    /// A handle to a time service for easily mocking time-related operations.
+    /// 可 mock 的时间服务，用于 ticker 和超时。
     time_service: TimeService,
-    /// Network interface to send requests to the Network Layer
+    /// 发起网络请求、接收事件和维护健康状态的接口。
     network_interface: HealthCheckNetworkInterface<NetworkClient>,
-    /// Random-number generator.
+    /// 为每轮 ping 生成 nonce 的随机数生成器。
     rng: SmallRng,
-    /// Time we wait between each set of pings.
+    /// 每轮健康检查之间的间隔。
     ping_interval: Duration,
-    /// Ping timeout duration.
+    /// 单次 Ping RPC 的超时时间。
     ping_timeout: Duration,
-    /// Number of successive ping failures we tolerate before declaring a node as unhealthy and
-    /// disconnecting from it. In the future, this can be replaced with a more general failure
-    /// detection policy.
+    /// 判定 peer 不健康前可容忍的连续 ping 失败次数。
     ping_failures_tolerated: u64,
-    /// Whether to disconnect from peers on health check failures
+    /// 健康检查失败时是否主动断开连接。
     disconnect_on_failure: bool,
-    /// Counter incremented in each round of health checks
+    /// 健康检查轮次计数器。
     round: u64,
-    /// Set of peers we've seen in the previous polling cycle
+    /// 上一轮检测到的已连接 peer 集合。
     known_peers: HashSet<PeerId>,
 }
 
 impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChecker<NetworkClient> {
-    /// Create new instance of the [`HealthChecker`] actor.
+    /// 创建 HealthChecker actor。
     pub fn new(
         network_context: NetworkContext,
         time_service: TimeService,
@@ -141,16 +126,14 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChec
         }
     }
 
-    /// Detects new and lost peers by comparing current connected peers
-    /// with the previously known set. Updates health data accordingly.
+    /// 比较当前连接 peer 和上一轮已知集合，检测新增/丢失 peer 并同步健康数据。
     fn detect_peer_changes(&mut self) {
-        // Get current connected peers for our network
+        // 读取当前网络实例下的已连接 peer。
         let peers_and_metadata = self.network_interface.get_peers_and_metadata();
         let current_peers = match peers_and_metadata.get_connected_peers_and_metadata() {
             Ok(peers_and_metadata) => {
                 let self_network_id = self.network_context.network_id();
-
-                // Filter peers for our network and extract peer IDs
+                // 只保留当前 network id 下的 peer。
                 peers_and_metadata
                     .into_iter()
                     .filter(|(peer_network_id, _)| peer_network_id.network_id() == self_network_id)
@@ -168,8 +151,7 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChec
                 return;
             },
         };
-
-        // Detect new peers
+        // 发现新增 peer 时初始化其健康检查状态。
         for peer_id in current_peers.difference(&self.known_peers) {
             info!(
                 NetworkSchema::new(&self.network_context).remote_peer(peer_id),
@@ -180,8 +162,7 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChec
             self.network_interface
                 .create_peer_and_health_data(*peer_id, self.round);
         }
-
-        // Detect lost peers
+        // 发现丢失 peer 时删除对应健康检查状态。
         for peer_id in self.known_peers.difference(&current_peers) {
             info!(
                 NetworkSchema::new(&self.network_context).remote_peer(peer_id),
@@ -191,12 +172,11 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChec
             );
             self.network_interface.remove_peer_and_health_data(peer_id);
         }
-
-        // Update known peers for next cycle
+        // 保存本轮快照，供下一轮计算差异。
         self.known_peers = current_peers;
     }
 
-    /// testing_connection_events should be None except in unit test code
+    /// 启动健康检查 actor；测试代码以外不应传入额外连接事件源。
     pub async fn start(mut self) {
         let mut tick_handlers = FuturesUnordered::new();
         info!(
@@ -206,15 +186,13 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChec
 
         let ticker = self.time_service.interval(self.ping_interval);
         tokio::pin!(ticker);
-
-        // Initialize the known peers set and health data
+        // 启动时先初始化当前已连接 peer 的健康状态。
         self.detect_peer_changes();
 
         loop {
             futures::select! {
                 maybe_event = self.network_interface.next() => {
-                    // Shutdown the HealthChecker when this network instance shuts
-                    // down. This happens when the `PeerManager` drops.
+                    // PeerManager drop 对应网络实例后，事件流结束，HealthChecker 随之退出。
                     let event = match maybe_event {
                         Some(event) => event,
                         None => break,
@@ -252,8 +230,7 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChec
                 }
                 _ = ticker.select_next_some() => {
                     self.round += 1;
-
-                    // Detect peer changes
+                    // 每轮开始前刷新 peer 增删状态。
                     self.detect_peer_changes();
 
                     let connected = self.network_interface.connected_peers();
@@ -327,7 +304,7 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChec
             peer_id.short_str(),
             ping.0,
         );
-        // Record Ingress HC here and reset failures.
+        // 收到对端主动 Ping 也说明该 peer 当前可达，重置失败计数。
         self.network_interface.reset_peer_failures(peer_id);
 
         let _ = res_tx.send(Ok(message.into()));
@@ -351,8 +328,7 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChec
                         peer_id.short_str(),
                         round
                     );
-                    // Update last successful ping to current round.
-                    // If it's not in storage, don't bother updating it
+                    // pong 成功时推进该 peer 的最新成功轮次，并清零失败计数。
                     self.network_interface
                         .reset_peer_round_state(peer_id, round);
                 } else {
@@ -380,17 +356,13 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChec
                 );
                 self.network_interface
                     .increment_peer_round_failure(peer_id, round);
-
-                // If the ping failures are now more than
-                // `self.ping_failures_tolerated`, we disconnect from the node.
-                // The HealthChecker only performs the disconnect. It relies on
-                // ConnectivityManager or the remote peer to re-establish the connection.
+                // 连续失败次数超过阈值时，HealthChecker 只负责断连，重连由 ConnectivityManager 或远端处理。
                 let failures = self
                     .network_interface
                     .get_peer_failures(peer_id)
                     .unwrap_or(0);
                 if failures > self.ping_failures_tolerated {
-                    // Only disconnect if the config flag is enabled
+                    // 只有配置允许时才主动断开健康检查失败的 peer。
                     if self.disconnect_on_failure {
                         info!(
                             NetworkSchema::new(&self.network_context).remote_peer(&peer_id),
@@ -434,7 +406,7 @@ impl<NetworkClient: NetworkClientInterface<HealthCheckerMsg> + Unpin> HealthChec
 
     async fn ping_peer(
         network_context: NetworkContext,
-        network_client: NetworkClient, // TODO: we shouldn't need to pass the client directly
+        network_client: NetworkClient, // TODO: 后续通过接口注入，避免直接传递完整 client。
         peer_id: PeerId,
         round: u64,
         nonce: u32,

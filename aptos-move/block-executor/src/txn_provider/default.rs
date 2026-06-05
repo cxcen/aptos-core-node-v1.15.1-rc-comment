@@ -51,23 +51,23 @@ impl<T: Transaction, A: AuxiliaryInfoTrait> TxnProvider<T, A> for DefaultTxnProv
         if (txn_index as usize) < self.auxiliary_info.len() {
             self.auxiliary_info[txn_index as usize].clone()
         } else {
-            // Check if existing auxiliary infos are None to maintain consistency
+            // 辅助信息短于交易列表时，根据已有元素保持版本语义一致。
             if !self.auxiliary_info.is_empty() {
-                // Sample existing auxiliary infos to check the pattern
+                // 采样已有辅助信息，判断调用方是否使用 version 0 的“无索引”模式。
                 let all_auxiliary_infos_are_none = self
                     .auxiliary_info
                     .iter()
                     .all(|info| info.transaction_index().is_none());
 
                 if all_auxiliary_infos_are_none {
-                    // If existing auxiliary infos are None, use None for consistency (version 0 behavior)
+                    // 已有元素都没有交易索引时，继续返回空辅助信息以兼容 version 0 行为。
                     A::new_empty()
                 } else {
-                    // Otherwise, use the standard function (version 1 behavior)
+                    // 否则按交易索引构造标准辅助信息，保持 version 1 行为。
                     A::auxiliary_info_at_txn_index(txn_index)
                 }
             } else {
-                // Fallback if no existing auxiliary infos
+                // 没有任何参考元素时，只能退回空辅助信息。
                 A::new_empty()
             }
         }

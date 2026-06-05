@@ -1,11 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! PendingVotes store pending votes observed for a fixed epoch and round.
-//! It is meant to be used inside of a RoundState.
-//! The module takes care of creating a QC or a TC
-//! when enough votes (or timeout votes) have been observed.
-//! Votes are automatically dropped when the structure goes out of scope.
+//! `PendingVotes` 保存固定 epoch/round 内观察到的待聚合投票。
+//!
+//! 它由 `RoundState` 持有；当普通 vote 或 timeout vote 达到足够 voting power 时，
+//! 本模块负责生成 QC 或 TC。`RoundState` 进入新 round 后会丢弃旧实例，旧投票随之释放。
 
 use crate::counters;
 use aptos_bitvec::BitVec;
@@ -26,32 +25,30 @@ use aptos_types::{
 };
 use std::{collections::HashMap, fmt, sync::Arc};
 
-/// Result of the vote processing. The failure case (Verification error) is returned
-/// as the Error part of the result.
+/// vote 处理结果；验证类失败通过枚举中的错误分支返回。
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoteReceptionResult {
-    /// The vote has been added but QC has not been formed yet. Return the amount of voting power
-    /// QC currently has.
+    /// vote 已加入，但尚未形成 QC；返回当前累计 voting power。
     VoteAdded(u128),
-    /// The very same vote message has been processed in past.
+    /// 完全相同的 vote 之前已经处理过。
     DuplicateVote,
-    /// The very same author has already voted for another proposal in this round (equivocation).
+    /// 同一 author 已在本 round 为另一个 proposal 投票，属于 equivocation。
     EquivocateVote,
-    /// This block has just been certified after adding the vote.
+    /// 加入该 vote 后，block 刚形成新的 QC。
     NewQuorumCertificate(Arc<QuorumCert>),
-    /// The vote completes a new TwoChainTimeoutCertificate
+    /// 该 vote 形成新的 2-chain TC。
     New2ChainTimeoutCertificate(Arc<TwoChainTimeoutCertificate>),
-    /// There might be some issues adding a vote
+    /// 加入 vote 时发生验证问题。
     ErrorAddingVote(VerifyError),
-    /// Error happens when aggregating signature
+    /// 聚合普通签名时发生错误。
     ErrorAggregatingSignature(VerifyError),
-    /// Error happens when aggregating timeout certificated
+    /// 聚合 timeout certificate 时发生错误。
     ErrorAggregatingTimeoutCertificate(VerifyError),
-    /// The vote is not for the current round.
+    /// vote 不属于当前 round。
     UnexpectedRound(u64, u64),
-    /// Receive f+1 timeout to trigger a local timeout, return the amount of voting power TC currently has.
+    /// 收到 f+1 timeout，可触发本地 timeout；返回当前 TC 累计 voting power。
     EchoTimeout(u128),
-    /// The author of the vote is unknown
+    /// vote author 不在当前 validator set 中。
     UnknownAuthor(Author),
 }
 
@@ -95,8 +92,7 @@ impl TwoChainTimeoutVotes {
         let mut missing_batch_authors: HashMap<usize, u128> = HashMap::new();
         // let ordered_authors = verifier.get_ordered_account_addresses();
         for (author, reason) in &self.timeout_reason {
-            // To aggregate the reason, we only care about the variant type itself and
-            // exclude any data within the variants.
+            // 聚合 reason 时先只看 enum 变体类型，暂时忽略变体内部数据。
             let reason_key = match reason {
                 reason @ RoundTimeoutReason::Unknown
                 | reason @ RoundTimeoutReason::ProposalNotReceived
@@ -107,8 +103,7 @@ impl TwoChainTimeoutVotes {
                             verifier.get_voting_power(author).unwrap_or_default() as u128;
                     }
                     RoundTimeoutReason::PayloadUnavailable {
-                        // Since we care only about the variant type, we replace the bitvec
-                        // with a placeholder.
+                        // 这里只保留变体类型，因此用占位 bitvec 替换原始数据。
                         missing_authors: BitVec::with_num_bits(verifier.len() as u16),
                     }
                 },
@@ -116,9 +111,8 @@ impl TwoChainTimeoutVotes {
             *reason_voting_power.entry(reason_key).or_default() +=
                 verifier.get_voting_power(author).unwrap_or_default() as u128;
         }
-        // The aggregated timeout reason is the reason with the most voting power received from
-        // at least f+1 peers by voting power. If such voting power does not exist, then the
-        // reason is unknown.
+        // 聚合后的 timeout reason 取拥有最多 voting power、且至少达到 f+1 voting power
+        // 的原因；如果不存在这样的原因，则为 Unknown。
 
         reason_voting_power
             .into_iter()
@@ -129,9 +123,8 @@ impl TwoChainTimeoutVotes {
                     .is_ok()
             })
             .map(|(reason, _)| {
-                // If the aggregated reason is due to unavailable payload, we will compute the
-                // aggregated missing authors bitvec counting batch authors that have been reported
-                // missing by minority peers.
+                // 如果聚合原因是 payload unavailable，则重新计算 missing authors bitvec：
+                // 只有被至少 f+1 voting power 报告缺失的 batch author 才会保留。
                 if matches!(reason, RoundTimeoutReason::PayloadUnavailable { .. }) {
                     let mut aggregated_bitvec = BitVec::with_num_bits(verifier.len() as u16);
                     for (author_idx, voting_power) in missing_batch_authors {
@@ -161,22 +154,23 @@ impl TwoChainTimeoutVotes {
     }
 }
 
-/// A PendingVotes structure keep track of votes
+/// 当前 round 的 vote/timeout vote 聚合状态。
 pub struct PendingVotes {
-    /// Maps LedgerInfo digest to associated signatures.
-    /// This might keep multiple LedgerInfos for the current round: either due to different proposals (byzantine behavior)
-    /// or due to different NIL proposals (clients can have a different view of what block to extend).
+    /// LedgerInfo digest 到签名聚合状态的映射。
+    ///
+    /// 同一 round 可能存在多个 LedgerInfo：可能是 Byzantine 行为产生的不同 proposal，
+    /// 也可能是不同节点对 NIL proposal 扩展目标有不同视图。
     li_digest_to_votes: HashMap<HashValue /* LedgerInfo digest */, (usize, VoteStatus)>,
-    /// Tracks all the signatures of the 2-chain timeout for the given round.
+    /// 当前 round 的 2-chain timeout 签名聚合状态。
     maybe_2chain_timeout_votes: Option<TwoChainTimeoutVotes>,
-    /// Map of Author to (vote, li_digest). This is useful to discard multiple votes.
+    /// author 到 `(vote, li_digest)` 的映射，用于丢弃重复投票并检测 equivocation。
     author_to_vote: HashMap<Author, (Vote, HashValue)>,
-    /// Whether we have echoed timeout for this round.
+    /// 本地是否已经为该 round echo 过 timeout。
     echo_timeout: bool,
 }
 
 impl PendingVotes {
-    /// Creates an empty PendingVotes structure for a specific epoch and round
+    /// 创建空的当前 round 投票聚合状态。
     pub fn new() -> Self {
         PendingVotes {
             li_digest_to_votes: HashMap::new(),
@@ -186,14 +180,14 @@ impl PendingVotes {
         }
     }
 
-    /// Insert a RoundTimeout and return a TimeoutCertificate if it can be formed
+    /// 插入 `RoundTimeout`，如果 voting power 足够则返回新 TC。
     pub fn insert_round_timeout(
         &mut self,
         round_timeout: &RoundTimeout,
         validator_verifier: &ValidatorVerifier,
     ) -> VoteReceptionResult {
         //
-        // Let's check if we can create a TC
+        // 检查是否可以形成 TC。
         //
 
         let timeout = round_timeout.two_chain_timeout();
@@ -252,7 +246,7 @@ impl PendingVotes {
                 },
             };
 
-        // Echo timeout if receive f+1 timeout message.
+        // 收到 f+1 timeout voting power 时 echo timeout。
         if !self.echo_timeout {
             let f_plus_one = validator_verifier.total_voting_power()
                 - validator_verifier.quorum_voting_power()
@@ -264,39 +258,38 @@ impl PendingVotes {
         }
 
         //
-        // No TC could be formed, return the TC's voting power
+        // 尚未形成 TC，返回当前 TC voting power。
         //
 
         VoteReceptionResult::VoteAdded(tc_voting_power)
     }
 
-    /// Insert a vote and if the vote is valid, return a QuorumCertificate preferentially over a
-    /// TimeoutCertificate if either can can be formed
+    /// 插入 vote；如果 vote 有效且能形成证书，优先返回 QC，其次返回 TC。
     pub fn insert_vote(
         &mut self,
         vote: &Vote,
         validator_verifier: &ValidatorVerifier,
     ) -> VoteReceptionResult {
-        // derive data from vote
+        // 从 vote 派生聚合 key。
         let li_digest = vote.ledger_info().hash();
 
         //
-        // 1. Has the author already voted for this round?
+        // 1. 检查该 author 是否已经在本 round 投过票。
         //
 
         if let Some((previously_seen_vote, previous_li_digest)) =
             self.author_to_vote.get(&vote.author())
         {
-            // is it the same vote?
+            // 是否是同一个 vote？
             if &li_digest == previous_li_digest {
-                // we've already seen an equivalent vote before
+                // 之前已经见过等价 vote。
                 let new_timeout_vote = vote.is_timeout() && !previously_seen_vote.is_timeout();
                 if !new_timeout_vote {
-                    // it's not a new timeout vote
+                    // 不是新增 timeout 签名的 vote。
                     return VoteReceptionResult::DuplicateVote;
                 }
             } else {
-                // we have seen a different vote for the same round
+                // 同一 author 在同一 round 对不同结果投票。
                 error!(
                     SecurityEvent::ConsensusEquivocatingVote,
                     remote_peer = vote.author(),
@@ -309,18 +302,18 @@ impl PendingVotes {
         }
 
         //
-        // 2. Store new vote (or update, in case it's a new timeout vote)
+        // 2. 保存新 vote；如果是为已有 vote 补 timeout 签名，则更新记录。
         //
 
         self.author_to_vote
             .insert(vote.author(), (vote.clone(), li_digest));
 
         //
-        // 3. Let's check if we can create a QC
+        // 3. 检查是否可以形成 QC。
         //
 
         let len = self.li_digest_to_votes.len() + 1;
-        // obtain the ledger info with signatures associated to the vote's ledger info
+        // 取得该 vote 的 LedgerInfo 对应的签名聚合状态。
         let (hash_index, status) = self.li_digest_to_votes.entry(li_digest).or_insert_with(|| {
             (
                 len,
@@ -364,12 +357,12 @@ impl PendingVotes {
                 )));
             },
             VoteStatus::NotEnoughVotes(sig_aggregator) => {
-                // add this vote to the signature aggregator
+                // 将该 vote 加入签名聚合器。
                 sig_aggregator.add_signature(vote.author(), vote.signature_with_status());
 
-                // check if we have enough signatures to create a QC
+                // 检查是否已有足够签名形成 QC。
                 match sig_aggregator.check_voting_power(validator_verifier, true) {
-                    // a quorum of signature was reached, a new QC is formed
+                    // 已达到 quorum voting power，可以形成新 QC。
                     Ok(aggregated_voting_power) => {
                         assert!(
                                 aggregated_voting_power >= validator_verifier.quorum_voting_power(),
@@ -400,10 +393,10 @@ impl PendingVotes {
                         }
                     },
 
-                    // not enough votes
+                    // voting power 不足。
                     Err(VerifyError::TooLittleVotingPower { voting_power, .. }) => voting_power,
 
-                    // error
+                    // 其他验证错误。
                     Err(error) => {
                         error!(
                             "MUST_FIX: vote received could not be added: {}, vote: {}",
@@ -416,7 +409,7 @@ impl PendingVotes {
         };
 
         //
-        // 4. We couldn't form a QC, let's check if we can create a TC
+        // 4. 未能形成 QC，继续检查是否可以形成 TC。
         //
 
         if let Some((timeout, signature)) = vote.two_chain_timeout() {
@@ -461,7 +454,7 @@ impl PendingVotes {
                     },
                 };
 
-            // Echo timeout if receive f+1 timeout message.
+            // 收到 f+1 timeout voting power 时 echo timeout。
             if !self.echo_timeout {
                 let f_plus_one = validator_verifier.total_voting_power()
                     - validator_verifier.quorum_voting_power()
@@ -474,7 +467,7 @@ impl PendingVotes {
         }
 
         //
-        // 5. No QC (or TC) could be formed, return the QC's voting power
+        // 5. QC/TC 都未形成，返回当前 QC voting power。
         //
 
         VoteReceptionResult::VoteAdded(voting_power)
@@ -516,7 +509,7 @@ fn hash_index_to_str(hash_index: usize) -> String {
 }
 
 //
-// Helpful trait implementation
+// 便于日志输出的 trait 实现。
 //
 
 impl fmt::Display for PendingVotes {
@@ -540,7 +533,7 @@ impl fmt::Display for PendingVotes {
             }
         }
 
-        // collect timeout votes
+        // 收集 timeout votes。
         let timeout_votes = self
             .maybe_2chain_timeout_votes
             .as_ref()
@@ -555,7 +548,7 @@ impl fmt::Display for PendingVotes {
 }
 
 //
-// Tests
+// 测试。
 //
 
 #[cfg(test)]
@@ -571,7 +564,7 @@ mod tests {
     };
     use itertools::Itertools;
 
-    /// Creates a random ledger info for epoch 1 and round 1.
+    /// 创建 epoch 1、round 1 的随机 ledger info。
     fn random_ledger_info() -> LedgerInfo {
         LedgerInfo::new(
             BlockInfo::new(1, 0, HashValue::random(), HashValue::random(), 0, 0, None),
@@ -579,40 +572,39 @@ mod tests {
         )
     }
 
-    /// Creates a random VoteData for epoch 1 and round 1,
-    /// extending a random block at epoch1 and round 0.
+    /// 创建 epoch 1、round 1 的随机 VoteData，扩展 epoch 1、round 0 的随机 block。
     fn random_vote_data() -> VoteData {
         VoteData::new(BlockInfo::random(1), BlockInfo::random(0))
     }
 
     #[test]
-    /// Verify that votes are properly aggregated to QC based on their LedgerInfo digest
+    /// 验证 votes 会按 LedgerInfo digest 正确聚合为 QC。
     fn test_qc_aggregation() {
         ::aptos_logger::Logger::init_for_testing();
 
-        // set up 4 validators
+        // 设置 4 个 validators。
         let (signers, validator_verifier) = random_validator_verifier(4, Some(2), false);
         let mut pending_votes = PendingVotes::new();
 
-        // create random vote from validator[0]
+        // 创建来自 validator[0] 的随机 vote。
         let li1 = random_ledger_info();
         let vote_data_1 = random_vote_data();
         let vote_data_1_author_0 =
             Vote::new(vote_data_1, signers[0].author(), li1, &signers[0]).unwrap();
 
-        // first time a new vote is added -> VoteAdded
+        // 首次加入新 vote -> VoteAdded。
         assert_eq!(
             pending_votes.insert_vote(&vote_data_1_author_0, &validator_verifier),
             VoteReceptionResult::VoteAdded(1)
         );
 
-        // same author voting for the same thing -> DuplicateVote
+        // 同一 author 为同一结果投票 -> DuplicateVote。
         assert_eq!(
             pending_votes.insert_vote(&vote_data_1_author_0, &validator_verifier),
             VoteReceptionResult::DuplicateVote
         );
 
-        // same author voting for a different result -> EquivocateVote
+        // 同一 author 为不同结果投票 -> EquivocateVote。
         let li2 = random_ledger_info();
         let vote_data_2 = random_vote_data();
         let vote_data_2_author_0 = Vote::new(
@@ -627,7 +619,7 @@ mod tests {
             VoteReceptionResult::EquivocateVote
         );
 
-        // a different author voting for a different result -> VoteAdded
+        // 不同 author 为不同结果投票 -> VoteAdded。
         let vote_data_2_author_1 = Vote::new(
             vote_data_2.clone(),
             signers[1].author(),
@@ -640,7 +632,7 @@ mod tests {
             VoteReceptionResult::VoteAdded(1)
         );
 
-        // two votes for the ledger info -> NewQuorumCertificate
+        // 同一 ledger info 获得足够 votes -> NewQuorumCertificate。
         let vote_data_2_author_2 =
             Vote::new(vote_data_2, signers[2].author(), li2, &signers[2]).unwrap();
         match pending_votes.insert_vote(&vote_data_2_author_2, &validator_verifier) {
@@ -660,11 +652,11 @@ mod tests {
     fn test_qc_aggregation_with_unverified_votes() {
         ::aptos_logger::Logger::init_for_testing();
 
-        // set up 4 validators
+        // 设置 validators。
         let (signers, validator_verifier) = random_validator_verifier(7, Some(3), false);
         let mut pending_votes = PendingVotes::new();
 
-        // create random vote from validator[0]
+        // 创建来自 validator[0] 的随机 vote。
         let mut li = random_ledger_info();
         let vote_data = random_vote_data();
         li.set_consensus_data_hash(vote_data.hash());
@@ -711,14 +703,14 @@ mod tests {
         )
         .unwrap();
 
-        // first time a new vote is added -> VoteAdded
+        // 首次加入新 vote -> VoteAdded。
         assert_eq!(
             pending_votes.insert_vote(&vote_0, &validator_verifier),
             VoteReceptionResult::VoteAdded(1)
         );
         partial_sigs.add_signature(signers[0].author(), vote_0.signature().clone());
 
-        // same author voting for the same thing -> DuplicateVote
+        // 同一 author 为同一结果投票 -> DuplicateVote。
         assert_eq!(
             pending_votes.insert_vote(&vote_0, &validator_verifier),
             VoteReceptionResult::DuplicateVote
@@ -792,11 +784,11 @@ mod tests {
     fn test_2chain_tc_aggregation() {
         ::aptos_logger::Logger::init_for_testing();
 
-        // set up 4 validators
+        // 设置 4 个 validators。
         let (signers, validator_verifier) = random_validator_verifier(4, None, false);
         let mut pending_votes = PendingVotes::new();
 
-        // submit a new vote from validator[0] -> VoteAdded
+        // 提交来自 validator[0] 的新 vote -> VoteAdded。
         let li0 = random_ledger_info();
         let vote0 = random_vote_data();
         let mut vote0_author_0 = Vote::new(vote0, signers[0].author(), li0, &signers[0]).unwrap();
@@ -806,7 +798,7 @@ mod tests {
             VoteReceptionResult::VoteAdded(1)
         );
 
-        // submit the same vote but enhanced with a timeout -> VoteAdded
+        // 提交同一 vote，但补充 timeout 签名 -> VoteAdded。
         let timeout = vote0_author_0.generate_2chain_timeout(certificate_for_genesis());
         let signature = timeout.sign(&signers[0]).unwrap();
         vote0_author_0.add_2chain_timeout(timeout, signature);
@@ -816,7 +808,7 @@ mod tests {
             VoteReceptionResult::VoteAdded(1)
         );
 
-        // another vote for a different block cannot form a TC if it doesn't have a timeout signature
+        // 另一个 block 的 vote 如果没有 timeout 签名，不能形成 TC。
         let li1 = random_ledger_info();
         let vote1 = random_vote_data();
         let mut vote1_author_1 = Vote::new(vote1, signers[1].author(), li1, &signers[1]).unwrap();
@@ -825,7 +817,7 @@ mod tests {
             VoteReceptionResult::VoteAdded(1)
         );
 
-        // if that vote is now enhanced with a timeout signature -> EchoTimeout.
+        // 如果该 vote 现在补充 timeout 签名 -> EchoTimeout。
         let timeout = vote1_author_1.generate_2chain_timeout(certificate_for_genesis());
         let signature = timeout.sign(&signers[1]).unwrap();
         vote1_author_1.add_2chain_timeout(timeout, signature);
@@ -842,7 +834,7 @@ mod tests {
         let vote2 = random_vote_data();
         let mut vote2_author_2 = Vote::new(vote2, signers[2].author(), li2, &signers[2]).unwrap();
 
-        // if that vote is now enhanced with a timeout signature -> NewTimeoutCertificate.
+        // 如果该 vote 现在补充 timeout 签名 -> NewTimeoutCertificate。
         let timeout = vote2_author_2.generate_2chain_timeout(certificate_for_genesis());
         let signature = timeout.sign(&signers[2]).unwrap();
         vote2_author_2.add_2chain_timeout(timeout, signature);

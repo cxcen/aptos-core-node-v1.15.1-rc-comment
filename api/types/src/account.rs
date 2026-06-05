@@ -7,9 +7,9 @@ use poem_openapi::Object;
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 use std::{fmt::Debug, str::FromStr};
 
-/// Account data
+/// 账户数据的 API 表示。
 ///
-/// A simplified version of the onchain Account resource
+/// 这是链上 Account resource 的简化 REST 视图，只暴露客户端常用字段。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct AccountData {
     pub sequence_number: U64,
@@ -26,7 +26,7 @@ impl From<AccountResource> for AccountData {
     }
 }
 
-/// An Enum for referencing an asset type, either coin or fungible asset.
+/// 引用 asset type 的枚举，可表示 coin 或 fungible asset。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetType {
     Coin(MoveStructTag),

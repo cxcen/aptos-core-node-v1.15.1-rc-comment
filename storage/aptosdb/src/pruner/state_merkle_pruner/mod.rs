@@ -35,15 +35,25 @@ use std::{
     sync::{atomic::Ordering, Arc},
 };
 
-/// Responsible for pruning the state tree.
+/// 状态 Merkle 树裁剪器。
+///
+/// 该 pruner 通过 stale node index 删除过期 Jellyfish Merkle 节点。metadata pruner 负责扫描
+/// metadata DB 中的 stale index 并记录整体 progress，分片 pruner 负责各 shard 中的实际节点删除。
+/// 只有 metadata 和所有 shard 在同一目标范围内成功后，整体 progress 才会推进。
 pub struct StateMerklePruner<S> {
-    /// Keeps track of the target version that the pruner needs to achieve.
+    /// pruner 需要追到的目标版本。
+    ///
+    /// manager 更新、worker 读取和测试等待会并发访问；`SeqCst` 让目标与 progress 的观察保持
+    /// 单一顺序，便于关闭和恢复判断，不负责 RocksDB 写入的正确性同步。
     target_version: AtomicVersion,
-    /// Overall progress, updated when the whole version is done.
+    /// 整体 progress，仅当某个版本范围在 metadata 和全部 shard 上完成后更新。
+    ///
+    /// `SeqCst` 用于线程间观察顺序；持久化进度仍由 metadata pruner 写入数据库来保证重启恢复。
     progress: AtomicVersion,
 
+    /// 负责 metadata DB 中 stale index 和 pruner progress 的裁剪器。
     metadata_pruner: StateMerkleMetadataPruner<S>,
-    // Non-empty iff sharding is enabled.
+    // 仅在启用分片时非空；未分片布局的状态树节点全部在 metadata DB 路径处理。
     shard_pruners: Vec<StateMerkleShardPruner<S>>,
 
     _phantom: PhantomData<S>,
@@ -58,7 +68,7 @@ where
     }
 
     fn prune(&self, batch_size: usize) -> Result<Version> {
-        // TODO(grao): Consider separate pruner metrics, and have a label for pruner name.
+        // TODO(grao): 为不同 state merkle pruner 拆分指标，并使用 pruner name 作为 label。
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["state_merkle_pruner__prune"]);
         let mut progress = self.progress();
         let target_version = self.target_version();

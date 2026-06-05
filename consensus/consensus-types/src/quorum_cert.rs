@@ -16,9 +16,11 @@ use std::fmt::{Display, Formatter};
 
 #[derive(Deserialize, Serialize, Clone, Debug, Eq, PartialEq)]
 pub struct QuorumCert {
-    /// The vote information is certified by the quorum.
+    /// 被 quorum 认证的投票数据，描述 proposed block 和 parent block 的排序关系。
     vote_data: VoteData,
-    /// The signed LedgerInfo of a committed block that carries the data about the certified block.
+    /// 聚合签名后的 `LedgerInfo`。
+    /// 对普通 QC 而言，它证明 `vote_data` 已被足够投票者签名；其中 `commit_info`
+    /// 只有在 3-chain/2-chain 规则满足时才表示实际提交边界。
     signed_ledger_info: LedgerInfoWithSignatures,
 }
 
@@ -71,16 +73,15 @@ impl QuorumCert {
         self.ledger_info().ledger_info().commit_info()
     }
 
-    /// If the QC commits reconfiguration and starts a new epoch
+    /// 判断该 QC 携带的 `LedgerInfo` 是否提交 reconfiguration 并开启新 epoch。
     pub fn ends_epoch(&self) -> bool {
         self.signed_ledger_info.ledger_info().ends_epoch()
     }
 
-    /// QuorumCert for the genesis block deterministically generated from end-epoch LedgerInfo:
-    /// - the ID of the block is determined by the generated genesis block.
-    /// - the accumulator root hash of the LedgerInfo is set to the last executed state of previous
-    ///   epoch.
-    /// - the map of signatures is empty because genesis block is implicitly agreed.
+    /// 从上一 epoch 的结束 `LedgerInfo` 确定性生成 genesis 区块 QC：
+    /// - 区块 id 来自生成后的 genesis 区块。
+    /// - `LedgerInfo` 的 accumulator root hash 继承上一 epoch 的最后执行状态。
+    /// - 签名集合为空，因为 genesis 区块由 epoch 切换隐式达成一致。
     pub fn certificate_for_genesis_from_ledger_info(
         ledger_info: &LedgerInfo,
         genesis_id: HashValue,
@@ -122,9 +123,8 @@ impl QuorumCert {
             self.ledger_info().ledger_info().consensus_data_hash() == vote_hash,
             "Quorum Cert's hash mismatch LedgerInfo"
         );
-        // Genesis's QC is implicitly agreed upon, it doesn't have real signatures.
-        // If someone sends us a QC on a fake genesis, it'll fail to insert into BlockStore
-        // because of the round constraint.
+        // Genesis QC 是隐式认可的，不携带真实签名。
+        // 若远端伪造 genesis QC，后续插入 BlockStore 时还会被 round 约束拦截。
         if self.certified_block().round() == 0 {
             ensure!(
                 self.parent_block() == self.certified_block(),

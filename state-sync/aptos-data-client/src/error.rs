@@ -6,7 +6,10 @@ use thiserror::Error;
 
 pub type Result<T, E = Error> = ::std::result::Result<T, E>;
 
-/// An error returned by the Aptos Data Client for failed API calls.
+/// Aptos Data Client API 调用失败时返回的错误。
+///
+/// 这些错误只覆盖 data client 层的网络、路由、响应形态和可用性问题。payload 的账本证明、
+/// 版本连续性和执行语义错误通常由上层验证后通过 `ResponseCallback` 反馈给 peer 评分。
 #[derive(Clone, Debug, Deserialize, Error, PartialEq, Eq, Serialize)]
 pub enum Error {
     #[error("The requested data is unavailable and cannot be found! Error: {0}")]
@@ -28,7 +31,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns a summary label for the error
+    /// 返回用于日志和指标聚合的错误 label。
     pub fn get_label(&self) -> &'static str {
         match self {
             Self::DataIsUnavailable(_) => "data_is_unavailable",
@@ -42,7 +45,7 @@ impl Error {
         }
     }
 
-    /// Returns true iff the error is a timeout error
+    /// 判断该错误是否表示等待 peer 响应超时。
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::TimeoutWaitingForResponse(_))
     }

@@ -5,6 +5,11 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! unit test 专用 native。
+//!
+//! `create_signers_for_testing` 只在 testing feature 下注册；它从尾部弹出 signer 数量，
+//! 构造 deterministic master signer vector 并通过 `SmallVec` 返回。该路径不用于链上执行。
+
 use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeResult,
 };

@@ -1,17 +1,30 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 共识链上配置的 Rust 表示。
+//!
+//! 这些配置决定节点在一个 epoch 内使用 Jolteon、DAG、Quorum Store、
+//! validator transaction、随机数检查和 execution pool 的方式。它们由链上治理
+//! 写入，并被所有 validator 读取；默认值与缺失配置回退必须保持历史回放语义，
+//! 否则可能让不同节点在同一 block/round 上采取不同共识或执行路径。
+
 use crate::{block_info::Round, on_chain_config::OnChainConfig};
 use anyhow::{format_err, Result};
 use move_core_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Default Window Size for Execution Pool.
-/// This describes the number of blocks in the Execution Pool Window
+/// Execution Pool 的默认窗口大小。
+///
+/// `None` 表示使用旧路径；`Some(n)` 表示共识可同时管理最近 `n` 个待执行块。
 pub const DEFAULT_WINDOW_SIZE: Option<u64> = None;
 pub const DEFAULT_ENABLED_WINDOW_SIZE: Option<u64> = Some(1);
 
+/// 当前 epoch 的共识算法及关键子开关。
+///
+/// `quorum_store_enabled` 和 `order_vote_enabled` 会改变 block payload 传播与投票
+/// 结构；`DAG` 变体则进入另一套共识驱动逻辑。调用方必须通过枚举变体判断支持
+/// 的方法，不能把 Jolteon-only 字段套用到 DAG 上。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum ConsensusAlgorithmConfig {
     Jolteon {
@@ -126,9 +139,9 @@ const VTXN_CONFIG_PER_BLOCK_LIMIT_TOTAL_BYTES_DEFAULT: u64 = 2097152; //2MB
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum ValidatorTxnConfig {
-    /// Disabled. In Jolteon, it also means to not use `BlockType::ProposalExt`.
+    /// 关闭 validator transaction。在 Jolteon 中也意味着不使用 `BlockType::ProposalExt`。
     V0,
-    /// Enabled. Per-block vtxn count and their total bytes are limited.
+    /// 启用 validator transaction，并对每个 block 的数量与总字节数设上限。
     V1 {
         per_block_limit_txn_count: u64,
         per_block_limit_total_bytes: u64,
@@ -186,7 +199,11 @@ impl ValidatorTxnConfig {
     }
 }
 
-/// The on-chain consensus config, in order to be able to add fields, we use enum to wrap the actual struct.
+/// 链上共识配置。
+///
+/// 使用版本化 enum 是为了在不破坏历史 BCS 布局的前提下追加字段。新增版本应保留
+/// 旧版本访问器的安全回退语义，特别是 quorum store、validator transaction 和
+/// randomness check 这类会改变共识消息内容或执行调度的开关。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum OnChainConsensusConfig {
     V1(ConsensusConfigV1),
@@ -198,20 +215,23 @@ pub enum OnChainConsensusConfig {
     V4 {
         alg: ConsensusAlgorithmConfig,
         vtxn: ValidatorTxnConfig,
-        // Execution pool block window
+        // Execution Pool 管理的 block 窗口。
         window_size: Option<u64>,
     },
     V5 {
         alg: ConsensusAlgorithmConfig,
         vtxn: ValidatorTxnConfig,
-        // Execution pool block window
+        // Execution Pool 管理的 block 窗口。
         window_size: Option<u64>,
-        // Whether to check if we can skip generating randomness for blocks
+        // 是否检查某些 block 可跳过随机数生成。该开关会影响共识随机数路径。
         rand_check_enabled: bool,
     },
 }
 
-/// The public interface that exposes all values with safe fallback.
+/// 对外暴露配置值的访问层。
+///
+/// 这里的方法把旧版本、缺失字段和新版本统一成调用方可消费的语义；回退值必须
+/// 体现旧链上行为，而不是当前 genesis 默认行为。
 impl OnChainConsensusConfig {
     pub fn default_for_genesis() -> Self {
         Self::V5 {
@@ -222,7 +242,7 @@ impl OnChainConsensusConfig {
         }
     }
 
-    /// The number of recent rounds that don't count into reputations.
+    /// 最近多少个 round 不计入 leader reputation 统计。
     pub fn leader_reputation_exclude_round(&self) -> u64 {
         match self {
             Self::V1(config) | Self::V2(config) => config.exclude_round,
@@ -232,13 +252,12 @@ impl OnChainConsensusConfig {
         }
     }
 
-    /// Decouple execution from consensus or not.
+    /// 是否把执行从共识主流程中解耦。
     pub fn decoupled_execution(&self) -> bool {
         true
     }
 
-    // Trim the list of failed authors from immediatelly preceeding rounds
-    // to this max size.
+    // 将紧邻前序 round 的失败 author 列表裁剪到这个最大长度。
     pub fn max_failed_authors_to_store(&self) -> usize {
         match self {
             Self::V1(config) | Self::V2(config) => config.max_failed_authors_to_store,
@@ -248,7 +267,7 @@ impl OnChainConsensusConfig {
         }
     }
 
-    // Type and configuration used for proposer election.
+    // proposer election 使用的算法与参数。
     pub fn proposer_election_type(&self) -> &ProposerElectionType {
         match self {
             Self::V1(config) | Self::V2(config) => &config.proposer_election_type,
@@ -313,7 +332,7 @@ impl OnChainConsensusConfig {
     pub fn disable_validator_txns(&mut self) {
         match self {
             Self::V1(_) | Self::V2(_) => {
-                // vtxn not supported. No-op.
+                // 旧版本不支持 vtxn，保持 no-op 以避免改变历史配置语义。
             },
             Self::V3 { vtxn, .. } | Self::V4 { vtxn, .. } | Self::V5 { vtxn, .. } => {
                 *vtxn = ValidatorTxnConfig::V0;
@@ -413,14 +432,15 @@ impl OnChainConsensusConfig {
                 *rand_check_enabled = false;
             },
             _ => {
-                // rand_check not supported. No-op.
+                // 旧版本不支持 rand_check，保持 no-op 以避免改变历史配置语义。
             },
         }
     }
 }
 
-/// This is used when on-chain config is not initialized.
-/// TODO: rename to "default_if_missing()" to be consistent with others?
+/// 链上配置尚未初始化时的回退值。
+///
+/// TODO: 可考虑重命名为 `default_if_missing()` 以和其他配置保持一致。
 impl Default for OnChainConsensusConfig {
     fn default() -> Self {
         Self::V4 {
@@ -435,13 +455,14 @@ impl OnChainConfig for OnChainConsensusConfig {
     const MODULE_IDENTIFIER: &'static str = "consensus_config";
     const TYPE_IDENTIFIER: &'static str = "ConsensusConfig";
 
-    /// The Move resource is
+    /// Move 资源形如：
     /// ```ignore
     /// struct AptosConsensusConfig has copy, drop, store {
     ///    config: vector<u8>,
     /// }
     /// ```
-    /// so we need two rounds of bcs deserilization to turn it back to OnChainConsensusConfig
+    /// 因此需要两轮 BCS 反序列化：先取出 `vector<u8>`，再解出
+    /// `OnChainConsensusConfig`。
     fn deserialize_into_config(bytes: &[u8]) -> Result<Self> {
         let raw_bytes: Vec<u8> = bcs::from_bytes(bytes)?;
         bcs::from_bytes(&raw_bytes)
@@ -452,7 +473,7 @@ impl OnChainConfig for OnChainConsensusConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ConsensusConfigV1 {
     pub decoupled_execution: bool,
-    // Deprecated and unused, cannot be renamed easily, due to yaml on framework_upgrade test
+    // 已废弃且未使用；framework_upgrade 测试依赖 YAML 字段名，不能轻易改名。
     pub back_pressure_limit: u64,
     pub exclude_round: u64,
     pub proposer_election_type: ProposerElectionType,
@@ -472,10 +493,8 @@ impl Default for ConsensusConfigV1 {
                     inactive_weight: 10,
                     failed_weight: 1,
                     failure_threshold_percent: 10, // = 10%
-                    // In each round we get stastics for the single proposer
-                    // and large number of validators. So the window for
-                    // the proposers needs to be significantly larger
-                    // to have enough useful statistics.
+                    // 每个 round 只有一个 proposer，但有大量 validator 投票统计。
+                    // proposer 窗口需要显著更大，才能积累足够有用的样本。
                     proposer_window_num_validators_multiplier: 10,
                     voter_window_num_validators_multiplier: 1,
                     weight_by_voting_power: true,
@@ -487,34 +506,29 @@ impl Default for ConsensusConfigV1 {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")] // cannot use tag = "type" as nested enums cannot work, and bcs doesn't support it
+#[serde(rename_all = "snake_case")] // 嵌套 enum 不能可靠使用 `tag = "type"`，BCS 也不支持。
 pub enum ProposerElectionType {
-    // Choose the smallest PeerId as the proposer
-    // with specified param contiguous_rounds
+    // 选择最小 PeerId 作为 proposer，并按参数连续出块若干 round。
     FixedProposer(u32),
-    // Round robin rotation of proposers
-    // with specified param contiguous_rounds
+    // 轮转 proposer，并按参数连续出块若干 round。
     RotatingProposer(u32),
-    // Committed history based proposer election
+    // 基于已提交历史的 proposer election。
     LeaderReputation(LeaderReputationType),
-    // Pre-specified proposers for each round,
-    // or default proposer if round proposer not
-    // specified
+    // 为指定 round 预设 proposer；未指定时回退到默认 proposer。
     RoundProposer(HashMap<Round, AccountAddress>),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaderReputationType {
-    // Proposer election based on whether nodes succeeded or failed
-    // their proposer election rounds, and whether they voted.
+    // 根据节点在 proposer round 的成败以及是否投票来选择 proposer。
     // Version 1:
-    // * use reputation window from stale end
-    // * simple (predictable) seed
+    // * 从较旧端取 reputation window
+    // * 使用简单且可预测的 seed
     ProposerAndVoter(ProposerAndVoterConfig),
     // Version 2:
-    // * use reputation window from recent end
-    // * unpredictable seed, based on root hash
+    // * 从较新端取 reputation window
+    // * 使用基于 root hash 的不可预测 seed
     ProposerAndVoterV2(ProposerAndVoterConfig),
 }
 

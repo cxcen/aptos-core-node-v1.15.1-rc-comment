@@ -7,7 +7,7 @@ use move_core_types::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Struct that represents a Withdraw event.
+/// 表示 fungible_asset 模块 `Withdraw` 事件。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WithdrawFAEvent {
     pub store: AccountAddress,
@@ -21,7 +21,7 @@ impl MoveStructType for WithdrawFAEvent {
     const STRUCT_NAME: &'static IdentStr = ident_str!("Withdraw");
 }
 
-/// Struct that represents a Deposit event.
+/// 表示 fungible_asset 模块 `Deposit` 事件。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DepositFAEvent {
     pub store: AccountAddress,

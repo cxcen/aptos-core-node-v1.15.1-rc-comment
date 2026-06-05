@@ -9,6 +9,12 @@ use aptos_infallible::RwLock;
 use aptos_storage_interface::{db_ensure as ensure, db_other_bail, AptosDbError};
 use aptos_types::transaction::Version;
 use std::collections::{hash_map::Entry, BTreeSet, HashMap};
+
+/// 测试和 fuzzing 使用的内存版 JMT 存储。
+///
+/// 它同时保存节点表和 stale node index，用 `RwLock` 模拟 AptosDB 的读写边界。
+/// `allow_overwrite` 只用于需要覆盖同一 `NodeKey` 的测试场景；默认情况下写入已存在节点会
+/// 断言失败，以捕获 JMT 写路径意外重用 key 的问题。
 pub struct MockTreeStore<K> {
     data: RwLock<(HashMap<NodeKey, Node<K>>, BTreeSet<StaleNodeIndex>)>,
     allow_overwrite: bool,
@@ -113,8 +119,8 @@ where
     pub fn purge_stale_nodes(&self, min_readable_version: Version) -> Result<()> {
         let mut wlocked = self.data.write();
 
-        // Only records retired before or at `min_readable_version` can be purged in order
-        // to keep that version still readable.
+        // 只有在 `min_readable_version` 及更早版本已经变 stale 的节点才能删除；
+        // 这样仍可读取保留窗口内的版本。
         let to_prune = wlocked
             .1
             .iter()

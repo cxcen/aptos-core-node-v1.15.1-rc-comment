@@ -12,19 +12,21 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{Debug, Display, Formatter};
 
 #[derive(Deserialize, Serialize, Clone, Eq, PartialEq)]
-/// This struct describes basic synchronization metadata.
+/// `SyncInfo` 描述一个节点随消息携带的同步元数据。
+/// 它同时暴露最高排序证明、最高 ordered-only 证明、最高已提交证明和可选 timeout 证明；
+/// 接收方用这些信息决定是否需要同步，但不会仅凭消息存在就认定新区块已提交。
 pub struct SyncInfo {
-    /// Highest quorum certificate known to the peer.
+    /// 发送方已知的最高 QC，证明某个区块已被 quorum 排序。
     highest_quorum_cert: QuorumCert,
-    /// Highest ordered cert known to the peer.
+    /// 发送方已知的最高 ordered cert，只证明排序边界，不一定包含执行结果。
     highest_ordered_cert: Option<WrappedLedgerInfo>,
-    /// Highest commit cert (ordered cert with execution result) known to the peer.
+    /// 发送方已知的最高 commit cert，即已带执行结果的 ordered cert。
     highest_commit_cert: WrappedLedgerInfo,
-    /// Optional highest timeout certificate if available.
+    /// 可选的最高 2-chain timeout certificate。
     highest_2chain_timeout_cert: Option<TwoChainTimeoutCertificate>,
 }
 
-// this is required by structured log
+// 结构化日志依赖 `Debug` 输出与 `Display` 保持一致。
 impl Debug for SyncInfo {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "{}", self)
@@ -54,7 +56,7 @@ impl SyncInfo {
         highest_commit_cert: WrappedLedgerInfo,
         highest_2chain_timeout_cert: Option<TwoChainTimeoutCertificate>,
     ) -> Self {
-        // No need to include HTC if it's lower than HQC
+        // 若 HTC round 不高于 HQC round，HQC 已足够推进，不必携带 HTC。
         let highest_2chain_timeout_cert = highest_2chain_timeout_cert
             .filter(|tc| tc.round() > highest_quorum_cert.certified_block().round());
 
@@ -89,12 +91,12 @@ impl SyncInfo {
         )
     }
 
-    /// Highest quorum certificate
+    /// 返回最高 QC。
     pub fn highest_quorum_cert(&self) -> &QuorumCert {
         &self.highest_quorum_cert
     }
 
-    /// Highest ordered certificate
+    /// 返回最高 ordered cert；旧路径没有显式 HOC 时退化为 HQC 的包装。
     pub fn highest_ordered_cert(&self) -> WrappedLedgerInfo {
         if let Some(cert) = &self.highest_ordered_cert {
             cert.clone()
@@ -103,12 +105,12 @@ impl SyncInfo {
         }
     }
 
-    /// Highest ledger info
+    /// 返回最高 commit cert。
     pub fn highest_commit_cert(&self) -> &WrappedLedgerInfo {
         &self.highest_commit_cert
     }
 
-    /// Highest 2-chain timeout certificate
+    /// 返回最高 2-chain timeout certificate。
     pub fn highest_2chain_timeout_cert(&self) -> Option<&TwoChainTimeoutCertificate> {
         self.highest_2chain_timeout_cert.as_ref()
     }
@@ -130,7 +132,7 @@ impl SyncInfo {
         self.highest_commit_cert().commit_info().round()
     }
 
-    /// The highest round the SyncInfo carries.
+    /// 返回 `SyncInfo` 携带的最高 round，取最高 QC round 与最高 timeout round 的较大值。
     pub fn highest_round(&self) -> Round {
         std::cmp::max(self.highest_certified_round(), self.highest_timeout_round())
     }
@@ -174,7 +176,7 @@ impl SyncInfo {
             "HLI has empty commit info"
         );
 
-        // we don't have execution in unit tests, so this check would fail
+        // 单元测试中没有真实执行结果，因此该检查会失败。
         #[cfg(not(any(test, feature = "fuzzing")))]
         {
             ensure!(
@@ -193,7 +195,7 @@ impl SyncInfo {
                     .context("Fail to verify ordered certificate")
             })
             .and_then(|_| {
-                // we do not verify genesis ledger info
+                // genesis ledger info 是隐式认可的，不验证签名集合。
                 if self.highest_commit_cert.commit_info().round() > 0 {
                     self.highest_commit_cert
                         .verify(validator)

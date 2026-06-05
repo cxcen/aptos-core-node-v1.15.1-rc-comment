@@ -48,6 +48,11 @@ use tokio_retry::strategy::ExponentialBackoff;
 pub type Sender<T> = UnboundedSender<T>;
 pub type Receiver<T> = UnboundedReceiver<T>;
 
+/// 随机数生成子协议的 epoch 内 manager。
+///
+/// 它连接三条流：已排序 block 输入、rand 网络 RPC、以及 `RandStore` 后台聚合结果。
+/// manager 负责广播本地 augmented data 和 rand share、请求缺失 share、把已得到随机数的
+/// block 前缀送回执行流水线。密码学验证和阈值判断分别委托给消息 `verify` 与 `RandStore`。
 pub struct RandManager<S: TShare, D: TAugmentedData> {
     author: Author,
     epoch_state: Arc<EpochState>,
@@ -56,16 +61,16 @@ pub struct RandManager<S: TShare, D: TAugmentedData> {
     reliable_broadcast: Arc<ReliableBroadcast<RandMessage<S, D>, ExponentialBackoff>>,
     network_sender: Arc<NetworkSender>,
 
-    // local channel received from rand_store for aggregation results
+    // 从 rand_store 后台聚合任务接收 Success/Skip 决策。
     decision_rx: Receiver<AggregationResult>,
-    // downstream channels
+    // 向下游执行流水线发送随机数已就绪的 ordered blocks。
     outgoing_blocks: Sender<OrderedBlocks>,
-    // local state
+    // 当前 epoch 的本地随机数状态。
     rand_store: Arc<Mutex<RandStore<S>>>,
     aug_data_store: AugDataStore<D>,
     block_queue: BlockQueue,
 
-    // sender for aggregation results, shared with rand_store and skip listeners
+    // 聚合结果 sender，由 rand_store 和 skip 监听任务共享。
     decision_tx: Sender<AggregationResult>,
 }
 
@@ -126,10 +131,8 @@ impl<S: TShare, D: TAugmentedData> RandManager<S, D> {
         let rounds: Vec<u64> = blocks.ordered_blocks.iter().map(|b| b.round()).collect();
         debug!(rounds = rounds, "Processing incoming blocks.");
 
-        // Create rand_check shared futures from the pipeline's has_rand_txns_fut.
-        // Uses has_rand_txns_fut which resolves early (before randomness aggregation)
-        // to avoid deadlock: rand_check_fut waits for randomness, but aggregation
-        // waits for rand_check_fut to know if randomness is needed.
+        // 从 pipeline 的 has_rand_txns_fut 创建可 clone 的 rand_check future。该 future 会在随机数
+        // 聚合前解析，用来避免循环等待：聚合路径需要知道 block 是否需要随机数，而执行路径会等待随机数。
         let broadcast_handles: Vec<_> = blocks
             .ordered_blocks
             .iter()
@@ -146,8 +149,7 @@ impl<S: TShare, D: TAugmentedData> RandManager<S, D> {
                                 true
                             },
                         };
-                        // If the block doesn't need randomness, send Skip to unblock it
-                        // before the share threshold is reached.
+                        // 如果 block 不含随机数交易，立即发送 Skip 解除队列阻塞，不等待 share 阈值达成。
                         if !need_rand {
                             let _ = decision_tx
                                 .unbounded_send(AggregationResult::Skip { round });
@@ -210,9 +212,7 @@ impl<S: TShare, D: TAugmentedData> RandManager<S, D> {
         };
         self.block_queue = BlockQueue::new();
         self.rand_store.lock().reset(target_round);
-        // Drain stale decision messages (Success/Skip) from previously spawned
-        // aggregation tasks and shared futures to prevent them from affecting
-        // new blocks that may arrive at the same rounds after reset.
+        // 清空 reset 前遗留聚合任务或 shared future 产生的 Success/Skip，防止同 round 的新 block 被旧决策影响。
         while matches!(self.decision_rx.try_next(), Ok(Some(_))) {}
         self.stop = matches!(signal, ResetSignal::Stop);
         let _ = tx.send(ResetAck::default());
@@ -326,7 +326,7 @@ impl<S: TShare, D: TAugmentedData> RandManager<S, D> {
             .aug_data_store
             .get_my_aug_data()
             .unwrap_or_else(|| D::generate(&self.config));
-        // Add it synchronously to avoid race that it sends to others but panics before it persists locally.
+        // 先同步写入本地存储再广播，避免“已发给别人但本地 panic 前未持久化”的恢复不一致。
         self.aug_data_store
             .add_aug_data(data.clone())
             .expect("Add self aug data should succeed");
@@ -426,7 +426,7 @@ impl<S: TShare, D: TAugmentedData> RandManager<S, D> {
                             match result {
                                 Ok(maybe_share) => {
                                     let share = maybe_share.unwrap_or_else(|| {
-                                        // reproduce previous share if not found
+                                        // 如果本地没有缓存 self share，则按相同 metadata 重建并写回，支持恢复后的请求响应。
                                         let share = S::generate(&self.config, request.rand_metadata().clone());
                                         self.rand_store.lock().add_share(share.clone()).expect("Add self share should succeed");
                                         share

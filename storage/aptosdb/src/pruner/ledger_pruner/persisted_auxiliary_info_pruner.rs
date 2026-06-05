@@ -12,6 +12,10 @@ use aptos_storage_interface::Result;
 use aptos_types::transaction::Version;
 use std::sync::Arc;
 
+/// 清理 persisted auxiliary info 的 ledger 子 pruner。
+///
+/// auxiliary info 与交易版本一一对应，但不参与 state root 计算。进度推进后，
+/// 对已裁剪版本的辅助信息查询会失败；它不能影响已经提交的 ledger/state 版本一致性。
 #[derive(Debug)]
 pub struct PersistedAuxiliaryInfoPruner {
     ledger_db: Arc<LedgerDb>,
@@ -24,6 +28,7 @@ impl DBSubPruner for PersistedAuxiliaryInfoPruner {
 
     fn prune(&self, current_progress: Version, target_version: Version) -> Result<()> {
         let mut batch = SchemaBatch::new();
+        // 删除数据与推进子 pruner progress 写入同一个 batch，避免重启后重复扫描已删除范围。
         PersistedAuxiliaryInfoDb::prune(current_progress, target_version, &mut batch)?;
         batch.put::<DbMetadataSchema>(
             &DbMetadataKey::PersistedAuxiliaryInfoPrunerProgress,
@@ -36,6 +41,7 @@ impl DBSubPruner for PersistedAuxiliaryInfoPruner {
 }
 
 impl PersistedAuxiliaryInfoPruner {
+    /// 创建子 pruner，并在启动时追平 ledger pruner 的全局 metadata progress。
     pub(in crate::pruner) fn new(
         ledger_db: Arc<LedgerDb>,
         metadata_progress: Version,

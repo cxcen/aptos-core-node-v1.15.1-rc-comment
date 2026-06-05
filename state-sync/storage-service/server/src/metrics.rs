@@ -9,7 +9,7 @@ use aptos_metrics_core::{
 use once_cell::sync::Lazy;
 use std::time::Instant;
 
-/// Useful metric constants for the storage service
+/// storage service 使用的稳定指标 label 常量。
 pub const LRU_CACHE_HIT: &str = "lru_cache_hit";
 pub const LRU_CACHE_PROBE: &str = "lru_cache_probe";
 pub const OPTIMISTIC_FETCH_ADD: &str = "optimistic_fetch_add";
@@ -23,13 +23,13 @@ pub const SUBSCRIPTION_NEW_STREAM: &str = "subscription_new_stream";
 pub const TRUNCATION_FOR_SIZE: &str = "size_truncation";
 pub const TRUNCATION_FOR_TIME: &str = "time_truncation";
 
-// Latency buckets for request processing latencies (seconds)
+// 请求处理耗时 histogram buckets，单位为秒。
 const REQUEST_PROCESSING_LATENCY_BUCKETS_SECS: &[f64] = &[
     0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 40.0,
     60.0, 120.0, 180.0, 240.0, 300.0,
 ];
 
-/// Gauge for tracking the number of actively ignored peers
+/// 当前处于 ignored 状态的 peer 数量。
 pub static IGNORED_PEER_COUNT: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "aptos_storage_service_server_ignored_peer_count",
@@ -39,7 +39,7 @@ pub static IGNORED_PEER_COUNT: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for lru cache events in the storage service (server-side)
+/// storage service server 侧 LRU cache 事件计数。
 pub static LRU_CACHE_EVENT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_storage_service_server_lru_cache",
@@ -49,8 +49,7 @@ pub static LRU_CACHE_EVENT: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for the number of times a storage response overflowed
-/// the network frame limit size or storage read time.
+/// storage response 因网络 frame 大小或 storage read 时间限制被截断的次数。
 pub static NETWORK_FRAME_OVERFLOW: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_storage_service_server_network_frame_overflow",
@@ -60,7 +59,7 @@ pub static NETWORK_FRAME_OVERFLOW: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Gauge for tracking the number of active optimistic fetches
+/// 当前 active optimistic fetch 数量。
 pub static OPTIMISTIC_FETCH_COUNT: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "aptos_storage_service_server_optimistic_fetch_count",
@@ -70,7 +69,7 @@ pub static OPTIMISTIC_FETCH_COUNT: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for optimistic fetch request events
+/// optimistic fetch 请求生命周期事件计数。
 pub static OPTIMISTIC_FETCH_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_storage_service_server_optimistic_fetch_event",
@@ -80,7 +79,7 @@ pub static OPTIMISTIC_FETCH_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Time it takes to process an optimistic fetch request
+/// optimistic fetch 请求从挂起到回复的处理耗时。
 pub static OPTIMISTIC_FETCH_LATENCIES: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_storage_service_server_optimistic_fetch_latency",
@@ -91,7 +90,7 @@ pub static OPTIMISTIC_FETCH_LATENCIES: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for pending network events to the storage service (server-side)
+/// storage service server 侧 pending network events 计数。
 pub static PENDING_STORAGE_SERVER_NETWORK_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_storage_service_server_pending_network_events",
@@ -101,7 +100,7 @@ pub static PENDING_STORAGE_SERVER_NETWORK_EVENTS: Lazy<IntCounterVec> = Lazy::ne
     .unwrap()
 });
 
-/// Counter for storage service errors encountered
+/// storage service 处理过程中遇到的错误计数。
 pub static STORAGE_ERRORS_ENCOUNTERED: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_storage_service_server_errors",
@@ -111,7 +110,7 @@ pub static STORAGE_ERRORS_ENCOUNTERED: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for rate limited storage service requests
+/// 被 peer 速率限制拒绝的 storage service 请求计数。
 pub static STORAGE_REQUESTS_RATE_LIMITED: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_storage_service_server_requests_rate_limited",
@@ -121,7 +120,7 @@ pub static STORAGE_REQUESTS_RATE_LIMITED: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for received storage service requests
+/// 收到的 storage service 请求计数。
 pub static STORAGE_REQUESTS_RECEIVED: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_storage_service_server_requests_received",
@@ -131,7 +130,7 @@ pub static STORAGE_REQUESTS_RECEIVED: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for storage service responses sent
+/// 已发送 storage service 响应计数。
 pub static STORAGE_RESPONSES_SENT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_storage_service_server_responses_sent",
@@ -141,7 +140,7 @@ pub static STORAGE_RESPONSES_SENT: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Time it takes to read data from the storage service DB
+/// 从 storage service DB 读取数据的耗时。
 pub static STORAGE_DB_READ_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_storage_service_server_db_read_latency",
@@ -151,7 +150,7 @@ pub static STORAGE_DB_READ_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Time it takes to fetch and package a storage service response
+/// 读取并打包 storage service response 的耗时。
 pub static STORAGE_FETCH_PROCESSING_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_storage_service_server_fetch_processing_latency",
@@ -161,7 +160,7 @@ pub static STORAGE_FETCH_PROCESSING_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Time it takes to create a storage service response
+/// 创建 storage service response 的耗时。
 pub static STORAGE_RESPONSE_CREATION_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_storage_service_server_response_creation_latency",
@@ -171,7 +170,7 @@ pub static STORAGE_RESPONSE_CREATION_LATENCY: Lazy<HistogramVec> = Lazy::new(|| 
     .unwrap()
 });
 
-/// Time it takes to process a storage request
+/// 处理 storage request 的总耗时。
 pub static STORAGE_REQUEST_PROCESSING_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_storage_service_server_request_latency",
@@ -182,7 +181,7 @@ pub static STORAGE_REQUEST_PROCESSING_LATENCY: Lazy<HistogramVec> = Lazy::new(||
     .unwrap()
 });
 
-/// Time it takes to validate a storage request
+/// 验证 storage request 的耗时。
 pub static STORAGE_REQUEST_VALIDATION_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_storage_service_server_request_validation_latency",
@@ -193,7 +192,7 @@ pub static STORAGE_REQUEST_VALIDATION_LATENCY: Lazy<HistogramVec> = Lazy::new(||
     .unwrap()
 });
 
-/// Gauge for tracking the number of active subscriptions
+/// 当前 active subscriptions 数量。
 pub static SUBSCRIPTION_COUNT: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "aptos_storage_service_server_subscription_count",
@@ -203,7 +202,7 @@ pub static SUBSCRIPTION_COUNT: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for subscription events
+/// subscription 生命周期事件计数。
 pub static SUBSCRIPTION_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_storage_service_server_subscription_event",
@@ -213,7 +212,7 @@ pub static SUBSCRIPTION_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Time it takes to process a subscription request
+/// subscription request 从挂起到回复的处理耗时。
 pub static SUBSCRIPTION_LATENCIES: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_storage_service_server_subscription_latency",
@@ -224,35 +223,35 @@ pub static SUBSCRIPTION_LATENCIES: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Increments the chunk truncation counter for the given response
+/// 为指定响应类型增加 chunk 截断计数。
 pub fn increment_chunk_truncation_counter(truncation_reason: &str, response_type: &str) {
     NETWORK_FRAME_OVERFLOW
         .with_label_values(&[truncation_reason, response_type])
         .inc()
 }
 
-/// Increments the given counter with the provided label values.
+/// 使用网络和业务 label 增加给定 counter。
 pub fn increment_counter(counter: &Lazy<IntCounterVec>, network_id: NetworkId, label: String) {
     counter
         .with_label_values(&[network_id.as_str(), &label])
         .inc();
 }
 
-/// Sets the gauge with the specific label and value
+/// 设置带单个 label 的 gauge 值。
 pub fn set_gauge(counter: &Lazy<IntGaugeVec>, label: &str, value: u64) {
     counter.with_label_values(&[label]).set(value as i64);
 }
 
-/// Observes the duration for the given histogram and set of labels.
+/// 为给定 histogram 记录从 `start_time` 到当前的耗时。
 pub fn observe_duration(
     histogram: &Lazy<HistogramVec>,
     label_values: Vec<String>,
     start_time: Instant,
 ) {
-    // Calculate the duration since the start time
+    // 计算从起点到当前的秒级耗时。
     let duration_secs = start_time.elapsed().as_secs_f64();
 
-    // Observe the duration
+    // histogram API 需要 `&str` label slice。
     let label_values = label_values
         .iter()
         .map(|label| label.as_str())

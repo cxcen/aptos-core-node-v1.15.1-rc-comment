@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! rand 子协议网络消息。
+//!
+//! `verify` 先检查 epoch，再按消息类型验证 sender/author、share、aug data 或 certified aug data。
+//! Ack 类消息只应作为 reliable broadcast 响应出现，入站主动消息验证会拒绝这类类型。
+
 use crate::{
     network::TConsensusMsg,
     network_interface::ConsensusMsg,

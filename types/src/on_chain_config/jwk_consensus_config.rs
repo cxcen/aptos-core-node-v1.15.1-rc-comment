@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! JWK consensus 的链上配置。
+//!
+//! 该配置决定 validator 是否通过共识观察并发布 OIDC provider 的 JWK 集合。
+//! 关闭时 keyless 交易不能依赖共识更新的新 JWK；开启时 provider 列表必须来自
+//! 链上治理或兼容迁移路径，避免任意外部 URL 进入签名验证信任根。
+
 use crate::{
     jwks::SupportedOIDCProviders,
     move_any::{Any as MoveAny, Any, AsMoveAny},
@@ -11,6 +17,7 @@ use anyhow::anyhow;
 use move_core_types::value::{MoveStruct, MoveValue};
 use serde::{Deserialize, Serialize};
 
+/// JWK consensus 关闭时的 Move variant。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ConfigOff {}
 
@@ -18,12 +25,17 @@ impl AsMoveAny for ConfigOff {
     const MOVE_TYPE_NAME: &'static str = "0x1::jwk_consensus_config::ConfigOff";
 }
 
+/// 被允许参与 JWK consensus 的 OIDC provider。
+///
+/// `name` 通常对应 JWT 的 `iss`，`config_url` 指向 OIDC discovery 文档。
+/// 它只是信任根入口，实际签名仍需要匹配 provider 发布的 JWK。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct OIDCProvider {
     pub name: String,
     pub config_url: String,
 }
 
+/// JWK consensus V1 配置，包含可观察的 OIDC provider 列表。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ConfigV1 {
     pub oidc_providers: Vec<OIDCProvider>,
@@ -33,6 +45,10 @@ impl AsMoveAny for ConfigV1 {
     const MOVE_TYPE_NAME: &'static str = "0x1::jwk_consensus_config::ConfigV1";
 }
 
+/// JWK consensus 的链上状态。
+///
+/// `Off` 是安全默认值；`V1` 只表示允许 validator 观察这些 provider，
+/// 不表示某个 JWT 已通过验证。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum OnChainJWKConsensusConfig {
     Off,
@@ -59,8 +75,8 @@ impl OnChainJWKConsensusConfig {
     }
 
     pub fn default_for_genesis() -> Self {
-        // Here it is supposed to use `default_enabled()`.
-        // Using an empty list instead to avoid DDoSing the CI infra or the actual providers.
+        // 语义上这里应使用 default_enabled()；genesis/CI 使用空列表，避免测试
+        // 基础设施或真实 provider 被大量请求。
         Self::V1(ConfigV1 {
             oidc_providers: vec![],
         })
@@ -108,7 +124,10 @@ impl AsMoveValue for OnChainJWKConsensusConfig {
     }
 }
 
-/// Before `JWKConsensusConfig` is initialized, convert from `Features` and `SupportedOIDCProviders` instead.
+/// `JWKConsensusConfig` 初始化前的兼容迁移路径。
+///
+/// 旧链上状态通过 `Features::JWK_CONSENSUS` 和 `SupportedOIDCProviders` 表示
+/// provider 集合；新配置缺失时不能默认开启。
 impl From<(Option<Features>, Option<SupportedOIDCProviders>)> for OnChainJWKConsensusConfig {
     fn from(
         (features, supported_oidc_providers): (Option<Features>, Option<SupportedOIDCProviders>),

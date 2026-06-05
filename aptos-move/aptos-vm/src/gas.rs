@@ -24,15 +24,19 @@ use aptos_vm_types::{
 use move_core_types::vm_status::{StatusCode, VMStatus};
 use move_vm_runtime::ModuleStorage;
 
-/// This is used until gas version 18, which introduces a configurable entry for this.
+/// gas version 18 之前使用的治理交易大小上限；之后由链上 gas 参数配置。
 const MAXIMUM_APPROVED_TRANSACTION_SIZE_LEGACY: u64 = 1024 * 1024;
 
-/// Gas meter used in the production (validator) setup.
+/// 生产 validator 路径使用的 gas meter。
+///
+/// 它把标准 gas 代数、存储 gas 参数和内存使用跟踪组合起来；meter 只约束本次 VM 执行，
+/// 最终是否提交由交易输出和上层 executor 决定。
 pub type ProdGasMeter<'a, T> = MemoryTrackedGasMeter<StandardGasMeter<StandardGasAlgebra<'a, T>>>;
 
-/// Creates a gas meter intended for executing transactions in the production.
+/// 创建生产交易执行使用的 gas meter。
 ///
-/// The current setup consists of the standard gas meter & algebra + the memory usage tracker.
+/// 当前组合为标准 gas meter/代数加内存使用跟踪器。`block_synchronization_kill_switch`
+/// 只用于执行期间的同步中止信号，不改变 gas 参数或交易元数据。
 pub fn make_prod_gas_meter<'a, T: BlockSynchronizationKillSwitch>(
     gas_feature_version: u64,
     vm_gas_params: VMGasParameters,
@@ -89,9 +93,8 @@ pub(crate) fn check_gas(
         };
 
         if txn_bytes_len > max_txn_size_gov
-            // Ensure that it is only the approved payload that exceeds the
-            // maximum. The (unknown) user input should be restricted to the original
-            // maximum transaction size.
+            // 治理交易只允许已批准 payload 超过普通上限；未知的用户输入部分仍必须受原始
+            // transaction size 上限约束，避免借治理脚本绕过普通交易大小限制。
             || txn_bytes_len
                 > txn_metadata.script_size + txn_gas_params.max_transaction_size_in_bytes
         {
@@ -121,9 +124,7 @@ pub(crate) fn check_gas(
         ));
     }
 
-    // The submitted max gas units that the transaction can consume is greater than the
-    // maximum number of gas units bound that we have set for any
-    // transaction.
+    // 用户声明的最大 gas units 不能超过 VM 为单笔交易设置的全局上界。
     if txn_metadata.max_gas_amount() > txn_gas_params.maximum_number_of_gas_units {
         speculative_warn!(
             log_context,
@@ -139,8 +140,7 @@ pub(crate) fn check_gas(
         ));
     }
 
-    // The submitted transactions max gas units needs to be at least enough to cover the
-    // intrinsic cost of the transaction as calculated against the transaction size.
+    // 用户声明的最大 gas units 至少要覆盖按交易大小和认证器类型计算出的 intrinsic cost。
     let keyless = if txn_metadata.is_keyless() {
         KEYLESS_BASE_COST.evaluate(gas_feature_version, &gas_params.vm)
     } else {
@@ -153,8 +153,8 @@ pub(crate) fn check_gas(
     };
     let encrypted_txn_cost =
         if txn_metadata.is_encrypted_txn() && gas_feature_version >= RELEASE_V1_45 {
-            // Encrypted txns must meet a higher minimum gas unit price (priority pricing).
-            // Uses max() so encrypted floor never goes below base minimum.
+            // 加密交易需要满足更高的最低 gas unit price。这里取 `max()`，
+            // 保证加密交易下限不会低于普通交易下限。
             let encrypted_min = std::cmp::max(
                 txn_gas_params.min_price_per_gas_unit,
                 txn_gas_params.encrypted_txn_min_price_per_gas_unit,
@@ -173,7 +173,7 @@ pub(crate) fn check_gas(
                     None,
                 ));
             }
-            // Flat surcharge for decryption cost.
+            // 为解密成本收取固定附加费。
             ENCRYPTED_TXN_DECRYPTION_BASE_COST.evaluate(gas_feature_version, &gas_params.vm)
         } else {
             InternalGas::zero()
@@ -198,9 +198,9 @@ pub(crate) fn check_gas(
         ));
     }
 
-    // The submitted gas price is less than the minimum gas unit price set by the VM.
-    // NB: MIN_PRICE_PER_GAS_UNIT may equal zero, but need not in the future. Hence why
-    // we turn off the clippy warning.
+    // 用户提交的 gas price 不能低于 VM 配置的最小 gas unit price。
+    // 注意：当前 `MIN_PRICE_PER_GAS_UNIT` 可能为 0，但未来不一定如此，因此保留比较并关闭
+    // clippy 的极值比较提示。
     #[allow(clippy::absurd_extreme_comparisons)]
     let below_min_bound = txn_metadata.gas_unit_price() < txn_gas_params.min_price_per_gas_unit;
     if below_min_bound {
@@ -236,7 +236,7 @@ pub(crate) fn check_gas(
         }
     }
 
-    // The submitted gas price is greater than the maximum gas unit price set by the VM.
+    // 用户提交的 gas price 不能超过 VM 配置的最大 gas unit price。
     if txn_metadata.gas_unit_price() > txn_gas_params.max_price_per_gas_unit {
         speculative_warn!(
             log_context,
@@ -252,9 +252,8 @@ pub(crate) fn check_gas(
         ));
     }
 
-    // If this is for a potentially new account, ensure there's enough gas to cover storage, execution, and IO costs.
-    // TODO: This isn't the cleaning code, thus we localize it just here and will remove it
-    // once accountv2 is available and we no longer need to create accounts.
+    // 如果交易可能创建新账户，需要预留足够 gas 覆盖存储、执行和 IO 成本。
+    // TODO：这不是最终清理路径，因此先把逻辑局限在这里；account v2 可用且无需创建账户后移除。
     let gas_unit_price: u64 = txn_metadata.gas_unit_price().into();
     if crate::aptos_vm::should_create_account_resource(
         txn_metadata,

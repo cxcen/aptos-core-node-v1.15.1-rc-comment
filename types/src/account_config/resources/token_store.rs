@@ -11,6 +11,7 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// 表示 token v1 `TokenStore` Move 资源的 Rust 映射。
 pub struct TokenStoreResource {
     tokens: Table,
     direct_transfer: bool,
@@ -21,6 +22,7 @@ pub struct TokenStoreResource {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+/// 表示 token store 内部 table handle 集合的 Rust 映射。
 pub struct Table {
     handle: AccountAddress,
 }

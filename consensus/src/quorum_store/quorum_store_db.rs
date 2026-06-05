@@ -24,14 +24,18 @@ use aptos_types::quorum_store::BatchId;
 use std::{collections::HashMap, path::Path, time::Instant};
 
 pub trait QuorumStoreStorage: Sync + Send {
+    /// 删除已提交或过期的 V1 batch payload；ProofOfStore 可能仍在网络中流转，但本地不再保证可取回。
     fn delete_batches(&self, digests: Vec<HashValue>) -> Result<(), DbError>;
 
+    /// 启动恢复时加载所有 V1 batch。调用方负责根据 expiration 和 committed timestamp 再过滤。
     fn get_all_batches(&self) -> Result<HashMap<HashValue, PersistedValue<BatchInfo>>>;
 
+    /// 保存 V1 batch payload。QS 的恢复假设是先写 DB 后广播，因此崩溃恢复后仍可服务已广播 digest。
     fn save_batch(&self, batch: PersistedValue<BatchInfo>) -> Result<(), DbError>;
 
     fn get_batch(&self, digest: &HashValue) -> Result<Option<PersistedValue<BatchInfo>>, DbError>;
 
+    /// V2 batch 与 V1 分列族保存，避免不同 `BatchInfo` 编码互相误读。
     fn delete_batches_v2(&self, digests: Vec<HashValue>) -> Result<(), DbError>;
 
     fn get_all_batches_v2(&self) -> Result<HashMap<HashValue, PersistedValue<BatchInfoExt>>>;
@@ -50,7 +54,7 @@ pub trait QuorumStoreStorage: Sync + Send {
     fn save_batch_id(&self, epoch: u64, batch_id: BatchId) -> Result<(), DbError>;
 }
 
-/// The name of the quorum store db file
+/// quorum store DB 文件名。
 pub const QUORUM_STORE_DB_NAME: &str = "quorumstoreDB";
 
 pub struct QuorumStoreDB {
@@ -61,7 +65,7 @@ impl QuorumStoreDB {
     pub(crate) fn new<P: AsRef<Path> + Clone>(db_root_path: P) -> Self {
         let column_families = vec![BATCH_CF_NAME, BATCH_ID_CF_NAME, BATCH_V2_CF_NAME];
 
-        // TODO: this fails twins tests because it assumes a unique path per process
+        // TODO: 这里假设每个进程路径唯一，会导致 twins tests 失败。
         let path = db_root_path.as_ref().join(QUORUM_STORE_DB_NAME);
         let instant = Instant::now();
         let mut opts = Options::default();
@@ -79,9 +83,12 @@ impl QuorumStoreDB {
         Self { db }
     }
 
-    /// Relaxed writes instead of sync writes.
+    /// 使用 relaxed writes，而不是 sync writes。
+    ///
+    /// QS batch 写入用于重启后的可用性恢复，不参与 ledger 的提交原子性；真正执行/提交仍由 consensus
+    /// 和 storage 的 commit proof 路径保证。
     pub fn put<S: Schema>(&self, key: &S::Key, value: &S::Value) -> Result<(), DbError> {
-        // Not necessary to use a batch, but we'd like a central place to bump counters.
+        // 不一定必须使用 batch，但这里便于集中递增 counters。
         let mut batch = self.db.new_native_batch();
         batch.put::<S>(key, value)?;
         self.db.write_schemas_relaxed(batch)?;
@@ -161,6 +168,7 @@ impl QuorumStoreStorage for QuorumStoreDB {
     }
 
     fn clean_and_get_batch_id(&self, current_epoch: u64) -> Result<Option<BatchId>, DbError> {
+        // batch id 只在当前 epoch 内恢复。旧 epoch 的 id 必须删除，避免跨 epoch 复用本地 batch 编号。
         let mut iter = self.db.iter::<BatchIdSchema>()?;
         iter.seek_to_first();
         let epoch_batch_id = iter

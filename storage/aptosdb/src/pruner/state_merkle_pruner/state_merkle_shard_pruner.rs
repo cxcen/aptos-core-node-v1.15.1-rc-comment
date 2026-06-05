@@ -18,6 +18,11 @@ use aptos_schemadb::{batch::SchemaBatch, schema::KeyCodec, DB};
 use aptos_types::transaction::Version;
 use std::{marker::PhantomData, sync::Arc};
 
+/// 单个 state merkle shard 的 stale node pruner。
+///
+/// JMT 更新会把被新 root 覆盖的旧节点记录到 stale node index。该 pruner 根据 index
+/// 删除历史节点并推进 shard progress。progress 推进后，早于保留窗口的 state proof
+/// 或旧 root 读取可能失败；最新 root 所需节点不能被目标版本覆盖。
 pub(in crate::pruner) struct StateMerkleShardPruner<S> {
     shard_id: usize,
     db_shard: Arc<DB>,
@@ -28,6 +33,7 @@ impl<S: StaleNodeIndexSchemaTrait> StateMerkleShardPruner<S>
 where
     StaleNodeIndex: KeyCodec<S>,
 {
+    /// 创建 shard pruner，并在启动时把 shard progress 追到 metadata progress。
     pub(in crate::pruner) fn new(
         shard_id: usize,
         db_shard: Arc<DB>,
@@ -63,6 +69,8 @@ where
     ) -> Result<()> {
         loop {
             let mut batch = SchemaBatch::new();
+            // 按 stale index 读取一批可删节点。`next_version` 表示本批之后仍有未处理节点，
+            // 因此只有全部处理完才可以把 progress 推到 `target_version`。
             let (indices, next_version) = StateMerklePruner::get_stale_node_indices(
                 &self.db_shard,
                 current_progress,
@@ -71,6 +79,7 @@ where
             )?;
 
             indices.into_iter().try_for_each(|index| {
+                // 先删除 JMT 节点，再删除对应 stale index；两者与 progress 元数据同批写入。
                 batch.delete::<JellyfishMerkleNodeSchema>(&index.node_key)?;
                 batch.delete::<S>(&index)
             })?;
@@ -83,6 +92,8 @@ where
             }
 
             if done {
+                // 只有确认没有剩余批次时才推进 progress；否则 crash 后必须从旧 progress
+                // 继续扫描，避免漏删 stale node。
                 batch.put::<DbMetadataSchema>(
                     &S::progress_metadata_key(Some(self.shard_id)),
                     &DbMetadataValue::Version(target_version),

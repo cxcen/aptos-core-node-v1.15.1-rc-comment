@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! keyless 账户认证材料的公共类型。
+//!
+//! keyless 交易不暴露用户长期私钥；验证路径由 OIDC provider 的 JWT/JWK、
+//! identity commitment、可选 Groth16 ZKP、ephemeral public key 及其交易签名
+//! 共同组成。这里的类型只是序列化和字段绑定边界，真正接受交易还需要 VM 使用
+//! 当前链上 keyless 配置、JWK 集合和 block timestamp 完成全套检查。
+
 use crate::{
     keyless::circuit_constants::prepared_vk_for_testing,
     state_store::state_key::StateKey,
@@ -56,14 +63,14 @@ pub use groth16_vk::Groth16VerificationKey;
 pub use openid_sig::{Claims, OpenIdSig};
 pub use zkp_sig::ZKP;
 
-/// The name of the Move module for keyless accounts deployed at 0x1.
+/// 部署在 `0x1` 的 keyless account Move 模块名。
 pub const KEYLESS_ACCOUNT_MODULE_NAME: &str = "keyless_account";
 
-/// A VK that we use often for keyless e2e tests and smoke tests.
+/// keyless e2e/smoke 测试常用的验证密钥。
 pub static VERIFICATION_KEY_FOR_TESTING: Lazy<PreparedVerifyingKey<Bn254>> =
     Lazy::new(prepared_vk_for_testing);
 
-/// A Rust representation of keyless Group storing configs.
+/// 存放 keyless 配置 resource group 的 Rust 表示。
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 pub struct KeylessGroupResource {
     pub group: BTreeMap<StructTag, Bytes>,
@@ -113,7 +120,7 @@ macro_rules! invalid_signature {
     };
 }
 
-/// Useful macro for arkworks serialization!
+/// arkworks 压缩序列化的便捷宏。
 #[macro_export]
 macro_rules! serialize {
     ($obj:expr) => {{
@@ -123,13 +130,11 @@ macro_rules! serialize {
     }};
 }
 
-/// A signature from the OIDC provider over the user ID, the application ID and the EPK, which serves
-/// as a "certificate" binding the EPK to the keyless account associated with that user and application.
+/// 绑定 ephemeral public key 与 keyless 账户的临时证书。
 ///
-/// This is a \[ZKPoK of an\] OpenID signature over a JWT containing several relevant fields
-/// (e.g., `aud`, `sub`, `iss`, `nonce`) where `nonce` is a commitment to the `ephemeral_pubkey` and
-/// the expiration time
-/// `exp_timestamp_secs`.
+/// 证书来自 OIDC provider 对 JWT 的签名，或该签名的零知识证明。JWT 中的
+/// `aud`、`sub`/`email`、`iss`、`nonce` 等字段用于绑定应用、用户身份和
+/// provider；其中 `nonce` 承诺了 `ephemeral_pubkey` 与 `exp_timestamp_secs`。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub enum EphemeralCertificate {
@@ -137,29 +142,32 @@ pub enum EphemeralCertificate {
     OpenIdSig(OpenIdSig),
 }
 
-/// NOTE: See `KeylessPublicKey` comments for why this cannot be named `Signature`.
+/// keyless 交易签名材料。
+///
+/// 注意：不能命名为 `Signature` 的原因见 `KeylessPublicKey` 注释。这里同时包含
+/// OIDC/ZKP 证书和 ephemeral key 对交易的签名；任一部分单独存在都不足以认证交易。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 pub struct KeylessSignature {
     pub cert: EphemeralCertificate,
 
-    /// The decoded/plaintext JWT header (i.e., *not* base64url-encoded), with two relevant fields:
-    ///  1. `kid`, which indicates which of the OIDC provider's JWKs should be used to verify the
-    ///     \[ZKPoK of an\] OpenID signature.,
-    ///  2. `alg`, which indicates which type of signature scheme was used to sign the JWT
+    /// 解码后的 JWT header 明文，即不是 base64url 编码文本。关键字段包括：
+    /// 1. `kid`：指示应使用 OIDC provider 的哪一个 JWK 验证 OpenID 签名或其 ZKPoK；
+    /// 2. `alg`：指示 JWT 使用的签名算法。
     pub jwt_header_json: String,
 
-    /// The expiry time of the `ephemeral_pubkey` represented as a UNIX epoch timestamp in seconds.
+    /// `ephemeral_pubkey` 的过期时间，Unix epoch 秒。
     pub exp_date_secs: u64,
 
-    /// A short lived public key used to verify the `ephemeral_signature`.
+    /// 短期公钥，用于验证 `ephemeral_signature`。
     pub ephemeral_pubkey: EphemeralPublicKey,
 
-    /// A signature over the transaction and, if present, the ZKP, under `ephemeral_pubkey`.
-    /// The ZKP is included in this signature to prevent malleability attacks.
+    /// `ephemeral_pubkey` 下对交易和可选 ZKP 的签名。
+    ///
+    /// 将 ZKP 纳入签名可防止证明材料被替换导致的 malleability attack。
     pub ephemeral_signature: EphemeralSignature,
 }
 
-/// This struct wraps the transaction and optional ZKP that is signed with the ephemeral secret key.
+/// 被 ephemeral secret key 签名的消息：交易本体和可选 ZKP。
 #[derive(Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 pub struct TransactionAndProof<T> {
     pub message: T,
@@ -190,8 +198,7 @@ pub struct JWTHeader {
 }
 
 impl KeylessSignature {
-    /// A reasonable upper bound for the number of bytes we expect in a keyless signature. This is
-    /// enforced by our full nodes when they receive TXNs.
+    /// keyless signature 的合理字节上限，fullnode 接收交易时会执行该限制。
     pub const MAX_LEN: usize = 4000;
 
     pub fn parse_jwt_header(&self) -> anyhow::Result<JWTHeader> {
@@ -212,12 +219,11 @@ impl KeylessSignature {
     }
 }
 
-/// The pepper is used to create a _hiding_ identity commitment (IDC) when deriving a keyless address.
-/// We fix its size at `poseidon_bn254::keyless::BYTES_PACKED_PER_SCALAR` to avoid extra hashing work when
-/// computing the public inputs hash.
+/// 用于派生 keyless 地址时生成隐藏式 identity commitment（IDC）的 pepper。
 ///
-/// This value should **NOT* be changed since on-chain addresses are based on it (e.g.,
-/// hashing with a larger pepper would lead to a different address).
+/// pepper 长度固定为 `poseidon_bn254::keyless::BYTES_PACKED_PER_SCALAR`，以避免
+/// 计算 public inputs hash 时额外 hash。该长度不能改变，因为链上地址基于它派生；
+/// 例如使用更大的 pepper 会得到不同地址。
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub struct Pepper(pub(crate) [u8; poseidon_bn254::keyless::BYTES_PACKED_PER_SCALAR]);
@@ -233,7 +239,7 @@ impl Pepper {
         &self.0
     }
 
-    // Used for testing. #[cfg(test)] doesn't seem to allow for use in smoke tests.
+    // 测试辅助函数。`#[cfg(test)]` 不能覆盖 smoke test 使用场景。
     pub fn from_number(num: u128) -> Self {
         let big_int = num_bigint::BigUint::from(num);
         let bytes: Vec<u8> = big_int.to_bytes_le();
@@ -257,9 +263,7 @@ impl<'de> Deserialize<'de> for Pepper {
 
             Ok(Pepper::new(bytes))
         } else {
-            // In order to preserve the Serde data model and help analysis tools,
-            // make sure to wrap our value in a container with the same name
-            // as the original type.
+            // 为保留 Serde 数据模型并帮助分析工具，将值包装在同名容器中。
             #[derive(::serde::Deserialize)]
             #[serde(rename = "Pepper")]
             struct Value([u8; Pepper::NUM_BYTES]);
@@ -278,7 +282,7 @@ impl Serialize for Pepper {
         if serializer.is_human_readable() {
             hex::encode(self.0).serialize(serializer)
         } else {
-            // See comment in deserialize.
+            // 见 deserialize 中的说明。
             serializer.serialize_newtype_struct("Pepper", &self.0)
         }
     }
@@ -289,19 +293,13 @@ impl Serialize for Pepper {
 pub struct IdCommitment(#[serde(with = "serde_bytes")] pub(crate) Vec<u8>);
 
 impl IdCommitment {
-    /// The max length of the value of the JWT's `aud` field supported in our circuit. Keyless address
-    /// derivation depends on this, so it should not be changed.
+    /// circuit 支持的 JWT `aud` 字段最大长度。keyless 地址派生依赖该值，不能改变。
     pub const MAX_AUD_VAL_BYTES: usize = circuit_constants::MAX_AUD_VAL_BYTES;
-    /// The max length of the JWT field name that stores the user's ID (e.g., `sub`, `email`) which is
-    /// supported in our circuit. Keyless address derivation depends on this, so it should not be changed.
+    /// circuit 支持的用户 ID 字段名最大长度，例如 `sub` 或 `email`。地址派生依赖该值。
     pub const MAX_UID_KEY_BYTES: usize = circuit_constants::MAX_UID_KEY_BYTES;
-    /// The max length of the value of the JWT's UID field (`sub`, `email`) that stores the user's ID
-    /// which is supported in our circuit. Keyless address derivation depends on this, so it should not
-    /// be changed.
+    /// circuit 支持的用户 ID 字段值最大长度，例如 `sub` 或 `email`。地址派生依赖该值。
     pub const MAX_UID_VAL_BYTES: usize = circuit_constants::MAX_UID_VAL_BYTES;
-    /// The size of the identity commitment (IDC) used to derive a keyless address. This value should **NOT*
-    /// be changed since on-chain addresses are based on it (e.g., hashing a larger-sized IDC would lead
-    /// to a different address).
+    /// 用于派生 keyless 地址的 IDC 字节长度。该值不能改变，因为链上地址基于它派生。
     pub const NUM_BYTES: usize = 32;
 
     pub fn new_from_preimage(
@@ -348,29 +346,29 @@ impl TryFrom<&[u8]> for IdCommitment {
     }
 }
 
-/// NOTE: Could not use keyless::PublicKey here due to the way `testsuite/generate-format` works.
-/// Would need to use `#[key_name(<some_other_name>)]` to avoid naming conflicts with another
-/// `PublicKey` struct. But the `key_name` procedural macro only works with the `[De]SerializeKey`
-/// procedural macros, which we cannot use since they force us to reimplement serialization.
+/// keyless public key。
+///
+/// 注意：这里不能直接命名为 `keyless::PublicKey`，因为 `testsuite/generate-format`
+/// 的工作方式会与其他 `PublicKey` 冲突。`#[key_name(...)]` 只适用于
+/// `[De]SerializeKey` 宏，而这些宏会要求重新实现序列化。
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub struct KeylessPublicKey {
-    /// The value of the `iss` field from the JWT, indicating the OIDC provider.
-    /// e.g., <https://accounts.google.com>
+    /// JWT 的 `iss` 字段值，表示 OIDC provider，例如 <https://accounts.google.com>。
     pub iss_val: String,
 
-    /// SNARK-friendly commitment to:
-    /// 1. The application's ID; i.e., the `aud` field in the signed OIDC JWT representing the OAuth client ID.
-    /// 2. The OIDC provider's internal identifier for the user; e.g., the `sub` field in the signed OIDC JWT
-    ///    which is Google's internal user identifier for bob@gmail.com, or the `email` field.
+    /// 对以下内容的 SNARK-friendly commitment：
+    /// 1. 应用 ID，即已签名 OIDC JWT 中代表 OAuth client ID 的 `aud` 字段；
+    /// 2. OIDC provider 内部用户标识，例如已签名 OIDC JWT 中的 `sub`，或 `email`。
     ///
-    /// e.g., H(aud || uid_key || uid_val || pepper), where `pepper` is the commitment's randomness used to hide
-    ///  `aud` and `sub`.
+    /// 形式近似 `H(aud || uid_key || uid_val || pepper)`，其中 `pepper` 用于隐藏
+    /// `aud` 和用户标识。
     pub idc: IdCommitment,
 }
 
-/// Unlike a normal keyless account, a "federated" keyless account will accept JWKs published at a
-/// specific contract address.
+/// federated keyless public key。
+///
+/// 与普通 keyless 账户不同，federated keyless 账户接受特定合约地址发布的 JWK。
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub struct FederatedKeylessPublicKey {
@@ -379,8 +377,7 @@ pub struct FederatedKeylessPublicKey {
 }
 
 impl FederatedKeylessPublicKey {
-    /// A reasonable upper bound for the number of bytes we expect in a federated keyless public key.
-    /// This is enforced by our full nodes when they receive TXNs.
+    /// federated keyless public key 的合理字节上限，fullnode 接收交易时会执行该限制。
     pub const MAX_LEN: usize = AccountAddress::LENGTH + KeylessPublicKey::MAX_LEN;
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -425,8 +422,7 @@ impl From<AnyKeylessPublicKey> for AnyPublicKey {
 }
 
 impl KeylessPublicKey {
-    /// A reasonable upper bound for the number of bytes we expect in a keyless public key. This is
-    /// enforced by our full nodes when they receive TXNs.
+    /// keyless public key 的合理字节上限，fullnode 接收交易时会执行该限制。
     pub const MAX_LEN: usize = 200 + IdCommitment::NUM_BYTES;
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -446,7 +442,7 @@ impl TryFrom<&[u8]> for KeylessPublicKey {
 pub fn get_authenticators(
     transaction: &SignedTransaction,
 ) -> anyhow::Result<Vec<(AnyKeylessPublicKey, KeylessSignature)>> {
-    // Check all the signers in the TXN
+    // 检查交易中的所有 signer，提取 keyless 或 federated keyless authenticator。
     let single_key_authenticators = transaction
         .authenticator_ref()
         .to_single_key_authenticators()?;
@@ -470,7 +466,7 @@ pub fn get_authenticators(
                 signature.clone(),
             )),
             _ => {
-                // ignore.
+                // 非 keyless authenticator 与此流程无关。
             },
         }
     }

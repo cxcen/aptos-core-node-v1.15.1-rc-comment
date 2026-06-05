@@ -44,8 +44,8 @@ impl PersistedState {
     pub fn get_state_summary(&self) -> StateSummary {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["get_persisted_state_summary"]);
 
-        // The back pressure is on the getting side (which is the execution side) so that it's less
-        // likely for a lot of blocks locking the same old base SMT.
+        // 背压放在读取侧，也就是执行侧。这样可以降低大量区块同时持有同一个旧 base SMT，
+        // 导致后台 drop backlog 持续堆积的概率。
         SUBTREE_DROPPER.wait_for_backlog_drop(Self::MAX_PENDING_DROPS);
 
         self.summary.lock().clone()
@@ -63,18 +63,16 @@ impl PersistedState {
     pub fn set(&self, persisted: StateWithSummary) {
         let (state, summary) = persisted.into_inner();
 
-        // n.b. Summary must be updated before committing the hot state, otherwise in the execution
-        // pipeline we risk having a state generated based on a persisted version (v2) that's newer
-        // than that of the summary (v1). That causes issue down the line where we commit the diffs
-        // between a later snapshot (v3) and a persisted snapshot (v1) to the JMT, at which point
-        // we will not be able to calculate the difference (v1 - v3) because the state links only
-        // to as far as v2 (code will panic)
+        // 注意：必须先更新 summary，再提交 hot state。否则执行流水线可能基于较新的
+        // persisted state 版本 v2 生成状态，但仍看到旧 summary 版本 v1。后续把更晚的
+        // snapshot v3 与 persisted snapshot v1 的差异提交到 JMT 时，状态链只保留到 v2，
+        // 无法再计算 v1 -> v3 的差异，代码会 panic。
         *self.summary.lock() = summary;
 
         self.hot_state.enqueue_commit(state);
     }
 
-    // n.b. Can only be used when no on the fly commit is in the queue.
+    // 注意：只能在没有排队中的异步 commit 时使用，否则会绕过正常的 persisted/hot state 顺序。
     pub fn hack_reset(&self, state_with_summary: StateWithSummary) {
         let (state, summary) = state_with_summary.into_inner();
         *self.summary.lock() = summary;

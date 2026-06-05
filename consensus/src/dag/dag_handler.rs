@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! DAG 网络入口事件循环。
+//!
+//! handler 先把 RPC 消息解码和验证分流，再交给 node broadcast、certified node、fetch 或 state sync
+//! 子路径处理。同步模式期间会缓冲可继续处理的 certified node，并在更高目标出现时退出当前同步。
+
 use crate::{
     dag::{
         dag_driver::DagDriver,
@@ -27,6 +32,7 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use std::sync::Arc;
 use tokio::{runtime::Handle, select};
 
+/// active 模式下的 DAG 网络 handler。
 pub(crate) struct NetworkHandler {
     epoch_state: Arc<EpochState>,
     node_receiver: Arc<NodeBroadcastHandler>,
@@ -73,7 +79,7 @@ impl NetworkHandler {
         executor: BoundedExecutor,
         _buffer: Vec<DAGMessage>,
     ) -> SyncOutcome {
-        // TODO: process buffer
+        // TODO: 从 sync 模式返回 active 模式时处理缓存消息。
         let NetworkHandler {
             epoch_state,
             node_receiver,
@@ -85,7 +91,7 @@ impl NetworkHandler {
             ..
         } = self;
 
-        // TODO: feed in the executor based on verification Runtime
+        // TODO: 根据验证 runtime 配置选择 executor。
         let mut verified_msg_stream = concurrent_map(
             dag_rpc_rx,
             executor.clone(),
@@ -121,9 +127,8 @@ impl NetworkHandler {
         defer!(handle.abort());
 
         let mut futures = FuturesUnordered::new();
-        // A separate executor to ensure the message verification sender (above) and receiver (below) are
-        // not blocking each other.
-        // TODO: make this configurable
+        // 使用独立 executor，避免上面的消息验证发送端和下面的接收端彼此阻塞。
+        // TODO: 做成可配置项。
         let executor = BoundedExecutor::new(8, Handle::current());
         loop {
             select! {

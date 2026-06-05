@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// collection 模块 `BurnEvent` 事件的 Rust 表示。
 pub struct BurnEvent {
     index: u64,
     token: AccountAddress,

@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! WVUF rand 子协议的 share、augmented data 和配置类型。
+//!
+//! `TShare`/`TAugmentedData` 抽象真实 WVUF 类型和测试 mock；真实类型的安全条件来自
+//! rand metadata、validator verifier、DKG 产生的公共参数以及已认证的 augmented data。
+
 use anyhow::{anyhow, bail, ensure};
 use aptos_consensus_types::common::{Author, Round};
 use aptos_crypto::bls12381::Signature;
@@ -97,8 +102,8 @@ impl TShare for Share {
         RandShare::new(rand_config.author(), rand_metadata, share)
     }
 
-    /// Aggregate pre-verified shares into randomness.
-    /// Callers must run `pre_aggregate_verify` first to remove invalid shares.
+    /// 将预验证过的 shares 聚合为 randomness。
+    /// 调用方必须先运行 `pre_aggregate_verify` 移除无效 shares。
     fn aggregate<'a>(
         shares: impl Iterator<Item = &'a RandShare<Self>>,
         rand_config: &RandConfig,
@@ -143,8 +148,8 @@ impl TShare for Share {
 
         let shares_vec: Vec<_> = shares.collect();
 
-        // Try batch verification: build proof and verify in one shot.
-        // If any step fails, fall back to individual verification.
+        // 先尝试批量验证：构建 proof 并一次性验证。
+        // 任一步骤失败时，回退到逐个验证。
         match Self::build_apks_and_proofs(&shares_vec, rand_config).and_then(|apks_and_proofs| {
             let proof = WVUF::aggregate_shares(&rand_config.wconfig, &apks_and_proofs);
             let metadata_serialized = bcs::to_bytes(rand_metadata)
@@ -160,7 +165,7 @@ impl TShare for Share {
         }) {
             Ok(()) => return HashSet::new(),
             Err(e) => {
-                // Batch verification failed; fall back to individual verification
+                // 批量验证失败，回退到逐个验证。
                 warn!(
                     "Batch verification failed for round {}, falling back to individual verification: {e}",
                     rand_metadata.round
@@ -325,8 +330,8 @@ pub trait TShare:
     where
         Self: Sized;
 
-    /// Verify shares before aggregation. Returns the set of authors whose shares
-    /// failed verification and should be removed before spawning the aggregation task.
+    /// 聚合前验证 shares，返回验证失败的 authors 集合。
+    /// 这些 authors 的 shares 应在启动聚合任务前移除。
     fn pre_aggregate_verify<'a>(
         _shares: impl Iterator<Item = &'a RandShare<Self>>,
         _rand_config: &RandConfig,
@@ -410,13 +415,13 @@ impl<S: TShare> RandShare<S> {
             sender,
         );
         if rand_config.should_verify_optimistically(&self.author) {
-            // Still perform cheap structural checks (author exists, APK certified)
-            // to prevent invalid shares from reaching aggregation where they would
-            // cause build_apks_and_proofs to fail hard, bypassing the fallback.
+            // 仍执行低成本结构检查：author 存在，且 APK 已认证，避免无效 shares
+            // 进入聚合后导致 build_apks_and_proofs 硬失败并绕过 fallback。
             rand_config.verify_structural(&self.author)?;
             Ok(())
         } else {
-            self.verify(rand_config) // pessimistic: verify individually
+            // pessimistic 路径逐个完整验证 share。
+            self.verify(rand_config)
         }
     }
 
@@ -591,17 +596,17 @@ pub struct RandConfig {
     author: Author,
     epoch: u64,
     validator: Arc<ValidatorVerifier>,
-    // public parameters of the weighted VUF
+    // DKG 产出的 weighted VUF 公共参数；share 验证和聚合必须使用同一 epoch 的参数。
     vuf_pp: WvufPP,
-    // key shares for weighted VUF
+    // 本 validator 的 weighted VUF 私钥份额，以及已认证的各 validator APK/PK share。
     keys: Arc<RandKeys>,
-    // weighted config for weighted VUF
+    // weighted VUF 的权重配置；阈值和 player id 映射都从这里读取。
     wconfig: WeightedConfigBlstrs,
-    // aggregate public key
+    // DKG transcript 中的聚合公钥，用于批量验证聚合后的 proof。
     pk: PK,
-    // whether to skip per-share verification and defer to batch verification at aggregation
+    // 是否先跳过逐 share pairing 验证，延后到聚合前批量验证。
     optimistic_rand_share_verification: bool,
-    // authors that have been caught sending bad shares; always verify individually
+    // 已发现发送坏 share 的 authors；后续入站 share 必须逐个完整验证。
     pessimistic_verify_set: Arc<DashSet<Author>>,
 }
 
@@ -718,9 +723,9 @@ impl RandConfig {
         &self.pk
     }
 
-    /// Cheap structural validation: author is a known validator and has a certified APK.
-    /// This catches shares that would cause `build_apks_and_proofs` to fail hard,
-    /// without performing the expensive cryptographic pairing check.
+    /// 低成本结构验证：author 是已知 validator，且拥有已认证 APK。
+    /// 这能在不执行昂贵 pairing 检查的情况下，提前捕获会导致
+    /// `build_apks_and_proofs` 硬失败的 shares。
     pub fn verify_structural(&self, author: &Author) -> anyhow::Result<()> {
         let index = *self
             .validator

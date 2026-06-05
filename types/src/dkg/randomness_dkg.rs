@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! randomness DKG 的 trait、session metadata 与链上状态映射。
+//!
+//! 这里的类型把 Move 事件/资源中的 DKG session 转成 Rust 可验证的 transcript。
+//! `dealer_epoch` 标识 dealer 集合所属 epoch，session 的 `target_epoch()` 是
+//! `dealer_epoch + 1`；随机数配置和 validator set 必须按这个关系绑定。
+
 use crate::{
     dkg::real_dkg::{rounding::DKGRoundingProfile, RealDKG, Transcripts},
     on_chain_config::{OnChainConfig, OnChainRandomnessConfig, RandomnessConfigMoveStruct},
@@ -24,6 +30,7 @@ use std::{
     time::Duration,
 };
 
+/// DKG 阈值取整过程的摘要，供日志和调用方观测。
 #[derive(Clone, Debug, Default)]
 pub struct RoundingSummary {
     pub method: String,
@@ -36,10 +43,12 @@ pub trait MayHaveRoundingSummary {
     fn rounding_summary(&self) -> Option<&RoundingSummary>;
 }
 
-/// NOTE: this is a subset of the full scheme. Some data items/algorithms are not used in DKG and are omitted.
+/// DKG 实现需要提供的最小接口。
+///
+/// 注意：这是完整 PVSS/阈值方案的子集；DKG 当前不用的数据项和算法被省略。
 pub trait DKGTrait: std::fmt::Debug {
     type DealerPrivateKey;
-    type DealerPublicKey; // This is the public key associated with `DealerPrivateKey`
+    type DealerPublicKey; // 与 `DealerPrivateKey` 对应的 dealer 公钥。
     type PublicParams: Clone + std::fmt::Debug + Send + Sync + MayHaveRoundingSummary;
     type Transcript: Clone + Send + Sync + Serialize + for<'a> Deserialize<'a>;
     type InputSecret: Uniform;
@@ -63,7 +72,7 @@ pub trait DKGTrait: std::fmt::Debug {
         pk: &Self::DealerPublicKey,
     ) -> Self::Transcript;
 
-    /// NOTE: used in VM.
+    /// 注意：VM 中会调用该校验，错误语义会影响 validator transaction 接受与否。
     fn verify_transcript(params: &Self::PublicParams, trx: &Self::Transcript)
         -> anyhow::Result<()>;
 
@@ -94,12 +103,14 @@ pub trait DKGTrait: std::fmt::Debug {
     fn get_dealers(transcript: &Self::Transcript) -> BTreeSet<u64>;
 }
 
+/// DKG transcript metadata，用于把 transcript 绑定到 dealer epoch 和 author。
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, CryptoHasher, BCSCryptoHash)]
 pub struct DKGTranscriptMetadata {
     pub epoch: u64,
     pub author: AccountAddress,
 }
 
+/// DKG 启动事件的 Rust 表示。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DKGStartEvent {
     pub session_metadata: DKGSessionMetadata,
@@ -114,7 +125,10 @@ impl MoveStructType for DKGStartEvent {
 pub static DKG_START_EVENT_MOVE_TYPE_TAG: Lazy<TypeTag> =
     Lazy::new(|| TypeTag::Struct(Box::new(DKGStartEvent::struct_tag())));
 
-/// DKG transcript and its metadata.
+/// DKG transcript 及其 metadata。
+///
+/// `transcript_bytes` 是具体 DKG 实现的 BCS 编码；验证时必须使用对应 epoch 的
+/// `ValidatorVerifier` 检查 dealer 集合和签名/投票权。
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DKGTranscript {
     pub metadata: DKGTranscriptMetadata,
@@ -156,7 +170,11 @@ impl DKGTranscript {
     }
 }
 
-/// Reflection of `0x1::dkg::DKGSessionMetadata` in rust.
+/// `0x1::dkg::DKGSessionMetadata` 的 Rust 映射。
+///
+/// `dealer_validator_set` 是产生 transcript 的 validator 集合，
+/// `target_validator_set` 是下一 epoch 使用密钥材料的集合；`randomness_config`
+/// 必须按同一 session 一起解释。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DKGSessionMetadata {
     pub dealer_epoch: u64,
@@ -193,7 +211,7 @@ impl MayHaveRoundingSummary for DKGSessionMetadata {
     }
 }
 
-/// Reflection of Move type `0x1::dkg::DKGSessionState`.
+/// Move 类型 `0x1::dkg::DKGSessionState` 的 Rust 映射。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DKGSessionState {
     pub metadata: DKGSessionMetadata,
@@ -207,7 +225,9 @@ impl DKGSessionState {
     }
 }
 
-/// Reflection of Move type `0x1::dkg::DKGState`.
+/// Move 类型 `0x1::dkg::DKGState` 的 Rust 映射。
+///
+/// `last_completed` 只应在 `target_epoch()` 与查询 epoch 匹配时使用。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DKGState {
     pub last_completed: Option<DKGSessionState>,

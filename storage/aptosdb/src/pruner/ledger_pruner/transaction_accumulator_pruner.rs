@@ -12,6 +12,11 @@ use aptos_storage_interface::Result;
 use aptos_types::transaction::Version;
 use std::sync::Arc;
 
+/// 清理交易累加器历史节点的 ledger 子 pruner。
+///
+/// transaction accumulator 是 ledger proof 的一部分。裁剪旧节点会缩短可生成历史交易证明
+/// 的范围，但不能删除仍需服务的最新 ledger info 路径。manager 只会把目标版本推进到
+/// 配置允许的历史窗口之外。
 #[derive(Debug)]
 pub struct TransactionAccumulatorPruner {
     ledger_db: Arc<LedgerDb>,
@@ -24,6 +29,7 @@ impl DBSubPruner for TransactionAccumulatorPruner {
 
     fn prune(&self, current_progress: Version, target_version: Version) -> Result<()> {
         let mut batch = SchemaBatch::new();
+        // 数据删除和 progress 更新同批写入，保证 crash recovery 后不会把未完成范围视为已裁剪。
         TransactionAccumulatorDb::prune(current_progress, target_version, &mut batch)?;
         batch.put::<DbMetadataSchema>(
             &DbMetadataKey::TransactionAccumulatorPrunerProgress,
@@ -36,6 +42,7 @@ impl DBSubPruner for TransactionAccumulatorPruner {
 }
 
 impl TransactionAccumulatorPruner {
+    /// 创建交易累加器子 pruner，并执行启动 catch-up。
     pub(in crate::pruner) fn new(
         ledger_db: Arc<LedgerDb>,
         metadata_progress: Version,

@@ -19,7 +19,9 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns a summary label for the error type
+    /// 返回错误类型的稳定指标 label。
+    ///
+    /// label 不包含动态错误文本，适合用于 Prometheus 维度和日志聚合。
     pub fn get_label(&self) -> &'static str {
         match self {
             Error::InvalidRequest(_) => "invalid_request",

@@ -34,17 +34,12 @@ use aptos_types::{chain_id::ChainId, network_address::NetworkAddress, PeerId};
 use std::{clone::Clone, collections::HashMap, fmt::Debug, sync::Arc};
 use tokio::runtime::Handle;
 
-/// Inbound and Outbound connections are always secured with NoiseIK.  The dialer
-/// will always verify the listener.
+/// 入站和出站连接都使用 NoiseIK；dialer 始终校验 listener。
 #[derive(Debug)]
 pub enum AuthenticationMode {
-    /// Inbound connections will first be checked against the known peers set, and
-    /// if the `PeerId` is known it will be authenticated against it's `PublicKey`
-    /// Otherwise, the incoming connections will be allowed through in the common
-    /// pool of unknown peers.
+    /// 入站连接优先按 known peers 做 mutual 认证；未知 peer 进入 unknown peer 池。
     MaybeMutual(x25519::PrivateKey),
-    /// Both dialer and listener will verify public keys of each other in the
-    /// handshake.
+    /// dialer 和 listener 在 handshake 中都会校验对方公钥。
     Mutual(x25519::PrivateKey),
 }
 
@@ -64,7 +59,7 @@ impl TransportContext {
 }
 
 struct PeerManagerContext {
-    // TODO(philiphayes): better support multiple listening addrs
+    // TODO(philiphayes): 这里暂时只保存一组监听地址；后续需要完整支持多个监听地址。
     pm_reqs_tx: aptos_channel::Sender<(PeerId, ProtocolId), PeerManagerRequest>,
     pm_reqs_rx: aptos_channel::Receiver<(PeerId, ProtocolId), PeerManagerRequest>,
     connection_reqs_tx: aptos_channel::Sender<PeerId, ConnectionRequest>,
@@ -162,9 +157,8 @@ pub struct PeerManagerBuilder {
     time_service: TimeService,
     transport_context: Option<TransportContext>,
     peer_manager_context: Option<PeerManagerContext>,
-    // TODO(philiphayes): better support multiple listening addrs
+    // TODO(philiphayes): 当前 builder 接口仍以单监听地址为主，后续需要提升为多地址模型。
     peer_manager: Option<TransportPeerManager>,
-    // ListenAddress will be updated when the PeerManager is built
     listen_address: NetworkAddress,
 }
 
@@ -174,7 +168,7 @@ impl PeerManagerBuilder {
         chain_id: ChainId,
         network_context: NetworkContext,
         time_service: TimeService,
-        // TODO(philiphayes): better support multiple listening addrs
+        // TODO(philiphayes): 多监听地址应在 builder 内统一累积，而不是依赖最后一次设置。
         listen_address: NetworkAddress,
         peers_and_metadata: Arc<PeersAndMetadata>,
         authentication_mode: AuthenticationMode,
@@ -188,13 +182,13 @@ impl PeerManagerBuilder {
         priority_inbound_peers: Vec<PeerId>,
         inbound_rate_limit_config: Option<RateLimitConfig>,
     ) -> Self {
-        // Setup channel to send requests to peer manager.
+        // 创建应用发给 PeerManager 的请求通道。
         let (pm_reqs_tx, pm_reqs_rx) = aptos_channel::new(
             QueueStyle::FIFO,
             channel_size,
             Some(&counters::PENDING_PEER_MANAGER_REQUESTS),
         );
-        // Setup channel to send connection requests to peer manager.
+        // 创建连接拨号/断连请求通道。
         let (connection_reqs_tx, connection_reqs_rx) =
             aptos_channel::new(QueueStyle::FIFO, channel_size, None);
 
@@ -254,8 +248,9 @@ impl PeerManagerBuilder {
             .expect("Cannot get PeerManagerContext once PeerManager has been built")
     }
 
-    /// Create the configured transport and start PeerManager.
-    /// Return the actual NetworkAddress over which this peer is listening.
+    /// 创建配置好的 transport 并构建 PeerManager。
+    ///
+    /// listen_address 会更新为 transport 实际监听并带有 AptosNet trailer 的地址。
     pub fn build(&mut self, executor: &Handle) -> &mut Self {
         use aptos_types::network_address::Protocol::*;
 
@@ -325,8 +320,7 @@ impl PeerManagerBuilder {
         self
     }
 
-    /// Given a transport build and launch PeerManager.
-    /// Return the actual NetworkAddress over which this peer is listening.
+    /// 使用给定 transport 构建并返回 PeerManager。
     fn build_with_transport<TTransport, TSocket>(
         &mut self,
         transport: TTransport,
@@ -345,8 +339,7 @@ impl PeerManagerBuilder {
             self.time_service.clone(),
             transport,
             self.network_context,
-            // TODO(philiphayes): peer manager should take `Vec<NetworkAddress>`
-            // (which could be empty, like in client use case)
+            // TODO(philiphayes): 后续让 PeerManager 直接接收 `Vec<NetworkAddress>`，避免 builder 在这里折叠地址集合。
             self.listen_address.clone(),
             pm_context.peers_and_metadata,
             pm_context.pm_reqs_rx,
@@ -361,8 +354,7 @@ impl PeerManagerBuilder {
             pm_context.priority_inbound_peers,
             pm_context.inbound_rate_limit_config,
         );
-
-        // PeerManager constructor appends a public key to the listen_address.
+        // PeerManager 构造后会把本节点公钥等协议 trailer 附加到 listen address。
         self.listen_address = peer_mgr.listen_addr().clone();
 
         peer_mgr
@@ -407,19 +399,17 @@ impl PeerManagerBuilder {
             .tcp_buffer_cfg
     }
 
-    /// Register a client that's interested in some set of protocols and return
-    /// the outbound channels into network.
+    /// 注册只需要出站能力的网络客户端，并返回请求 sender。
     pub fn add_client(
         &mut self,
         config: &NetworkClientConfig,
     ) -> (PeerManagerRequestSender, ConnectionRequestSender) {
-        // Register the direct send and rpc protocols
+        // 注册客户端需要使用的 direct-send 和 RPC 协议。
         self.transport_context()
             .add_protocols(&config.direct_send_protocols_and_preferences);
         self.transport_context()
             .add_protocols(&config.rpc_protocols_and_preferences);
-
-        // Create the context and return the request senders
+        // 返回 PeerManager 请求通道和连接管理请求通道的轻量封装。
         let pm_context = self.peer_manager_context();
         (
             PeerManagerRequestSender::new(pm_context.pm_reqs_tx.clone()),
@@ -427,18 +417,17 @@ impl PeerManagerBuilder {
         )
     }
 
-    /// Register a service for handling some protocols.
+    /// 注册处理入站协议的服务端，并返回应用接收入站事件的 receiver。
     pub fn add_service(
         &mut self,
         config: &NetworkServiceConfig,
     ) -> aptos_channel::Receiver<(PeerId, ProtocolId), ReceivedMessage> {
-        // Register the direct send and rpc protocols
+        // 注册服务端需要处理的 direct-send 和 RPC 协议。
         self.transport_context()
             .add_protocols(&config.direct_send_protocols_and_preferences);
         self.transport_context()
             .add_protocols(&config.rpc_protocols_and_preferences);
-
-        // Create the context and register the protocols
+        // 创建应用入站队列，并把每个协议映射到该队列 sender。
         let (network_notifs_tx, network_notifs_rx) = config.inbound_queue_config.build();
         let pm_context = self.peer_manager_context();
         for protocol in config

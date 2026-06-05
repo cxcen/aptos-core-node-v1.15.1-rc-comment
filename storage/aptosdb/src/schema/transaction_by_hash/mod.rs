@@ -1,8 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema mapping transaction hash to its version.
-//! With the version one can resort to `TransactionSchema` for the transaction content.
+//! 本模块定义 transaction hash 到版本的反向索引 schema。
+//!
+//! 该 schema 只保存 hash -> version 映射；拿到版本后仍需读取 `TransactionSchema` 获取交易
+//! 内容。key 是固定长度 `HashValue`，不具备版本排序语义。
 //!
 //! ```text
 //! |<--key-->|<-value->|

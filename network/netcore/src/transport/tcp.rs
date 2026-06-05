@@ -1,7 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! TCP Transport
+//! TCP transport。
+//!
+//! 本模块把 Aptos 的 `NetworkAddress` 映射到 Tokio `TcpListener`/`TcpStream`。
+//! 监听路径只接受 IP + TCP 地址，并把 OS 实际分配的端口回写到返回地址；拨号路径
+//! 支持 IP、DNS 解析和可选 HTTP CONNECT 代理。socket buffer、TTL 和
+//! `TCP_NODELAY` 设置依赖操作系统支持，失败时按 IO 错误向上传递。
 use crate::transport::Transport;
 use aptos_proxy::Proxy;
 use aptos_types::{
@@ -61,12 +66,12 @@ impl TCPBufferCfg {
     }
 }
 
-/// Transport to build TCP connections
+/// 用于建立 TCP 连接的 transport。
 #[derive(Debug, Clone, Default)]
 pub struct TcpTransport {
-    /// TTL to set for opened sockets, or `None` to keep default.
+    /// 为新打开 socket 设置的 TTL；`None` 表示保留 OS 默认值。
     pub ttl: Option<u32>,
-    /// `TCP_NODELAY` to set for opened sockets, or `None` to keep default.
+    /// 为新打开 socket 设置的 `TCP_NODELAY`；`None` 表示保留 OS 默认值。
     pub nodelay: Option<bool>,
 
     pub tcp_buff_cfg: TCPBufferCfg,
@@ -139,8 +144,7 @@ impl Transport for TcpTransport {
     fn dial(&self, _peer_id: PeerId, addr: NetworkAddress) -> Result<Self::Outbound, Self::Error> {
         let protos = addr.as_slice();
 
-        // ensure addr is well formed to save some work before potentially
-        // spawning a dial task that will fail anyway.
+        // 先验证地址格式，避免创建一个注定失败的异步拨号任务。
         parse_ip_tcp(protos)
             .map(|_| ())
             .or_else(|| parse_dns_tcp(protos).map(|_| ()))
@@ -185,7 +189,7 @@ impl Transport for TcpTransport {
     }
 }
 
-/// Try to lookup the dns name, then filter addrs according to the `IpFilter`.
+/// 解析 DNS 名称，并按 `IpFilter` 过滤得到的 socket 地址。
 async fn resolve_with_filter(
     ip_filter: IpFilter,
     dns_name: &str,
@@ -218,8 +222,8 @@ pub async fn connect_with_config(
     socket.connect(addr).await
 }
 
-/// Note: we need to take ownership of this `NetworkAddress` (instead of just
-/// borrowing the `&[Protocol]` slice) so this future can be `Send + 'static`.
+/// 注意：这里必须取得 `NetworkAddress` 的所有权，而不是只借用 `&[Protocol]`
+/// 切片，这样返回的 future 才能满足 `Send + 'static` 并被放入拨号任务。
 pub async fn resolve_and_connect(
     addr: NetworkAddress,
     tcp_buff_cfg: TCPBufferCfg,
@@ -227,15 +231,14 @@ pub async fn resolve_and_connect(
     let protos = addr.as_slice();
 
     if let Some(((ipaddr, port), _addr_suffix)) = parse_ip_tcp(protos) {
-        // this is an /ip4 or /ip6 address, so we can just connect without any
-        // extra resolving or filtering.
+        // `/ip4` 或 `/ip6` 地址不需要 DNS 解析或 IP 版本过滤，可直接连接。
         connect_with_config(port, ipaddr, tcp_buff_cfg).await
     } else if let Some(((ip_filter, dns_name, port), _addr_suffix)) = parse_dns_tcp(protos) {
-        // resolve dns name and filter
+        // 解析 DNS 名称并按地址族过滤。
         let socketaddr_iter = resolve_with_filter(ip_filter, dns_name.as_ref(), port).await?;
         let mut last_err = None;
 
-        // try to connect until the first succeeds
+        // 逐个尝试解析结果，直到第一个连接成功；全部失败时返回最后一个连接错误。
         for socketaddr in socketaddr_iter {
             match connect_with_config(socketaddr.port(), socketaddr.ip(), tcp_buff_cfg).await {
                 Ok(stream) => return Ok(stream),
@@ -292,7 +295,7 @@ async fn connect_via_proxy(proxy_addr: String, addr: NetworkAddress) -> io::Resu
                     )));
                 }
             } else {
-                // Keep reading until we get at least 16 bytes
+                // 继续读取，直到拿到足够判断 HTTP CONNECT 响应头的字节。
             }
         }
     } else {
@@ -317,6 +320,8 @@ impl Stream for TcpListenerStream {
     type Item = io::Result<(future::Ready<io::Result<TcpSocket>>, NetworkAddress)>;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context) -> Poll<Option<Self::Item>> {
+        // 直接轮询 Tokio listener；Pending 时由 listener 注册 wake。accept 成功后只做 socket
+        // 配置和地址包装，不在 poll 中执行额外异步升级。
         match self.inner.poll_accept(context) {
             Poll::Ready(Ok((socket, addr))) => {
                 if let Err(e) = self.config.apply_config(&socket) {
@@ -344,19 +349,20 @@ impl Future for TcpOutbound {
     type Output = io::Result<TcpSocket>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<Self::Output> {
+        // 连接 future 完成前把 wake 交给底层 `TcpStream::connect`；完成后立即应用 socket 配置，
+        // 再包装成实现 futures AsyncRead/AsyncWrite 的 `TcpSocket`。
         let socket = ready!(Pin::new(&mut self.inner).poll(context))?;
         self.config.apply_config(&socket)?;
         Poll::Ready(Ok(TcpSocket::new(socket)))
     }
 }
 
-/// A wrapper around a tokio TcpStream
+/// `tokio::net::TcpStream` 的包装类型。
 ///
-/// In order to properly implement the AsyncRead/AsyncWrite traits we need to wrap a TcpStream to
-/// ensure that the "close" method actually closes the write half of the TcpStream.  This is
-/// because the "close" method on a TcpStream just performs a no-op instead of actually shutting
-/// down the write side of the TcpStream.
-//TODO Probably should add some tests for this
+/// 这里通过 `tokio_util::compat` 适配 `futures::io::AsyncRead/AsyncWrite`。包装的关键
+/// 是让 `poll_close` 真正关闭 TCP 写半边；直接在 Tokio `TcpStream` 上调用 close
+/// 只是 no-op，不会向对端发送写方向 shutdown。
+// TODO 应补充覆盖该关闭语义的测试。
 #[derive(Debug)]
 pub struct TcpSocket {
     inner: Compat<TcpStream>,
@@ -396,6 +402,7 @@ impl AsyncWrite for TcpSocket {
     }
 
     fn poll_close(mut self: Pin<&mut Self>, context: &mut Context) -> Poll<io::Result<()>> {
+        // 委托给 compat wrapper，确保 close 语义最终映射到 TCP 写半边 shutdown。
         Pin::new(&mut self.inner).poll_close(context)
     }
 }
@@ -461,25 +468,25 @@ mod test {
     fn test_resolve_with_filter() {
         let rt = Runtime::new().unwrap();
 
-        // note: we only lookup "localhost", which is not really a DNS name, but
-        // should always resolve to something and keep this test from being flaky.
+        // 这里只解析 "localhost"。它严格来说不是外部 DNS 名称，但在测试环境中
+        // 应稳定解析到本机地址，从而降低测试抖动。
 
         let f = async move {
-            // this should always return something
+            // Any 过滤应至少返回一个本机地址。
             let addrs = resolve_with_filter(IpFilter::Any, "localhost", 1234)
                 .await
                 .unwrap()
                 .collect::<Vec<_>>();
             assert!(!addrs.is_empty(), "addrs: {:?}", addrs);
 
-            // we should only get Ip4 addrs
+            // OnlyIp4 过滤后应只剩 IPv4 地址。
             let addrs = resolve_with_filter(IpFilter::OnlyIp4, "localhost", 1234)
                 .await
                 .unwrap()
                 .collect::<Vec<_>>();
             assert!(addrs.iter().all(SocketAddr::is_ipv4), "addrs: {:?}", addrs);
 
-            // we should only get Ip6 addrs
+            // OnlyIp6 过滤后应只剩 IPv6 地址。
             let addrs = resolve_with_filter(IpFilter::OnlyIp6, "localhost", 1234)
                 .await
                 .unwrap()

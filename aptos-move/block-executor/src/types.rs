@@ -96,7 +96,7 @@ pub(crate) mod delayed_field_mock_serialization {
         MoveTypeLayout::new_struct(MoveStructLayout::new(vec![]))
     }
 
-    // ID is just the unique index as u128.
+    // 测试序列化中，ID 只是把 unique index 扩展成 u128。
     pub(crate) fn serialize_from_delayed_field_u128(value_or_id: u128, version: u32) -> Bytes {
         let tuple = (value_or_id, version);
         serialize_delayed_field_tuple(&tuple)
@@ -110,9 +110,8 @@ pub(crate) mod delayed_field_mock_serialization {
         serialize_delayed_field_tuple(&tuple)
     }
 
-    /// The width of the delayed field is not used in the tests, and fixed as 8 for
-    /// all delayed field constructions. However, only the real ID is actually
-    /// serialized and deserialized (together with the version).
+    /// 测试不会使用 delayed field 的宽度，因此所有构造都固定为 8。
+    /// 实际参与序列化/反序列化的只有真实 ID 和 version。
     pub(crate) fn deserialize_to_delayed_field_u128(
         bytes: &[u8],
     ) -> Result<(u128, u32), bcs::Error> {

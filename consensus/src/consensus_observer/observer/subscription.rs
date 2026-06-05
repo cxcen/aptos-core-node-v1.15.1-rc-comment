@@ -12,27 +12,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A single consensus observer subscription
+/// 单个 consensus observer 订阅。
+///
+/// 每个订阅绑定一个 publisher peer。健康检查同时看连接状态、消息超时、本地 DB
+/// 同步进度和 peer 最优性；任一条件失败都会让上层终止订阅并选择新的 publisher。
 pub struct ConsensusObserverSubscription {
-    // The configuration of the consensus observer
+    // observer 配置，包含超时、同步进度和最优性检查阈值。
     consensus_observer_config: ConsensusObserverConfig,
 
-    // A handle to storage (used to read the latest state and check progress)
+    // storage 读句柄，用于检查本地提交版本是否持续增长。
     db_reader: Arc<dyn DbReader>,
 
-    // The peer network id of the active subscription
+    // 当前订阅的 peer network id。
     peer_network_id: PeerNetworkId,
 
-    // The timestamp of the last message received for the subscription
+    // 最近一次收到该订阅消息的时间。
     last_message_receive_time: Instant,
 
-    // The timestamp and connected peers for the last optimality check
+    // 最近一次 peer 最优性检查的时间和当时的连接 peer 集合。
     last_optimality_check_time_and_peers: (Instant, HashSet<PeerNetworkId>),
 
-    // The highest synced version we've seen from storage, along with the time at which it was seen
+    // 已观察到的最高 synced version，以及看到该版本的时间。
     highest_synced_version_and_time: (u64, Instant),
 
-    // The time service (used to check the last message receive time)
+    // 时间服务，用于消息超时和同步进度判断。
     time_service: TimeService,
 }
 
@@ -43,10 +46,10 @@ impl ConsensusObserverSubscription {
         peer_network_id: PeerNetworkId,
         time_service: TimeService,
     ) -> Self {
-        // Get the current time
+        // 记录当前时间作为初始消息和同步进度时间。
         let time_now = time_service.now();
 
-        // Create a new subscription
+        // 创建新订阅。
         Self {
             consensus_observer_config,
             db_reader,
@@ -58,14 +61,15 @@ impl ConsensusObserverSubscription {
         }
     }
 
-    /// Checks if the subscription is still healthy. If not, an error
-    /// is returned indicating the reason for the subscription failure.
+    /// 检查订阅是否仍然健康。
+    ///
+    /// 返回错误时，上层会终止该订阅并尝试创建替代订阅。
     pub fn check_subscription_health(
         &mut self,
         connected_peers_and_metadata: &HashMap<PeerNetworkId, PeerMetadata>,
         skip_peer_optimality_check: bool,
     ) -> Result<(), Error> {
-        // Verify the subscription peer is still connected
+        // 首先确认订阅 peer 仍然连接。
         let peer_network_id = self.get_peer_network_id();
         if !connected_peers_and_metadata.contains_key(&peer_network_id) {
             return Err(Error::SubscriptionDisconnected(format!(
@@ -74,46 +78,43 @@ impl ConsensusObserverSubscription {
             )));
         }
 
-        // Verify the subscription has not timed out
+        // 检查是否长时间未收到该订阅消息。
         self.check_subscription_timeout()?;
 
-        // Verify that the DB is continuing to sync and commit new data
+        // 检查本地 DB 是否持续提交新数据。
         self.check_syncing_progress()?;
 
-        // Verify that the subscription peer is still optimal
+        // 检查当前 peer 是否仍在最优订阅集合内。
         self.check_subscription_peer_optimality(
             connected_peers_and_metadata,
             skip_peer_optimality_check,
         )?;
 
-        // The subscription seems healthy
+        // 所有检查通过，订阅可继续使用。
         Ok(())
     }
 
-    /// Verifies that the peer currently selected for the subscription is
-    /// optimal. This is only done if: (i) the peers have changed since the
-    /// last check; or (ii) enough time has elapsed to force a refresh.
+    /// 校验当前订阅 peer 是否仍然足够优。
     ///
-    /// Note: if `skip_peer_optimality_check` is true, the optimality check
-    /// is trivially skipped, and the last update time is refreshed. This is
-    /// useful to minimize excessive churn in the subscription set.
+    /// 只有连接 peer 集合发生变化，或距离上次检查已经超过刷新间隔时才重新排序。
+    /// `skip_peer_optimality_check` 用于一次只替换少量订阅，降低 peer 抖动时的 churn。
     fn check_subscription_peer_optimality(
         &mut self,
         peers_and_metadata: &HashMap<PeerNetworkId, PeerMetadata>,
         skip_peer_optimality_check: bool,
     ) -> Result<(), Error> {
-        // Get the last optimality check time and connected peers
+        // 取出上次最优性检查的时间和 peer 集合。
         let (last_optimality_check_time, last_optimality_check_peers) =
             self.last_optimality_check_time_and_peers.clone();
 
-        // If we're skipping the peer optimality check, update the last check time and return
+        // 跳过最优性检查时只刷新检查时间。
         let time_now = self.time_service.now();
         if skip_peer_optimality_check {
             self.last_optimality_check_time_and_peers = (time_now, last_optimality_check_peers);
             return Ok(());
         }
 
-        // Determine if enough time has elapsed to force a refresh
+        // 判断是否达到强制刷新间隔。
         let duration_since_last_check = time_now.duration_since(last_optimality_check_time);
         let refresh_interval = Duration::from_millis(
             self.consensus_observer_config
@@ -121,9 +122,7 @@ impl ConsensusObserverSubscription {
         );
         let force_refresh = duration_since_last_check >= refresh_interval;
 
-        // Determine if the peers have changed since the last check.
-        // Note: we only check for peer changes periodically to avoid
-        // excessive subscription churn due to peer connects/disconnects.
+        // 判断连接 peer 集合是否发生变化。peer 变化只按间隔检查，避免连接抖动导致订阅频繁重建。
         let current_connected_peers = peers_and_metadata.keys().cloned().collect();
         let peer_check_interval = Duration::from_millis(
             self.consensus_observer_config
@@ -132,19 +131,19 @@ impl ConsensusObserverSubscription {
         let peers_changed = duration_since_last_check >= peer_check_interval
             && current_connected_peers != last_optimality_check_peers;
 
-        // Determine if we should perform the optimality check
+        // 不需要刷新且 peer 未变化时，不做最优性检查。
         if !force_refresh && !peers_changed {
-            return Ok(()); // We don't need to check optimality yet
+            return Ok(()); // 当前不需要检查最优性。
         }
 
-        // Otherwise, update the last peer optimality check time and peers
+        // 更新本次最优性检查的时间和 peer 集合。
         self.last_optimality_check_time_and_peers = (time_now, current_connected_peers);
 
-        // Sort the peers by subscription optimality
+        // 按订阅最优性排序连接 peer。
         let sorted_peers =
             subscription_utils::sort_peers_by_subscription_optimality(peers_and_metadata);
 
-        // Verify that this peer is one of the most optimal peers
+        // 当前 peer 必须仍位于允许的最优订阅集合内。
         let max_concurrent_subscriptions =
             self.consensus_observer_config.max_concurrent_subscriptions as usize;
         if !sorted_peers
@@ -161,14 +160,13 @@ impl ConsensusObserverSubscription {
         Ok(())
     }
 
-    /// Verifies that the subscription has not timed out based
-    /// on the last received message time.
+    /// 根据最近消息接收时间检查订阅是否超时。
     fn check_subscription_timeout(&self) -> Result<(), Error> {
-        // Calculate the duration since the last message
+        // 计算距离上次消息的时间。
         let time_now = self.time_service.now();
         let duration_since_last_message = time_now.duration_since(self.last_message_receive_time);
 
-        // Check if the subscription has timed out
+        // 超过最大订阅超时阈值则判定订阅失效。
         if duration_since_last_message
             > Duration::from_millis(self.consensus_observer_config.max_subscription_timeout_ms)
         {
@@ -181,9 +179,9 @@ impl ConsensusObserverSubscription {
         Ok(())
     }
 
-    /// Verifies that the DB is continuing to sync and commit new data
+    /// 检查本地 DB 是否仍在同步和提交新数据。
     fn check_syncing_progress(&mut self) -> Result<(), Error> {
-        // Get the current time and synced version from storage
+        // 从 storage 读取当前 synced version，并记录当前时间。
         let time_now = self.time_service.now();
         let current_synced_version =
             self.db_reader
@@ -195,12 +193,11 @@ impl ConsensusObserverSubscription {
                     ))
                 })?;
 
-        // Verify that the synced version is increasing appropriately
+        // 校验 synced version 是否持续增长。
         let (highest_synced_version, highest_version_timestamp) =
             self.highest_synced_version_and_time;
         if current_synced_version <= highest_synced_version {
-            // The synced version hasn't increased. Check if we should terminate
-            // the subscription based on the last time the highest synced version was seen.
+            // synced version 未增长时，检查距离上次看到最高版本是否已超过订阅同步超时。
             let duration_since_highest_seen = time_now.duration_since(highest_version_timestamp);
             let timeout_duration = Duration::from_millis(
                 self.consensus_observer_config
@@ -212,21 +209,21 @@ impl ConsensusObserverSubscription {
                     highest_synced_version, duration_since_highest_seen
                 )));
             }
-            return Ok(()); // We haven't timed out yet
+            return Ok(()); // 尚未超过同步超时。
         }
 
-        // Update the highest synced version and time
+        // synced version 增长，更新最高版本和时间。
         self.highest_synced_version_and_time = (current_synced_version, time_now);
 
         Ok(())
     }
 
-    /// Returns the peer network id of the subscription
+    /// 返回该订阅绑定的 peer network id。
     pub fn get_peer_network_id(&self) -> PeerNetworkId {
         self.peer_network_id
     }
 
-    /// Updates the last message receive time to the current time
+    /// 将最近消息接收时间更新为当前时间。
     pub fn update_last_message_receive_time(&mut self) {
         self.last_message_receive_time = self.time_service.now();
     }

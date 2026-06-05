@@ -236,19 +236,19 @@ impl<'a> AccountTransactionSummariesIter<'a> {
 
 impl AccountTransactionSummariesIter<'_> {
     fn next_impl(&mut self) -> Result<Option<(Version, IndexedTransactionSummary)>> {
-        // If already iterated over `limit` transactions, return None.
+        // 已经迭代到 `limit` 条交易时停止。
         if self.count >= self.limit {
             return Ok(None);
         }
 
         Ok(match self.inner.next().transpose()? {
             Some(((address, version), txn_summary)) => {
-                // No more transactions sent by this account.
+                // 该账户没有更多交易。
                 if address != self.address {
                     return Ok(None);
                 }
 
-                // This case ideally shouldn't occur if the iterator is initiated properly.
+                // 如果迭代器初始化正确，理论上不应走到该分支。
                 if (self.direction == ScanDirection::Backward
                     && version > self.end_version.unwrap())
                     || (self.direction == ScanDirection::Forward
@@ -264,7 +264,7 @@ impl AccountTransactionSummariesIter<'_> {
                     txn_summary.version(),
                 );
 
-                // No more transactions (in this view of the ledger).
+                // 在当前 ledger 视图内没有更多交易。
                 if version > self.ledger_version {
                     return Ok(None);
                 }

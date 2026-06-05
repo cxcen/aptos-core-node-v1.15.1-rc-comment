@@ -53,23 +53,22 @@ static DUMMY_GUID: Lazy<EventGuid> = Lazy::new(|| EventGuid {
 });
 static DUMMY_SEQUENCE_NUMBER: Lazy<U64> = Lazy::new(|| U64::from(0));
 
-// Warning: Do not add a docstring to a field that uses a type in `derives.rs`,
-// it will result in a change to the type representation. Read more about this
-// issue here: https://github.com/poem-web/poem/issues/385.
+// 警告：不要给使用 `derives.rs` 中类型的字段新增 docstring，否则会改变类型表示。
+// 详情见：https://github.com/poem-web/poem/issues/385.
 
-// TODO: Add read_only / write_only (and their all variants) where appropriate.
-// TODO: Investigate the use of discriminator_name, see https://github.com/poem-web/poem/issues/329.
+// TODO: 在合适的位置加入 read_only / write_only 及其所有变体。
+// TODO: 调研 discriminator_name 的使用，见 https://github.com/poem-web/poem/issues/329.
 
-/// Transaction data
+/// 交易数据的内部 API 边界表示。
 ///
-/// This is a combination enum of an onchain transaction and a pending transaction.
-/// When the transaction is still in mempool, it will be pending.  If it's been committed to the
-/// chain, it will show up as OnChain.
+/// 该枚举合并了已提交的 on-chain transaction 和仍在 mempool 中的 pending transaction。
+/// pending 交易尚未进入 ledger，因此没有 ledger version、事件或写集；已提交交易会以
+/// `OnChain` 形式出现。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum TransactionData {
-    /// A committed transaction
+    /// 已提交交易。
     OnChain(TransactionOnChainData),
-    /// A transaction currently sitting in mempool
+    /// 当前仍在 mempool 中的交易。
     Pending(Box<SignedTransaction>),
 }
 
@@ -97,22 +96,23 @@ impl From<SignedTransaction> for TransactionData {
     }
 }
 
-/// A committed transaction
+/// 已提交交易的链上数据。
 ///
-/// This is a representation of the onchain payload, outputs, events, and proof of a transaction.
+/// 这是交易 payload、输出、事件和证明的链上表示，用于后续转换为 REST/BCS 响应；
+/// 它不同于待执行的内部 transaction 请求。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TransactionOnChainData {
-    /// The ledger version of the transaction
+    /// 交易所在的 ledger version。
     pub version: u64,
-    /// The transaction submitted
+    /// 已提交的交易。
     pub transaction: aptos_types::transaction::Transaction,
-    /// Information about the transaction
+    /// 交易执行信息。
     pub info: aptos_types::transaction::TransactionInfo,
-    /// Events emitted by the transaction
+    /// 交易产生的事件。
     pub events: Vec<ContractEvent>,
-    /// The accumulator root hash at this version
+    /// 此 version 上的 accumulator root hash。
     pub accumulator_root_hash: aptos_crypto::HashValue,
-    /// Final state of resources changed by the transaction
+    /// 交易修改资源后的最终状态变更。
     pub changes: aptos_types::write_set::WriteSet,
 }
 
@@ -201,7 +201,10 @@ pub enum ReplayProtector {
     SequenceNumber(U64),
 }
 
-/// Enum of the different types of transactions in Aptos
+/// Aptos 中不同交易类型的 REST API 枚举。
+///
+/// 这些变体是客户端可见的响应 schema，不保证与内部 `aptos_types::transaction::Transaction`
+/// 枚举一一对应。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Union)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[oai(one_of, discriminator_name = "type", rename_all = "snake_case")]
@@ -295,7 +298,7 @@ impl Transaction {
     }
 }
 
-// TODO: Remove this when we cut over to the new API fully.
+// TODO: 完全切换到新 API 后移除。
 impl From<(SignedTransaction, TransactionPayload)> for Transaction {
     fn from((txn, payload): (SignedTransaction, TransactionPayload)) -> Self {
         Transaction::PendingTransaction(PendingTransaction {
@@ -357,7 +360,7 @@ impl From<(&SignedTransaction, TransactionPayload)> for UserTransactionRequest {
     }
 }
 
-/// Information related to how a transaction affected the state of the blockchain
+/// 描述交易如何影响区块链状态的信息。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct TransactionInfo {
     pub version: U64,
@@ -366,24 +369,26 @@ pub struct TransactionInfo {
     pub event_root_hash: HashValue,
     pub state_checkpoint_hash: Option<HashValue>,
     pub gas_used: U64,
-    /// Whether the transaction was successful
+    /// 交易是否成功执行。
     pub success: bool,
-    /// The VM status of the transaction, can tell useful information in a failure
+    /// 交易 VM status；失败时可提供有用信息。
     pub vm_status: String,
     pub accumulator_root_hash: HashValue,
-    /// Final state of resources changed by the transaction
+    /// 交易修改资源后的最终状态变更。
     pub changes: Vec<WriteSetChange>,
-    /// Block height that the transaction belongs in, this field will not be present through the API
+    /// 交易所属 block height；该字段不会通过 API 暴露。
     #[oai(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_height: Option<U64>,
-    /// Epoch of the transaction belongs in, this field will not be present through the API
+    /// 交易所属 epoch；该字段不会通过 API 暴露。
     #[oai(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub epoch: Option<U64>,
 }
 
-/// A transaction waiting in mempool
+/// 仍在 mempool 中等待提交的交易。
+///
+/// pending transaction 只包含请求内容和 hash，没有已提交交易才具备的版本、事件、VM 结果和写集。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct PendingTransaction {
     pub hash: HashValue,
@@ -400,7 +405,7 @@ impl From<(SignedTransaction, TransactionPayload)> for PendingTransaction {
         }
     }
 }
-/// A transaction submitted by a user to change the state of the blockchain
+/// 用户提交以修改区块链状态的交易。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct UserTransaction {
     #[serde(flatten)]
@@ -409,12 +414,12 @@ pub struct UserTransaction {
     #[serde(flatten)]
     #[oai(flatten)]
     pub request: UserTransactionRequest,
-    /// Events generated by the transaction
+    /// 交易生成的事件。
     pub events: Vec<Event>,
     pub timestamp: U64,
 }
 
-/// A state checkpoint transaction
+/// state checkpoint transaction。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct StateCheckpointTransaction {
     #[serde(flatten)]
@@ -431,7 +436,7 @@ pub struct BlockEndInfo {
     pub block_approx_output_size: u64,
 }
 
-/// A block epilogue transaction
+/// block epilogue transaction。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct BlockEpilogueTransaction {
     #[serde(flatten)]
@@ -441,9 +446,10 @@ pub struct BlockEpilogueTransaction {
     pub block_end_info: Option<BlockEndInfo>,
 }
 
-/// A request to submit a transaction
+/// 提交交易的请求。
 ///
-/// This requires a transaction and a signature of it
+/// 请求体包含 user transaction request 及其 signature；signature/authenticator 只在 API
+/// schema 中表示签名材料，转换后才进入内部 `SignedTransaction`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct SubmitTransactionRequest {
     #[serde(flatten)]
@@ -459,24 +465,24 @@ impl VerifyInput for SubmitTransactionRequest {
     }
 }
 
-/// Batch transaction submission result
+/// 批量交易提交结果。
 ///
-/// Tells which transactions failed
+/// 指出哪些交易提交失败。
 #[derive(Debug, Serialize, Deserialize, Object)]
 pub struct TransactionsBatchSubmissionResult {
-    /// Summary of the failed transactions
+    /// 失败交易摘要。
     pub transaction_failures: Vec<TransactionsBatchSingleSubmissionFailure>,
 }
 
-/// Information telling which batch submission transactions failed
+/// 描述批量提交中哪笔交易失败的信息。
 #[derive(Debug, Serialize, Deserialize, Object)]
 pub struct TransactionsBatchSingleSubmissionFailure {
     pub error: AptosError,
-    /// The index of which transaction failed, same as submission order
+    /// 失败交易的索引，与提交顺序一致。
     pub transaction_index: usize,
 }
 
-// TODO: Rename this to remove the Inner when we cut over.
+// TODO: 切换完成后重命名，移除 Inner。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct UserTransactionRequestInner {
     pub sender: Address,
@@ -491,14 +497,13 @@ pub struct UserTransactionRequestInner {
 impl VerifyInput for UserTransactionRequestInner {
     fn verify(&self) -> anyhow::Result<()> {
         self.payload.verify()?;
-        // Ciphertext verification for encrypted payloads is done in
-        // `validate_signed_transaction_payload` which has access to the full
-        // SignedTransaction (needed to extract the authenticator's auth_key).
+        // encrypted payload 的 ciphertext 校验在 `validate_signed_transaction_payload`
+        // 中完成，因为那里能访问完整 SignedTransaction，并提取 authenticator 的 auth_key。
         Ok(())
     }
 }
 
-// TODO: Remove this when we cut over.
+// TODO: 切换完成后移除。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct UserTransactionRequest {
     pub sender: Address,
@@ -522,24 +527,24 @@ impl UserTransactionRequest {
     }
 }
 
-/// Request to create signing messages
+/// 创建 signing message 的请求。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct UserCreateSigningMessageRequest {
     #[serde(flatten)]
     #[oai(flatten)]
     pub transaction: UserTransactionRequest,
-    /// Secondary signer accounts of the request for Multi-agent
+    /// Multi-agent 请求中的 secondary signer 账户。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary_signers: Option<Vec<Address>>,
 }
 
-/// Request to encode a submission
+/// 编码交易提交内容的请求。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct EncodeSubmissionRequest {
     #[serde(flatten)]
     #[oai(flatten)]
     pub transaction: UserTransactionRequestInner,
-    /// Secondary signer accounts of the request for Multi-agent
+    /// Multi-agent 请求中的 secondary signer 账户。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secondary_signers: Option<Vec<Address>>,
 }
@@ -550,23 +555,22 @@ impl VerifyInput for EncodeSubmissionRequest {
     }
 }
 
-/// The genesis transaction
+/// genesis transaction。
 ///
-/// This only occurs at the genesis transaction (version 0)
+/// 仅出现在 genesis transaction，即 version 0。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct GenesisTransaction {
     #[serde(flatten)]
     #[oai(flatten)]
     pub info: TransactionInfo,
     pub payload: GenesisPayload,
-    /// Events emitted during genesis
+    /// genesis 期间产生的事件。
     pub events: Vec<Event>,
 }
 
-/// A block metadata transaction
+/// block metadata transaction。
 ///
-/// This signifies the beginning of a block, and contains information
-/// about the specific block
+/// 表示一个区块的开始，并携带该区块的元数据。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct BlockMetadataTransaction {
     #[serde(flatten)]
@@ -575,22 +579,21 @@ pub struct BlockMetadataTransaction {
     pub id: HashValue,
     pub epoch: U64,
     pub round: U64,
-    /// The events emitted at the block creation
+    /// 区块创建时产生的事件。
     pub events: Vec<Event>,
-    /// Previous block votes
+    /// previous block votes。
     pub previous_block_votes_bitvec: Vec<u8>,
     pub proposer: Address,
-    /// The indices of the proposers who failed to propose
+    /// 未成功 propose 的 proposer 索引。
     pub failed_proposer_indices: Vec<u32>,
     pub timestamp: U64,
 
-    /// If some, it means the internal txn type is `aptos_types::transaction::Transaction::BlockMetadataExt`.
-    /// Otherwise, it is `aptos_types::transaction::Transaction::BlockMetadata`.
+    /// 如果为 Some，表示内部 txn type 是 `aptos_types::transaction::Transaction::BlockMetadataExt`。
+    /// 否则内部类型是 `aptos_types::transaction::Transaction::BlockMetadata`。
     ///
-    /// NOTE: we could have introduced a new APT txn type to represent the corresponding internal type,
-    /// but that is a breaking change to the ecosystem.
+    /// NOTE: 本可引入新的 APT txn type 表示对应内部类型，但这会对生态造成破坏性变更。
     ///
-    /// NOTE: `oai` does not support `flatten` together with `skip_serializing_if`.
+    /// NOTE: `oai` 不支持同时使用 `flatten` 与 `skip_serializing_if`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[oai(default, skip_serializing_if = "Option::is_none")]
     pub block_metadata_extension: Option<BlockMetadataExtension>,
@@ -805,7 +808,7 @@ pub struct JWKUpdateTransaction {
     pub quorum_certified_update: ExportedQuorumCertifiedUpdate,
 }
 
-/// A more API-friendly representation of the on-chain `aptos_types::jwks::QuorumCertifiedUpdate`.
+/// 链上 `aptos_types::jwks::QuorumCertifiedUpdate` 更适合 API 输出的表示。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct ExportedQuorumCertifiedUpdate {
     pub update: ExportedProviderJWKs,
@@ -822,7 +825,7 @@ impl From<QuorumCertifiedUpdate> for ExportedQuorumCertifiedUpdate {
     }
 }
 
-/// A more API-friendly representation of the on-chain `aptos_types::aggregate_signature::AggregateSignature`.
+/// 链上 `aptos_types::aggregate_signature::AggregateSignature` 更适合 API 输出的表示。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct ExportedAggregateSignature {
     pub signer_indices: Vec<usize>,
@@ -842,7 +845,7 @@ impl From<AggregateSignature> for ExportedAggregateSignature {
     }
 }
 
-/// A more API-friendly representation of the on-chain `aptos_types::jwks::ProviderJWKs`.
+/// 链上 `aptos_types::jwks::ProviderJWKs` 更适合 API 输出的表示。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct ExportedProviderJWKs {
     pub issuer: String,
@@ -910,8 +913,8 @@ pub struct ChunkyDKGResultTransaction {
     pub encryption_key: HexEncodedBytes,
 }
 
-/// A more API-friendly representation of the on-chain
-/// `aptos_types::dkg::chunky_dkg::CertifiedAggregatedChunkySubtranscript`.
+/// 链上 `aptos_types::dkg::chunky_dkg::CertifiedAggregatedChunkySubtranscript`
+/// 更适合 API 输出的表示。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct ExportedCertifiedAggregatedChunkySubtranscript {
     pub epoch: U64,
@@ -939,17 +942,19 @@ impl From<CertifiedAggregatedChunkySubtranscript>
     }
 }
 
-/// An event from a transaction
+/// 交易产生的事件。
+///
+/// `data` 是按事件 type 解码后的 REST JSON 表示，不是事件内部 BCS bytes。
 #[derive(Clone, Debug, Deserialize, Eq, Object, PartialEq, Serialize)]
 pub struct Event {
-    // The globally unique identifier of this event stream.
+    // 此事件流的全局唯一标识。
     pub guid: EventGuid,
-    // The sequence number of the event
+    // 事件的 sequence number。
     pub sequence_number: U64,
     #[serde(rename = "type")]
     #[oai(rename = "type")]
     pub typ: MoveType,
-    /// The JSON representation of the event
+    /// 事件的 JSON 表示。
     pub data: serde_json::Value,
 }
 
@@ -972,18 +977,18 @@ impl From<(&ContractEvent, serde_json::Value)> for Event {
     }
 }
 
-/// An event from a transaction with a version
+/// 带交易 version 的事件。
 #[derive(Clone, Debug, Deserialize, Eq, Object, PartialEq, Serialize)]
 pub struct VersionedEvent {
     pub version: U64,
-    // The globally unique identifier of this event stream.
+    // 此事件流的全局唯一标识。
     pub guid: EventGuid,
-    // The sequence number of the event
+    // 事件的 sequence number。
     pub sequence_number: U64,
     #[serde(rename = "type")]
     #[oai(rename = "type")]
     pub typ: MoveType,
-    /// The JSON representation of the event
+    /// 事件的 JSON 表示。
     pub data: serde_json::Value,
 }
 
@@ -1008,7 +1013,7 @@ impl From<(&EventWithVersion, serde_json::Value)> for VersionedEvent {
     }
 }
 
-/// The writeset payload of the Genesis transaction
+/// Genesis transaction 的 writeset payload。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Union)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[oai(one_of, discriminator_name = "type", rename_all = "snake_case")]
@@ -1016,15 +1021,17 @@ pub enum GenesisPayload {
     WriteSetPayload(WriteSetPayload),
 }
 
-/// An enum of the possible transaction payloads
+/// 交易 payload 的 REST API 枚举。
+///
+/// 这些 payload 是客户端可提交或可观察的 schema；其中 deprecated / encrypted / multisig
+/// 变体的可提交性由 `VerifyInput` 和转换层进一步限制。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Union)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[oai(one_of, discriminator_name = "type", rename_all = "snake_case")]
 pub enum TransactionPayload {
     EntryFunctionPayload(EntryFunctionPayload),
     ScriptPayload(ScriptPayload),
-    // Deprecated. We cannot remove the enum variant because it breaks the
-    // ordering, unfortunately.
+    // 已弃用。遗憾的是不能移除该 enum variant，因为会破坏排序兼容性。
     ModuleBundlePayload(DeprecatedModuleBundlePayload),
     MultisigPayload(MultisigPayload),
     EncryptedTransactionPayload(EncryptedTransactionPayload),
@@ -1039,7 +1046,7 @@ impl VerifyInput for TransactionPayload {
 
             TransactionPayload::EncryptedTransactionPayload(inner) => inner.verify(),
 
-            // Deprecated.
+            // 已弃用。
             TransactionPayload::ModuleBundlePayload(_) => {
                 bail!("Module bundle payload has been removed")
             },
@@ -1047,18 +1054,17 @@ impl VerifyInput for TransactionPayload {
     }
 }
 
-// We cannot remove enum variant, but at least we can remove the logic
-// and keep a deprecate name here to avoid further usage.
+// 不能移除 enum variant，但至少可以移除逻辑并保留弃用名称，避免继续使用。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct DeprecatedModuleBundlePayload;
 
-/// Payload which runs a single entry function
+/// 执行单个 entry function 的 payload。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct EntryFunctionPayload {
     pub function: EntryFunctionId,
-    /// Type arguments of the function
+    /// 函数的 type arguments。
     pub type_arguments: Vec<MoveType>,
-    /// Arguments of the function
+    /// 函数的 JSON arguments。
     pub arguments: Vec<serde_json::Value>,
 }
 
@@ -1072,13 +1078,13 @@ impl VerifyInput for EntryFunctionPayload {
     }
 }
 
-/// Payload which runs a script that can run multiple functions
+/// 执行 script 的 payload；script 可运行多个函数。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct ScriptPayload {
     pub code: MoveScriptBytecode,
-    /// Type arguments of the function
+    /// 函数的 type arguments。
     pub type_arguments: Vec<MoveType>,
-    /// Arguments of the function
+    /// 函数的 JSON arguments。
     pub arguments: Vec<serde_json::Value>,
 }
 
@@ -1107,7 +1113,7 @@ impl TryFrom<Script> for ScriptPayload {
     }
 }
 
-/// Enum for multisig transaction payloads, supporting both entry functions and scripts.
+/// multisig transaction payload 枚举，支持 entry function 和 script。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Union)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[oai(one_of, discriminator_name = "type", rename_all = "snake_case")]
@@ -1116,13 +1122,12 @@ pub enum MultisigTransactionPayload {
     ScriptPayload(ScriptPayload),
 }
 
-/// A multisig transaction that allows an owner of a multisig account to execute a pre-approved
-/// transaction as the multisig account.
+/// 允许 multisig account 的 owner 以该 multisig account 身份执行预批准交易的 payload。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MultisigPayload {
     pub multisig_address: Address,
 
-    // Transaction payload is optional if already stored on chain.
+    // 如果 transaction payload 已存储在链上，则该字段可为空。
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
     pub transaction_payload: Option<MultisigTransactionPayload>,
@@ -1148,7 +1153,7 @@ impl VerifyInput for MultisigPayload {
     }
 }
 
-/// The inner payload of an encrypted transaction, present only when decrypted.
+/// encrypted transaction 的内部 payload，仅在已解密状态下出现。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Union)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[oai(one_of, discriminator_name = "type", rename_all = "snake_case")]
@@ -1158,12 +1163,11 @@ pub enum EncryptedTransactionInnerPayload {
     MultisigPayload(MultisigPayload),
 }
 
-/// An encrypted transaction payload, discriminated by encrypted_state.
+/// encrypted transaction payload，使用 `encrypted_state` 作为 discriminator。
 ///
-/// NOTE: multisig_address and replay_protection_nonce are not surfaced here.
-/// They are part of extra_config and already exposed on UserTransactionRequest.
-/// For Decrypted state, multisig_address is embedded in the MultisigPayload variant
-/// of decrypted_payload.
+/// NOTE: `multisig_address` 和 `replay_protection_nonce` 不在这里暴露。它们属于
+/// `extra_config`，并已通过 `UserTransactionRequest` 暴露。对于 Decrypted 状态，
+/// `multisig_address` 嵌入在 `decrypted_payload` 的 `MultisigPayload` 变体中。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Union)]
 #[serde(tag = "encrypted_state", rename_all = "snake_case")]
 #[oai(
@@ -1177,39 +1181,40 @@ pub enum EncryptedTransactionPayload {
     Decrypted(DecryptedPayload),
 }
 
-/// An encrypted payload's claim about the entry function. Specifies at least the module address,
-/// and optionally the specific entry funtion.
+/// encrypted payload 对 entry function 的声明。
+///
+/// 至少指定 module address，可选指定具体 entry function。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct ClaimedEntryFunction {
     pub module: MoveModuleId,
     pub name: Option<IdentifierWrapper>,
 }
 
-/// Payload is still encrypted and cannot be read.
+/// payload 仍处于加密状态，不能读取明文。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct EncryptedPayload {
     pub payload_hash: HashValue,
-    /// BCS-serialized ciphertext bytes, hex-encoded.
+    /// BCS-serialized ciphertext bytes，hex-encoded。
     pub ciphertext: HexEncodedBytes,
     pub encryption_epoch: U64,
     pub claimed_entry_fun: Option<ClaimedEntryFunction>,
 }
 
-/// Decryption was attempted but failed.
+/// 已尝试解密但失败。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct FailedDecryptionPayload {
     pub payload_hash: HashValue,
-    /// BCS-serialized ciphertext bytes, hex-encoded.
+    /// BCS-serialized ciphertext bytes，hex-encoded。
     pub ciphertext: HexEncodedBytes,
     pub encryption_epoch: U64,
     pub claimed_entry_fun: Option<ClaimedEntryFunction>,
 }
 
-/// Payload has been successfully decrypted.
+/// payload 已成功解密。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct DecryptedPayload {
     pub payload_hash: HashValue,
-    /// BCS-serialized ciphertext bytes, hex-encoded.
+    /// BCS-serialized ciphertext bytes，hex-encoded。
     pub ciphertext: HexEncodedBytes,
     pub encryption_epoch: U64,
     pub claimed_entry_fun: Option<ClaimedEntryFunction>,
@@ -1218,9 +1223,8 @@ pub struct DecryptedPayload {
 }
 
 impl VerifyInput for EncryptedTransactionPayload {
-    /// Basic structural checks. Full ciphertext verification happens in
-    /// `validate_signed_transaction_payload`, after JSON or BCS requests are
-    /// converted into a `SignedTransaction`.
+    /// 基础结构检查。完整 ciphertext 校验发生在 `validate_signed_transaction_payload` 中，
+    /// 即 JSON 或 BCS 请求转换为 `SignedTransaction` 之后。
     fn verify(&self) -> anyhow::Result<()> {
         match self {
             EncryptedTransactionPayload::Encrypted(_) => Ok(()),
@@ -1234,13 +1238,13 @@ impl VerifyInput for EncryptedTransactionPayload {
     }
 }
 
-/// A writeset payload, used only for genesis
+/// writeset payload，仅用于 genesis。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct WriteSetPayload {
     pub write_set: WriteSet,
 }
 
-/// The associated writeset with a payload
+/// payload 携带的 writeset。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Union)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[oai(one_of, discriminator_name = "type", rename_all = "snake_case")]
@@ -1261,7 +1265,7 @@ pub struct DirectWriteSet {
     pub events: Vec<Event>,
 }
 
-/// A final state change of a transaction on a resource or module
+/// 交易对 resource、module 或 table item 产生的最终状态变更。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Union)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[oai(one_of, discriminator_name = "type", rename_all = "snake_case")]
@@ -1274,84 +1278,87 @@ pub enum WriteSetChange {
     WriteTableItem(WriteTableItem),
 }
 
-/// Delete a module
+/// 删除 module。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct DeleteModule {
     pub address: Address,
-    /// State key hash
+    /// State key hash。
     pub state_key_hash: String,
     pub module: MoveModuleId,
 }
 
-/// Delete a resource
+/// 删除 resource。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct DeleteResource {
     pub address: Address,
-    /// State key hash
+    /// State key hash。
     pub state_key_hash: String,
     pub resource: MoveStructTag,
 }
 
-/// Delete a table item
+/// 删除 table item。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct DeleteTableItem {
     pub state_key_hash: String,
     pub handle: HexEncodedBytes,
     pub key: HexEncodedBytes,
-    // This is optional, and only possible to populate if the table indexer is enabled for this node
+    // 该字段可选，且只有当此节点启用 table indexer 时才可能填充。
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
     pub data: Option<DeletedTableData>,
 }
 
-/// Write a new module or update an existing one
+/// 写入新 module 或更新已有 module。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct WriteModule {
     pub address: Address,
-    /// State key hash
+    /// State key hash。
     pub state_key_hash: String,
     pub data: MoveModuleBytecode,
 }
 
-/// Write a resource or update an existing one
+/// 写入 resource 或更新已有 resource。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct WriteResource {
     pub address: Address,
-    /// State key hash
+    /// State key hash。
     pub state_key_hash: String,
     pub data: MoveResource,
 }
 
-/// Decoded table data
+/// 已解码的 table data。
+///
+/// `key` 和 `value` 是按 table indexer 记录的类型转换出的 JSON 视图，不是原始 table key/value
+/// bytes。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct DecodedTableData {
-    /// Key of table in JSON
+    /// JSON 中的 table key。
     pub key: serde_json::Value,
-    /// Type of key
+    /// key 的类型。
     pub key_type: String,
-    /// Value of table in JSON
+    /// JSON 中的 table value。
     pub value: serde_json::Value,
-    /// Type of value
+    /// value 的类型。
     pub value_type: String,
 }
 
-/// Deleted table data
+/// 已删除 table data 的解码信息。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct DeletedTableData {
-    /// Deleted key
+    /// 已删除的 key。
     pub key: serde_json::Value,
-    /// Deleted key type
+    /// 已删除 key 的类型。
     pub key_type: String,
 }
 
-/// Change set to write a table item
+/// 写入 table item 的 change set。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct WriteTableItem {
     pub state_key_hash: String,
     pub handle: HexEncodedBytes,
     pub key: HexEncodedBytes,
     pub value: HexEncodedBytes,
-    // This is optional, and only possible to populate if the table indexer is enabled for this node
+    // 该字段可选，且只有当此节点启用 table indexer 时才可能填充。
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
     pub data: Option<DecodedTableData>,
@@ -1370,7 +1377,10 @@ impl WriteSetChange {
     }
 }
 
-/// An enum representing the different transaction signatures available
+/// API 支持的 transaction signature 枚举。
+///
+/// 这些结构描述 REST/BCS 请求中的签名材料，转换后才成为内部 `TransactionAuthenticator`
+/// 或 `AccountAuthenticator`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Union)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[oai(one_of, discriminator_name = "type", rename_all = "snake_case")]
@@ -1413,7 +1423,7 @@ impl TryFrom<&TransactionSignature> for TransactionAuthenticator {
     }
 }
 
-/// A single Ed25519 signature
+/// 单个 Ed25519 signature。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct Ed25519Signature {
     pub public_key: HexEncodedBytes,
@@ -1435,7 +1445,7 @@ impl VerifyInput for Ed25519Signature {
                 ED25519_SIGNATURE_LENGTH, signature_len
             )
         } else {
-            // TODO: Check if they match / parse correctly?
+            // TODO: 检查 public key 和 signature 是否匹配 / 可正确解析？
             Ok(())
         }
     }
@@ -1479,16 +1489,16 @@ impl TryFrom<&Ed25519Signature> for AccountAuthenticator {
     }
 }
 
-/// A Ed25519 multi-sig signature
+/// Ed25519 multi-sig signature。
 ///
-/// This allows k-of-n signing for a transaction
+/// 允许交易使用 k-of-n 签名。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MultiEd25519Signature {
-    /// The public keys for the Ed25519 signature
+    /// Ed25519 signature 使用的 public keys。
     pub public_keys: Vec<HexEncodedBytes>,
-    /// Signature associated with the public keys in the same order
+    /// 与 public keys 顺序一致的 signatures。
     pub signatures: Vec<HexEncodedBytes>,
-    /// The number of signatures required for a successful transaction
+    /// 交易成功所需的 signatures 数量。
     pub threshold: u8,
     pub bitmap: HexEncodedBytes,
 }
@@ -1591,7 +1601,7 @@ impl TryFrom<&MultiEd25519Signature> for AccountAuthenticator {
     }
 }
 
-/// A single Secp256k1Ecdsa signature
+/// 单个 Secp256k1Ecdsa signature。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct Secp256k1EcdsaSignature {
     pub public_key: HexEncodedBytes,
@@ -1613,13 +1623,13 @@ impl VerifyInput for Secp256k1EcdsaSignature {
                 secp256k1_ecdsa::SIGNATURE_LENGTH, signature_len
             )
         } else {
-            // TODO: Check if they match / parse correctly?
+            // TODO: 检查 public key 和 signature 是否匹配 / 可正确解析？
             Ok(())
         }
     }
 }
 
-/// A single SlhDsa_Sha2_128s signature
+/// 单个 SlhDsa_Sha2_128s signature。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 #[allow(non_camel_case_types)]
 pub struct SlhDsa_Sha2_128sSignature {
@@ -1642,13 +1652,13 @@ impl VerifyInput for SlhDsa_Sha2_128sSignature {
                 slh_dsa_sha2_128s::SIGNATURE_LENGTH, signature_len
             )
         } else {
-            // TODO: Check if they match / parse correctly?
+            // TODO: 检查 public key 和 signature 是否匹配 / 可正确解析？
             Ok(())
         }
     }
 }
 
-/// A single WebAuthn signature
+/// 单个 WebAuthn signature。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct WebAuthnSignature {
     pub public_key: HexEncodedBytes,
@@ -1660,7 +1670,7 @@ impl VerifyInput for WebAuthnSignature {
         let public_key_len = self.public_key.inner().len();
         let signature_len = self.signature.inner().len();
 
-        // Currently only takes Secp256r1Ecdsa. If other signature schemes are introduced, modify this to accommodate them
+        // 当前只接受 Secp256r1Ecdsa。如果引入其它 signature schemes，需要修改这里以支持。
         if public_key_len != PUBLIC_KEY_LENGTH {
             bail!(
                 "The public key provided is an invalid number of bytes, should be {} bytes but found {}. Note WebAuthn signatures only support Secp256r1Ecdsa at this time.",
@@ -1672,7 +1682,7 @@ impl VerifyInput for WebAuthnSignature {
                 MAX_WEBAUTHN_SIGNATURE_BYTES, signature_len
             )
         } else {
-            // TODO: Check if they match / parse correctly?
+            // TODO: 检查 public key 和 signature 是否匹配 / 可正确解析？
             Ok(())
         }
     }
@@ -1899,7 +1909,7 @@ impl From<&AnyPublicKey> for PublicKey {
     }
 }
 
-/// A single key signature
+/// single key signature。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct SingleKeySignature {
     pub public_key: PublicKey,
@@ -2052,7 +2062,7 @@ pub struct IndexedSignature {
     pub signature: Signature,
 }
 
-/// A multi key signature
+/// multi key signature。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MultiKeySignature {
     pub public_keys: Vec<PublicKey>,
@@ -2190,7 +2200,7 @@ impl TryFrom<&MultiKeySignature> for AccountAuthenticator {
     }
 }
 
-/// A placeholder to represent the absence of account signature
+/// 表示没有 account signature 的占位类型。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct NoAccountSignature;
 
@@ -2242,13 +2252,13 @@ impl TryFrom<&AbstractSignature> for AccountAuthenticator {
     }
 }
 
-/// Account signature scheme
+/// account signature scheme 的 API 枚举。
 ///
-/// The account signature scheme allows you to have two types of accounts:
+/// account signature scheme 支持多种账户签名形态：
 ///
-///   1. A single Ed25519 key account, one private key
-///   2. A k-of-n multi-Ed25519 key account, multiple private keys, such that k-of-n must sign a transaction.
-///   3. A single Secp256k1Ecdsa key account, one private key
+///   1. 单个 Ed25519 key account，一个 private key。
+///   2. k-of-n multi-Ed25519 key account，多个 private keys，交易必须由 k-of-n 签名。
+///   3. 单个 Secp256k1Ecdsa key account，一个 private key。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Union)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[oai(one_of, discriminator_name = "type", rename_all = "snake_case")]
@@ -2289,15 +2299,15 @@ impl TryFrom<&AccountSignature> for AccountAuthenticator {
     }
 }
 
-/// Multi agent signature for multi agent transactions
+/// multi agent transaction 使用的 multi agent signature。
 ///
-/// This allows you to have transactions across multiple accounts
+/// 用于跨多个账户参与的交易。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct MultiAgentSignature {
     pub sender: AccountSignature,
-    /// The other involved parties' addresses
+    /// 其它参与方的地址。
     pub secondary_signer_addresses: Vec<Address>,
-    /// The associated signatures, in the same order as the secondary addresses
+    /// 与 secondary addresses 顺序一致的关联 signatures。
     pub secondary_signers: Vec<AccountSignature>,
 }
 
@@ -2486,19 +2496,19 @@ impl
     }
 }
 
-/// Fee payer signature for fee payer transactions
+/// fee payer transaction 使用的 fee payer signature。
 ///
-/// This allows you to have transactions across multiple accounts and with a fee payer
+/// 用于跨多个账户参与且包含 fee payer 的交易。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct FeePayerSignature {
     pub sender: AccountSignature,
-    /// The other involved parties' addresses
+    /// 其它参与方的地址。
     pub secondary_signer_addresses: Vec<Address>,
-    /// The associated signatures, in the same order as the secondary addresses
+    /// 与 secondary addresses 顺序一致的关联 signatures。
     pub secondary_signers: Vec<AccountSignature>,
-    /// The address of the paying party
+    /// 支付方地址。
     pub fee_payer_address: Address,
-    /// The signature of the fee payer
+    /// fee payer 的 signature。
     pub fee_payer_signer: AccountSignature,
 }
 
@@ -2604,11 +2614,11 @@ impl From<TransactionAuthenticator> for TransactionSignature {
     }
 }
 
-/// A transaction identifier
+/// 交易标识符。
 ///
-/// There are 2 types transaction ids from HTTP request inputs:
-/// 1. Transaction hash: hex-encoded string, e.g. "0x374eda71dce727c6cd2dd4a4fd47bfb85c16be2e3e95ab0df4948f39e1af9981"
-/// 2. Transaction version: u64 number string (as we encode u64 into string in JSON), e.g. "122"
+/// HTTP 请求输入中支持两类 transaction id：
+/// 1. Transaction hash：hex-encoded string，例如 "0x374eda71dce727c6cd2dd4a4fd47bfb85c16be2e3e95ab0df4948f39e1af9981"
+/// 2. Transaction version：u64 number string，因为 JSON 中 u64 编码为 string，例如 "122"
 #[derive(Clone, Debug, Union)]
 #[oai(one_of, discriminator_name = "type", rename_all = "snake_case")]
 pub enum TransactionId {
@@ -2637,7 +2647,7 @@ impl fmt::Display for TransactionId {
     }
 }
 
-/// A hex encoded BCS encoded transaction from the EncodeSubmission API
+/// `EncodeSubmission` API 返回的 hex encoded BCS encoded transaction。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct TransactionSigningMessage {
     pub message: HexEncodedBytes,
@@ -2651,28 +2661,28 @@ impl TransactionSigningMessage {
     }
 }
 
-/// Struct holding the outputs of the estimate gas API
+/// estimate gas API 的 BCS 输出结构。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct GasEstimationBcs {
-    /// The current estimate for the gas unit price
+    /// 当前 gas unit price 估算值。
     pub gas_estimate: u64,
 }
 
-/// Struct holding the outputs of the estimate gas API
+/// estimate gas API 的 JSON 输出结构。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct GasEstimation {
-    /// The deprioritized estimate for the gas unit price
+    /// deprioritized gas unit price 估算值。
     pub deprioritized_gas_estimate: Option<u64>,
-    /// The current estimate for the gas unit price
+    /// 当前 gas unit price 估算值。
     pub gas_estimate: u64,
-    /// The prioritized estimate for the gas unit price
+    /// prioritized gas unit price 估算值。
     pub prioritized_gas_estimate: Option<u64>,
 }
 
-/// API representation of persisted auxiliary transaction information
+/// persisted auxiliary transaction information 的 API 表示。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct PersistedAuxiliaryInfo {
-    /// Optional transaction index in the block (None indicates no auxiliary info available)
+    /// 区块内可选 transaction index；None 表示没有可用 auxiliary info。
     pub transaction_index: Option<u32>,
 }
 

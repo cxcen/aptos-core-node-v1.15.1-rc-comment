@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Ledger counter 的本地累计值和 Prometheus 导出辅助。
+//!
+//! 这些 counter 用于观测 ledger/state 写入产生的事件数、状态叶子和 JMT node 数量变化。
+//! 它们可以持久化并在保存 batch 后上报指标，但不参与 proof、state root、commit progress
+//! 或节点间同步正确性判断。
+
 use crate::metrics::LEDGER_COUNTER;
 use aptos_num_variants::NumVariants;
 use num_derive::ToPrimitive;
@@ -12,7 +18,10 @@ use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Types of ledger counters.
+/// Ledger counter 的类型。
+///
+/// 数值编码会进入序列化后的 `LedgerCounters`，因此新增或调整枚举值需要兼容历史 DB；
+/// counter 名称只用于指标标签，不是共识或恢复协议的一部分。
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, ToPrimitive, NumVariants)]
 #[cfg_attr(test, derive(Arbitrary))]
 pub enum LedgerCounter {
@@ -53,6 +62,7 @@ impl LedgerCounter {
 
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 struct InnerLedgerCounters {
+    /// 使用稳定的 u16 key 存储计数，便于序列化后跨版本读取。
     counters: BTreeMap<u16, usize>,
 }
 
@@ -88,52 +98,54 @@ impl InnerLedgerCounters {
     }
 }
 
-/// Represents `LedgerCounter` bumps yielded by saving a batch of transactions.
+/// 表示保存一批 transactions 时产生的 `LedgerCounter` 增量。
+///
+/// 这是随 batch 计算出的普通内存结构，不是同步原语；它只影响本地统计值。
 pub struct LedgerCounterBumps {
     bumps: InnerLedgerCounters,
 }
 
 impl LedgerCounterBumps {
-    /// Construsts an empty set of bumps.
+    /// 构造一组空的增量。
     pub fn new() -> Self {
         Self {
             bumps: InnerLedgerCounters::new(),
         }
     }
 
-    /// Makes the bump of a certain counter bigger.
+    /// 增大某个 counter 的增量。
     ///
-    /// If a bump has not already been recorded for the counter, assumes current value of 0.
+    /// 如果该 counter 还没有记录过增量，则假定当前值为 0。
     pub fn bump(&mut self, counter: LedgerCounter, by: usize) -> &mut Self {
         self.bumps.inc(counter, by);
 
         self
     }
 
-    /// Get the current value of the bump of `counter`.
+    /// 获取 `counter` 当前累计的增量。
     ///
-    /// Defaults to 0.
+    /// 未记录时默认为 0。
     #[cfg(test)]
     pub fn get(&self, counter: LedgerCounter) -> usize {
         self.bumps.get(counter)
     }
 }
 
-/// Represents ledger counter values at a certain version.
+/// 表示某个 version 的 ledger counter 值。
 #[derive(Clone, Eq, PartialEq, Debug, Serialize, Deserialize)]
 pub(crate) struct LedgerCounters {
     counters: InnerLedgerCounters,
 }
 
 impl LedgerCounters {
-    /// Constructs a new empty counter set.
+    /// 构造一组新的空 counter。
     pub fn new() -> Self {
         Self {
             counters: InnerLedgerCounters::new(),
         }
     }
 
-    /// Bump each counter in `bumps` with the value in `bumps`.
+    /// 使用 `bumps` 中的值增加各个 counter。
     pub fn bump(&mut self, bumps: &LedgerCounterBumps) -> &mut Self {
         for (key, value) in bumps.bumps.counters.iter() {
             self.counters.raw_inc(*key, *value);
@@ -142,7 +154,10 @@ impl LedgerCounters {
         self
     }
 
-    /// Bump Prometheus counters.
+    /// 更新 Prometheus counters。
+    ///
+    /// 这里把本地累计值写入指标系统，供运维观测 RocksDB/ledger 增长趋势；
+    /// 指标丢失或延迟不会改变 ledger 正确性。
     pub fn bump_op_counters(&self) {
         for counter in &LedgerCounter::VARIANTS {
             LEDGER_COUNTER
@@ -151,7 +166,7 @@ impl LedgerCounters {
         }
     }
 
-    /// Get the value of `counter`.
+    /// 获取 `counter` 的值。
     pub fn get(&self, counter: LedgerCounter) -> usize {
         self.counters.get(counter)
     }

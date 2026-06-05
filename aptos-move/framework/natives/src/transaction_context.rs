@@ -1,6 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! transaction context native。
+//!
+//! 该扩展把 session hash、script hash、chain id、user transaction context 和本地计数器
+//! 暴露给 Move。native 参数大多为空，少数函数从尾部弹出 timestamp；所有函数先扣
+//! 对应基础 gas，再把结果放入 `SmallVec`。当当前 VM session 不是用户交易执行上下文
+//! 时，返回 `ETRANSACTION_CONTEXT_NOT_AVAILABLE` 或相关 invalid-state abort，而不是
+//! 读取默认值。
+
 use aptos_gas_schedule::gas_params::natives::aptos_framework::*;
 use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeError,
@@ -37,30 +45,30 @@ pub mod abort_codes {
 
 use move_core_types::language_storage::{OPTION_NONE_TAG, OPTION_SOME_TAG};
 
-/// The native transaction context extension. This needs to be attached to the
-/// NativeContextExtensions value which is passed into session functions, so it
-/// is accessible from natives of this extension.
+/// VM session 中的 transaction context 扩展。
+///
+/// 它必须挂在 `NativeContextExtensions` 上，相关 native 才能读取交易哈希、发送方、
+/// gas payer、entry payload 等用户交易元数据。
 #[derive(Tid)]
 pub struct NativeTransactionContext {
     session_hash: Vec<u8>,
-    /// The number of AUIDs (Aptos unique identifiers) issued during the
-    /// execution of this transaction.
+    /// 当前交易执行期间已发出的 AUID 数量。
     auid_counter: u64,
-    /// The local counter to support the monotonically increasing counter feature.
-    /// The monotically increasing counter outputs `<reserved_byte> timestamp || transaction_index || session counter || local_counter`.
+    /// 支持 monotonically increasing counter 的 session 本地计数器。
+    /// 输出格式为 `<reserved_byte> timestamp || transaction_index || session counter || local_counter`。
     local_counter: u16,
 
     script_hash: Vec<u8>,
     chain_id: u8,
-    /// A transaction context is available upon transaction prologue/execution/epilogue. It is not available
-    /// when a VM session is created for other purposes, such as for processing validator transactions.
+    /// 用户交易 prologue/execution/epilogue 中可用；处理 validator transaction 等其它
+    /// VM session 时可能为空。
     user_transaction_context_opt: Option<UserTransactionContext>,
-    /// A number to represent the sessions inside the execution of a transaction. Used for computing the `monotonically_increasing_counter` method.
+    /// 同一交易执行内的 session 序号，用于计算 `monotonically_increasing_counter`。
     session_counter: u8,
 }
 
 impl NativeRuntimeRefCheckModelsCompleted for NativeTransactionContext {
-    // No native functions in this context return references, so no models to add.
+    // 这些 native 不返回引用，不需要 ref-check model。
 }
 
 impl SessionListener for NativeTransactionContext {
@@ -69,23 +77,21 @@ impl SessionListener for NativeTransactionContext {
         self.auid_counter = 0;
         self.local_counter = 0;
         self.script_hash = script_hash.to_vec();
-        // Chain ID is persisted.
-        // User transaction context is persisted.
+        // chain id 和 user transaction context 跨 session 保留。
         self.session_counter = session_counter;
     }
 
     fn finish(&mut self) {
-        // No state changes to save.
+        // 不写 storage。
     }
 
     fn abort(&mut self) {
-        // No state changes to abort. Context will be reset on new session's start.
+        // abort 不需要回滚 storage；下一次 session start 会重置 session-local 字段。
     }
 }
 
 impl NativeTransactionContext {
-    /// Create a new instance of a native transaction context. This must be passed in via an
-    /// extension into VM session functions.
+    /// 创建 transaction context 扩展实例，供 VM session native 读取。
     pub fn new(
         session_hash: Vec<u8>,
         script_hash: Vec<u8>,
@@ -183,8 +189,11 @@ fn native_monotonically_increasing_counter_internal(
     let user_transaction_context_opt: &Option<UserTransactionContext> =
         get_user_transaction_context_opt_from_context(context);
     if let Some(user_transaction_context) = user_transaction_context_opt {
-        // monotonically_increasing_counter (128 bits) = `<reserved_byte (8 bits)> || timestamp_us (64 bits) || transaction_index (32 bits) || session counter (8 bits) || local_counter (16 bits)`
-        // reserved_byte: 0 for block/chunk execution (V1), 1 for validation/simulation (TimestampNotYetAssignedV1)
+        // monotonically_increasing_counter (128 bits) =
+        // `<reserved_byte (8 bits)> || timestamp_us (64 bits) || transaction_index (32 bits)
+        // || session counter (8 bits) || local_counter (16 bits)`。
+        // reserved_byte: block/chunk execution(V1) 用 0，validation/simulation
+        // (TimestampNotYetAssignedV1) 用 1。
         let timestamp_us = safely_pop_arg!(args, u64);
         let transaction_index_kind = user_transaction_context.transaction_index_kind();
 
@@ -210,7 +219,7 @@ fn native_monotonically_increasing_counter_internal(
         monotonically_increasing_counter |= local_counter;
         Ok(smallvec![Value::u128(monotonically_increasing_counter)])
     } else {
-        // When transaction context is not available, return an error
+        // 非用户交易 session 中没有 transaction context，返回 Move invalid-state abort。
         Err(SafeNativeError::abort_with_message(
             error::invalid_state(abort_codes::ETRANSACTION_CONTEXT_NOT_AVAILABLE),
             "Transaction context is not available (must be called during transaction execution)",
@@ -223,8 +232,8 @@ fn native_monotonically_increasing_counter_internal(
  *
  *   gas cost: base_cost
  *
- *   This is a test-only version that returns increasing counter values without requiring
- *   a user transaction context. Used when COMPILE_FOR_TESTING flag is enabled.
+ *   测试专用版本：无需 user transaction context，只返回递增的本地 counter。
+ *   仅在 COMPILE_FOR_TESTING flag 开启时使用。
  *
  **************************************************************************************************/
 fn native_monotonically_increasing_counter_internal_for_test_only(
@@ -246,7 +255,7 @@ fn native_monotonically_increasing_counter_internal_for_test_only(
     transaction_context.local_counter += 1;
     let local_counter = transaction_context.local_counter as u128;
 
-    // For testing, return just the local counter value to verify monotonically increasing behavior
+    // 测试只返回 local counter，用于验证单调递增行为。
     Ok(smallvec![Value::u128(local_counter)])
 }
 
@@ -387,7 +396,7 @@ fn create_option_some(enum_option_enabled: bool, value: Value) -> PartialVMResul
     Ok(if enum_option_enabled {
         Value::struct_(Struct::pack_variant(OPTION_SOME_TAG, vec![value]))
     } else {
-        // Note: the collection is homogeneous because it contains only one value.
+        // legacy Option 表示使用单元素同质 vector。
         Value::struct_(Struct::pack(vec![Value::vector_unchecked(vec![value])?]))
     })
 }
@@ -396,7 +405,7 @@ fn create_option_none(enum_option_enabled: bool) -> PartialVMResult<Value> {
     Ok(if enum_option_enabled {
         Value::struct_(Struct::pack_variant(OPTION_NONE_TAG, vec![]))
     } else {
-        // We are creating empty vector - this is safe to do.
+        // legacy None 使用空 vector，元素类型由上下文约束。
         Value::struct_(Struct::pack(vec![Value::vector_unchecked(vec![])?]))
     })
 }
@@ -440,7 +449,7 @@ fn create_entry_function_payload(
         Value::address(entry_function_payload.account_address),
         create_string_value(entry_function_payload.module_name),
         create_string_value(entry_function_payload.function_name),
-        // SAFETY: both type arguments and arguments are homogeneous collections.
+        // SAFETY: type arguments 和 arguments 各自都是同质集合。
         Value::vector_unchecked(ty_args)?,
         Value::vector_unchecked(args)?,
     ])))

@@ -16,7 +16,7 @@ use move_vm_types::{
 use smallvec::SmallVec;
 use std::{collections::VecDeque, sync::Arc};
 
-/// Data shared by all native functions, mostly on-chain configurations.
+/// 所有 native function 共享的数据，主要来自链上配置和 gas schedule。
 #[derive(Debug)]
 struct SharedData {
     gas_feature_version: u64,
@@ -26,9 +26,10 @@ struct SharedData {
     features: Features,
 }
 
-/// Factory object that allows one to build native functions with ease.
+/// 用于构造 safe native function 的工厂对象。
 ///
-/// This enables native functions to access shared data, and interface with `SafeNativeContext`.
+/// builder 把 gas feature version、native gas parameters、misc gas parameters、feature flags 和
+/// timed features 捕获进闭包，使 native 可以通过 `SafeNativeContext` 访问这些配置。
 pub struct SafeNativeBuilder {
     data: Arc<SharedData>,
     enable_incremental_gas_charging: bool,
@@ -36,9 +37,9 @@ pub struct SafeNativeBuilder {
 }
 
 impl SafeNativeBuilder {
-    /// Creates a new safe native builder.
+    /// 创建新的 safe native builder。
     ///
-    /// The configurations provided will be accessible by all native functions created later.
+    /// 传入的配置会被后续创建的所有 native function 共享。
     pub fn new(
         gas_feature_version: u64,
         native_gas_params: NativeGasParameters,
@@ -60,11 +61,9 @@ impl SafeNativeBuilder {
         }
     }
 
-    /// Convenience function that allows one to set the incremental gas charging behavior only for
-    /// natives created within the given closure.
+    /// 临时设置在闭包内创建的 native 是否启用 incremental gas charging。
     ///
-    /// This can be useful if you want to configure the default for natives from a particular group
-    /// without affecting the others.
+    /// 这允许某一组 native 使用不同默认值，而不影响其他 native 的构造。
     pub fn with_incremental_gas_charging<F, R>(&mut self, enable: bool, action: F) -> R
     where
         F: FnOnce(&mut Self) -> R,
@@ -76,10 +75,10 @@ impl SafeNativeBuilder {
         res
     }
 
-    /// Transforms a raw native function into a closure that can be used inside the Move VM.
+    /// 将 raw native function 转换为 Move VM 可调用的 native closure。
     ///
-    /// The closure will have access to the common Aptos configurations (features, gas params etc.),
-    /// allowing the client to use [`SafeNativeContext`] instead of Move VM's [`NativeContext`].
+    /// 生成的 closure 会创建 [`SafeNativeContext`]，让 native 使用 Aptos 的 gas、feature 和错误分类
+    /// 语义，而不是直接暴露 Move VM 的 [`NativeContext`]。
     pub fn make_native<F>(&self, native: F) -> NativeFunction
     where
         F: for<'a> Fn(
@@ -118,7 +117,7 @@ impl SafeNativeBuilder {
             let res: Result<SmallVec<[Value; 1]>, SafeNativeError> =
                 native(&mut context, ty_args, args);
 
-            // If enabled, metering and memory tracking must have been done in the native!
+            // 如果 native context 直接启用 metering，native 内部必须已经完成 gas 与 memory tracking。
             let legacy_heap_memory_usage = context.legacy_heap_memory_usage;
             if context.has_direct_gas_meter_access_in_native_context() {
                 assert_eq!(context.legacy_gas_used, 0.into());
@@ -151,14 +150,13 @@ impl SafeNativeBuilder {
                             Ok(NativeResult::out_of_gas(context.legacy_gas_used))
                         },
                         LimitExceededError::LimitExceeded(err) => {
-                            // Return a VM error directly, so the native function returns early.
-                            // There is no need to charge gas in the end because it was charged
-                            // during the execution.
+                            // 直接返回 VM error，让 native function 提前结束。gas 已在执行过程中扣除，
+                            // 结尾不需要再通过 `NativeResult` 追加扣费。
                             assert!(context.has_direct_gas_meter_access_in_native_context());
                             Err(err.unpack())
                         },
                     },
-                    // TODO(Gas): Check if err is indeed an invariant violation.
+                    // TODO(Gas): 检查该错误是否确实是 invariant violation。
                     InvariantViolation(err) => Err(err),
                     FunctionDispatch {
                         module_name,

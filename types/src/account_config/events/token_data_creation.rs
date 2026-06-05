@@ -14,6 +14,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token 模块 `TokenDataCreation` 事件的 Rust 表示。
 pub struct TokenDataCreation {
     creator: AccountAddress,
     id: TokenDataId,
@@ -30,6 +31,7 @@ pub struct TokenDataCreation {
     property_types: Vec<String>,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
+/// token v1 mutability 配置的 Rust 表示。
 pub struct TokenMutabilityConfig {
     maximum: bool,
     uri: bool,

@@ -17,6 +17,11 @@ use aptos_storage_interface::Result;
 use aptos_types::transaction::Version;
 use std::sync::Arc;
 
+/// 清理 ledger event 及 event index 的子 pruner。
+///
+/// event 既可能存放在主 ledger DB，也可能在 internal indexer 开启时写入独立 indexer DB。
+/// 因此本 pruner 需要分别维护主 DB 与 indexer DB 的进度。进度推进后，低于目标版本的
+/// event 历史查询可能不再可读，storage service 应按 pruner 边界返回缺失或被裁剪的结果。
 #[derive(Debug)]
 pub struct EventStorePruner {
     ledger_db: Arc<LedgerDb>,
@@ -44,6 +49,8 @@ impl DBSubPruner for EventStorePruner {
         let mut batch = SchemaBatch::new();
         let mut indexer_batch = None;
 
+        // 如果 internal indexer 管理 event index，就把 index 删除写入 indexer batch；
+        // 否则 index 和 event 本体一起写入 ledger DB batch，保证进度与实际删除同批落盘。
         let indices_batch = if let Some(indexer_db) = self.indexer_db() {
             if indexer_db.event_enabled() {
                 indexer_batch = Some(SchemaBatch::new());
@@ -52,6 +59,8 @@ impl DBSubPruner for EventStorePruner {
         } else {
             Some(&mut batch)
         };
+        // 先删除 event index 并取得每个版本的 event 数，再用这些数量删除 event 本体。
+        // 两者都完成后才推进 EventPrunerProgress。
         let num_events_per_version = self.ledger_db.event_db().prune_event_indices(
             current_progress,
             target_version,
@@ -69,6 +78,7 @@ impl DBSubPruner for EventStorePruner {
         )?;
 
         if let Some(mut indexer_batch) = indexer_batch {
+            // indexer DB 有自己的 progress，防止重启后主 DB 进度与 indexer index 删除状态分叉。
             indexer_batch.put::<InternalIndexerMetadataSchema>(
                 &IndexerMetadataKey::EventPrunerProgress,
                 &IndexerMetadataValue::Version(target_version),
@@ -82,6 +92,10 @@ impl DBSubPruner for EventStorePruner {
 }
 
 impl EventStorePruner {
+    /// 创建 event 子 pruner，并把子进度追到 ledger pruner 的 metadata progress。
+    ///
+    /// `metadata_progress` 是 manager 已确认可以裁剪到的账本版本；构造时的 catch-up
+    /// 让新开启或落后的子 pruner 不会扩大历史读取窗口。
     pub(in crate::pruner) fn new(
         ledger_db: Arc<LedgerDb>,
         metadata_progress: Version,

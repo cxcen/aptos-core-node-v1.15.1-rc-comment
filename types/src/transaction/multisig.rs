@@ -6,17 +6,20 @@ use crate::transaction::{user_transaction_context::MultisigPayload, EntryFunctio
 use move_core_types::{account_address::AccountAddress, vm_status::VMStatus};
 use serde::{Deserialize, Serialize};
 
-/// A multisig transaction that allows an owner of a multisig account to execute a pre-approved
-/// transaction as the multisig account.
+/// 多签交易，允许多签账户所有者以该多签账户身份执行已预先批准的交易。
+///
+/// `transaction_payload` 可以为空，表示要执行的载荷已存放在链上；这里仅携带多签账户地址。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Multisig {
     pub multisig_address: AccountAddress,
 
-    // Transaction payload is optional if already stored on chain.
+    // 若交易载荷已存储在链上，则这里可以不携带。
     pub transaction_payload: Option<MultisigTransactionPayload>,
 }
 
-/// Enum for multisig transaction payloads, supporting both entry functions and scripts.
+/// 多签交易载荷类型，支持入口函数和脚本。
+///
+/// 验证已批准载荷、签名阈值以及链上多签状态不是此类型的职责；这里仅描述要执行的载荷。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub enum MultisigTransactionPayload {
     EntryFunction(EntryFunction),
@@ -63,13 +66,13 @@ impl Multisig {
     }
 }
 
-/// Contains information about execution failure.
+/// 多签执行失败信息。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecutionError {
-    // The module where the error occurred.
+    // 发生错误的模块位置。
     pub abort_location: String,
     pub error_type: String,
-    // The detailed error code explaining which error occurred.
+    // 用于说明具体错误的详细错误码。
     pub error_code: u64,
 }
 
@@ -88,8 +91,8 @@ impl TryFrom<VMStatus> for ExecutionError {
             VMStatus::MoveAbort {
                 location: abort_location,
                 code: error_code,
-                // Note that we ignore the message here because ExecutionError has to be serialized
-                // for multisig transactions and the serialization is not expected to fail.
+                // 这里忽略 message，因为 ExecutionError 需要被序列化到多签交易中，
+                // 该序列化路径不应失败。
                 message: _,
             } => Ok(ExecutionError {
                 error_type: String::from("MoveAbort"),

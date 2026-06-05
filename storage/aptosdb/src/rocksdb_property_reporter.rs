@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! RocksDB 属性和 ticker 的后台指标采集器。
+//!
+//! 本模块周期性读取各个 AptosDB RocksDB 实例和 shard 的属性，把它们导出为 Prometheus 指标。
+//! 这些值只用于容量、cache、flush/compaction 和 stall 观测；它们不参与 commit progress、
+//! state sync 正确性、proof 校验或共识恢复决策。
+
 use crate::{
     db_options::{
         event_db_column_families, ledger_metadata_db_column_families, skip_reporting_cf,
@@ -59,7 +65,7 @@ static ROCKSDB_PROPERTY_MAP: Lazy<HashMap<&str, String>> = Lazy::new(|| {
     .collect()
 });
 
-/// RocksDB tickers to report. These are per-DB cumulative counters (not per-CF).
+/// 需要上报的 RocksDB tickers。这些是每个 DB 的累计计数，不是每个 CF 的计数。
 static ROCKSDB_TICKERS_TO_REPORT: &[(Ticker, &str)] = &[
     (Ticker::StallMicros, "stall_micros"),
     (Ticker::CompactReadBytes, "compact_read_bytes"),
@@ -130,6 +136,7 @@ static ROCKSDB_TICKERS_TO_REPORT: &[(Ticker, &str)] = &[
 ];
 
 fn set_tickers(db: &DB) {
+    // Ticker 来自 RocksDB 内部统计，属于观测面；读取失败不会影响 DB 数据正确性。
     let db_name = db.name();
     for (ticker, ticker_name) in ROCKSDB_TICKERS_TO_REPORT {
         ROCKSDB_TICKERS
@@ -139,6 +146,7 @@ fn set_tickers(db: &DB) {
 }
 
 fn set_property(cf_name: &str, db: &DB) -> Result<()> {
+    // 按 CF 读取当前属性快照，跳过配置中不需要上报的 CF。
     if !skip_reporting_cf(cf_name) {
         for (rockdb_property_name, aptos_rocksdb_property_name) in &*ROCKSDB_PROPERTY_MAP {
             ROCKSDB_PROPERTIES
@@ -150,6 +158,7 @@ fn set_property(cf_name: &str, db: &DB) -> Result<()> {
 }
 
 fn set_shard_property(cf_name: ColumnFamilyName, db: &DB, shard: usize) -> Result<()> {
+    // state KV/Merkle shard 使用单独 label，便于定位单 shard 容量或 compaction 异常。
     if !skip_reporting_cf(cf_name) {
         for (rockdb_property_name, aptos_rocksdb_property_name) in &*ROCKSDB_PROPERTY_MAP {
             ROCKSDB_SHARD_PROPERTIES
@@ -171,6 +180,7 @@ fn update_rocksdb_properties(
 ) -> Result<()> {
     let _timer = OTHER_TIMERS_SECONDS.timer_with(&["update_rocksdb_properties"]);
 
+    // 逐个 DB/CF 读取属性。这里不持有写路径锁，也不会触发任何修复动作。
     for cf in ledger_metadata_db_column_families() {
         set_property(cf, ledger_db.metadata_db_raw())?;
     }
@@ -209,7 +219,7 @@ fn update_rocksdb_properties(
         }
     }
 
-    // Report per-DB tickers (not per-CF — tickers are DB-level statistics).
+    // 上报每个 DB 的 tickers；ticker 是 DB 级统计，不是 CF 级统计。
     set_tickers(ledger_db.metadata_db_raw());
     set_tickers(ledger_db.write_set_db_raw());
     set_tickers(ledger_db.transaction_info_db_raw());
@@ -232,6 +242,7 @@ fn update_rocksdb_properties(
 
 #[derive(Debug)]
 pub(crate) struct RocksdbPropertyReporter {
+    /// 只用于通知后台采集线程退出，不保护任何 DB 数据结构。
     sender: Mutex<mpsc::Sender<()>>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -247,6 +258,7 @@ impl RocksdbPropertyReporter {
             thread::Builder::new()
                 .name("rocksdb-prop".into())
                 .spawn(move || loop {
+                    // 定期采样属性；失败只记录告警，不能阻塞或改变存储提交路径。
                     if let Err(e) =
                         update_rocksdb_properties(&ledger_db, &state_merkle_db, &state_kv_db)
                     {
@@ -255,7 +267,7 @@ impl RocksdbPropertyReporter {
                             "Updating rocksdb property failed."
                         );
                     }
-                    // report rocksdb properties each 60 seconds
+                    // 每 60 秒上报一次 rocksdb properties；测试中缩短等待以便快速退出。
                     const TIMEOUT_MS: u64 = if cfg!(test) { 10 } else { 60000 };
 
                     match recv.recv_timeout(Duration::from_millis(TIMEOUT_MS)) {
@@ -275,7 +287,7 @@ impl RocksdbPropertyReporter {
 
 impl Drop for RocksdbPropertyReporter {
     fn drop(&mut self) {
-        // Notify the property reporting thread to exit
+        // 通知 property reporting thread 退出；这里的锁只串行化 send 操作。
         self.sender.lock().send(()).unwrap();
         self.join_handle
             .take()

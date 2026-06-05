@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Quorum Store 可用性证明聚合器。
+//!
+//! `ProofCoordinator` 收集各 validator 对本节点 batch digest 的签名，达到 quorum 后聚合为
+//! `ProofOfStore`，再广播给网络或回送给本地 proof manager。它只证明 batch payload 可从 quorum 节点获取，
+//! 不证明交易已经排序、执行或提交。
+
 use crate::{
     logging::{LogEvent, LogSchema},
     monitor,
@@ -103,7 +109,7 @@ struct IncrementalProofState {
     aggregated_voting_power: u128,
     self_voted: bool,
     completed: bool,
-    // Pct last time the diff was over 10%
+    // 上一次记录的投票百分比；只有新增投票权跨过约 10% 档位时才再次观测。
     last_increment_pct: u8,
 }
 
@@ -134,7 +140,7 @@ impl IncrementalProofState {
         self.signature_aggregator.all_voters_count() as u64
     }
 
-    // Returns the aggregated voting power of all signatures include those that are invalid.
+    // 返回已收集签名对应的总投票权，包括最终聚合验证可能失败的签名；该方法仅用于诊断/测试。
     #[allow(unused)]
     pub fn aggregate_voting_power(&self, verifier: &ValidatorVerifier) -> u64 {
         self.signature_aggregator
@@ -187,8 +193,9 @@ impl IncrementalProofState {
             .is_ok()
     }
 
-    /// Observes the voting percentage if it's 10% higher than last observation i.e. it
-    /// approximately observes every 10% increase in voting power.
+    /// 当投票权百分比比上次观测高出约 10% 时记录一次。
+    ///
+    /// 该采样减少高频签名到达时的指标噪声，同时仍能展示 proof 从低投票权到 quorum 的增长曲线。
     fn observe_voting_pct(&mut self, timestamp: u64, validator_verifier: &ValidatorVerifier) {
         let pct = self
             .aggregated_voting_power
@@ -202,8 +209,10 @@ impl IncrementalProofState {
         }
     }
 
-    /// Try to aggregate all signatures if the voting power is enough. If the aggregated signature is
-    /// valid, return the ProofOfStore.
+    /// 在投票权足够时尝试聚合签名并验证。
+    ///
+    /// 成功后把状态标记为 completed，并返回 `ProofOfStore`。该函数只能成功消费一次；重复调用说明状态机
+    /// 已经被上层错误地重入，因此保持 panic 以暴露共识可用性证明流程中的逻辑错误。
     pub fn aggregate_and_verify(
         &mut self,
         validator_verifier: &ValidatorVerifier,
@@ -232,7 +241,7 @@ pub(crate) struct ProofCoordinator {
     peer_id: PeerId,
     proof_timeout_ms: usize,
     batch_info_to_proof: HashMap<BatchInfoExt, IncrementalProofState>,
-    // to record the batch creation time
+    // 记录 batch 首次初始化 proof 聚合的本地时间，用于计算 batch -> proof 的耗时。
     batch_info_to_time: HashMap<BatchInfoExt, Instant>,
     timeouts: Timeouts<BatchInfoExt>,
     batch_reader: Arc<dyn BatchReader>,
@@ -242,7 +251,7 @@ pub(crate) struct ProofCoordinator {
     batch_expiry_gap_when_init_usecs: u64,
 }
 
-//PoQS builder object - gather signed digest to form PoQS
+// PoQS 构建对象：收集 signed digest 并形成 `ProofOfStore`。
 impl ProofCoordinator {
     pub fn new(
         proof_timeout_ms: usize,
@@ -271,7 +280,7 @@ impl ProofCoordinator {
         &mut self,
         signed_batch_info: &SignedBatchInfo<BatchInfoExt>,
     ) -> Result<(), SignedBatchInfoError> {
-        // Check if the signed digest corresponding to our batch
+        // 只为本节点生成的 batch 初始化 proof 聚合；远端 batch 的签名由对应作者聚合。
         if signed_batch_info.author() != self.peer_id {
             return Err(SignedBatchInfoError::WrongAuthor);
         }
@@ -332,15 +341,15 @@ impl ProofCoordinator {
                     let _timer = counters::SIGNED_BATCH_INFO_VERIFY_DURATION.start_timer();
                     value.aggregate_and_verify(validator_verifier)?
                 };
-                // proof validated locally, so adding to cache
+                // proof 已在本地聚合并验证，通过后写入 cache，避免后续相同 batch 重复聚合。
                 self.proof_cache
                     .insert(proof.info().clone(), proof.multi_signature().clone());
-                // quorum store measurements
+                // 记录从 batch 创建到 ProofOfStore 形成的本地耗时。
                 let duration = self
                     .batch_info_to_time
                     .remove(signed_batch_info.batch_info())
                     .ok_or(
-                        // Batch created without recording the time!
+                        // batch 初始化时没有记录本地时间，说明 proof 状态机入口遗漏。
                         SignedBatchInfoError::NoTimeStamps,
                     )?
                     .elapsed();
@@ -354,7 +363,7 @@ impl ProofCoordinator {
     }
 
     fn update_counters_on_expire(state: &IncrementalProofState) {
-        // Count late votes separately
+        // 未完成且没有自投票的状态通常来自极晚到达的外部投票，单独计数，避免污染正常 proof 超时指标。
         if !state.completed && !state.self_voted {
             counters::BATCH_RECEIVED_LATE_REPLIES_COUNT.inc_by(state.voter_count());
             return;
@@ -376,8 +385,7 @@ impl ProofCoordinator {
                 }
                 Self::update_counters_on_expire(&state);
 
-                // We skip metrics if the proof did not complete and did not get a self vote, as it
-                // is considered a proof that was re-inited due to a very late vote.
+                // 未完成且没有自投票的 proof 被视为极晚投票触发的重新初始化，跳过成功率/超时指标。
                 if !state.completed && !state.self_voted {
                     continue;
                 }
@@ -470,7 +478,7 @@ impl ProofCoordinator {
                                     },
                                     Ok(None) => None,
                                     Err(e) => {
-                                        // Can happen if we already garbage collected, the commit notification is late, or the peer is misbehaving.
+                                        // 可能原因包括本地已 GC、commit notification 到达较晚，或发送方行为异常。
                                         if peer_id == self.peer_id {
                                             info!("QS: could not add signature from self, digest = {}, batch_id = {}, err = {:?}", digest, batch_id, e);
                                         } else {
@@ -482,8 +490,8 @@ impl ProofCoordinator {
                             }).peekable();
                             if proofs_iter.peek().is_some() {
                                 observe_batch(approx_created_ts_usecs, self_peer_id, BatchStage::POS_FORMED, &info);
-                                // Record QsProofOfStore in transaction trace (uses local clock
-                                // so it's comparable with QsBatchCreated).
+                                // 在交易 trace 中记录 `QsProofOfStore`。这里使用本地时钟，使其可与
+                                // `QsBatchCreated` 的本地时间线直接比较。
                                 {
                                     let store = aptos_transaction_tracing::store::TransactionTraceStore::global();
                                     if store.is_enabled() {

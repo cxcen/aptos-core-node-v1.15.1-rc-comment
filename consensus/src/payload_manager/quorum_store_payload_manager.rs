@@ -55,7 +55,11 @@ impl TQuorumStoreCommitNotifier for QuorumStoreCommitNotifier {
     }
 }
 
-/// A payload manager that resolves the transactions in a block's payload from the quorum store.
+/// 从 Quorum Store 解析 block payload 的 payload manager。
+///
+/// consensus block 中通常只携带 batch 引用或 ProofOfStore；真正交易数据由
+/// Quorum Store 本地缓存和网络补齐负责。该 manager 只负责在执行前把引用解析成交易列表，
+/// 并在 commit 后通知 Quorum Store 释放不再需要的 payload。
 pub struct QuorumStorePayloadManager {
     batch_reader: Arc<dyn BatchReader>,
     commit_notifier: Box<dyn TQuorumStoreCommitNotifier>,
@@ -131,7 +135,7 @@ impl TPayloadManager for QuorumStorePayloadManager {
                 },
                 Payload::OptQuorumStore(OptQuorumStorePayload::V1(p)) => p.get_all_batch_infos(),
                 Payload::OptQuorumStore(OptQuorumStorePayload::V2(p)) => p.get_all_batch_infos(),
-                // Deprecated variants - return empty
+                // 已废弃的 payload 变体在该路径不可达。
                 Payload::DeprecatedInQuorumStore(_)
                 | Payload::DeprecatedInQuorumStoreWithLimit(_)
                 | Payload::DeprecatedQuorumStoreInlineHybrid(..)
@@ -204,7 +208,7 @@ impl TPayloadManager for QuorumStorePayloadManager {
                     &self.ordered_authors,
                 )
             },
-            // Deprecated variants - no prefetch needed
+            // 已废弃的 payload 变体在该路径不可达，不需要预取。
             Payload::DeprecatedInQuorumStore(_)
             | Payload::DeprecatedInQuorumStoreWithLimit(_)
             | Payload::DeprecatedQuorumStoreInlineHybrid(..)
@@ -217,24 +221,24 @@ impl TPayloadManager for QuorumStorePayloadManager {
         block: &Block,
         block_txn_filter_config: &BlockTransactionFilterConfig,
     ) -> anyhow::Result<()> {
-        // If the filter is disabled, return early
+        // 过滤器关闭时无需检查 inline transaction。
         if !block_txn_filter_config.is_enabled() {
             return Ok(());
         }
 
-        // Get the inline transactions for the block proposal
+        // 取出 proposal 中实际内联的交易。
         let inline_transactions = get_inline_transactions(block);
         if inline_transactions.is_empty() {
             return Ok(());
         }
 
-        // Fetch the block metadata
+        // 取出 block metadata，供过滤器按 proposer/epoch/时间戳判断。
         let block_id = block.id();
         let block_author = block.author();
         let block_epoch = block.epoch();
         let block_timestamp = block.timestamp_usecs();
 
-        // Identify any denied inline transactions
+        // 找出需要拒绝的 inline transaction。
         let block_transaction_filter = block_txn_filter_config.block_transaction_filter();
         let denied_inline_transactions = block_transaction_filter.get_denied_block_transactions(
             block_id,
@@ -250,7 +254,7 @@ impl TPayloadManager for QuorumStorePayloadManager {
             ));
         }
 
-        Ok(()) // No transactions were denied
+        Ok(()) // 没有交易被拒绝。
     }
 
     fn check_payload_availability(&self, block: &Block) -> Result<(), BitVec> {
@@ -296,7 +300,7 @@ impl TPayloadManager for QuorumStorePayloadManager {
                     Err(missing_authors)
                 }
             },
-            // Deprecated variants - consider available
+            // 已废弃的 payload 变体在该路径不可达。
             Payload::DeprecatedInQuorumStore(_)
             | Payload::DeprecatedInQuorumStoreWithLimit(_)
             | Payload::DeprecatedQuorumStoreInlineHybrid(..)
@@ -364,7 +368,7 @@ impl TPayloadManager for QuorumStorePayloadManager {
                 .await?;
                 let inline_batch_txns = opt_qs_payload.inline_batches().transactions();
                 let all_txns = [proof_batch_txns, opt_batch_txns, inline_batch_txns].concat();
-                // Use V2 payload type that preserves BatchInfoExt
+                // 使用保留 `BatchInfoExt` 的 V2 payload 类型。
                 let batch_infos: Vec<_> = opt_qs_payload
                     .opt_batches()
                     .iter()
@@ -379,7 +383,7 @@ impl TPayloadManager for QuorumStorePayloadManager {
                     batch_infos,
                 )
             },
-            // Deprecated or unsupported variants - return empty
+            // 已废弃或不支持的 payload 变体在该路径不可达。
             Payload::DirectMempool(_)
             | Payload::DeprecatedInQuorumStore(_)
             | Payload::DeprecatedInQuorumStoreWithLimit(_)
@@ -405,18 +409,18 @@ impl TPayloadManager for QuorumStorePayloadManager {
     }
 }
 
-/// Extracts and returns all inline transactions from the payload in the given block
+/// 从给定 block 的 payload 中提取所有 inline transaction。
 fn get_inline_transactions(block: &Block) -> Vec<SignedTransaction> {
-    // If the block has no payload, return an empty vector
+    // 空 payload 没有 inline transaction。
     let Some(payload) = block.payload() else {
         return vec![];
     };
 
-    // Fetch the inline transactions from the payload
+    // 从支持的 payload 变体中取出 inline transaction。
     match payload {
         Payload::OptQuorumStore(OptQuorumStorePayload::V1(p)) => p.inline_batches().transactions(),
         Payload::OptQuorumStore(OptQuorumStorePayload::V2(p)) => p.inline_batches().transactions(),
-        // Deprecated or unsupported variants - return empty
+        // 已废弃或不支持的 payload 变体在该路径不可达。
         Payload::DirectMempool(_)
         | Payload::DeprecatedInQuorumStore(_)
         | Payload::DeprecatedInQuorumStoreWithLimit(_)

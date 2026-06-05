@@ -3,13 +3,17 @@
 
 #![allow(clippy::unwrap_used)]
 
+//! DAG 指标定义。
+//!
+//! 指标只用于观测延迟、round 和 payload 大小，不参与共识正确性或同步决策。
+
 use aptos_metrics_core::{
     register_histogram, register_histogram_vec, register_int_gauge, Histogram, HistogramVec,
     IntGauge,
 };
 use once_cell::sync::Lazy;
 
-/// Traces node latency movement throughout the DAG
+/// 记录 node 在 DAG 各阶段之间的延迟。
 pub static NODE_TRACING: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_consensus_dag_node_tracing",
@@ -19,7 +23,7 @@ pub static NODE_TRACING: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Traces round latency movement throughout the DAG
+/// 记录 round 在本地广播流程中的延迟。
 pub static ROUND_TRACING: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_consensus_dag_round_tracing",
@@ -29,7 +33,7 @@ pub static ROUND_TRACING: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// This counter is set to the last round reported by the local round_state.
+/// 本地 `round_state` 最近报告的 round。
 pub static CURRENT_ROUND: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_consensus_dag_current_round",

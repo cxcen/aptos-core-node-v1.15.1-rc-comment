@@ -1,23 +1,30 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines error types used by `AptosDB`.
+//! 定义 `AptosDB` 对外接口共享的错误类型。
+//!
+//! 这些错误会穿过 reader、writer、state view 和 storage service 边界。注释只解释
+//! 语义，不改变现有错误字符串，因为上层日志、指标或客户端可能已经依赖这些文本。
 use aptos_types::state_store::errors::StateViewError;
 use std::sync::mpsc::RecvError;
 use thiserror::Error;
 
-/// This enum defines errors commonly used among `AptosDB` APIs.
+/// `AptosDB` API 间复用的错误枚举。
+///
+/// 读取旧版本时，`NotFound` 可能表示数据本来不存在，也可能表示已经被 pruner 清理；
+/// 调用方需要结合请求版本、pruner 进度和具体接口说明判断能否重试或降级。
 #[derive(Clone, Debug, Error)]
 pub enum AptosDbError {
-    /// A requested item is not found.
+    /// 请求项不存在，或请求的历史版本已越过可读窗口。
     #[error("{0} not found.")]
     NotFound(String),
-    /// Requested too many items.
+    /// 单次请求数量超过接口允许的上限，通常用于保护 range scan。
     #[error("Too many items requested: at least {0} requested, max is {1}")]
     TooManyRequested(u64, u64),
+    /// 指定版本缺失状态根节点，常见原因是 state merkle pruner 已清理该历史根。
     #[error("Missing state root node at version {0}, probably pruned.")]
     MissingRootError(u64),
-    /// Other non-classified error.
+    /// 未分类错误；保留原始上下文给调用方或日志。
     #[error("AptosDB Other Error: {0}")]
     Other(String),
     #[error("AptosDB RocksDb Error: {0}")]

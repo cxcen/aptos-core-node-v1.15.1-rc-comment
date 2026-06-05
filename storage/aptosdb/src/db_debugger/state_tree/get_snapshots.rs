@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 列出本地 state Merkle DB 中早于给定 version 的 snapshot versions。
+//!
+//! 该列表来自本地 metadata/树状态，适合选择调试起点；是否可作为 restore snapshot
+//! 仍需要 proof 和可信 ledger info 验证。
+
 use crate::db_debugger::common::{DbDir, PAGE_SIZE};
 use anyhow::Result;
 use aptos_types::transaction::Version;

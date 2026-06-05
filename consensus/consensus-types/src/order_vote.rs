@@ -14,11 +14,12 @@ use std::fmt::{Debug, Display, Formatter};
 
 #[derive(Deserialize, Serialize, Clone)]
 pub struct OrderVote {
-    /// The identity of the voter.
+    /// 投出排序票的验证者身份。
     author: Author,
-    /// LedgerInfo of a block that is going to be ordered in case this vote gathers QC.
+    /// 若该排序票最终聚合成 QC，则此 `LedgerInfo` 描述要被排序的区块。
+    /// 这里的 `commit_info` 表示 ordering decision，不携带本地执行输出。
     ledger_info: LedgerInfo,
-    /// Signature on the LedgerInfo along with a status on whether the signature is verified.
+    /// 对 `LedgerInfo` 的签名，以及缓存的签名验证状态。
     signature: SignatureWithStatus,
 }
 
@@ -33,7 +34,7 @@ impl Display for OrderVote {
     }
 }
 
-// this is required by structured log
+// 结构化日志依赖 `Debug` 输出与 `Display` 保持一致。
 impl Debug for OrderVote {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "{}", self)
@@ -41,7 +42,7 @@ impl Debug for OrderVote {
 }
 
 impl OrderVote {
-    /// Generates a new Vote using a signature over the specified ledger_info
+    /// 使用指定 `ledger_info` 上的签名构造排序票。
     pub fn new_with_signature(
         author: Author,
         ledger_info: LedgerInfo,
@@ -66,7 +67,7 @@ impl OrderVote {
         self.signature.signature()
     }
 
-    // Question: SignatureWithStatus has interior mutability. Is it okay to expose this?
+    // `SignatureWithStatus` 内部带验证状态缓存；调用方只能在验证成功后标记该状态。
     pub fn signature_with_status(&self) -> &SignatureWithStatus {
         &self.signature
     }
@@ -79,7 +80,8 @@ impl OrderVote {
         self.ledger_info.epoch()
     }
 
-    /// Verifies the signature on LedgerInfo.
+    /// 校验 `LedgerInfo` 上的排序票签名。
+    /// 排序票要求 `consensus_data_hash` 为零，以区别于携带 `VoteData` 哈希的提交投票。
     pub fn verify(&self, validator: &ValidatorVerifier) -> anyhow::Result<()> {
         ensure!(
             self.ledger_info.consensus_data_hash() == HashValue::zero(),

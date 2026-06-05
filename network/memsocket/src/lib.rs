@@ -13,15 +13,16 @@ use futures::{
 use once_cell::sync::Lazy;
 use std::{collections::HashMap, num::NonZeroU16, pin::Pin};
 
-/// A global switch board of all in-memory socket servers
+/// 所有内存 socket server 的全局交换板。
 static SWITCHBOARD: Lazy<Mutex<SwitchBoard>> = Lazy::new(|| Mutex::new(SwitchBoard::new()));
 
-/// The port counter at which to search for available ports
-const PORT_TO_START_AT: u16 = 1; // Port 0 is used to request a random port
+/// 搜索可用端口时的起始端口。
+const PORT_TO_START_AT: u16 = 1; // 端口 0 用来请求随机端口。
 
-/// A struct that contains all in-memory socket servers
-/// that have already been bound, and a counter to search
-/// through available ports.
+/// 保存已绑定内存 socket server 以及下一次端口搜索位置的结构。
+///
+/// 该结构由全局 `SWITCHBOARD` 的互斥锁保护。它只模拟同一进程内的端口注册表，
+/// 不对应 OS 端口，也不提供跨进程可见性。
 struct SwitchBoard {
     pub port_to_sender_map: HashMap<NonZeroU16, UnboundedSender<MemorySocket>>,
     pub next_port_to_check: u16,
@@ -36,18 +37,19 @@ impl SwitchBoard {
     }
 }
 
-/// An in-memory socket server, listening for connections.
+/// 监听内存连接的 socket server。
 ///
-/// After creating a `MemoryListener` by [`bind`]ing it to a socket address, it listens
-/// for incoming connections. These can be accepted by awaiting elements from the
-/// async stream of incoming connections, [`incoming`][`MemoryListener::incoming`].
+/// 通过 [`bind`] 绑定端口后，`MemoryListener` 会把该端口注册到全局
+/// `SWITCHBOARD`。调用 [`incoming`][`MemoryListener::incoming`] 得到的异步
+/// stream 会接收 `MemorySocket::connect` 送入的 socket。
 ///
-/// The socket will be closed when the value is dropped.
+/// 当 listener 被 drop 时，它会从 `SWITCHBOARD` 移除发送端；之后新的连接会失败，
+/// 已经交给调用方的 socket pair 不受影响。
 ///
 /// [`bind`]: #method.bind
 /// [`MemoryListener::incoming`]: #method.incoming
 ///
-/// # Examples
+/// # 示例
 ///
 /// ```rust,no_run
 /// use std::io::Result;
@@ -65,7 +67,7 @@ impl SwitchBoard {
 ///     let mut listener = MemoryListener::bind(16)?;
 ///     let mut incoming = listener.incoming();
 ///
-///     // accept connections and process them serially
+///     // 串行接受并处理连接。
 ///     while let Some(stream) = incoming.next().await {
 ///         write_stormlight(stream?).await?;
 ///     }
@@ -81,24 +83,21 @@ pub struct MemoryListener {
 impl Drop for MemoryListener {
     fn drop(&mut self) {
         let mut switchboard = (*SWITCHBOARD).lock();
-        // Remove the Sending side of the channel in the switchboard when
-        // MemoryListener is dropped
+        // listener drop 时移除 switchboard 中的发送端，使后续 connect 无法再找到该端口。
         switchboard.port_to_sender_map.remove(&self.port);
     }
 }
 
 impl MemoryListener {
-    /// Creates a new `MemoryListener` which will be bound to the specified
-    /// port.
+    /// 创建并绑定到指定端口的 `MemoryListener`。
     ///
-    /// The returned listener is ready for accepting connections.
+    /// 返回的 listener 已可接受连接。
     ///
-    /// Binding with a port number of 0 will request that a port be assigned
-    /// to this listener. The port allocated can be queried via the
-    /// [`local_addr`] method.
+    /// 端口号为 0 时表示请求自动分配端口；实际分配结果可通过 [`local_addr`] 查询。
+    /// 端口分配只在本进程全局 switchboard 内生效，不占用 OS 网络端口。
     ///
-    /// # Examples
-    /// Create a MemoryListener bound to port 16:
+    /// # 示例
+    /// 创建绑定到端口 16 的 `MemoryListener`：
     ///
     /// ```rust,no_run
     /// use aptos_memsocket::MemoryListener;
@@ -112,7 +111,7 @@ impl MemoryListener {
     pub fn bind(port: u16) -> Result<Self> {
         let mut switchboard = (*SWITCHBOARD).lock();
 
-        // Get the port we should bind to. If 0 was given, use a random port.
+        // 确定要绑定的端口；传入 0 时从可用端口中分配一个。
         let port = if port != 0 {
             let port = NonZeroU16::new(port).unwrap_or_else(|| unreachable!());
             if switchboard.port_to_sender_map.contains_key(&port) {
@@ -120,20 +119,19 @@ impl MemoryListener {
             }
             port
         } else {
-            // Check if the switchboard is full and if all ports are in use
+            // 检查 switchboard 是否已经占满所有非零端口。
             if Some(switchboard.port_to_sender_map.len())
                 == u16::MAX.checked_sub(1).map(usize::from)
             {
                 return Err(ErrorKind::AddrInUse.into());
             }
 
-            // Find a random and unused port
+            // 查找一个未使用端口。
             loop {
                 let port = NonZeroU16::new(switchboard.next_port_to_check)
                     .unwrap_or_else(|| unreachable!());
 
-                // Instead of overflowing to 0, resume searching at port 1 since port 0 isn't a
-                // valid port to bind to.
+                // 避免溢出到 0；端口 0 是自动分配哨兵值，不能作为实际绑定端口。
                 switchboard.next_port_to_check = switchboard
                     .next_port_to_check
                     .checked_add(1)
@@ -153,12 +151,11 @@ impl MemoryListener {
         })
     }
 
-    /// Returns the local address that this listener is bound to.
+    /// 返回该 listener 绑定的本地内存端口。
     ///
-    /// This can be useful, for example, when binding to port 0 to figure out
-    /// which port was actually bound.
+    /// 绑定端口 0 后，可用该方法确认实际分配到的端口。
     ///
-    /// # Examples
+    /// # 示例
     ///
     /// ```rust
     /// use aptos_memsocket::MemoryListener;
@@ -173,13 +170,13 @@ impl MemoryListener {
         self.port.get()
     }
 
-    /// Consumes this listener, returning a stream of the sockets this listener
-    /// accepts.
+    /// 返回该 listener 接受的 socket stream。
     ///
-    /// This method returns an implementation of the `Stream` trait which
-    /// resolves to the sockets the are accepted on this listener.
+    /// 返回的 [`Stream`] 通过轮询内部 mpsc receiver 接收新连接。`poll` 为
+    /// `Pending` 时，waker 由 mpsc receiver 保存；有新的 `connect` 发送 socket
+    /// 时会唤醒任务。
     ///
-    /// # Examples
+    /// # 示例
     ///
     /// ```rust,no_run
     /// use futures::prelude::*;
@@ -189,13 +186,13 @@ impl MemoryListener {
     /// let mut listener = MemoryListener::bind(16)?;
     /// let mut incoming = listener.incoming();
     ///
-    /// // accept connections and process them serially
+    /// // 串行接受并处理连接。
     /// while let Some(stream) = incoming.next().await {
     ///     match stream {
     ///         Ok(stream) => {
     ///             println!("new connection!");
     ///         },
-    ///         Err(e) => { /* connection failed */ }
+    ///         Err(e) => { /* 连接失败 */ }
     ///     }
     /// }
     /// # Ok(())}
@@ -216,8 +213,7 @@ impl MemoryListener {
     }
 }
 
-/// Stream returned by the `MemoryListener::incoming` function representing the
-/// stream of sockets received from a listener.
+/// `MemoryListener::incoming` 返回的 stream，表示 listener 接收到的 socket。
 #[must_use = "streams do nothing unless polled"]
 #[derive(Debug)]
 pub struct Incoming<'a> {
@@ -233,14 +229,17 @@ impl Stream for Incoming<'_> {
     }
 }
 
-/// An in-memory stream between two local sockets.
+/// 两个本地 socket 之间的内存流。
 ///
-/// A `MemorySocket` can either be created by connecting to an endpoint, via the
-/// [`connect`] method, or by [accepting] a connection from a [listener].
-/// It can be read or written to using the `AsyncRead`, `AsyncWrite`, and related
-/// extension traits in `futures::io`.
+/// `MemorySocket` 可以通过 [`connect`] 连接某个内存端口创建，也可以由
+/// [listener] [accepting] 得到。读写接口实现了 `futures::io` 的 `AsyncRead` 和
+/// `AsyncWrite`。
 ///
-/// # Examples
+/// 每一端用无界 mpsc channel 向对端发送 `Bytes`。这意味着写入不模拟内核 TCP
+/// 背压，flush 也是 no-op；它适合测试连接生命周期和协议 framing，不适合模拟真实
+/// 网络性能。
+///
+/// # 示例
 ///
 /// ```rust, no_run
 /// use futures::prelude::*;
@@ -271,9 +270,9 @@ pub struct MemorySocket {
 }
 
 impl MemorySocket {
-    /// Construct both sides of an in-memory socket.
+    /// 构造一对互相连接的内存 socket。
     ///
-    /// # Examples
+    /// # 示例
     ///
     /// ```rust
     /// use aptos_memsocket::MemorySocket;
@@ -299,12 +298,13 @@ impl MemorySocket {
         (a, b)
     }
 
-    /// Create a new in-memory Socket connected to the specified port.
+    /// 创建连接到指定端口的新内存 socket。
     ///
-    /// This function will create a new MemorySocket socket and attempt to connect it to
-    /// the `port` provided.
+    /// 该函数会创建一对 `MemorySocket`，把其中一端发送给绑定在 `port` 上的
+    /// listener，另一端返回给拨号方。若端口未绑定或 listener 已断开，则返回地址
+    /// 不可用错误。
     ///
-    /// # Examples
+    /// # 示例
     ///
     /// ```rust,no_run
     /// use aptos_memsocket::MemorySocket;
@@ -316,7 +316,7 @@ impl MemorySocket {
     pub fn connect(port: u16) -> Result<MemorySocket> {
         let mut switchboard = (*SWITCHBOARD).lock();
 
-        // Find port to connect to
+        // 查找要连接的端口。
         let port = NonZeroU16::new(port).ok_or(ErrorKind::AddrNotAvailable)?;
 
         let sender = switchboard
@@ -325,7 +325,7 @@ impl MemorySocket {
             .ok_or(ErrorKind::AddrNotAvailable)?;
 
         let (socket_a, socket_b) = Self::new_pair();
-        // Send the socket to the listener
+        // 将 socket pair 的 listener 端发送给对应端口。
         if let Err(e) = sender.unbounded_send(socket_a) {
             if e.is_disconnected() {
                 return Err(ErrorKind::AddrNotAvailable.into());
@@ -339,7 +339,7 @@ impl MemorySocket {
 }
 
 impl AsyncRead for MemorySocket {
-    /// Attempt to read from the `AsyncRead` into `buf`.
+    /// 尝试从 `AsyncRead` 读取数据到 `buf`。
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context,
@@ -357,13 +357,13 @@ impl AsyncRead for MemorySocket {
         let mut bytes_read = 0;
 
         loop {
-            // If we're already filled up the buffer then we can return
+            // 目标缓冲区已填满时立即返回。
             if bytes_read == buf.len() {
                 return Poll::Ready(Ok(bytes_read));
             }
 
             match self.current_buffer {
-                // We have data to copy to buf
+                // 当前缓存中还有数据可复制到目标缓冲区。
                 Some(ref mut current_buffer) if current_buffer.has_remaining() => {
                     let bytes_to_read =
                         ::std::cmp::min(buf.len() - bytes_read, current_buffer.remaining());
@@ -375,12 +375,12 @@ impl AsyncRead for MemorySocket {
                     bytes_read += bytes_to_read;
                 },
 
-                // Either we've exhausted our current buffer or don't have one
+                // 当前缓存已耗尽或尚未取得缓存，需要轮询 incoming channel。
                 _ => {
                     self.current_buffer = {
                         match Pin::new(&mut self.incoming).poll_next(context) {
                             Poll::Pending => {
-                                // If we've read anything up to this point return the bytes read
+                                // 已经读取到部分数据时先返回，避免在同一次 poll 中继续等待。
                                 if bytes_read > 0 {
                                     return Poll::Ready(Ok(bytes_read));
                                 } else {
@@ -398,7 +398,7 @@ impl AsyncRead for MemorySocket {
 }
 
 impl AsyncWrite for MemorySocket {
-    /// Attempt to write bytes from `buf` into the outgoing channel.
+    /// 尝试把 `buf` 中的字节写入 outgoing channel。
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context,
@@ -413,7 +413,7 @@ impl AsyncWrite for MemorySocket {
                         return Poll::Ready(Err(Error::new(ErrorKind::BrokenPipe, e)));
                     }
 
-                    // Unbounded channels should only ever have "Disconnected" errors
+                    // 无界 channel 这里理论上只会产生 Disconnected 错误。
                     unreachable!();
                 }
             },
@@ -422,7 +422,7 @@ impl AsyncWrite for MemorySocket {
                     return Poll::Ready(Err(Error::new(ErrorKind::BrokenPipe, e)));
                 }
 
-                // Unbounded channels should only ever have "Disconnected" errors
+                // 无界 channel 这里理论上只会产生 Disconnected 错误。
                 unreachable!();
             },
             Poll::Pending => return Poll::Pending,
@@ -431,12 +431,12 @@ impl AsyncWrite for MemorySocket {
         Poll::Ready(Ok(len))
     }
 
-    /// Attempt to flush the channel. Cannot Fail.
+    /// 尝试刷新 channel；无界内存 channel 没有额外缓冲需要刷新。
     fn poll_flush(self: Pin<&mut Self>, _context: &mut Context) -> Poll<Result<()>> {
         Poll::Ready(Ok(()))
     }
 
-    /// Attempt to close the channel. Cannot Fail.
+    /// 关闭 outgoing channel，使对端后续读到 EOF。
     fn poll_close(self: Pin<&mut Self>, _context: &mut Context) -> Poll<Result<()>> {
         self.outgoing.close_channel();
 

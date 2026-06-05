@@ -1,12 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for block info.
+//! 本模块定义 block height 到 `BlockInfo` 的物理存储 schema。
 //!
 //! ```text
 //! |<-----key----->|<---value--->|
 //! |  block_height |  block_info |
 //! ```
+//!
+//! key/value 均使用 big-endian 或 BCS 固定 schema 编码，迭代顺序代表 block height 顺序。
 
 use crate::schema::{ensure_slice_len_eq, BLOCK_INFO_CF_NAME};
 use anyhow::Result;

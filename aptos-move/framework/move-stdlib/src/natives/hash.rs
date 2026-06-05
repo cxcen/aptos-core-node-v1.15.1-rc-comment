@@ -5,6 +5,11 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+//! Move stdlib hash native。
+//!
+//! `sha2_256`/`sha3_256` 没有类型参数，从参数尾部弹出 `vector<u8>`，按输入字节长度
+//! 扣 gas，并通过 `SmallVec` 返回 32 字节 digest。哈希计算本身不产生 Move abort。
+
 use aptos_gas_schedule::gas_params::natives::move_stdlib::*;
 use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeResult,

@@ -1,31 +1,42 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 执行层链上配置。
+//!
+//! 这些配置会进入 block executor、transaction shuffler、deduper、block gas limit
+//! 和 auxiliary info 生成路径。所有 validator 必须对同一 block 使用同一链上配置；
+//! 本地配置只能影响性能或缓存，不能改变执行结果。
+
 use crate::{
     block_executor::config::BlockExecutorConfigFromOnchain, on_chain_config::OnChainConfig,
 };
 use anyhow::{format_err, Result};
 use serde::{Deserialize, Serialize};
 
-/// The on-chain execution config, in order to be able to add fields, we use enum to wrap the actual struct.
+/// 链上执行配置的版本化表示。
+///
+/// 使用 enum 包装是为了安全追加字段并保持历史 BCS 布局。`Missing` 是一个显式
+/// 历史回放状态：当链上资源尚不存在时，访问器必须返回注册该配置之前的行为。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum OnChainExecutionConfig {
     V1(ExecutionConfigV1),
     V2(ExecutionConfigV2),
     V3(ExecutionConfigV3),
-    /// To maintain backwards compatibility on replay, we must ensure that any new features resolve
-    /// to previous behavior (before OnChainExecutionConfig was registered) in case of Missing.
+    /// 为保持 replay 兼容，`Missing` 下任何新 feature 都必须回退到
+    /// `OnChainExecutionConfig` 注册前的旧行为。
     Missing,
-    // Reminder: Add V4 and future versions here, after Missing (order matters for enums).
+    // 提醒：V4 及未来版本应追加在 `Missing` 之后，enum 顺序影响 BCS 布局。
     V4(ExecutionConfigV4),
     V5(ExecutionConfigV5),
     V6(ExecutionConfigV6),
     V7(ExecutionConfigV7),
 }
 
-/// The public interface that exposes all values with safe fallback.
+/// 对外暴露执行配置的访问层。
+///
+/// 每个方法都承担版本兼容转换责任，调用方不应自行匹配旧版本字段再猜测默认值。
 impl OnChainExecutionConfig {
-    /// The type of the transaction shuffler being used.
+    /// 当前使用的交易重排策略。
     pub fn transaction_shuffler_type(&self) -> TransactionShufflerType {
         match self {
             Self::Missing => TransactionShufflerType::NoShuffling,
@@ -39,7 +50,7 @@ impl OnChainExecutionConfig {
         }
     }
 
-    /// The per-block gas limit being used.
+    /// 当前使用的每 block gas limit 形式。
     pub fn block_gas_limit_type(&self) -> BlockGasLimitType {
         match self {
             Self::Missing => BlockGasLimitType::NoLimit,
@@ -97,10 +108,10 @@ impl OnChainExecutionConfig {
         )
     }
 
-    /// The type of the transaction deduper being used.
+    /// 当前使用的 transaction deduper 类型。
     pub fn transaction_deduper_type(&self) -> TransactionDeduperType {
         match self {
-            // Note, this behavior was enabled before OnChainExecutionConfig was registered.
+            // 该去重行为早于 OnChainExecutionConfig 注册，因此 Missing 必须保留旧行为。
             Self::Missing => TransactionDeduperType::TxnHashAndAuthenticatorV1,
             Self::V1(_config) => TransactionDeduperType::NoDedup,
             Self::V2(_config) => TransactionDeduperType::NoDedup,
@@ -112,8 +123,9 @@ impl OnChainExecutionConfig {
         }
     }
 
-    /// The default values to use for new networks, e.g., devnet, forge.
-    /// Features that are ready for deployment can be enabled here.
+    /// 新网络（如 devnet、forge）使用的默认值。
+    ///
+    /// 这里可以启用已准备部署的功能，但它不是历史缺失配置的回退来源。
     pub fn default_for_genesis() -> Self {
         Self::V7(ExecutionConfigV7 {
             transaction_shuffler_type: TransactionShufflerType::default_for_genesis(),
@@ -125,8 +137,9 @@ impl OnChainExecutionConfig {
         })
     }
 
-    /// The default values to use when on-chain config is not initialized.
-    /// This value should not be changed, for replay purposes.
+    /// 链上配置未初始化时的默认值。
+    ///
+    /// 为保证历史 replay，该值不应随当前部署偏好改变。
     pub fn default_if_missing() -> Self {
         Self::Missing
     }
@@ -152,13 +165,14 @@ impl OnChainConfig for OnChainExecutionConfig {
     const MODULE_IDENTIFIER: &'static str = "execution_config";
     const TYPE_IDENTIFIER: &'static str = "ExecutionConfig";
 
-    /// The Move resource is
+    /// Move 资源形如：
     /// ```ignore
     /// struct AptosExecutionConfig has copy, drop, store {
     ///    config: vector<u8>,
     /// }
     /// ```
-    /// so we need two rounds of bcs deserilization to turn it back to OnChainExecutionConfig
+    /// 因此需要两轮 BCS 反序列化：先解出外层 `vector<u8>`，再解出
+    /// `OnChainExecutionConfig`。
     fn deserialize_into_config(bytes: &[u8]) -> Result<Self> {
         let raw_bytes: Vec<u8> = bcs::from_bytes(bytes)?;
         bcs::from_bytes(&raw_bytes)
@@ -276,40 +290,39 @@ pub enum TransactionDeduperType {
 pub enum BlockGasLimitType {
     NoLimit,
     Limit(u64),
-    /// Provides two separate block limits:
-    /// 1. effective_block_gas_limit
-    /// 2. block_output_limit
+    /// 同时提供两个 block 限制：
+    /// 1. `effective_block_gas_limit`
+    /// 2. `block_output_limit`
     ComplexLimitV1 {
-        /// Formula for effective block gas limit:
-        /// effective_block_gas_limit <
-        /// (execution_gas_effective_multiplier * execution_gas_used +
-        ///  io_gas_effective_multiplier * io_gas_used
-        /// ) * (1 + num conflicts in conflict_penalty_window)
+        /// 有效 block gas limit 的公式：
+        /// `effective_block_gas_limit <
+        /// (execution_gas_effective_multiplier * execution_gas_used
+        /// + io_gas_effective_multiplier * io_gas_used)
+        /// * (1 + conflict_penalty_window 内的冲突数)`。
         effective_block_gas_limit: u64,
         execution_gas_effective_multiplier: u64,
         io_gas_effective_multiplier: u64,
         conflict_penalty_window: u32,
 
-        /// If true we look at granular resource group conflicts (i.e. if same Tag
-        /// within a resource group has a conflict)
-        /// If false, we treat any conclicts inside of resource groups (even across
-        /// non-overlapping tags) as conflicts).
+        /// 为 true 时按 resource group 内的具体 Tag 判断冲突；为 false 时，
+        /// 同一 resource group 内即使 Tag 不重叠也按冲突处理。
         use_granular_resource_group_conflicts: bool,
-        /// Module publishing today fallbacks to sequential execution,
-        /// even though there is no read-write conflict.
-        /// When enabled, this flag allows us to account for that conflict.
-        /// NOTE: Currently not supported.
+        /// 当前 module publishing 会回退到顺序执行，即便没有读写冲突。启用后可把
+        /// 这类回退计入 block conflict。
+        ///
+        /// 注意：当前尚不支持。
         use_module_publishing_block_conflict: bool,
 
-        /// Block limit on the total (approximate) txn output size in bytes.
+        /// 对交易输出总近似大小设置 block 级字节上限。
         block_output_limit: Option<u64>,
-        /// When set, we include the user txn size in the approximate computation
-        /// of block output size, which is compared against the block_output_limit above.
+        /// 设置后，近似 block output size 会包含用户交易本身大小，并与
+        /// `block_output_limit` 比较。
         include_user_txn_size_in_block_output: bool,
 
-        /// When set, we create BlockEpilogue (instead of StateCheckpint) transaction,
-        /// which contains BlockEndInfo
-        /// NOTE: Currently not supported.
+        /// 设置后创建包含 `BlockEndInfo` 的 `BlockEpilogue` 交易，而不是
+        /// `StateCheckpoint`。
+        ///
+        /// 注意：当前尚不支持。
         add_block_limit_outcome_onchain: bool,
     },
 }
@@ -502,7 +515,7 @@ mod test {
         let mut configs = HashMap::new();
         configs.insert(
             OnChainExecutionConfig::CONFIG_ID,
-            // Requires double serialization, check deserialize_into_config for more details
+            // 该配置需要双层序列化，详见 deserialize_into_config。
             bcs::to_bytes(&bcs::to_bytes(&execution_config).unwrap()).unwrap(),
         );
 

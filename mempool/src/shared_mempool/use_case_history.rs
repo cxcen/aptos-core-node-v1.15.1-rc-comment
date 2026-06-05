@@ -9,10 +9,19 @@ use std::{
     collections::{BinaryHeap, HashMap, VecDeque},
 };
 
+/// 维护最近若干批已提交交易的 use case 频率窗口。
+///
+/// shared mempool 从 state sync/consensus commit 通知中看到 `CommittedTransaction`，这里只做指标维度的
+/// 滚动统计：选出最近窗口内最常见的用户 use case，并把它们映射到稳定的低基数 label。它不影响交易入池、
+/// 传播、ACK/retry，也不参与 core mempool 的 commit/reject 删除逻辑。
 pub(crate) struct UseCaseHistory {
+    /// 滑动窗口保留的提交批次数量。
     window_size: usize,
+    /// 除固定的 `Platform` 和 `Others` 外，要额外跟踪的 top use case 数量。
     num_top_to_track: usize,
+    /// 最近每一批 commit 通知中的 use case 计数。
     recent: VecDeque<HashMap<UseCaseKey, usize>>,
+    /// `recent` 窗口内聚合后的 use case 总计数。
     total: HashMap<UseCaseKey, usize>,
 }
 
@@ -99,6 +108,7 @@ impl UseCaseHistory {
     }
 }
 
+/// `BinaryHeap` 使用的临时条目，按窗口内出现次数选出 top use case。
 #[derive(Eq, PartialEq)]
 struct UseCaseByCount {
     use_case: UseCaseKey,

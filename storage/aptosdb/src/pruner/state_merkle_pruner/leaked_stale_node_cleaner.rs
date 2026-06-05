@@ -30,7 +30,7 @@ pub(crate) fn maybe_start_cleaner(state_merkle_db: Arc<StateMerkleDb>, batch_siz
 
     let metadata_db = state_merkle_db.metadata_db();
 
-    // Check if cleanup has already been done.
+    // 先检查全局完成标记；一旦存在，说明 metadata DB 和所有 shard 都已经完成清理。
     match metadata_db.get::<DbMetadataSchema>(&DbMetadataKey::StaleNodeCleanupDone) {
         Ok(Some(_)) => {
             info!("Stale node cleanup already done, skipping.");
@@ -47,12 +47,12 @@ pub(crate) fn maybe_start_cleaner(state_merkle_db: Arc<StateMerkleDb>, batch_siz
             return;
         },
         Ok(None) => {
-            // Marker not found, proceed with cleanup.
+            // 没有完成标记，继续读取或初始化本轮 cleanup 目标。
         },
     }
 
-    // Read or initialize cleanup progress. On first run, snapshot the current pruner progress
-    // and persist it so the same values are used across restarts.
+    // 读取或初始化 cleanup 目标。首次运行会快照当前 pruner progress 并持久化，保证重启后继续
+    // 使用相同目标，不会因为 pruner 后续推进而扩大正在清理的历史范围。
     let (regular_target_version, epoch_target_version) =
         match get_or_init_cleanup_progress(metadata_db) {
             Ok(Some(v)) => v,
@@ -102,7 +102,7 @@ fn run_cleanup(
 ) -> Result<()> {
     let num_shards = state_merkle_db.num_shards();
 
-    // Clean shard DBs first.
+    // 先清理 shard DB。metadata DB 的完成标记会作为全局完成信号，因此必须最后写。
     for shard_id in 0..num_shards {
         let db = state_merkle_db.db_shard(shard_id);
         let db_name = format!("shard_{shard_id}");
@@ -115,7 +115,7 @@ fn run_cleanup(
         )?;
     }
 
-    // Clean metadata DB last. Its done marker also serves as the overall done signal.
+    // 最后清理 metadata DB；它的完成标记同时表示整个 cleanup 已经完成。
     let metadata_db = state_merkle_db.metadata_db();
     clean_single_db(
         metadata_db,
@@ -134,11 +134,12 @@ fn run_cleanup(
     Ok(())
 }
 
-/// Returns the cleanup progress values, or None if no pruner progress exists.
-/// On first call, snapshots the current pruner progress and persists it. On subsequent
-/// calls (after restart), reads back the persisted values.
+/// 返回 stale node cleanup 的目标版本；没有 pruner progress 时返回 `None`。
+///
+/// 首次调用会把当前 regular/cross-epoch pruner progress 快照并持久化；重启后读取同一组目标，
+/// 确保清理范围稳定，不会跨越后台 pruner 后续推进的新边界。
 fn get_or_init_cleanup_progress(metadata_db: &DB) -> Result<Option<(u64, u64)>> {
-    // Check if cleanup progress was already persisted from a previous run.
+    // 如果之前已经持久化 cleanup 目标，直接恢复，避免重启后改变清理范围。
     let existing_regular =
         get_progress(metadata_db, &DbMetadataKey::StaleNodeCleanupRegularProgress)?;
     let existing_epoch = get_progress(metadata_db, &DbMetadataKey::StaleNodeCleanupEpochProgress)?;
@@ -152,7 +153,7 @@ fn get_or_init_cleanup_progress(metadata_db: &DB) -> Result<Option<(u64, u64)>> 
         return Ok(Some((regular, epoch)));
     }
 
-    // First run: snapshot the current pruner progress.
+    // 首次运行：快照当前两个 state merkle pruner progress。
     let regular = match get_progress(metadata_db, &DbMetadataKey::StateMerklePrunerProgress)? {
         Some(v) => v,
         None => return Ok(None),
@@ -165,7 +166,7 @@ fn get_or_init_cleanup_progress(metadata_db: &DB) -> Result<Option<(u64, u64)>> 
         None => return Ok(None),
     };
 
-    // Persist the snapshot.
+    // 将快照写入 metadata DB，作为后续重启的固定目标。
     let mut batch = SchemaBatch::new();
     batch.put::<DbMetadataSchema>(
         &DbMetadataKey::StaleNodeCleanupRegularProgress,
@@ -193,7 +194,7 @@ fn clean_single_db(
     db_name: &str,
     batch_size: usize,
 ) -> Result<()> {
-    // Check per-DB done marker.
+    // 检查单个 DB 的完成标记；每个 shard 和 metadata DB 都独立记录，便于中断后跳过已完成部分。
     if db
         .get::<DbMetadataSchema>(&DbMetadataKey::StaleNodeCleanupDone)?
         .is_some()
@@ -224,7 +225,7 @@ fn clean_single_db(
         batch_size,
     )?;
 
-    // Write per-DB done marker.
+    // 写入单 DB 完成标记。metadata DB 的该标记也会被启动检查作为全局完成标记。
     let mut batch = SchemaBatch::new();
     batch.put::<DbMetadataSchema>(
         &DbMetadataKey::StaleNodeCleanupDone,

@@ -46,15 +46,18 @@ impl NodeStatus {
         *self = NodeStatus::Ordered(self.as_node().clone());
     }
 }
-/// Data structure that stores the in-memory DAG representation, it maintains round based index.
+/// 内存中的 DAG 表示，按 round 和 validator index 建立稠密索引。
+///
+/// `NodeStatus` 记录节点是否已排序，以及子节点累计到该节点的 weak/strong voting power。
+/// 写入前必须先通过 `validate_new_node` 保证 epoch、author、round、父节点存在性和重复插入检查。
 #[derive(Clone)]
 pub struct InMemDag {
     nodes_by_round: BTreeMap<Round, Vec<Option<NodeStatus>>>,
-    /// Map between peer id to vector index
+    /// validator author 到每轮 vector 槽位的映射，来自 epoch verifier。
     author_to_index: HashMap<Author, usize>,
     start_round: Round,
     epoch_state: Arc<EpochState>,
-    /// The window we maintain between highest committed round and initial round
+    /// 在最高 committed round 和当前起始 round 之间保留的 DAG 窗口大小。
     window_size: u64,
 }
 
@@ -76,8 +79,7 @@ impl InMemDag {
     }
 
     pub fn highest_round(&self) -> Round {
-        // If stale nodes exist on the BTreeMap, ignore their rounds when calculating
-        // the highest round.
+        // 如果 BTreeMap 中存在 stale nodes，计算最高 round 时忽略这些节点的 round。
         *self
             .nodes_by_round
             .last_key_value()
@@ -86,8 +88,10 @@ impl InMemDag {
             .max(&self.start_round)
     }
 
-    /// The highest strong links round is either the highest round or the highest round - 1
-    /// because we ensure all parents (strong links) exist for any nodes in the store
+    /// 最高 strong-link round 只可能是最高 round 或其前一 round。
+    ///
+    /// 原因是新节点入库前要求父节点存在；如果最高 round 自身没有满足投票权的节点集合，
+    /// 则上一 round 是本地可用于推进 proposal 的最高强链接 round。
     pub fn highest_strong_links_round(&self, validator_verifier: &ValidatorVerifier) -> Round {
         let highest_round = self.highest_round();
         self.get_strong_links_for_round(highest_round, validator_verifier)
@@ -110,7 +114,7 @@ impl InMemDag {
         );
 
         let node = Arc::new(node);
-        // Invariant violation, we must get the node ref (COMMENT ME)
+        // `validate_new_node` 已经创建了该 round 的槽位并确认 author index 有效，因此这里必须能取到引用。
         #[allow(clippy::unwrap_in_result)]
         let round_ref = self
             .get_node_ref_mut(node.round(), node.author())
@@ -321,7 +325,7 @@ impl InMemDag {
         &self,
         targets: impl Iterator<Item = &'a NodeMetadata> + Clone,
         until: Option<Round>,
-        // TODO: replace filter with bool to filter unordered
+        // TODO: 用 bool 替代 filter，以便过滤 unordered 节点。
         filter: impl Fn(&NodeStatus) -> bool,
     ) -> impl Iterator<Item = &NodeStatus> {
         let until = until.unwrap_or(self.lowest_round());
@@ -403,7 +407,7 @@ impl InMemDag {
         DagSnapshotBitmask::new(from_round, bitmask)
     }
 
-    /// unwrap is only used in debug mode
+    /// `unwrap` 只用于 debug 日志；调用方保证 prune 时存在待裁剪 round。
     #[allow(clippy::unwrap_used)]
     pub(super) fn prune(&mut self) -> BTreeMap<u64, Vec<Option<NodeStatus>>> {
         let to_keep = self.nodes_by_round.split_off(&self.start_round);
@@ -461,7 +465,7 @@ impl DagStore {
         let mut all_nodes = storage.get_certified_nodes().unwrap_or_default();
         all_nodes.sort_unstable_by_key(|(_, node)| node.round());
         let mut to_prune = vec![];
-        // Reconstruct the continuous dag starting from start_round and gc unrelated nodes
+        // 从持久化 certified nodes 重建自 `start_round` 起连续的 DAG，并删除无法接回窗口的节点。
         let dag = Self::new_empty(
             epoch_state,
             storage.clone(),
@@ -470,7 +474,7 @@ impl DagStore {
             window_size,
         );
         for (digest, certified_node) in all_nodes {
-            // TODO: save the storage call in this case
+            // TODO: 对会被立即删除的旧节点，可避免重复写入 storage。
             if let Err(e) = dag.add_node(certified_node) {
                 debug!("Delete node after bootstrap due to {}", e);
                 to_prune.push(digest);
@@ -518,11 +522,9 @@ impl DagStore {
     pub fn add_node(&self, node: CertifiedNode) -> anyhow::Result<()> {
         self.dag.write().validate_new_node(&node)?;
 
-        // Note on concurrency: it is possible that a prune operation kicks in here and
-        // moves the window forward making the `node` stale. Any stale node inserted
-        // due to this race will be cleaned up with the next prune operation.
+        // 并发边界：校验后 prune 可能推进窗口，使该节点变 stale；下一次 prune 会清理这类节点。
 
-        // mutate after all checks pass
+        // 所有校验通过后才持久化并更新内存索引，避免保存无法接入 DAG 的节点。
         self.storage.save_certified_node(&node)?;
 
         debug!("Added node {}", node.id());

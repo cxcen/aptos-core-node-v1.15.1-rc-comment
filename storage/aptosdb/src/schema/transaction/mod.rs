@@ -1,16 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for signed transactions.
+//! 本模块定义 signed transaction 的物理存储 schema。
 //!
-//! Serialized signed transaction bytes identified by version.
+//! key 是交易版本，value 是交易的 BCS 字节。
 //! ```text
 //! |<--key-->|<--value-->|
 //! | version | txn bytes |
 //! ```
 //!
-//! `Version` is serialized in big endian so that records in RocksDB will be in order of it's
-//! numeric value.
+//! `Version` 使用 big-endian 编码，使范围扫描和按版本批量读取保持数值顺序。
 
 use crate::schema::{ensure_slice_len_eq, TRANSACTION_CF_NAME};
 use anyhow::Result;

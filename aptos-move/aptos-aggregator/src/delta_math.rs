@@ -10,17 +10,18 @@ use crate::{
 };
 use aptos_types::error::{expect_ok, PanicOr};
 
-/// Tracks values seen by aggregator. In particular, stores information about
-/// the biggest and the smallest deltas that were applied successfully during
-/// execution in the VM, as well as the smallest and the largest delta that failed
-/// being applied. This information can be used by the executor to check if
-/// final starting value would produce the same results for try_add/try_sub calls,
-/// or re-execution is needed.
-///  Most importantly, it allows commutativity of adds/subs. Example:
+/// 记录 aggregator 在 VM 执行期间见过的 delta 边界。
+///
+/// 这里保存两类信息：成功应用过的最大正 delta / 最大负 delta，以及曾失败的最小
+/// overflow 正 delta / 最大 underflow 负 delta。执行器在 Block-STM 最终化边界用
+/// 它检查“最终 storage 起始值”是否会产生与推测执行相同的 try_add/try_sub 结果；
+/// 若不同，就需要重新执行或返回 speculative error。它同时让加减操作可交换合并，
+/// 因为最终净 delta 之外仍保留中间边界。
+///
+/// 示例：
 ///
 ///
-/// This graph shows how delta of aggregator changed during a single transaction
-/// execution:
+/// 下图展示单笔交易中 aggregator delta 的变化：
 ///
 /// ```text
 ///                   X
@@ -45,29 +46,25 @@ use aptos_types::error::{expect_ok, PanicOr};
 ///                          X
 /// ```
 ///
-/// Clearly, +Z succeeds if +A and -B succeed, and +C and -D fail.
-/// Therefore each delta validation consists of:
-///   1. check +A did not overflow
-///   2. check -B did not drop below zero
-///   3. check +C did overflow
-///   4. check -D does drop below zero
+/// 如果 +A 和 -B 成功，且 +C 和 -D 失败，则 +Z 的成功才与执行期一致。因此
+/// 每次 delta 校验要确认：
+///   1. +A 没有 overflow；
+///   2. -B 没有低于 0；
+///   3. +C 仍然 overflow；
+///   4. -D 仍然 underflow。
 ///
-/// Checking +X is irrelevant since +A >= +Z, and so Z is not stored here.
+/// +X 不需要额外保存，因为 +A >= +Z，成功边界已经覆盖它。
 #[derive(Clone, Hash, Copy, Default, PartialOrd, Ord, PartialEq, Eq)]
 pub struct DeltaHistory {
     pub max_achieved_positive_delta: u128,
     pub min_achieved_negative_delta: u128,
-    // `min_overflow_positive_delta` is None in two possible cases:
-    // 1. No overflow occurred in the try_add/try_sub functions throughout the
-    // transaction execution.
-    // 2. The only overflows that occurred in the try_add/try_sub functions in
-    // this transaction execution are with delta that exceeds limit.
+    // `min_overflow_positive_delta` 为 None 有两种情况：
+    // 1. 本交易 try_add/try_sub 执行期间从未发生 overflow。
+    // 2. 发生 overflow 的输入 delta 自身已超过 limit，不需要依赖基值判断。
     pub min_overflow_positive_delta: Option<u128>,
-    // `max_underflow_negative_delta` is None in two possible cases:
-    // 1. No underflow occurred in the try_add/try_sub functions throughout the
-    // transaction execution.
-    // 2. The only underflows that occurred in the try_add/try_sub functions in
-    // this transaction execution are with delta that drops below -limit.
+    // `max_underflow_negative_delta` 为 None 有两种情况：
+    // 1. 本交易 try_add/try_sub 执行期间从未发生 underflow。
+    // 2. 发生 underflow 的输入 delta 自身已低于 -limit，不需要依赖基值判断。
     pub max_underflow_negative_delta: Option<u128>,
 }
 
@@ -106,8 +103,7 @@ impl DeltaHistory {
             && self.max_underflow_negative_delta.is_none()
     }
 
-    /// Records observed delta in history. Should be called after an operation (addition/subtraction)
-    /// is successful to record its side-effects.
+    /// 记录成功加减后的累计 delta。
     pub fn record_success(&mut self, delta: SignedU128) {
         match delta {
             SignedU128::Positive(value) => {
@@ -125,33 +121,28 @@ impl DeltaHistory {
         *field = (*field).map_or(Some(delta), |min| Some(u128::min(min, delta)));
     }
 
-    /// Records overflows in history. Should be called after an addition is unsuccessful
-    /// to record its side-effects.
+    /// 记录一次加法失败产生的 overflow 边界。
     pub fn record_overflow(&mut self, delta: u128) {
         Self::record_failure(&mut self.min_overflow_positive_delta, delta);
     }
 
-    /// Records underflows in history. Should be called after a subtraction is unsuccessful
-    /// to record its side-effects.
+    /// 记录一次减法失败产生的 underflow 边界。
     pub fn record_underflow(&mut self, delta: u128) {
         Self::record_failure(&mut self.max_underflow_negative_delta, delta);
     }
 
-    /// Validates if aggregator's history is correct when applied to the `base_value`.
-    /// For example, if history observed a delta of +100, and the aggregator max_value
-    /// is 150, then the base value of 60 will not pass validation (60 + 100 > 150),
-    /// but the base value of 30 will (30 + 100 < 150).
-    /// To validate the history of an aggregator, we want to ensure that if the
-    /// `base_value` is the starting value of the aggregator before the transaction
-    /// execution, all the previous calls to try_add/try_sub functions returned the
-    /// correct result.
+    /// 用 `base_value` 校验 aggregator 历史是否仍正确。
+    ///
+    /// 例如历史曾观察到 `+100`，且 `max_value == 150`，则基值 60 会失败
+    /// (`60 + 100 > 150`)，基值 30 会成功。该校验保证如果 `base_value` 是交易前
+    /// 起始值，之前所有 try_add/try_sub 的返回值都和执行期一致。
     pub fn validate_against_base_value(
         &self,
         base_value: u128,
         max_value: u128,
     ) -> Result<(), DelayedFieldsSpeculativeError> {
         let math = BoundedMath::new(max_value);
-        // We need to make sure the following 4 conditions are satisified.
+        // 需要同时满足四个条件：
         //     base_value + max_achieved_positive_delta <= self.max_value
         //     base_value >= min_achieved_negative_delta
         //     base_value + min_overflow_positive_delta > self.max_value
@@ -204,8 +195,8 @@ impl DeltaHistory {
     ) -> Result<Option<u128>, DelayedFieldsSpeculativeError> {
         let adjusted_min_overflow = min_overflow.map_or(
             Ok(None),
-            // Return Result<Option<u128>>. we want to have None on overflow,
-            // and to fail the merging on underflow
+            // 返回 Result<Option<u128>>：overflow 表示该失败边界可被前序 delta 覆盖，
+            // 用 None 表达；underflow 则说明偏移后历史不等价，合并失败。
             |min_overflow| {
                 ok_overflow(math.unsigned_add_delta(min_overflow, prev_delta)).map_err(|_| {
                     DelayedFieldsSpeculativeError::DeltaHistoryMergeOffset {
@@ -259,7 +250,7 @@ impl DeltaHistory {
             &prev_history.min_overflow_positive_delta,
             &math,
         )?;
-        // max_underflow is identical to min_overflow, except that we offset in the opposite direction.
+        // max_underflow 与 min_overflow 对称，只是按相反方向偏移。
         let new_max_underflow = Self::offset_and_merge_min_overflow(
             &self.max_underflow_negative_delta,
             &prev_delta.minus(),
@@ -267,10 +258,9 @@ impl DeltaHistory {
             &math,
         )?;
 
-        // new_max_achieved = max(prev_max_achieved, max_achieved + prev_delta)
-        // When adjusting max_achieved, if underflow - than the other is bigger,
-        // but if overflow - we fail the merge, as we cannot successfully achieve
-        // delta larger than max_value.
+        // new_max_achieved = max(prev_max_achieved, max_achieved + prev_delta)。
+        // 调整 max_achieved 时，underflow 表示旧边界更大；overflow 表示成功边界
+        // 超过 max_value，合并不能保持顺序语义。
         let new_max_achieved = Self::offset_and_merge_max_achieved(
             self.max_achieved_positive_delta,
             prev_delta,
@@ -278,8 +268,8 @@ impl DeltaHistory {
             &math,
         )?;
 
-        // new_min_achieved = max(prev_min_achieved, min_achieved - prev_delta)
-        // Same as above, except for offsetting in the opposite direction.
+        // new_min_achieved = max(prev_min_achieved, min_achieved - prev_delta)，
+        // 与上方逻辑对称，只是偏移方向相反。
         let new_min_achieved = Self::offset_and_merge_max_achieved(
             self.min_achieved_negative_delta,
             &prev_delta.minus(),
@@ -332,9 +322,9 @@ pub fn merge_data_and_delta(
     history: &DeltaHistory,
     max_value: u128,
 ) -> Result<u128, PanicOr<DelayedFieldsSpeculativeError>> {
-    // First, validate if the current delta operation can be applied to the base.
+    // 先校验当前 delta 历史能否应用到最终基值。
     history.validate_against_base_value(prev_value, max_value)?;
-    // Then, apply the delta. Since history was validated, this should never fail.
+    // 历史校验通过后再应用净 delta；这里失败就是内部不变量问题。
     Ok(expect_ok(
         BoundedMath::new(max_value).unsigned_add_delta(prev_value, delta),
     )?)

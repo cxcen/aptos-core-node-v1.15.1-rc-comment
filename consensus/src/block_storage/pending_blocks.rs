@@ -12,8 +12,11 @@ use aptos_short_hex_str::AsShortHexStr;
 use futures_channel::oneshot;
 use std::collections::{BTreeMap, HashMap};
 
-/// A local buffer to hold incoming blocks before it reaches round manager.
-/// Which can be used to fulfill block request from local due to out of order messages.
+/// RoundManager 处理前的本地入站块缓冲。
+///
+/// 网络消息可能乱序到达：proposal 先进入 pending buffer，后续 sync manager
+/// 或 block retriever 请求同一个块时，可以直接从本地补洞，避免向远端重复拉取。
+/// 该结构只保存尚未进入 BlockStore 所有权边界的块，不负责持久化或投票安全检查。
 pub struct PendingBlocks {
     blocks_by_hash: HashMap<HashValue, Block>,
     blocks_by_round: BTreeMap<Round, Block>,
@@ -119,12 +122,12 @@ impl PendingBlocks {
         }
     }
 
-    /// Check if an opt block (not yet converted to regular) exists at the given round.
+    /// 检查指定 round 是否已有尚未转换为普通 block 的 optimistic block。
     pub fn has_opt_block_at_round(&self, round: Round) -> bool {
         self.opt_blocks_by_round.contains_key(&round)
     }
 
-    /// Check if a regular block exists at the given round.
+    /// 检查指定 round 是否已有普通 block 在本地缓冲中等待处理。
     pub fn has_regular_block_at_round(&self, round: Round) -> bool {
         self.blocks_by_round.contains_key(&round)
     }

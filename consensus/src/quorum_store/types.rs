@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Quorum Store batch 与持久化值的本地类型。
+//!
+//! 本模块把网络传播的 batch metadata、实际交易 payload 和 DB/cache 存储形态分开表达。
+//! 共识 payload 只依赖 batch digest 和 proof；执行阶段真正需要交易时，再通过这些类型校验 digest、
+//! author、gas bucket 和 batch kind。安全边界在于：metadata 可以单独持久化，但只有 payload hash、
+//! 数量和大小全部匹配时，batch 才能被交给执行器。
+
 use anyhow::ensure;
 use aptos_consensus_types::{
     common::{BatchPayload, TxnSummaryWithExpiration},
@@ -134,7 +141,7 @@ mod tests {
     fn test_batch_payload_padding() {
         use super::*;
         let empty_batch_payload = BatchPayload::new(PeerId::random(), vec![]);
-        // We overestimate the ULEB128 encoding of the number of transactions as 128 bytes.
+        // 这里保守地把交易数量的 ULEB128 编码估算为 128 bytes，确保空 batch 的 padding 计算不会低估。
         assert_eq!(
             empty_batch_payload.num_bytes() + 127,
             config::BATCH_PADDING_BYTES
@@ -291,7 +298,10 @@ impl<T: TBatchInfo> Batch<T> {
         Ok(())
     }
 
-    /// Verify the batch, and that it matches the requested digest
+    /// 校验 batch 内容，并确认它匹配请求方指定的 digest。
+    ///
+    /// 该校验把网络返回的 payload 重新哈希，并检查 author、交易数量、字节数、gas bucket 和 batch kind。
+    /// 只有 digest 匹配时，调用方才能把 payload 视为对应可用性证明中的交易数据。
     pub fn verify_with_digest(&self, requested_digest: HashValue) -> anyhow::Result<()> {
         ensure!(
             requested_digest == *self.digest(),

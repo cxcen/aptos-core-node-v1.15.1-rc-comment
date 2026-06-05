@@ -4,11 +4,11 @@
 use move_binary_format::{file_format::CompiledScript, CompiledModule};
 use move_core_types::metadata::Metadata;
 
-/// Trait to unify accesses to [CompiledModule] and [CompiledScript] for extracting metadata.
+/// 统一访问 [`CompiledModule`] 和 [`CompiledScript`] 的 trait，用于提取 metadata。
 pub trait CompiledCodeMetadata {
-    /// Returns the binary version.
+    /// 返回二进制文件格式版本。
     fn version(&self) -> u32;
-    /// Returns the [Metadata] stored in this module or script.
+    /// 返回模块或脚本中存储的 [`Metadata`] 切片。
     fn metadata(&self) -> &[Metadata];
 }
 

@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! SafetyRules crate 负责把 consensus 私钥封装在受控接口后面。
+//!
+//! 调用方通过 TSafetyRules 请求 proposal、vote、timeout、order vote 和 commit vote 签名；
+//! SafetyRules 在签名前检查持久化的 epoch/round 状态、QC/TC 证明以及当前 ValidatorSet。
+//! crate 同时提供本地、序列化、线程和进程几种运行形态，运行形态改变通信边界，不改变签名前置条件。
+
 #![forbid(unsafe_code)]
 
 mod consensus_state;

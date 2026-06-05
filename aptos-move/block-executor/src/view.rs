@@ -1,7 +1,21 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// Cfg due to delayed_field_mock_serialization use and to avoid warning.
+//! VM 执行期间看到的块内状态视图。
+//!
+//! 本模块把底层 `MVHashMap`、顺序执行用 `UnsyncMap`、基础存储 `TStateView`、模块缓存和 delayed field
+//! 解析封装成 VM 可读取的 `LatestView`。并行路径会捕获资源、资源组、模块和 delayed field 的读取摘要，
+//! 用于 Block-STM 后续校验；顺序路径只维护本地 unsync 读集。
+//!
+//! 安全不变量：
+//! - 并行读取必须在观察到低 index 依赖时通过 scheduler 等待或停止，不能把未解析依赖伪装成稳定值。
+//! - 从存储读出的原始值在已知 layout 时会替换其中的 delayed field value 为临时 identifier，
+//!   并把真实值写入多版本 delayed-field 结构；后续输出时再反向替换。
+//! - 资源组 metadata 仍存放在 data map；资源组成员读取不能把 metadata 查询误导到 group map。
+//! - `HaltSpeculativeExecution` 只终止当前推测执行，不代表基础存储错误已经被吞掉；真正存储错误会通过
+//!   VM 错误和日志上报。
+
+// 测试中使用 delayed field mock 序列化；该 cfg 同时避免非测试编译产生未使用告警。
 #[cfg(test)]
 use crate::types::{
     delayed_field_mock_serialization::{
@@ -58,7 +72,7 @@ use aptos_vm_types::resolver::{
 };
 use bytes::Bytes;
 use claims::assert_ok;
-// Cfg due to delayed_field_mock_serialization use and to avoid warning.
+// 测试中使用 failpoint 模拟 delayed field mock 序列化路径。
 #[cfg(test)]
 use fail::fail_point;
 use move_binary_format::{
@@ -79,9 +93,11 @@ use std::{
 };
 use triomphe::Arc as TriompheArc;
 
-/// [ReadResult] wraps the result of MVHashMap's data map, while [GroupReadResult]
-/// is for the groups' MVHashMap. The client can interpret these types to
-/// further resolve the reads. TODO: Needs re-organization and clean-up.
+/// data map 与 group map 的读取结果封装。
+///
+/// `ReadResult` 对应普通资源、metadata、资源大小和 legacy AggregatorV1 的 data map；
+/// `GroupReadResult` 对应资源组成员的 group map。调用方会根据 `ReadKind` 继续把这些结果解析为 VM
+/// 期望的值。TODO：后续可重新整理两个结果类型与 captured reads 的边界。
 
 #[derive(Debug)]
 pub(crate) enum ReadResult {
@@ -90,10 +106,8 @@ pub(crate) enum ReadResult {
     ResourceSize(Option<u64>),
     Exists(bool),
     Uninitialized,
-    // Must halt the execution of the calling transaction. This might be because
-    // there was an inconsistency in observed speculative state, or dependency
-    // waiting indicated that the parallel execution had been halted. The String
-    // parameter provides more context (error description / message).
+    // 调用方必须停止当前交易的推测执行。原因可能是观察到的推测状态不一致，或等待依赖时发现整个并行
+    // 执行已经 halt。字符串只提供调试上下文，不参与错误分类。
     HaltSpeculativeExecution(String),
 }
 
@@ -110,9 +124,8 @@ impl ReadResult {
         value: ValueWithLayout<T::Value>,
         kind: &ReadKind,
     ) -> Result<Self, PanicError> {
-        // We set an arbitrary version, as in the end ReadResult does not require version
-        // so it can be anything. Re-uses the implementation pattern from capture_read
-        // and capture_group_read in the captured_reads.rs file.
+        // `ReadResult` 本身不暴露版本号，因此这里使用任意 storage version 占位，复用
+        // `captured_reads.rs` 中 `capture_read` / `capture_group_read` 的转换路径。
         match DataRead::from_value_with_layout(Err(StorageVersion), value).convert_to(kind) {
             Some(data_read) => Ok(Self::from_data_read(data_read)),
             None => Err(code_invariant_error(format!(
@@ -122,16 +135,16 @@ impl ReadResult {
         }
     }
 
-    // Should not be passed a MetadataAndResourceSize variant.
+    // 不应传入 `MetadataAndResourceSize`，因为调用方必须提前决定目标 `ReadKind`。
     pub(crate) fn from_data_read<V: TransactionWrite>(data: DataRead<V>) -> Self {
         match data {
             DataRead::Versioned(_, v, layout) => ReadResult::Value(v.as_state_value(), layout),
             DataRead::Resolved(v) => {
-                // TODO[agg_v1](cleanup): Move AggV1 to Delayed fields, and then handle the layout if needed
+                // TODO[agg_v1](cleanup)：将 AggV1 移到 delayed fields 后，再按需要处理 layout。
                 ReadResult::Value(Some(StateValue::new_legacy(serialize(&v).into())), None)
             },
             DataRead::MetadataAndResourceSize(_, _) => {
-                // Should be a Metadata or ResourceSize variant, not both.
+                // 目标读取结果必须是 metadata 或 resource size，不能同时保留两者。
                 unreachable!("Target read result for MetadataAndResourceSize is ambiguous");
             },
             DataRead::Metadata(maybe_metadata) => ReadResult::Metadata(maybe_metadata),
@@ -154,7 +167,7 @@ impl GroupReadResult {
         value: ValueWithLayout<T::Value>,
         kind: &ReadKind,
     ) -> Result<Self, PanicError> {
-        // We set an arbitrary version, as below (from_data_read) internally ignores it.
+        // `GroupReadResult::from_data_read()` 会忽略版本号，因此这里使用任意 storage version 占位。
         match DataRead::from_value_with_layout(Err(StorageVersion), value).convert_to(kind) {
             Some(data_read) => Ok(Self::from_data_read(data_read)),
             None => Err(code_invariant_error(format!(
@@ -170,12 +183,11 @@ impl GroupReadResult {
                 GroupReadResult::Value(v.extract_raw_bytes(), layout)
             },
             DataRead::Resolved(_) => {
-                // Resolved is only available in data MVHashMap for legacy AggregatorV1.
+                // `Resolved` 只会出现在 data map 中的 legacy AggregatorV1 路径，资源组成员不会返回它。
                 unreachable!("Resolved is not a possible group read result");
             },
             DataRead::MetadataAndResourceSize(_, _) | DataRead::Metadata(_) => {
-                // Metadata for the group does not go through the group MVHashMap and is handled
-                // separately in view.rs (it's stored in the data MVHashMap).
+                // 资源组 metadata 不走 group map，而是作为 data map 条目在本文件其他路径单独处理。
                 unreachable!("Metadata may not be queried for resource group members");
             },
             DataRead::ResourceSize(maybe_size) => GroupReadResult::ResourceSize(maybe_size),
@@ -234,6 +246,8 @@ pub(crate) struct ParallelState<'a, T: Transaction> {
     pub(crate) versioned_map: &'a MVHashMap<T::Key, T::Tag, T::Value, DelayedFieldID>,
     scheduler: SchedulerWrapper<'a>,
     start_counter: u32,
+    // 并行 delayed field ID 分配计数器。它只保证每个 worker 拿到唯一 index；
+    // delayed field 内容发布仍由 MVHashMap/UnsyncMap 的写入路径负责。
     counter: &'a AtomicU32,
     incarnation: Incarnation,
     pub(crate) captured_reads:
@@ -249,11 +263,9 @@ fn get_delayed_field_value_impl<T: Transaction>(
     id: &DelayedFieldID,
     txn_idx: TxnIndex,
 ) -> Result<DelayedFieldValue, PanicOr<DelayedFieldsSpeculativeError>> {
-    // We expect only DelayedFieldReadKind::Value (which is set from this function),
-    // to be a "full materialized/aggregated" read, and so we don't use the value
-    // from HistoryBounded reads.
-    // If we wanted to make it more dynamic, we could have a type of the read value
-    // inside HistoryBounded
+    // 本函数只负责完整物化后的 delayed field value 读取，因此只接受由本函数记录的
+    // `DelayedFieldReadKind::Value`。`HistoryBounded` 只记录边界历史，不携带可直接返回的完整值；
+    // 若未来需要复用，可在 `HistoryBounded` 中加入读值类型。
     let delayed_read = captured_reads
         .borrow()
         .get_delayed_field_by_kind(id, DelayedFieldReadKind::Value);
@@ -284,7 +296,7 @@ fn get_delayed_field_value_impl<T: Transaction>(
             },
             Err(PanicOr::Or(MVDelayedFieldsError::Dependency(dep_idx))) => {
                 if !wait_for_dependency(wait_for, txn_idx, dep_idx)? {
-                    // TODO[agg_v2](cleanup): think of correct return type
+                    // TODO[agg_v2](cleanup)：整理返回类型，避免把调度停止映射成宽泛 inconsistent read。
                     return Err(PanicOr::Or(DelayedFieldsSpeculativeError::InconsistentRead));
                 }
             },
@@ -292,7 +304,7 @@ fn get_delayed_field_value_impl<T: Transaction>(
                 captured_reads
                     .borrow_mut()
                     .capture_delayed_field_read_error(&e);
-                // TODO[agg_v2](cleanup): think of correct return type
+                // TODO[agg_v2](cleanup)：整理返回类型，保留依赖等待和读取错误的区别。
                 return Err(e.map_non_panic(|_| DelayedFieldsSpeculativeError::InconsistentRead));
             },
         }
@@ -317,7 +329,7 @@ fn compute_delayed_field_try_add_delta_outcome_from_history(
                     math.unsigned_add_delta(*delta_value, base_delta),
                 ))?;
 
-                // We don't need to record the value if it overflowed.
+                // 发生溢出时只需记录约束历史，不需要记录实际值。
                 if let Some(overflow_delta) = overflow_delta {
                     history.record_overflow(overflow_delta);
                 }
@@ -326,7 +338,7 @@ fn compute_delayed_field_try_add_delta_outcome_from_history(
                 let underflow_delta = expect_ok(ok_overflow(
                     math.unsigned_add_delta(*delta_value, &base_delta.minus()),
                 ))?;
-                // We don't need to record the value if it overflowed (delta was smaller than -max_value).
+                // 发生下溢时只需记录约束历史，不需要记录实际值。
                 if let Some(underflow_delta) = underflow_delta {
                     history.record_underflow(underflow_delta);
                 }
@@ -379,8 +391,7 @@ fn compute_delayed_field_try_add_delta_outcome_first_time(
     }))
 }
 
-// TODO[agg_v2](cleanup): see about the split with CapturedReads,
-// and whether anything should be moved there.
+// TODO[agg_v2](cleanup)：重新审视这里与 `CapturedReads` 的职责拆分，判断是否应把部分逻辑移动过去。
 fn delayed_field_try_add_delta_outcome_impl<T: Transaction>(
     captured_reads: &RefCell<
         CapturedReads<T, ModuleId, CompiledModule, Module, AptosModuleExtension>,
@@ -393,7 +404,7 @@ fn delayed_field_try_add_delta_outcome_impl<T: Transaction>(
     max_value: u128,
     txn_idx: TxnIndex,
 ) -> Result<bool, PanicOr<DelayedFieldsSpeculativeError>> {
-    // No need to record or check or try, if input value exceeds the bound.
+    // 输入 delta 绝对值已经超过边界时，结果必然失败，不需要记录读取或访问版本化 delayed fields。
     if delta.abs() > max_value {
         return Ok(false);
     }
@@ -453,7 +464,7 @@ fn delayed_field_try_add_delta_outcome_impl<T: Transaction>(
                     Ok(v) => break v,
                     Err(MVDelayedFieldsError::Dependency(dep_idx)) => {
                         if !wait_for_dependency(wait_for, txn_idx, dep_idx)? {
-                            // TODO[agg_v2](cleanup): think of correct return type
+                            // TODO[agg_v2](cleanup)：整理返回类型，区分依赖等待被 halt 与真正读取不一致。
                             return Err(PanicOr::Or(
                                 DelayedFieldsSpeculativeError::InconsistentRead,
                             ));
@@ -481,9 +492,8 @@ fn delayed_field_try_add_delta_outcome_impl<T: Transaction>(
     }
 }
 
-// txn_idx is estimated to have a r/w dependency on dep_idx.
-// Returns after the dependency has been resolved, the returned indicator is true if
-// it is safe to continue, and false if the execution has been halted.
+// `txn_idx` 观察到自己对 `dep_idx` 存在推测读写依赖。
+// 函数会阻塞到依赖解析；返回 `true` 表示可继续当前执行，返回 `false` 表示块执行已 halt。
 fn wait_for_dependency(
     wait_for: &dyn TWaitForDependency,
     txn_idx: TxnIndex,
@@ -492,26 +502,19 @@ fn wait_for_dependency(
     match wait_for.wait_for_dependency(txn_idx, dep_idx)? {
         DependencyResult::Dependency(dep_condition) => {
             let _timer = counters::DEPENDENCY_WAIT_SECONDS.start_timer();
-            // Wait on a condition variable corresponding to the encountered
-            // read dependency. Once the dep_idx finishes re-execution, scheduler
-            // will mark the dependency as resolved, and then the txn_idx will be
-            // scheduled for re-execution, which will re-awaken cvar here.
-            // A deadlock is not possible due to these condition variables:
-            // suppose all threads are waiting on read dependency, and consider
-            // one with lowest txn_idx. It observed a dependency, so some thread
-            // aborted dep_idx. If that abort returned execution task, by
-            // minimality (lower transactions aren't waiting), that thread would
-            // finish execution unblock txn_idx, contradiction. Otherwise,
-            // execution_idx in scheduler was lower at a time when at least the
-            // thread that aborted dep_idx was alive, and again, since lower txns
-            // than txn_idx are not blocked, so the execution of dep_idx will
-            // eventually finish and lead to unblocking txn_idx, contradiction.
+            // 等待 scheduler 为该读依赖创建的条件变量。`dep_idx` 完成重执行后，scheduler 会把依赖标记
+            // 为 resolved，并重新调度 `txn_idx` 的唤醒任务，最终通知这里的 cvar。
+            //
+            // 这些条件变量不会导致死锁：假设所有线程都在等待读依赖，取其中 `txn_idx` 最小者。它能观察到
+            // 对 `dep_idx` 的依赖，说明曾有线程 abort 了 `dep_idx`。如果 abort 直接返回执行任务，
+            // 由于没有更低 index 等待，该线程会完成 `dep_idx` 并解除 `txn_idx`；否则当时 scheduler 的
+            // execution 游标已经低于某个仍存活线程，且更低 index 不阻塞，`dep_idx` 最终也会被执行并解除等待。
             let (lock, cvar) = &*dep_condition;
             let mut dep_resolved = lock.lock();
             while matches!(*dep_resolved, DependencyStatus::Unresolved) {
                 dep_resolved = cvar.wait(dep_resolved).unwrap();
             }
-            // dep resolved status is either resolved or execution halted.
+            // 依赖状态离开 `Unresolved` 后，只可能是 resolved 或执行已 halt。
             Ok(matches!(*dep_resolved, DependencyStatus::Resolved))
         },
         DependencyResult::ExecutionHalted => Ok(false),
@@ -605,8 +608,11 @@ impl<T: Transaction> ResourceState<T> for ParallelState<'_, T> {
         self.versioned_map.data().set_base_value(key, value);
     }
 
-    /// Captures a read from the VM execution, but not unresolved deltas, as in this case it is the
-    /// callers responsibility to set the aggregator's base value and call fetch_data again.
+    /// 读取并捕获 VM 对普通资源的访问。
+    ///
+    /// 未解析 delta 不会在这里记录；这种情况下调用方需要先设置 aggregator base value，再重新调用
+    /// `fetch_data`。并行路径若遇到依赖会通过 scheduler 等待，等待期间当前 worker 不拥有任何
+    /// `MVHashMap` 内部锁。
     fn read_cached_data_by_kind(
         &self,
         txn_idx: TxnIndex,
@@ -639,7 +645,7 @@ impl<T: Transaction> ResourceState<T> for ParallelState<'_, T> {
 
             match data {
                 Ok(Versioned(version, value)) => {
-                    // If we have a known layout, upgrade RawFromStorage value to Exchanged.
+                    // 如果调用方提供了已知 layout，把存储原始值升级为已替换 delayed field 的 `Exchanged`。
                     if let UnknownOrLayout::Known(layout) = layout {
                         if let ValueWithLayout::RawFromStorage(v) = value {
                             assert_eq!(version, Err(StorageVersion), "Fetched resource has unknown layout but the version is not Err(StorageVersion)");
@@ -652,7 +658,7 @@ impl<T: Transaction> ResourceState<T> for ParallelState<'_, T> {
                                             layout.cloned().map(TriompheArc::new),
                                         ),
                                     );
-                                    // Refetch in case a concurrent change went through.
+                                    // 写回升级后的 base value 后重新读取，以吸收可能并发发生的状态变化。
                                     continue;
                                 },
                                 Err(e) => {
@@ -680,10 +686,8 @@ impl<T: Transaction> ResourceState<T> for ParallelState<'_, T> {
                     );
                 },
                 Err(Uninitialized) | Err(Unresolved(_)) => {
-                    // The underlying assumption here for not recording anything about the read is
-                    // that the caller is expected to initialize the contents and serve the reads
-                    // solely via the 'fetch_read' interface. Thus, the later, successful read,
-                    // will make the needed recordings.
+                    // 这里不记录读取摘要的前提是：调用方会初始化该位置，并且之后所有读取都会通过
+                    // `fetch_read` 接口服务；稍后真正成功的读取会负责记录校验所需信息。
                     return Ok(ReadResult::Uninitialized);
                 },
                 Err(Dependency(dep_idx)) => {
@@ -703,12 +707,12 @@ impl<T: Transaction> ResourceState<T> for ParallelState<'_, T> {
                             ));
                         },
                         Ok(true) => {
-                            //dependency resolved
+                            // 依赖已经解析，循环重新读取。
                         },
                     }
                 },
                 Err(DeltaApplicationFailure) => {
-                    // AggregatorV1 may have delta application failure due to speculation.
+                    // AggregatorV1 在推测状态下应用 delta 可能失败；这只终止当前推测执行。
                     self.captured_reads.borrow_mut().mark_failure(false);
                     return Ok(ReadResult::HaltSpeculativeExecution(
                         "Delta application failure (must be speculative)".to_string(),
@@ -774,7 +778,7 @@ impl<T: Transaction> ResourceGroupState<T> for ParallelState<'_, T> {
 
             match data {
                 Ok((version, value_with_layout)) => {
-                    // If we have a known layout, upgrade RawFromStorage value to Exchanged.
+                    // 如果调用方提供了已知 layout，把资源组成员的存储原始值升级为 `Exchanged`。
                     if let UnknownOrLayout::Known(layout) = layout {
                         if let ValueWithLayout::RawFromStorage(v) = value_with_layout {
                             assert_eq!(version, Err(StorageVersion),
@@ -790,7 +794,7 @@ impl<T: Transaction> ResourceGroupState<T> for ParallelState<'_, T> {
                                             patched_value,
                                             layout.cloned().map(TriompheArc::new),
                                         );
-                                    // Re-fetch in case a concurrent change went through.
+                                    // 写回升级后的 tagged base value 后重新读取，以吸收并发变化。
                                     continue;
                                 },
                                 Err(e) => {
@@ -813,9 +817,8 @@ impl<T: Transaction> ResourceGroupState<T> for ParallelState<'_, T> {
                     return Ok(GroupReadResult::Uninitialized);
                 },
                 Err(TagNotFound) => {
-                    // TagNotFound means group was initialized (o.w. Uninitialized branch
-                    // would be visited), but the tag didn't exist. So record an empty resource
-                    // as a base value, and do continue to retry the read.
+                    // `TagNotFound` 表示资源组本身已初始化，但目标 tag 不存在；否则会走 `Uninitialized`。
+                    // 将该 tag 的空资源写成 base value 后重试，使后续读取有可校验的版本化记录。
                     self.versioned_map
                         .group_data()
                         .update_tagged_base_value_with_layout(
@@ -828,8 +831,8 @@ impl<T: Transaction> ResourceGroupState<T> for ParallelState<'_, T> {
                 },
                 Err(Dependency(dep_idx)) => {
                     if !wait_for_dependency(&self.scheduler, txn_idx, dep_idx)? {
-                        // TODO[agg_v2](cleanup): consider changing from PartialVMResult<GroupReadResult> to GroupReadResult
-                        // like in ReadResult for resources.
+                        // TODO[agg_v2](cleanup)：考虑像普通资源读取一样返回 `GroupReadResult`，
+                        // 而不是把 speculative halt 塞进 `PartialVMResult`。
                         return Err(PartialVMError::new(
                             StatusCode::SPECULATIVE_EXECUTION_ABORT_ERROR,
                         )
@@ -890,7 +893,7 @@ impl<T: Transaction> ResourceState<T> for SequentialState<'_, T> {
     ) -> PartialVMResult<ReadResult> {
         Ok(match self.unsync_map.fetch_data(key) {
             Some(mut value) => {
-                // If we have a known layout, upgrade RawFromStorage value to Exchanged.
+                // 如果调用方提供了已知 layout，把存储原始值升级为 `Exchanged`。
                 if let UnknownOrLayout::Known(layout) = layout {
                     if let ValueWithLayout::RawFromStorage(v) = value {
                         match patch_base_value(v.as_ref(), layout) {
@@ -902,7 +905,7 @@ impl<T: Transaction> ResourceState<T> for SequentialState<'_, T> {
                                 self.unsync_map
                                     .set_base_value(key.clone(), exchanged_value.clone());
 
-                                // sequential execution doesn't need to worry about concurrent change going through.
+                                // 顺序执行没有并发写入，可直接使用刚升级的值。
                                 value = exchanged_value;
                             },
                             Err(e) => {
@@ -918,8 +921,8 @@ impl<T: Transaction> ResourceState<T> for SequentialState<'_, T> {
 
                 match ReadResult::from_value::<T>(value, &target_kind) {
                     Ok(read_result) => {
-                        // Get read summary in CapturedReads filters only value reads,
-                        // to be consistent, UnsyncReadSet does not record other kinds.
+                        // `CapturedReads::get_read_summary()` 只汇总 value 读取；顺序读集保持一致，
+                        // 不记录 metadata、size 或 exists 读取。
                         if target_kind == ReadKind::Value {
                             self.read_set
                                 .borrow_mut()
@@ -974,7 +977,7 @@ impl<T: Transaction> ResourceGroupState<T> for SequentialState<'_, T> {
             .fetch_group_tagged_data(group_key, resource_tag)
         {
             Ok(mut value) => {
-                // If we have a known layout, upgrade RawFromStorage value to Exchanged.
+                // 如果调用方提供了已知 layout，把资源组成员的存储原始值升级为 `Exchanged`。
                 if let UnknownOrLayout::Known(layout) = layout {
                     if let ValueWithLayout::RawFromStorage(v) = value {
                         match patch_base_value(v.as_ref(), layout) {
@@ -1064,11 +1067,11 @@ impl<T: Transaction> ViewState<'_, T> {
     }
 }
 
-/// A struct that represents a single block execution worker thread's view into the state,
-/// some of which (in Sync case) might be shared with other workers / threads. By implementing
-/// all necessary traits, LatestView is provided to the VM and used to intercept the reads.
-/// In the Sync case, also records captured reads for later validation. latest_txn_idx
-/// must be set according to the latest transaction that the worker was / is executing.
+/// 单个块执行 worker 提供给 VM 的状态视图。
+///
+/// 并行模式下，底层多版本结构与其他 worker 共享，`LatestView` 会拦截 VM 读取并记录 captured reads，
+/// 供后续校验。顺序模式下，它只包装 `UnsyncMap` 与本地读集。`txn_idx` 必须对应当前 worker 正在执行
+/// 或刚执行的交易 index，否则依赖等待、delayed field identifier 和读取摘要都会归属到错误版本。
 pub(crate) struct LatestView<'a, T: Transaction, S: TStateView<Key = T::Key>> {
     base_view: &'a S,
     pub(crate) global_module_cache:
@@ -1108,7 +1111,9 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
         }
     }
 
-    /// Drains the parallel captured reads.
+    /// 取走并行执行捕获的读集。
+    ///
+    /// 调用后当前 `LatestView` 内的 captured reads 被清空；只能在并行路径收尾时调用。
     pub(crate) fn take_parallel_reads(
         &self,
     ) -> CapturedReads<T, ModuleId, CompiledModule, Module, AptosModuleExtension> {
@@ -1120,7 +1125,9 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
         }
     }
 
-    /// Drains the unsync read set.
+    /// 取走顺序执行的 unsync 读集。
+    ///
+    /// 调用后当前顺序读集被清空；并行路径必须改用 `take_parallel_reads()`。
     pub(crate) fn take_sequential_reads(&self) -> UnsyncReadSet<T, ModuleId> {
         match &self.latest_view {
             ViewState::Sync(_) => {
@@ -1149,8 +1156,8 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
         });
 
         if ret.is_err() {
-            // Even speculatively, reading from base view should not return an error.
-            // Thus, this critical error log and count does not need to be buffered.
+            // 即使在推测执行中，从 base view 读取也不应返回错误；该类严重错误不需要等交易最终是否提交，
+            // 可以立即写日志和计数。
             let log_context = AdapterLogSchema::new(self.base_view.id(), self.txn_idx as usize);
             alert!(
                 log_context,
@@ -1167,7 +1174,7 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
         value: &T::Value,
         layout: Option<&MoveTypeLayout>,
     ) -> PartialVMResult<T::Value> {
-        // Cfg due to deserialize_to_delayed_field_u128 use.
+        // 测试专用 mock 序列化路径使用 `deserialize_to_delayed_field_u128`。
         #[cfg(test)]
         fail_point!("delayed_field_test", |_| {
             let mut ret_state_value = value.as_state_value().clone();
@@ -1181,8 +1188,7 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
                     let (value, txn_idx) = deserialize_to_delayed_field_u128(state_value.bytes())
                         .expect("Mock deserialization failed in delayed field test.");
                     let base_value = DelayedFieldValue::Aggregator(value);
-                    // Replicate the logic of value_to_identifier, we use width 8 in the tests.
-                    // The real width is irrelevant as test manages all serialization / deserialization.
+                    // 复刻 `value_to_identifier` 的逻辑；测试中固定宽度为 8，真实宽度由测试序列化控制。
                     let id = self.generate_delayed_field_id(8);
                     match &self.latest_view {
                         ViewState::Sync(state) => state.set_delayed_field_value(id, base_value),
@@ -1224,8 +1230,10 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
         Ok(TransactionWrite::from_state_value(maybe_patched))
     }
 
-    /// Given a state value, performs deserialization-serialization round-trip
-    /// to replace any aggregator / snapshot values.
+    /// 将 state value 中的 delayed field value 替换成临时 identifier。
+    ///
+    /// 该函数会按给定 layout 反序列化再序列化字节，并在过程中把 aggregator/snapshot value 移入
+    /// delayed field 多版本结构。返回值中的 `HashSet` 是本次生成或触碰的 identifier 集合。
     fn replace_values_with_identifiers(
         &self,
         state_value: StateValue,
@@ -1236,10 +1244,8 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
 
         state_value
             .map_bytes(|bytes| {
-                // This call will replace all occurrences of aggregator / snapshot
-                // values with unique identifiers with the same type layout.
-                // The values are stored in aggregators multi-version data structure,
-                // see the actual trait implementation for more details.
+                // 反序列化时把所有 aggregator/snapshot value 替换为相同 layout 下的唯一 identifier。
+                // 真实值存放在 delayed field 多版本结构中，具体写入语义由 trait 实现维护。
                 let patched_value =
                     ValueSerDeContext::new(function_value_extension.max_value_nest_depth())
                         .with_delayed_fields_replacement(&mapping)
@@ -1264,14 +1270,16 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
             .map(|v| (v, mapping.into_inner()))
     }
 
-    /// Given a state value, performs deserialization-serialization round-trip
-    /// to replace any aggregator / snapshot values.
+    /// 将 state value 字节中的 delayed field identifier 替换回真实值。
+    ///
+    /// 这是输出物化路径的反向转换：VM 或存储层需要看到真实 bytes 时，必须用与写入时一致的 layout
+    /// 反序列化 identifier 并查询 delayed field 视图。
     pub(crate) fn replace_identifiers_with_values(
         &self,
         bytes: &Bytes,
         layout: &MoveTypeLayout,
     ) -> anyhow::Result<(Bytes, HashSet<DelayedFieldID>)> {
-        // Cfg due to deserialize_to_delayed_field_id use.
+        // 测试专用 mock 反向替换路径使用 `deserialize_to_delayed_field_id`。
         #[cfg(test)]
         fail_point!("delayed_field_test", |_| {
             assert_eq!(
@@ -1280,7 +1288,7 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
                 "Layout does not match expected mock layout"
             );
 
-            // Replicate the logic of identifier_to_value.
+            // 复刻 `identifier_to_value` 的逻辑。
             let (delayed_field_id, txn_idx) = deserialize_to_delayed_field_id(bytes)
                 .expect("Mock deserialization failed in delayed field test.");
             let delayed_field = match &self.latest_view {
@@ -1298,9 +1306,8 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
                     .expect("Delayed field value for ID must always exist in sequential execution"),
             };
 
-            // Note: Test correctness relies on the fact that current proptests use the
-            // same layout for all values ever stored at any key, given that some value
-            // at the key contains a delayed field.
+            // 测试正确性依赖当前 proptest 的约束：只要某 key 的任意值包含 delayed field，
+            // 该 key 曾经存储过的所有值都会使用同一 layout。
             Ok((
                 serialize_from_delayed_field_u128(
                     delayed_field.into_aggregator_value().unwrap(),
@@ -1310,8 +1317,7 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
             ))
         });
 
-        // This call will replace all occurrences of aggregator / snapshot
-        // identifiers with values with the same type layout.
+        // 反序列化时把所有 aggregator/snapshot identifier 替换回相同 layout 下的真实值。
         let function_value_extension = self.as_function_value_extension();
         let value = ValueSerDeContext::new(function_value_extension.max_value_nest_depth())
             .with_func_args_deserialization(&function_value_extension)
@@ -1385,8 +1391,8 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
             .map(|(key, group_read)| -> PartialVMResult<_> {
                 let GroupRead { inner_reads, .. } = group_read;
 
-                // TODO[agg_v2](clean-up): Once ids can be extracted without possible failure,
-                // the following is just an any call on iterator (same for resource reads).
+                // TODO[agg_v2](clean-up)：当 id 提取不再可能失败后，这里可简化成 iterator 上的 `any()`；
+                // 普通资源读取路径也相同。
                 let mut resources_needing_delayed_field_exchange = false;
                 for data_read in inner_reads.values() {
                     if let DataRead::Versioned(_version, value, Some(layout)) = data_read {
@@ -1436,7 +1442,7 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
             .filter(|(key, _tags)| !skip.contains(key))
             .map(|(key, tags)| -> PartialVMResult<_> {
                 if let Some(value_vec) = unsync_map.fetch_group_data(key) {
-                    // TODO[agg_v2](cleanup) - can we use .any() instead?
+                    // TODO[agg_v2](cleanup)：确认是否可改成 `.any()`。
                     let mut resources_needing_delayed_field_exchange = false;
                     for (tag, value_with_layout) in value_vec {
                         if tags.contains(&tag) {
@@ -1550,8 +1556,8 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
                 ValueWithLayout::RawFromStorage(TriompheArc::new(from_storage)),
             );
 
-            // In case of concurrent storage fetches, we cannot use our value,
-            // but need to fetch it from versioned_map again.
+            // 并行路径可能有其他 worker 同时把 base value 写入版本化结构；不能直接使用本地刚读到的值，
+            // 必须再次从 versioned map 读取。
             ret = state.read_cached_data_by_kind(
                 self.txn_idx,
                 state_key,
@@ -1562,12 +1568,9 @@ impl<'a, T: Transaction, S: TStateView<Key = T::Key>> LatestView<'a, T, S> {
         }
 
         match ret {
-            // ExecutionHalted indicates that the parallel execution is halted.
-            // The read should return immediately and log the error.
-            // For now we use SPECULATIVE_EXECUTION_ABORT_ERROR as the VM
-            // will not log the speculative error,
-            // so no actual error will be logged once the execution is halted and
-            // the speculative logging is flushed.
+            // `HaltSpeculativeExecution` 表示并行块执行已经停止，读取路径应立即返回并记录上下文。
+            // 当前映射到 `SPECULATIVE_EXECUTION_ABORT_ERROR`，因为 VM 不会记录推测执行错误；
+            // 一旦执行被 halt，推测日志也会被清掉，避免产生实际业务错误日志。
             ReadResult::HaltSpeculativeExecution(msg) => Err(PartialVMError::new(
                 StatusCode::SPECULATIVE_EXECUTION_ABORT_ERROR,
             )
@@ -1820,10 +1823,8 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> TAggregatorV1View for LatestVi
                 .capture_aggregator_v1_read(state_key.clone());
         }
 
-        // TODO[agg_v1](cleanup):
-        // Integrate aggregators V1. That is, we can lift the u128 value
-        // from the state item by passing the right layout here. This can
-        // be useful for cross-testing the old and the new flows.
+        // TODO[agg_v1](cleanup)：整合 AggregatorV1。这里可以通过传入正确 layout 从状态项中提升
+        // `u128` 值，这有助于交叉测试旧流程和新流程。
         // self.get_resource_state_value(state_key, Some(&MoveTypeLayout::U128))
         self.get_resource_state_value(state_key, None)
     }
@@ -1874,7 +1875,7 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> TDelayedFieldView for LatestVi
                 self.txn_idx,
             ),
             ViewState::Unsync(state) => {
-                // No speculation in sequential execution, just evaluate directly
+                // 顺序执行没有推测冲突，直接按当前值计算。
                 let value = state.unsync_map
                     .fetch_delayed_field(id)
                     .ok_or_else(|| {
@@ -1894,6 +1895,8 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> TDelayedFieldView for LatestVi
 
     fn generate_delayed_field_id(&self, width: u32) -> Self::Identifier {
         let index = match &self.latest_view {
+            // `SeqCst` 给并发 worker 一个全局唯一且一致可观察的 ID 分配顺序；
+            // 该原子不发布 delayed field 的实际值。
             ViewState::Sync(state) => state.counter.fetch_add(1, Ordering::SeqCst),
             ViewState::Unsync(state) => {
                 let mut counter = state.counter.borrow_mut();
@@ -1914,12 +1917,12 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> TDelayedFieldView for LatestVi
             ViewState::Unsync(state) => state.start_counter,
         };
         let current_counter = match &self.latest_view {
+            // 与生成侧的 `SeqCst` 配合，校验时读取同一全序中的最新计数上界。
             ViewState::Sync(state) => state.counter.load(Ordering::SeqCst),
             ViewState::Unsync(state) => *state.counter.borrow(),
         };
 
-        // We read the counter to create an identifier from it, and only after
-        // increment. So its value must be < the current value.
+        // 生成 identifier 时先读取 counter，再递增；因此有效 identifier 的 unique index 必须小于当前值。
         if unique_index < start_counter || unique_index >= current_counter {
             return Err(code_invariant_error(format!(
                 "Invalid delayed field id: {:?} with index: {} (started from {} and reached {})",
@@ -1978,9 +1981,7 @@ impl<T: Transaction, S: TStateView<Key = T::Key>> TDelayedFieldView for LatestVi
 
 #[cfg(test)]
 mod test {
-    //
-    // TODO[agg_v2](tests): Refactor the tests, and include resource groups in testing
-    //
+    // TODO[agg_v2](tests)：重构这些测试，并把资源组路径纳入覆盖。
     use super::*;
     use crate::{
         captured_reads::{CapturedReads, DelayedFieldRead, DelayedFieldReadKind},
@@ -2678,7 +2679,7 @@ mod test {
             1,
         );
 
-        // Test id -- value exchange for a value that does not contain delayed fields
+        // 测试不包含 delayed field 的值不会发生 id/value 替换。
         let layout = MoveTypeLayout::new_struct(MoveStructLayout::new(vec![
             MoveTypeLayout::U64,
             MoveTypeLayout::U64,
@@ -3287,8 +3288,9 @@ mod test {
             Some(state_value_3.clone())
         );
 
-        // TODO[agg_v2](test): This is printing Ok(Versioned(Err(StorageVersion), ValueType { bytes: Some(b"!0\0\0\0\0\0\0"), metadata: None }, None))
-        // Is Err(StorageVersion) expected here?
+        // TODO[agg_v2](test)：这里会打印
+        // Ok(Versioned(Err(StorageVersion), ValueType { bytes: Some(b"!0\0\0\0\0\0\0"), metadata: None }, None))
+        // 需要确认 `Err(StorageVersion)` 是否符合预期。
         println!(
             "data: {:?}",
             holder
@@ -3306,7 +3308,7 @@ mod test {
             Some(state_value_4.clone())
         );
 
-        // When we throw exception, it is not required read summaries to match, as they will not be used
+        // 抛出异常时读摘要不会被使用，因此不要求顺序/并行摘要完全匹配。
         // assert_err_eq!(
         //     views.get_delayed_field_value(&DelayedFieldID::new_for_test_for_u64(1005)),
         //     PanicOr::Or(DelayedFieldsSpeculativeError::NotFound(DelayedFieldID::new_for_test_for_u64(1005))),
@@ -3319,21 +3321,21 @@ mod test {
 
         let captured_reads = views.latest_view_par.take_parallel_reads();
         assert!(captured_reads.validate_data_reads(holder.versioned_map.data(), 1));
-        // TODO(aggr_v2): what's up with this test case?
+        // TODO(aggr_v2)：确认该测试用例的期望语义。
         let _read_set_with_delayed_fields = captured_reads.get_read_values_with_delayed_fields(
             &views.latest_view_par,
             &HashSet::new(),
             &HashSet::new(),
         );
 
-        // TODO[agg_v2](test): This prints
+        // TODO[agg_v2](test)：这里会打印以下读集：
         // read: (KeyType(4, false), Versioned(Err(StorageVersion), Some(Struct(Runtime([Struct(Runtime([Tagged(IdentifierMapping(Aggregator), U64), U64]))])))))
         // read: (KeyType(2, false), Versioned(Err(StorageVersion), Some(Struct(Runtime([Struct(Runtime([Tagged(IdentifierMapping(Aggregator), U64), U64]))])))))
         // for read in read_set_with_delayed_fields {
         //     println!("read: {:?}", read);
         // }
 
-        // TODO[agg_v2](test): This assertion fails.
+        // TODO[agg_v2](test)：该断言当前失败。
         // let data_read = DataRead::Versioned(Ok((1,0)), Arc::new(TransactionWrite::from_state_value(Some(state_value_4))), Some(Arc::new(layout)));
         // assert!(read_set_with_delayed_fields.any(|x| x == (&KeyType::<u32>(4), &data_read)));
     }

@@ -27,8 +27,10 @@ pub enum Error {
     StorageServiceError(#[from] StorageServiceError),
 }
 
-/// The interface for sending Storage Service requests and
-/// querying network peer information.
+/// 发送 storage service RPC 并查询可用 peer 的 client。
+///
+/// client 只封装网络发送和响应解包：远端是否能读取对应版本、是否被 pruner 裁剪、是否需要
+/// 压缩，都由 storage service server 在响应中体现。
 #[derive(Clone, Debug)]
 pub struct StorageServiceClient<NetworkClient> {
     network_client: NetworkClient,

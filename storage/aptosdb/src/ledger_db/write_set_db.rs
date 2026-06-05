@@ -59,14 +59,20 @@ impl WriteSetDb {
 }
 
 impl WriteSetDb {
-    /// Returns executed transaction vm output given the `version`.
+    /// 返回指定版本交易执行产生的 `WriteSet`。
+    ///
+    /// 该数据是 VM 输出落库后的状态写集合，不包含完整 `TransactionOutput` 的事件或 gas 信息。
+    /// 版本不存在时返回 `NotFound`，调用方需要区分“尚未提交”和“已被裁剪”的场景。
     pub(crate) fn get_write_set(&self, version: Version) -> Result<WriteSet> {
         self.db
             .get::<WriteSetSchema>(&version)?
             .ok_or_else(|| AptosDbError::NotFound(format!("WriteSet at version {}", version)))
     }
 
-    /// Returns an iterator that yields `num_transactions` write sets starting from `start_version`.
+    /// 返回从 `start_version` 开始连续 `num_transactions` 个版本的写集迭代器。
+    ///
+    /// 迭代器会校验版本连续性；如果中间版本缺失，会在消费迭代器时返回错误。返回项拥有
+    /// `WriteSet`，不会借用底层 RocksDB value。
     pub(crate) fn get_write_set_iter(
         &self,
         start_version: Version,
@@ -75,7 +81,10 @@ impl WriteSetDb {
         self.get_write_set_iter_with_opts(start_version, num_transactions, ReadOptions::default())
     }
 
-    /// Same as `get_write_set_iter`, but with custom `ReadOptions`.
+    /// 与 `get_write_set_iter()` 相同，但使用调用方提供的 `ReadOptions`。
+    ///
+    /// 后台同步或裁剪读取可以通过该入口调整 cache 行为；`ReadOptions` 的所有权随 iterator
+    /// 一起进入 RocksDB，不需要调用方额外维护生命周期。
     pub(crate) fn get_write_set_iter_with_opts(
         &self,
         start_version: Version,
@@ -87,9 +96,10 @@ impl WriteSetDb {
         iter.expect_continuous_versions(start_version, num_transactions)
     }
 
-    /// Returns write sets in `[begin_version, end_version)` half-open range.
+    /// 返回半开区间 `[begin_version, end_version)` 内的写集。
     ///
-    /// N.b. an empty `Vec` is returned when `begin_version == end_version`.
+    /// `begin_version == end_version` 时返回空 `Vec`；`begin_version > end_version` 是调用错误。
+    /// 函数按版本逐个校验实际 key，防止 RocksDB 迭代器因为裁剪空洞而静默返回后续版本的数据。
     pub(crate) fn get_write_sets(
         &self,
         begin_version: Version,
@@ -125,7 +135,10 @@ impl WriteSetDb {
         Ok(ret)
     }
 
-    /// Commits write sets starting from `first_version` to the database.
+    /// 将从 `first_version` 开始的连续交易输出写集提交到数据库。
+    ///
+    /// 写入准备阶段可并行编码各分片 batch，但最终写入仍由外层顺序执行，确保物理版本不会出现
+    /// 可观察空洞。`persist_hotness` 在构造 `WriteSetDb` 时确定，控制是否把热度信息编码进写集。
     pub(crate) fn commit_write_sets(
         &self,
         first_version: Version,
@@ -163,7 +176,10 @@ impl WriteSetDb {
         }
     }
 
-    /// Saves executed transaction vm output given the `version`.
+    /// 将指定版本的写集写入传入 batch。
+    ///
+    /// 当 `persist_hotness` 为真时，需要绕过 schema 默认编码接口，因为默认 `ValueCodec`
+    /// 无法携带热度编码开关；此时直接编码 key/value 并调用 `raw_put`，同时手动更新 batch 统计。
     pub(crate) fn put_write_set(
         version: Version,
         write_set: &WriteSet,
@@ -171,8 +187,8 @@ impl WriteSetDb {
         persist_hotness: bool,
     ) -> Result<()> {
         if persist_hotness {
-            // Bypass `ValueCodec::encode_value` (whose signature doesn't allow passing the
-            // flag) and encode via `encode_write_set` + `raw_put` instead.
+            // `ValueCodec::encode_value` 的签名无法传入热度开关，因此这里用 `encode_write_set`
+            // 加 `raw_put` 保持列族不变，只替换 value 编码路径。
             let key_bytes = <Version as KeyCodec<WriteSetSchema>>::encode_key(&version)?;
             let value_bytes = encode_write_set(write_set, /*persist_hotness=*/ true)?;
             batch
@@ -184,7 +200,10 @@ impl WriteSetDb {
         }
     }
 
-    /// Deletes the write sets between a range of version in [begin, end).
+    /// 删除 `[begin, end)` 范围内的写集记录。
+    ///
+    /// 调用方必须保证该范围低于写集最小可读版本；本函数只把删除操作放入 batch，不提交，也不
+    /// 更新 pruner progress。
     pub(crate) fn prune(begin: Version, end: Version, db_batch: &mut SchemaBatch) -> Result<()> {
         for version in begin..end {
             db_batch.delete::<WriteSetSchema>(&version)?;

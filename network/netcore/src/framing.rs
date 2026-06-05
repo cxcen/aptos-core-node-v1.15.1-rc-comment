@@ -5,7 +5,10 @@ use bytes::BytesMut;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use std::{convert::TryInto, io::Result};
 
-/// Read a u16 length prefixed frame from `Stream` into `buf`.
+/// 从 `Stream` 读取一个以 u16 长度为前缀的 frame，并写入 `buf`。
+///
+/// 长度字段使用 big-endian 编码。函数会先读取长度，再把 `buf` 调整到精确
+/// 长度并 `read_exact` 数据区，因此短读或 EOF 会作为底层 IO 错误向上传递。
 pub async fn read_u16frame<'stream, 'buf, 'c, TSocket>(
     mut stream: &'stream mut TSocket,
     buf: &'buf mut BytesMut,
@@ -21,7 +24,7 @@ where
     Ok(())
 }
 
-/// Read a u16 (encoded as BE bytes) from `Stream` and return the length.
+/// 从 `Stream` 读取 big-endian u16，并返回后续 frame 的长度。
 async fn read_u16frame_len<TSocket>(stream: &mut TSocket) -> Result<u16>
 where
     TSocket: AsyncRead + Unpin,
@@ -32,10 +35,13 @@ where
     Ok(u16::from_be_bytes(len_buf))
 }
 
-/// Write the contents of `buf` to `stream` prefixed with a u16 length.
-/// The length of `buf` must be less than or equal to u16::MAX.
+/// 将 `buf` 以 u16 长度前缀写入 `stream`。
 ///
-/// Caller is responsible for flushing the write to `stream`.
+/// `buf` 的长度必须不超过 `u16::MAX`；超过时返回 IO 错误，避免在线路上写出
+/// 无法由该 framing 格式表示的消息。
+///
+/// 调用方负责在需要时对 `stream` 执行 flush。本函数只保证按顺序写入长度和
+/// 数据，不强制刷新底层缓冲。
 pub async fn write_u16frame<'stream, 'buf, 'c, TSocket>(
     mut stream: &'stream mut TSocket,
     buf: &'buf [u8],
@@ -55,9 +61,9 @@ where
     Ok(())
 }
 
-/// Write a u16 `len` as BE bytes to `stream`.
+/// 将 u16 `len` 按 big-endian 字节序写入 `stream`。
 ///
-/// Caller is responsible for flushing the write to `stream`.
+/// 调用方负责在需要时刷新 `stream`。
 async fn write_u16frame_len<TSocket>(stream: &mut TSocket, len: u16) -> Result<()>
 where
     TSocket: AsyncWrite + Unpin,

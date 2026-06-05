@@ -11,7 +11,7 @@ use aptos_types::{
 use std::sync::Arc;
 
 mod use_case_aware;
-// re-export use case aware shuffler for fuzzer.
+// 为 fuzzer 重新导出 use case aware shuffler。
 #[cfg(feature = "fuzzing")]
 pub mod transaction_shuffler_fuzzing {
     pub mod use_case_aware {
@@ -19,26 +19,24 @@ pub mod transaction_shuffler_fuzzing {
     }
 }
 
-/// Interface to shuffle transactions
+/// 交易重排接口。
 pub trait TransactionShuffler: Send + Sync {
     fn shuffle(&self, txns: Vec<SignedTransaction>) -> Vec<SignedTransaction>;
 
-    /// Given a configuration and a vector of SignedTransactions, return an iterator that
-    /// produces them in a particular shuffled order.
+    /// 输入 `SignedTransaction` 向量，返回按特定顺序产生交易的迭代器。
     fn signed_transaction_iterator(
         &self,
         txns: Vec<SignedTransaction>,
     ) -> Box<dyn Iterator<Item = SignedTransaction> + 'static>;
 
-    /// Given a configuration and a vector of SignatureVerifiedTransaction, return an iterator of
-    /// SignatureVerifiedTransaction.
+    /// 输入 `SignatureVerifiedTransaction` 向量，返回重排后的迭代器。
     fn signature_verified_transaction_iterator(
         &self,
         txns: Vec<SignatureVerifiedTransaction>,
     ) -> Box<dyn Iterator<Item = SignatureVerifiedTransaction> + 'static>;
 }
 
-/// No Op Shuffler to maintain backward compatibility
+/// 保持向后兼容的空操作 shuffler。
 pub struct NoOpShuffler {}
 
 impl TransactionShuffler for NoOpShuffler {

@@ -32,12 +32,10 @@ pub struct EventsApi {
 
 #[OpenApi]
 impl EventsApi {
-    /// Get events by creation number
+    /// 按 creation number 查询事件流。
     ///
-    /// Event types are globally identifiable by an account `address` and
-    /// monotonically increasing `creation_number`, one per event type emitted
-    /// to the given account. This API returns events corresponding to that
-    /// that event type.
+    /// 事件流由账户 `address` 和单调递增的 `creation_number` 全局标识。API
+    /// 只从本节点已提交且未被裁剪的事件索引读取数据，不证明未来事件一定会出现。
     #[oai(
         path = "/accounts/:address/events/:creation_number",
         method = "get",
@@ -47,21 +45,19 @@ impl EventsApi {
     async fn get_events_by_creation_number(
         &self,
         accept_type: AcceptType,
-        /// Hex-encoded 32 byte Aptos account, with or without a `0x` prefix, for
-        /// which events are queried. This refers to the account that events were
-        /// emitted to, not the account hosting the move module that emits that
-        /// event type.
+        /// 要查询事件所属的 32 字节 Aptos account，可带或不带 `0x` 前缀。
+        ///
+        /// 这里指事件被写入的账户，不是定义事件类型的 Move module 所在账户。
         address: Path<Address>,
-        /// Creation number corresponding to the event stream originating
-        /// from the given account.
+        /// 给定账户下事件流对应的 creation number。
         creation_number: Path<U64>,
-        /// Starting sequence number of events.
+        /// 事件分页的起始 sequence number。
         ///
-        /// If unspecified, by default will retrieve the most recent events
+        /// 未指定时默认取最近的事件页。
         start: Query<Option<U64>>,
-        /// Max number of events to retrieve.
+        /// 最多返回的事件数量。
         ///
-        /// If unspecified, defaults to default page size
+        /// 未指定时使用默认 page size，并受最大 page size 限制。
         limit: Query<Option<u16>>,
     ) -> BasicResultWith404<Vec<VersionedEvent>> {
         fail_point_poem("endpoint_get_events_by_event_key")?;
@@ -73,7 +69,7 @@ impl EventsApi {
             self.context.max_events_page_size(),
         );
 
-        // Ensure that account exists
+        // 先确认账户在当前可见 ledger 中存在，再用 creation number 构造 EventKey。
         let api = self.clone();
         api_spawn_blocking(move || {
             let account = Account::new(api.context.clone(), address.0, None, None, None)?;
@@ -87,11 +83,11 @@ impl EventsApi {
         .await
     }
 
-    /// Get events by event handle
+    /// 按 event handle 查询事件流。
     ///
-    /// This API uses the given account `address`, `eventHandle`, and `fieldName`
-    /// to build a key that can globally identify an event types. It then uses this
-    /// key to return events emitted to the given account matching that event type.
+    /// API 会读取指定账户资源中的 `eventHandle` 字段，解析出可全局标识事件流的
+    /// `EventKey`，再查询匹配该事件类型的事件。资源不存在、字段不存在或版本
+    /// 已裁剪都会在接入层映射成对应 HTTP 错误。
     #[oai(
         path = "/accounts/:address/events/:event_handle/:field_name",
         method = "get",
@@ -101,22 +97,21 @@ impl EventsApi {
     async fn get_events_by_event_handle(
         &self,
         accept_type: AcceptType,
-        /// Hex-encoded 32 byte Aptos account, with or without a `0x` prefix, for
-        /// which events are queried. This refers to the account that events were
-        /// emitted to, not the account hosting the move module that emits that
-        /// event type.
+        /// 要查询事件所属的 32 字节 Aptos account，可带或不带 `0x` 前缀。
+        ///
+        /// 这里指事件被写入的账户，不是定义事件类型的 Move module 所在账户。
         address: Path<Address>,
-        /// Name of struct to lookup event handle e.g. `0x1::account::Account`
+        /// 用于查找 event handle 的 struct 名，例如 `0x1::account::Account`。
         event_handle: Path<MoveStructTag>,
-        /// Name of field to lookup event handle e.g. `withdraw_events`
+        /// 用于查找 event handle 的字段名，例如 `withdraw_events`。
         field_name: Path<IdentifierWrapper>,
-        /// Starting sequence number of events.
+        /// 事件分页的起始 sequence number。
         ///
-        /// If unspecified, by default will retrieve the most recent
+        /// 未指定时默认取最近的事件页。
         start: Query<Option<U64>>,
-        /// Max number of events to retrieve.
+        /// 最多返回的事件数量。
         ///
-        /// If unspecified, defaults to default page size
+        /// 未指定时使用默认 page size，并受最大 page size 限制。
         limit: Query<Option<u16>>,
     ) -> BasicResultWith404<Vec<VersionedEvent>> {
         event_handle
@@ -151,7 +146,10 @@ impl EventsApi {
 }
 
 impl EventsApi {
-    /// List events from an [`EventKey`]
+    /// 从已经解析好的 [`EventKey`] 读取事件列表。
+    ///
+    /// 查询使用 latest ledger version 作为上界，因此不会等待未来交易提交；JSON
+    /// 响应会基于最新 state view 解析事件类型，BCS 响应则返回存储中的事件字节。
     fn list(
         &self,
         latest_ledger_info: LedgerInfo,

@@ -14,6 +14,10 @@ use std::{
     fmt::{Debug, Formatter},
 };
 
+/// 一个写批次的采样统计。
+///
+/// 统计只记录每个 column family 的 put 字节数和 delete 次数，用于指标观测；它不影响
+/// RocksDB write batch 的内容和提交顺序。
 #[derive(Debug, Default)]
 pub struct BatchStats {
     put_sizes: HashMap<ColumnFamilyName, Vec<usize>>,
@@ -78,10 +82,16 @@ impl Default for SampledBatchStats {
 
 #[derive(Default)]
 pub struct RawBatch {
+    /// RocksDB 原生写批次，已经包含编码后的 raw key/value。
     pub inner: rocksdb::WriteBatch,
+    /// 与该批次绑定的采样统计，提交后由 DB 统一上报。
     pub stats: SampledBatchStats,
 }
 
+/// 将 schema 层批次转换为 RocksDB 原生批次。
+///
+/// 转换过程中会解析 column family handle，但不会重新编码 key/value；编码边界在
+/// [`WriteBatch::put`] 和 [`WriteBatch::delete`] 进入批次时已经完成。
 pub trait IntoRawBatch {
     fn into_raw_batch(self, db: &DB) -> DbResult<RawBatch>;
 }
@@ -95,7 +105,9 @@ impl IntoRawBatch for RawBatch {
 pub trait WriteBatch: IntoRawBatch {
     fn stats(&mut self) -> &mut SampledBatchStats;
 
-    /// Adds an insert/update operation to the batch.
+    /// 向批次加入插入或更新操作。
+    ///
+    /// key/value 在这里通过 schema codec 编码成 raw bytes，之后批次只按 bytes 处理。
     fn put<S: Schema>(&mut self, key: &S::Key, value: &S::Value) -> DbResult<()> {
         let key = <S::Key as KeyCodec<S>>::encode_key(key)?;
         let value = <S::Value as ValueCodec<S>>::encode_value(value)?;
@@ -107,7 +119,9 @@ pub trait WriteBatch: IntoRawBatch {
 
     fn raw_put(&mut self, cf_name: ColumnFamilyName, key: Vec<u8>, value: Vec<u8>) -> DbResult<()>;
 
-    /// Adds a delete operation to the batch.
+    /// 向批次加入删除操作。
+    ///
+    /// delete 只编码 key，不解读 value；是否存在由 RocksDB 提交时处理。
     fn delete<S: Schema>(&mut self, key: &S::Key) -> DbResult<()> {
         let key = <S::Key as KeyCodec<S>>::encode_key(key)?;
 
@@ -124,8 +138,10 @@ pub enum WriteOp {
     Deletion { key: Vec<u8> },
 }
 
-/// `SchemaBatch` holds a collection of updates that can be applied to a DB atomically. The updates
-/// will be applied in the order in which they are added to the `SchemaBatch`.
+/// 可原子应用到 DB 的 schema 写批次。
+///
+/// `SchemaBatch` 先按 column family 暂存操作，再转换为 RocksDB `WriteBatch`。同一 column
+/// family 内保持加入顺序；跨 column family 的整体原子性由 RocksDB write batch 提供。
 #[derive(Debug, Default)]
 pub struct SchemaBatch {
     rows: DropHelper<HashMap<ColumnFamilyName, Vec<WriteOp>>>,
@@ -133,12 +149,12 @@ pub struct SchemaBatch {
 }
 
 impl SchemaBatch {
-    /// Creates an empty batch.
+    /// 创建空批次。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// keep these on the struct itself so that we don't need to update each call site.
+    /// 保留在结构体上的便捷方法，避免调用点显式写 trait 路径。
     pub fn put<S: Schema>(&mut self, key: &S::Key, value: &S::Value) -> DbResult<()> {
         <Self as WriteBatch>::put::<S>(self, key, value)
     }
@@ -197,8 +213,9 @@ impl IntoRawBatch for SchemaBatch {
     }
 }
 
-/// Similar to SchemaBatch, but wraps around rocksdb::WriteBatch directly.
-/// For that to work, a reference to the DB needs to be held.
+/// 直接包装 RocksDB `WriteBatch` 的 schema 批次。
+///
+/// 它持有 DB 引用，以便每次 raw put/delete 时立即解析 column family handle。
 pub struct NativeBatch<'db> {
     db: &'db DB,
     raw_batch: RawBatch,
@@ -211,7 +228,7 @@ impl Debug for NativeBatch<'_> {
 }
 
 impl<'db> NativeBatch<'db> {
-    /// Creates an empty batch.
+    /// 创建绑定到指定 DB 的空原生批次。
     pub fn new(db: &'db DB) -> Self {
         Self {
             db,

@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Quorum Store batch 可用性证明类型。
+//! `ProofOfStore` 证明某个 batch 摘要已被足够验证者签名并可供后续拉取，
+//! 但它不证明包含该 batch 的区块已排序、已执行或已提交；这些语义分别由 QC、
+//! commit/order proof 和执行流水线结果表达。
+
 use crate::{payload::TDataInfo, utils::PayloadTxnsSize};
 use anyhow::{bail, ensure, Context};
 use aptos_crypto::{bls12381, hash::CryptoHash, CryptoMaterialError, HashValue};
@@ -19,6 +24,8 @@ use std::{
     ops::Deref,
 };
 
+/// ProofOfStore 可签名 batch 摘要需要提供的统一接口。
+/// V1/V2 摘要都通过该 trait 暴露 epoch、作者、digest、大小和 batch kind。
 pub trait TBatchInfo:
     Serialize + CryptoHash + Debug + Clone + Hash + Eq + PartialEq + Into<BatchInfoExt>
 {
@@ -48,6 +55,9 @@ pub trait TBatchInfo:
 #[derive(
     Clone, Debug, Deserialize, Serialize, CryptoHasher, BCSCryptoHash, PartialEq, Eq, Hash,
 )]
+/// Quorum Store V1 batch 摘要。
+/// 摘要绑定作者、batch id、epoch、过期时间、交易 digest、数量/字节数和 gas bucket，
+/// 是可用性签名覆盖的核心数据。
 pub struct BatchInfo {
     author: PeerId,
     batch_id: BatchId,
@@ -198,6 +208,8 @@ impl TDataInfo for BatchInfo {
 #[derive(
     Clone, Debug, Deserialize, Serialize, CryptoHasher, BCSCryptoHash, PartialEq, Eq, Hash,
 )]
+/// 兼容 V1/V2 的 batch 摘要。
+/// V2 在基础摘要外携带 `ExtraBatchInfo`，用于区分 encrypted/normal 等 batch kind。
 pub enum BatchInfoExt {
     V1 {
         info: BatchInfo,
@@ -355,12 +367,15 @@ pub struct ExtraBatchInfo {
 #[derive(
     Copy, Clone, Debug, Deserialize, Serialize, CryptoHasher, BCSCryptoHash, PartialEq, Eq, Hash,
 )]
+/// batch 的交易类型，用于限制 encrypted transaction 与普通交易的混用。
 pub enum BatchKind {
     Normal,
     Encrypted,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+/// 作者对 batch 摘要的单签消息。
+/// 这是生成 `SignedBatchInfo` 的输入，还不是 quorum 可用性证明。
 pub struct SignedBatchInfoMsg<T> {
     signed_infos: Vec<SignedBatchInfo<T>>,
 }
@@ -431,6 +446,8 @@ impl From<SignedBatchInfoMsg<BatchInfo>> for SignedBatchInfoMsg<BatchInfoExt> {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+/// 单个验证者对 batch 摘要的签名。
+/// 多个 `SignedBatchInfo` 聚合后才能形成 quorum 级别的 `ProofOfStore`。
 pub struct SignedBatchInfo<T> {
     info: T,
     signer: PeerId,
@@ -570,6 +587,7 @@ pub enum SignedBatchInfoError {
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+/// 网络上传播的 ProofOfStore 消息，携带一个或多个 batch 可用性证明。
 pub struct ProofOfStoreMsg<T> {
     proofs: Vec<ProofOfStore<T>>,
 }
@@ -641,6 +659,9 @@ impl From<ProofOfStoreMsg<BatchInfo>> for ProofOfStoreMsg<BatchInfoExt> {
 pub type ProofCache = Cache<BatchInfoExt, AggregateSignature>;
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+/// batch 可用性证明。
+/// 它证明 `info` 对应的 batch 已由 quorum 投票权签名，因此提案者可在 payload 中引用它；
+/// 区块排序仍需 QC/order proof，执行和提交仍需后续 LedgerInfo/commit decision。
 pub struct ProofOfStore<T> {
     info: T,
     multi_signature: AggregateSignature,

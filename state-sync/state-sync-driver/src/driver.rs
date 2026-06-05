@@ -44,23 +44,26 @@ use tokio::{
 };
 use tokio_stream::wrappers::IntervalStream;
 
-// Useful constants for the driver
+// driver 日志节流常量，避免 progress loop 在网络缺少 peer 或同步失败时刷屏。
 const DRIVER_INFO_LOG_FREQ_SECS: u64 = 2;
 const DRIVER_ERROR_LOG_FREQ_SECS: u64 = 3;
 
-/// The configuration of the state sync driver
+/// state sync driver 的运行配置快照。
+///
+/// 该结构在 factory 创建 driver 时从 `NodeConfig` 和 waypoint 中拷贝出来，之后被 bootstrapper、
+/// continuous syncer 和 driver 主循环共享。它不再跟随 `NodeConfig` 后续变化自动更新。
 #[derive(Clone)]
 pub struct DriverConfiguration {
-    // The config file of the driver
+    // driver 自身配置，例如 progress interval、bootstrap 策略和数据同步模式。
     pub config: StateSyncDriverConfig,
 
-    // The config for consensus observer
+    // consensus observer 配置，用于判断 fullnode 是否也需要处理 observer 通知。
     pub consensus_observer_config: ConsensusObserverConfig,
 
-    // The role of the node
+    // 节点角色，决定 validator/fullnode 在 bootstrap 后是否让 consensus 或 observer 接管执行。
     pub role: RoleType,
 
-    // The trusted waypoint for the node
+    // 节点信任的 waypoint，bootstrap 阶段用它验证初始 ledger info 链。
     pub waypoint: Waypoint,
 }
 
@@ -80,7 +83,12 @@ impl DriverConfiguration {
     }
 }
 
-/// The state sync driver that drives synchronization progress
+/// 驱动节点状态同步进度的主组件。
+///
+/// driver 是一个长期运行的异步主循环，负责在五类输入之间仲裁：client bootstrap 等待、storage
+/// commit notification、consensus/observer 通知、storage synchronizer 错误和周期性 progress
+/// tick。它本身不直接执行 chunk，所有存储写入都委托给 `StorageSynchronizer`，并在 consensus
+/// 交接时等待 synchronizer drain 后再响应上游。
 pub struct StateSyncDriver<
     DataClient,
     MempoolNotifier,
@@ -89,49 +97,49 @@ pub struct StateSyncDriver<
     StorageSyncer,
     StreamingClient,
 > {
-    // The component that manages the initial bootstrapping of the node
+    // 节点初始 bootstrap 组件，完成前 consensus/observer 通知会被拒绝并响应错误。
     bootstrapper: Bootstrapper<MetadataStorage, StorageSyncer, StreamingClient>,
 
-    // The listener for client notifications
+    // driver client 的通知监听器，当前用于订阅 bootstrap 完成信号。
     client_notification_listener: ClientNotificationListener,
 
-    // The listener for commit notifications
+    // storage synchronizer 发送的 commit notification 监听器。
     commit_notification_listener: CommitNotificationListener,
 
-    // The handler for notifications from consensus or consensus observer
+    // consensus 或 consensus observer 通知处理器，内部保存可能阻塞上游的 active sync request。
     consensus_notification_handler: ConsensusNotificationHandler,
 
-    // The component that manages the continuous syncing of the node
+    // bootstrap 完成后的连续同步组件，负责维护当前 data stream。
     continuous_syncer: ContinuousSyncer<StorageSyncer, StreamingClient>,
 
-    // The client for checking the global data summary of our peers
+    // 用于读取 peer 全局数据摘要的 data client；driver 只用它判断是否有可用数据源。
     aptos_data_client: DataClient,
 
-    // The configuration for the driver
+    // driver 配置快照。
     driver_configuration: DriverConfiguration,
 
-    // The listener for errors from the storage synchronizer
+    // storage synchronizer 的错误通知监听器；收到后会终止当前 stream 并触发回退。
     error_notification_listener: ErrorNotificationListener,
 
-    // The event subscription service to notify listeners of on-chain events
+    // 事件订阅服务，commit 后由 driver 或 synchronizer post-processor 通知链上事件。
     event_subscription_service: Arc<Mutex<EventSubscriptionService>>,
 
-    // The handler for notifications to mempool
+    // 通知 mempool 已提交交易的 handler。
     mempool_notification_handler: MempoolNotificationHandler<MempoolNotifier>,
 
-    // The timestamp at which the driver started executing
+    // driver 开始执行的时间戳，用于 auto-bootstrap deadline。
     start_time: Option<Instant>,
 
-    // The interface to read from storage
+    // 只读存储接口，用于查询最新 pre-commit/commit 版本和 ledger info。
     storage: Arc<dyn DbReader>,
 
-    // The handler for notifications to the storage service
+    // 通知 storage service 有新提交数据的 handler，使服务端可唤醒 optimistic fetch。
     storage_service_notification_handler: StorageServiceNotificationHandler<StorageServiceNotifier>,
 
-    // The storage synchronizer used to update local storage
+    // 执行、apply、ledger update 和 commit chunk 的存储同步器。
     storage_synchronizer: StorageSyncer,
 
-    // The time service
+    // 时间服务，测试可替换，生产用于 duration sync 和 deadline 判断。
     time_service: TimeService,
 }
 
@@ -208,14 +216,17 @@ impl<
         }
     }
 
-    /// Starts the state sync driver
+    /// 启动 state sync driver 主循环。
+    ///
+    /// 主循环不会主动返回；关闭依赖 runtime 终止或所有输入 channel 被上层 drop。每个分支都必须
+    /// 保持短时间处理或显式 `await`，避免阻塞其他通知，尤其是 consensus sync/commit 响应。
     pub async fn start_driver(mut self) {
         let mut progress_check_interval = IntervalStream::new(interval(Duration::from_millis(
             self.driver_configuration.config.progress_check_interval_ms,
         )))
         .fuse();
 
-        // Start the driver
+        // 记录启动时间并进入长期 select 循环。
         info!(LogSchema::new(LogEntry::Driver).message("Started the state sync v2 driver!"));
         self.start_time = Some(self.time_service.now());
         loop {
@@ -239,12 +250,16 @@ impl<
         }
     }
 
-    /// Handles a notification sent by consensus or consensus observer
+    /// 处理 consensus 或 consensus observer 发来的通知。
+    ///
+    /// 如果节点未启用相关组件或 bootstrap 尚未完成，必须对通知中的 oneshot 立即响应错误；否则
+    /// 上游 consensus 可能一直等待 state sync ack。通过校验后再按 commit、sync target 或
+    /// sync duration 分发。
     async fn handle_consensus_or_observer_notification(
         &mut self,
         notification: ConsensusNotification,
     ) {
-        // Verify the notification before processing it
+        // 先检查当前节点是否允许处理该通知，以及 bootstrap 是否已经建立可信存储基线。
         let result = if !self.is_consensus_or_observer_enabled() {
             Err(Error::FullNodeConsensusNotification(format!(
                 "Received consensus notification: {:?}",
@@ -259,7 +274,7 @@ impl<
             Ok(())
         };
 
-        // Handle any verification errors
+        // 校验失败也必须响应上游，避免 consensus/observer 的等待句柄悬空。
         if let Err(error) = result {
             match notification {
                 ConsensusNotification::NotifyCommit(commit_notification) => {
@@ -288,7 +303,7 @@ impl<
             return;
         }
 
-        // Handle the notification
+        // 校验通过后按通知类型处理。
         let result = match notification {
             ConsensusNotification::NotifyCommit(commit_notification) => {
                 self.handle_consensus_commit_notification(commit_notification)
@@ -304,7 +319,7 @@ impl<
             },
         };
 
-        // Log any errors from notification handling
+        // 处理阶段的错误已经在对应 handler 中尽量响应上游，这里只做节流前的日志记录。
         if let Err(error) = result {
             warn!(LogSchema::new(LogEntry::ConsensusNotification)
                 .error(&error)
@@ -312,7 +327,11 @@ impl<
         }
     }
 
-    /// Handles a commit notification sent by consensus or consensus observer
+    /// 处理 consensus 或 observer 的 commit notification。
+    ///
+    /// commit notification 表示上游已经提交交易，state sync 不再执行这些交易，只负责把事件、
+    /// mempool 和 storage service 通知链路补齐，并向上游返回 ack。通知失败不会回滚已经提交的
+    /// 存储状态。
     async fn handle_consensus_commit_notification(
         &mut self,
         commit_notification: ConsensusCommitNotification,
@@ -326,7 +345,7 @@ impl<
         );
         self.update_consensus_commit_metrics(&commit_notification);
 
-        // Handle the commit notification
+        // 将提交后的交易和可订阅事件广播到 mempool、event subscription 和 storage service。
         let committed_transactions = CommittedTransactions {
             events: commit_notification.get_subscribable_events().clone(),
             transactions: commit_notification.get_transactions().clone(),
@@ -340,28 +359,29 @@ impl<
         )
         .await;
 
-        // Respond successfully
+        // 必须响应 consensus commit notification；否则上游可能阻塞等待 ack。
         self.consensus_notification_handler
             .respond_to_commit_notification(commit_notification, Ok(()))?;
 
-        // Check the progress of any sync requests. We need this here because
-        // consensus might issue a sync request and then commit (asynchronously).
+        // consensus 可能先发 sync request、随后异步提交目标版本；commit 后需要重新检查请求是否满足。
         self.check_sync_request_progress().await
     }
 
-    /// Updates the storage synchronizer metrics based on the consensus
-    /// commit notification.
+    /// 根据 consensus commit notification 更新 driver 和 synchronizer 指标。
+    ///
+    /// 这些指标只用于观测，不参与同步正确性；实际版本边界仍以存储中的 ledger info 和
+    /// pre-commit progress 为准。
     fn update_consensus_commit_metrics(
         &self,
         consensus_commit_notification: &ConsensusCommitNotification,
     ) {
-        // Update the driver metrics
+        // 记录 driver 收到 consensus commit notification 的次数。
         metrics::increment_counter(
             &metrics::DRIVER_COUNTERS,
             metrics::DRIVER_CONSENSUS_COMMIT_NOTIFICATION,
         );
 
-        // Update the number of executed transactions
+        // consensus 已经执行这些交易，这里把数量计入 synchronizer 观测指标。
         let num_synced_transactions = consensus_commit_notification.get_transactions().len();
         metrics::increment_gauge(
             &metrics::STORAGE_SYNCHRONIZER_OPERATIONS,
@@ -369,10 +389,10 @@ impl<
             num_synced_transactions as u64,
         );
 
-        // Update the synced version metrics
+        // 依据存储当前版本更新 synced version 指标。
         utils::update_new_synced_metrics(self.storage.clone(), num_synced_transactions);
 
-        // Update the synced epoch metrics
+        // 如果事件中包含 new epoch，则同步 epoch 指标。
         let reconfiguration_occurred = consensus_commit_notification
             .get_subscribable_events()
             .iter()
@@ -380,12 +400,15 @@ impl<
         utils::update_new_epoch_metrics(self.storage.clone(), reconfiguration_occurred);
     }
 
-    /// Handles a consensus or consensus observer request to sync for a specified duration
+    /// 处理 consensus 或 observer 的“同步一段时间”请求。
+    ///
+    /// 该请求会阻塞上游，直到 duration 到达且 storage synchronizer 已经 drain；driver 保存请求
+    /// 后由周期性 progress tick 和 commit notification 共同推进。
     async fn handle_consensus_sync_duration_notification(
         &mut self,
         sync_duration_notification: ConsensusSyncDurationNotification,
     ) -> Result<(), Error> {
-        // Update the sync duration notification metrics
+        // 记录请求到达时的 pre-committed version，便于排查 handover 前后的进度。
         let latest_synced_version = utils::fetch_pre_committed_version(self.storage.clone())?;
         info!(
             LogSchema::new(LogEntry::ConsensusNotification).message(&format!(
@@ -398,25 +421,28 @@ impl<
             metrics::DRIVER_CONSENSUS_SYNC_DURATION_NOTIFICATION,
         );
 
-        // Initialize a new sync request
+        // 保存 active duration request；完成时会通过原 notification 中的 responder 回复 consensus。
         self.consensus_notification_handler
             .initialize_sync_duration_request(sync_duration_notification)
             .await
     }
 
-    /// Handles a consensus or consensus observer request to sync to a specified target
+    /// 处理 consensus 或 observer 的“同步到目标 ledger info”请求。
+    ///
+    /// target request 要求 state sync 推进到指定 ledger info 边界。请求初始化会校验 target 相对
+    /// 当前 pre-commit 和 committed 版本的位置，避免覆盖 consensus 已经接管的存储时间线。
     async fn handle_consensus_sync_target_notification(
         &mut self,
         sync_target_notification: ConsensusSyncTargetNotification,
     ) -> Result<(), Error> {
-        // Fetch the pre-committed and committed versions
+        // 同时读取 pre-committed version 和 latest committed ledger info，用于判断目标是否有效。
         let latest_pre_committed_version =
             utils::fetch_pre_committed_version(self.storage.clone())?;
         let latest_synced_ledger_info =
             utils::fetch_latest_synced_ledger_info(self.storage.clone())?;
         let latest_committed_version = latest_synced_ledger_info.ledger_info().version();
 
-        // Update the sync target notification logs and metrics
+        // 记录目标和本地边界，方便定位 state sync 与 consensus 交接卡住的问题。
         info!(
             LogSchema::new(LogEntry::ConsensusNotification).message(&format!(
                 "Received a consensus sync target notification! Target: {:?}. \
@@ -431,7 +457,7 @@ impl<
             metrics::DRIVER_CONSENSUS_SYNC_TARGET_NOTIFICATION,
         );
 
-        // Initialize a new sync request
+        // 保存 active target request；完成或错误时会用该 notification 的 responder 回复上游。
         self.consensus_notification_handler
             .initialize_sync_target_request(
                 sync_target_notification,
@@ -441,7 +467,10 @@ impl<
             .await
     }
 
-    /// Handles a client notification sent by the driver client
+    /// 处理 driver client 发来的通知。
+    ///
+    /// 当前 client 通知用于 `block_until_initialized()` 等待 bootstrap 完成。订阅动作只登记
+    /// oneshot sender，不会主动推进同步。
     async fn handle_client_notification(&mut self, notification: DriverNotification) {
         debug!(LogSchema::new(LogEntry::ClientNotification)
             .message("Received a notify bootstrap notification from the client!"));
@@ -450,11 +479,11 @@ impl<
             metrics::DRIVER_CLIENT_NOTIFICATION,
         );
 
-        // TODO(joshlind): refactor this if the client only supports one notification type!
-        // Extract the bootstrap notifier channel
+        // TODO(joshlind): 如果 client 长期只支持一种通知类型，可简化该分发结构。
+        // 提取等待 bootstrap 完成的通知 channel。
         let DriverNotification::NotifyOnceBootstrapped(notifier_channel) = notification;
 
-        // Subscribe the bootstrap notifier channel
+        // 订阅 bootstrap 完成信号；如果已经完成，bootstrapper 会立即响应。
         if let Err(error) = self
             .bootstrapper
             .subscribe_to_bootstrap_notifications(notifier_channel)
@@ -466,7 +495,10 @@ impl<
         }
     }
 
-    /// Handles a notification from the storage synchronizer for a new state snapshot
+    /// 处理 storage synchronizer 发来的 state snapshot commit notification。
+    ///
+    /// 该路径用于 bootstrap 下载状态快照完成后通知 mempool、事件订阅和 storage service。状态值
+    /// 已经由 synchronizer 写入并 finalize，driver 这里只做提交后通知。
     async fn handle_snapshot_commit_notification(
         &mut self,
         commit_notification: CommitNotification,
@@ -480,7 +512,7 @@ impl<
             ))
         );
 
-        // Handle the committed transactions and events
+        // state snapshot 对应的目标交易也需要走提交后通知链路。
         utils::handle_committed_transactions(
             committed_snapshot.committed_transaction,
             self.storage.clone(),
@@ -491,13 +523,16 @@ impl<
         .await;
     }
 
-    /// Handles an error notification sent by the storage synchronizer
+    /// 处理 storage synchronizer 错误通知。
+    ///
+    /// 错误表示某个 data notification 的执行、apply、ledger update 或 commit 失败。driver 会把
+    /// 对应 stream 标记为 invalid，让 data streaming service 关闭该请求并按策略重选 peer 或回退。
     async fn handle_error_notification(&mut self, error_notification: ErrorNotification) {
         warn!(LogSchema::new(LogEntry::SynchronizerNotification)
             .error_notification(error_notification.clone())
             .message("Received an error notification from the storage synchronizer!"));
 
-        // Terminate the currently active streams
+        // 终止当前活跃 stream；bootstrap 和 continuous syncer 维护各自的 active stream 状态。
         let notification_id = error_notification.notification_id;
         let notification_feedback = NotificationFeedback::InvalidPayloadData;
         if self.bootstrapper.is_bootstrapped() {
@@ -532,9 +567,13 @@ impl<
         };
     }
 
-    /// Checks if the node has successfully reached the sync target or duration
+    /// 检查 active consensus sync request 是否已经满足。
+    ///
+    /// 满足条件后必须先等待 storage synchronizer 的 pending pipeline 清空，再响应 consensus。
+    /// 对 duration request，还要确保 synced version 与 latest ledger info version 对齐，避免把
+    /// pre-committed 但未 ledger-finalized 的状态交还给 consensus。
     async fn check_sync_request_progress(&mut self) -> Result<(), Error> {
-        // Check if the sync request has been satisfied
+        // 检查 active request 是否存在且已满足目标版本或持续时间。
         let consensus_sync_request = self.consensus_notification_handler.get_sync_request();
         match consensus_sync_request.lock().as_ref() {
             Some(consensus_sync_request) => {
@@ -543,39 +582,38 @@ impl<
                 if !consensus_sync_request
                     .sync_request_satisfied(&latest_synced_ledger_info, self.time_service.clone())
                 {
-                    return Ok(()); // The sync request hasn't been satisfied yet
+                    return Ok(()); // sync request 尚未满足。
                 }
             },
             None => {
-                return Ok(()); // There's no active sync request
+                return Ok(()); // 没有 active sync request。
             },
         }
 
-        // The sync request has been satisfied. Wait for the storage synchronizer
-        // to drain. This prevents notifying consensus prematurely.
+        // 请求已满足，但 storage synchronizer 可能仍有执行、ledger update 或 commit 中的 chunk。
+        // 等待 pipeline drain 后再通知 consensus，避免上游接管时底层存储仍在推进。
         while self.storage_synchronizer.pending_storage_data() {
             sample!(
                 SampleRate::Duration(Duration::from_secs(PENDING_DATA_LOG_FREQ_SECS)),
                 info!("Waiting for the storage synchronizer to handle pending data!")
             );
 
-            // Yield to avoid starving the storage synchronizer threads.
+            // 主循环主动让出，避免持续轮询饿死 synchronizer 的异步任务。
             yield_now().await;
         }
 
-        // If the request was to sync for a specified duration, we should only
-        // stop syncing when the synced version and synced ledger info version match.
-        // Otherwise, the DB will be left in an inconsistent state on handover.
+        // duration request 没有固定 ledger target；只有 pre-committed version 与最新 ledger info
+        // version 对齐时，才能停止 state sync 并交还给 consensus。
         if let Some(sync_request) = consensus_sync_request.lock().as_ref() {
             if sync_request.is_sync_duration_request() {
-                // Get the latest synced version and ledger info version
+                // 读取本地 pre-committed version 与 latest ledger info version。
                 let latest_synced_version =
                     utils::fetch_pre_committed_version(self.storage.clone())?;
                 let latest_synced_ledger_info =
                     utils::fetch_latest_synced_ledger_info(self.storage.clone())?;
                 let latest_ledger_info_version = latest_synced_ledger_info.ledger_info().version();
 
-                // Check if the latest synced version matches the latest ledger info version
+                // 若二者未对齐，继续同步，直到有 ledger info 确认对应状态。
                 if latest_synced_version != latest_ledger_info_version {
                     sample!(
                         SampleRate::Duration(Duration::from_secs(DRIVER_INFO_LOG_FREQ_SECS)),
@@ -586,34 +624,34 @@ impl<
                         )
                     );
 
-                    return Ok(()); // State sync should continue to run
+                    return Ok(()); // state sync 需要继续运行。
                 }
             }
         }
 
-        // Handle the satisfied sync request
+        // 响应并清除已满足的 sync request。
         let latest_synced_ledger_info =
             utils::fetch_latest_synced_ledger_info(self.storage.clone())?;
         self.consensus_notification_handler
             .handle_satisfied_sync_request(latest_synced_ledger_info)
             .await?;
 
-        // If the sync request was successfully handled, reset the continuous syncer
-        // so that in the event another sync request occurs, we have fresh state.
+        // 如果没有新的 active request，重置 continuous syncer 并 finish chunk executor，把执行控制权
+        // 交还给 consensus/observer；后续若再次收到 sync request，会重新建立 stream 状态。
         if !self.active_sync_request() {
             self.continuous_syncer.reset_active_stream(None).await?;
-            self.storage_synchronizer.finish_chunk_executor(); // Consensus or consensus observer is now in control
+            self.storage_synchronizer.finish_chunk_executor(); // consensus 或 observer 现在接管执行。
         }
 
         Ok(())
     }
 
-    /// Returns true iff there's an active sync request from consensus or consensus observer
+    /// 如果当前存在来自 consensus 或 observer 的 active sync request，返回 true。
     fn active_sync_request(&self) -> bool {
         self.consensus_notification_handler.active_sync_request()
     }
 
-    /// Returns true iff this node enables consensus or consensus observer
+    /// 如果该节点启用了 consensus 或 consensus observer 通知处理，返回 true。
     fn is_consensus_or_observer_enabled(&self) -> bool {
         self.driver_configuration.role == RoleType::Validator
             || self
@@ -622,17 +660,17 @@ impl<
                 .observer_enabled
     }
 
-    /// Returns true iff consensus or consensus observer is currently executing
+    /// 如果 bootstrap 已完成且没有 active state sync request，说明 consensus 或 observer 正在接管执行。
     fn check_if_consensus_or_observer_executing(&self) -> bool {
         self.is_consensus_or_observer_enabled()
             && self.bootstrapper.is_bootstrapped()
             && !self.active_sync_request()
     }
 
-    /// Checks if the connection deadline has passed. If so, validators with
-    /// genesis waypoints will be automatically marked as bootstrapped. This
-    /// helps in the case of single node deployments, where there are no peers
-    /// and state sync is trivial.
+    /// 检查是否可以自动完成 bootstrap。
+    ///
+    /// 该逻辑只适用于启用 consensus/observer、使用 genesis waypoint 且配置允许 auto-bootstrap 的
+    /// 节点。典型场景是单节点部署，没有 peer 可供 state sync 下载，但本地 genesis 状态已经足够。
     async fn check_auto_bootstrapping(&mut self) {
         if !self.bootstrapper.is_bootstrapped()
             && self.is_consensus_or_observer_enabled()
@@ -663,12 +701,16 @@ impl<
         }
     }
 
-    /// Checks that state sync is making progress
+    /// 周期性推动 state sync 进度。
+    ///
+    /// 该函数先更新指标并检查是否有可用 peer，再根据当前阶段选择 bootstrapper 或 continuous
+    /// syncer。若 consensus/observer 已经接管且没有 active sync request，state sync 不主动拉取新
+    /// 数据，避免与 consensus 的执行路径争用存储时间线。
     async fn drive_progress(&mut self) {
-        // Update the executing component metrics
+        // 更新当前执行组件指标。
         self.update_executing_component_metrics();
 
-        // Fetch the global data summary and verify we have active peers
+        // 读取 peer 全局数据摘要；没有活跃 peer 时只能尝试 auto-bootstrap。
         let global_data_summary = self.aptos_data_client.get_global_data_summary();
         if global_data_summary.is_empty() {
             trace!(LogSchema::new(LogEntry::Driver).message(
@@ -677,24 +719,24 @@ impl<
             return self.check_auto_bootstrapping().await;
         }
 
-        // Check the progress of any sync requests
+        // 每个 tick 都检查 active sync request，避免只依赖 commit notification 推进完成。
         if let Err(error) = self.check_sync_request_progress().await {
             warn!(LogSchema::new(LogEntry::Driver)
                 .error(&error)
                 .message("Error found when checking the sync request progress!"));
         }
 
-        // If consensus or consensus observer is executing, there's nothing to do
+        // consensus/observer 已接管时，state sync 暂停主动同步。
         if self.check_if_consensus_or_observer_executing() {
             return;
         }
 
-        // Drive progress depending on if we're bootstrapping or continuously syncing
+        // 根据 bootstrap 状态选择连续同步或初始 bootstrap。
         if self.bootstrapper.is_bootstrapped() {
-            // Fetch any consensus sync requests
+            // 把 active consensus sync request 共享给 continuous syncer，用于限制目标版本。
             let consensus_sync_request = self.consensus_notification_handler.get_sync_request();
 
-            // Attempt to continuously sync
+            // 推动连续同步；失败会节流日志并记录指标，下一次 tick 会重新尝试。
             if let Err(error) = self
                 .continuous_syncer
                 .drive_progress(consensus_sync_request)
@@ -719,9 +761,12 @@ impl<
         };
     }
 
-    /// Updates the executing component metrics for the driver
+    /// 更新 driver 当前执行组件的指标。
+    ///
+    /// 指标用于观测控制权在 bootstrapper、continuous syncer、consensus 和 observer 之间的切换；
+    /// 不参与实际调度判断。
     fn update_executing_component_metrics(&self) {
-        // Determine the executing component
+        // 根据 bootstrap 和 active sync request 状态判断当前主导组件。
         let executing_component = if self.check_if_consensus_or_observer_executing() {
             if self.driver_configuration.role.is_validator() {
                 ExecutingComponent::Consensus
@@ -734,13 +779,13 @@ impl<
             ExecutingComponent::Bootstrapper
         };
 
-        // Increment the executing component counter
+        // 记录当前组件被观察到的次数。
         metrics::increment_counter(
             &metrics::EXECUTING_COMPONENT,
             executing_component.get_label(),
         );
 
-        // Set the consensus executing gauge
+        // validator consensus 正在接管执行时置位 gauge，其他组件运行时清零。
         if executing_component == ExecutingComponent::Consensus {
             metrics::CONSENSUS_EXECUTING_GAUGE.set(1);
         } else {

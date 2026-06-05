@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token 模块 `DepositEvent` legacy 事件的 Rust 表示。
 pub struct TokenDepositEvent {
     id: TokenId,
     amount: u64,

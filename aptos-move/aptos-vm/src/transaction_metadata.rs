@@ -25,8 +25,8 @@ pub struct TransactionMetadata {
     pub secondary_authentication_proofs: Vec<AuthenticationProof>,
     pub replay_protector: ReplayProtector,
     pub fee_payer: Option<AccountAddress>,
-    /// `None` if the [TransactionAuthenticator] lacks an authenticator for the fee payer.
-    /// `Some([])` if the authenticator for the fee payer is a [NoAccountAuthenticator].
+    /// 若 [TransactionAuthenticator] 没有 fee payer authenticator，则为 `None`。
+    /// 若 fee payer authenticator 是 [NoAccountAuthenticator]，则为 `Some([])`。
     pub fee_payer_authentication_proof: Option<AuthenticationProof>,
     pub max_gas_amount: Gas,
     pub gas_unit_price: FeePerGasUnit,
@@ -40,9 +40,9 @@ pub struct TransactionMetadata {
     pub is_encrypted_txn: bool,
     pub entry_function_payload: Option<EntryFunction>,
     pub multisig_payload: Option<Multisig>,
-    /// The transaction index context for the monotonically increasing counter.
+    /// `monotonically_increasing_number` 使用的交易下标上下文。
     pub transaction_index_kind: TransactionIndexKind,
-    /// Transaction limits request (requested by user or set by the system).
+    /// 交易限制请求，可来自用户请求或系统批准的特殊交易。
     pub txn_limits: Option<TxnLimitsRequest>,
 }
 
@@ -53,8 +53,7 @@ impl TransactionMetadata {
         txn: &SignedTransaction,
         auxiliary_info: &AuxiliaryInfo,
     ) -> Result<Self, VMStatus> {
-        // Use full transaction size (including authenticator) when the feature is enabled,
-        // otherwise use the raw transaction size for backwards compatibility.
+        // feature 开启后使用包含 authenticator 的完整交易大小；否则为向后兼容保留 raw transaction 大小。
         let transaction_size = if vm
             .timed_features()
             .is_enabled(TimedFeatureFlag::UseFullTransactionSizeForGasCheck)
@@ -100,13 +99,10 @@ impl TransactionMetadata {
             }
             Some(TxnLimitsRequest::ApprovedGovernanceScript)
         } else if let Some(request) = txn_limits_request {
-            // This runs before the prologue & gas meter creation, preventing the
-            // meter from operating with a 0, nonsensical, or overflowing limit. The
-            // Move prologue additionally validates that the multiplier exists in the
-            // on-chain config.
+            // 该检查在 prologue 和 gas meter 创建前执行，避免 meter 在 0、无意义或会溢出的限制下运行。
+            // Move prologue 还会继续验证 multiplier 是否存在于链上配置。
             //
-            // INVARIANT: these bounds must match Move constants defined in
-            // transaction_limits.move.
+            // 不变量：这些边界必须与 `transaction_limits.move` 中定义的 Move 常量一致。
             const MIN_MULTIPLIER_PERCENT: u64 = 100; // 1x
             const MAX_MULTIPLIER_PERCENT: u64 = 10000; // 100x
 
@@ -193,7 +189,7 @@ impl TransactionMetadata {
                     multisig_address: *multisig_address,
                     transaction_payload: match executable {
                         TransactionExecutable::EntryFunction(e) => {
-                            // TODO[Orderless]: How to avoid the clone operation here.
+                            // TODO[Orderless]：考虑如何避免这里的 clone。
                             Some(MultisigTransactionPayload::EntryFunction(e.clone()))
                         },
                         _ => None,
@@ -327,9 +323,10 @@ impl TransactionMetadata {
         self.transaction_index_kind
     }
 
-    /// Returns the transaction index if available, regardless of execution mode.
-    /// Returns `Some(index)` for both `BlockExecution` and `ValidationOrSimulation`,
-    /// Returns `None` for `NotAvailable`.
+    /// 返回可用的交易下标，不区分执行模式。
+    ///
+    /// `BlockExecution` 和 `ValidationOrSimulation` 都返回 `Some(index)`；
+    /// `NotAvailable` 返回 `None`。
     pub fn transaction_index(&self) -> Option<u32> {
         match self.transaction_index_kind {
             TransactionIndexKind::BlockExecution { transaction_index }
@@ -340,7 +337,7 @@ impl TransactionMetadata {
         }
     }
 
-    /// Returns true if this is a governance proposal script that was approved.
+    /// 若该交易是已批准的治理 proposal script，则返回 true。
     pub fn is_approved_gov_script(&self) -> bool {
         self.txn_limits
             .as_ref()

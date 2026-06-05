@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! pairing native。
+//!
+//! `pairing_internal<G1, G2, GT>` 和 `multi_pairing_internal<G1, G2, GT>` 通过 type tag
+//! 选择 BLS12-381 或 BN254 pairing，并要求对应 feature gate 已启用。参数是 algebra
+//! handle；native 从 handle 表取出 projective 点、转 affine、按 pair 数扣 gas，并把
+//! GT 结果存回 `AlgebraContext`。G1/G2 vector 长度不一致是 Move invalid-argument abort。
+
 use crate::{
     abort_unless_feature_flag_enabled,
     cryptography::algebra::{
@@ -55,6 +62,7 @@ macro_rules! pairing_internal {
         $g1_proj_to_affine_gas_cost:expr,
         $g2_proj_to_affine_gas_cost:expr
     ) => {{
+        // 参数逆序：先弹 G2 handle，再弹 G1 handle。
         let g2_element_handle = safely_pop_arg!($args, u64) as usize;
         let g1_element_handle = safely_pop_arg!($args, u64) as usize;
         safe_borrow_element!(
@@ -94,6 +102,7 @@ macro_rules! multi_pairing_internal {
         $g1_proj_to_affine_gas:expr,
         $g2_proj_to_affine_gas:expr
     ) => {{
+        // 参数逆序：先弹 G2 handle vector，再弹 G1 handle vector。
         let g2_element_handles = safely_pop_arg!($args, Vec<u64>);
         let g1_element_handles = safely_pop_arg!($args, Vec<u64>);
         let num_entries = g1_element_handles.len();

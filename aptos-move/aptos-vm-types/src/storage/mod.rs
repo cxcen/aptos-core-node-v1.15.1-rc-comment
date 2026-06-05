@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! VM 输出进入 storage 前使用的 gas 与限制配置。
+//!
+//! `StorageGasParameters` 把 IO pricing、disk space pricing 和 change set 限制组合在一起。
+//! 执行阶段先生成 `VMOutput`/`VMChangeSet`，再用这里的配置校验 write set、events 和物化大小，
+//! 并填充 state value metadata 中的 storage deposit。这里不提交数据，只为 executor/storage
+//! 边界提供一致的计费和上限口径。
+
 use crate::storage::{
     change_set_configs::ChangeSetConfigs, io_pricing::IoPricing, space_pricing::DiskSpacePricing,
 };
@@ -43,9 +50,9 @@ impl StorageGasParameters {
         Self::new_impl(
             LATEST_GAS_FEATURE_VERSION,
             &Features::default(),
-            &AptosGasParameters::zeros(), // free of charge
+            &AptosGasParameters::zeros(), // 不收费。
             &DummyConfigStorage,
-            ChangeSetConfigs::unlimited_at_gas_feature_version(LATEST_GAS_FEATURE_VERSION), // no limits
+            ChangeSetConfigs::unlimited_at_gas_feature_version(LATEST_GAS_FEATURE_VERSION), // 不限制。
         )
     }
 

@@ -83,7 +83,7 @@ where
     E: ExecutorTask<Txn = T>,
     S: TStateView<Key = T::Key> + Sync,
 {
-    // TODO: should not need to pass base view.
+    // TODO：base view 后续应由共享状态封装获取，避免在多个 helper 之间显式传递。
     base_view: &'a S,
     versioned_cache: &'a MVHashMap<T::Key, T::Tag, T::Value, DelayedFieldID>,
     global_module_cache:
@@ -96,7 +96,10 @@ where
     maybe_block_epilogue_txn_idx: &'a ExplicitSyncWrapper<Option<TxnIndex>>,
 }
 
-/// BlockSTM worker pool.
+/// Block-STM 使用的全局 worker pool。
+///
+/// pool 本身不保存区块状态；每次执行通过闭包捕获本区块的 scheduler、MVHashMap 和输出缓存。
+/// 这让线程可复用，同时把状态生命周期限制在当前 `execute_block` 调用内。
 static WORKER_POOL: Lazy<WorkerPool> = Lazy::new(WorkerPool::new);
 
 pub struct BlockExecutor<T, E, S, L, TP, A> {
@@ -114,8 +117,10 @@ where
     TP: TxnProvider<T, A> + Sync,
     A: AuxiliaryInfoTrait,
 {
-    /// The caller needs to ensure that concurrency_level > 1 (0 is illegal and 1 should
-    /// be handled by sequential execution) and that concurrency_level <= num_cpus.
+    /// 创建 Block-STM executor。
+    ///
+    /// 调用方应保证并发度来自经过校验的配置：0 非法，1 应走顺序执行路径，值也不能超过 CPU 数。
+    /// 这里仍保留断言，避免错误配置进入并行调度器后形成没有 worker 的 coordinator。
     pub fn new(config: BlockExecutorConfig, transaction_commit_hook: Option<L>) -> Self {
         let num_cpus = num_cpus::get();
         assert!(
@@ -131,7 +136,8 @@ where
         }
     }
 
-    // The bool in the result indicates whether execution result is a speculative abort.
+    // 返回值中的 bool 表示本次执行结果是否为推测 abort。V2 早停和 delayed field 应用失败都需要
+    // 通过该信号告诉调度器后续必须重执行。
     fn process_execution_result<'a>(
         execution_result: &'a ExecutionStatus<E::Output, E::Error>,
         read_set: &mut CapturedReads<T, ModuleId, CompiledModule, Module, AptosModuleExtension>,
@@ -142,9 +148,8 @@ where
                 Ok((Some(output), false))
             },
             ExecutionStatus::SpeculativeExecutionAbortError(_msg) => {
-                // TODO(BlockSTMv2): cleaner to rename or distinguish V2 early abort
-                // from DeltaApplicationFailure. This is also why we return the bool
-                // separately for now instead of relying on the read set.
+                // TODO(BlockSTMv2)：应更清楚地区分 V2 early abort 与
+                // `DeltaApplicationFailure`。目前额外返回 bool，而不是只依赖 read set 中的错误。
                 read_set.capture_delayed_field_read_error(&PanicOr::Or(
                     MVDelayedFieldsError::DeltaApplicationFailure,
                 ));
@@ -160,20 +165,18 @@ where
         }
     }
 
-    /// Verifies that all pre-written keys are present in the actual write set.
+    /// 校验所有 pre-write key 都出现在真实写集中。
     ///
-    /// Pre-write optimization populates the MVHashMap with expected writes before execution.
-    /// If the transaction doesn't actually write those keys (e.g., aborts early), speculative
-    /// reads by other transactions would see incorrect data. This verification ensures that
-    /// all pre-written keys were actually written, triggering fallback to sequential execution
-    /// if not.
+    /// pre-write 优化会在交易执行前把预期写入放入 MVHashMap。如果交易实际没有写这些 key（例如
+    /// 过早 abort），后续推测读取可能看到并不存在的值。该检查在不匹配时触发顺序 fallback，
+    /// 以避免错误 pre-write 污染多版本状态。
     fn verify_pre_writes(txn: &T, maybe_output: Option<&E::Output>) -> Result<(), PanicError> {
         let pre_write_entries = T::pre_write_values(txn);
         if pre_write_entries.is_empty() {
-            return Ok(()); // No pre-writes, nothing to verify
+            return Ok(()); // 没有 pre-write，无需校验。
         }
 
-        // If there are pre-writes, there must be output with matching writes
+        // 存在 pre-write 时，交易必须产生输出，并且输出写集必须覆盖这些 key。
         let output = maybe_output.ok_or_else(|| {
             code_invariant_error(
                 "Pre-write verification failed: transaction with pre-writes produced no output",
@@ -201,8 +204,8 @@ where
         versioned_cache: &MVHashMap<T::Key, T::Tag, T::Value, DelayedFieldID>,
         abort_manager: &mut AbortManager,
     ) -> Result<(), PanicError> {
-        // The order is reversed in BlockSTMv2 as opposed to V1, avoiding the necessity
-        // to clone the previous keys.
+        // BlockSTMv2 与 V1 的处理顺序相反：先遍历上一 incarnation 的 key，再消费本次写集。这样
+        // 可以避免克隆旧 key 集合，同时在删除旧写入时立即失效依赖。
 
         let mut resource_write_set = maybe_output.map_or(Ok(HashMap::new()), |output| {
             output
@@ -226,7 +229,7 @@ where
                         )?;
                     },
                     None => {
-                        // Clean up the write from previous incarnation.
+                        // 清理上一 incarnation 的写入，并唤醒/失效依赖该版本的后续交易。
                         abort_manager.invalidate_dependencies(
                             versioned_cache
                                 .data()
@@ -238,7 +241,7 @@ where
             },
         )?;
 
-        // Handle remaining entries in resource_write_set (new writes)
+        // 剩余项是本次 incarnation 新增的写入。
         for (key, (value, maybe_layout)) in resource_write_set {
             abort_manager.invalidate_dependencies(versioned_cache.data().write_v2::<false>(
                 key,
@@ -252,8 +255,8 @@ where
         Ok(())
     }
 
-    // V1 processing is embedded in the execute method, while execute_v2 method calls
-    // this method to process speculative resource group outputs.
+    // V1 资源组处理嵌在 `execute` 内；V2 通过该 helper 处理推测资源组输出，方便把失效逻辑集中到
+    // `AbortManager`。
     fn process_resource_group_output_v2(
         maybe_output: Option<&E::Output>,
         idx_to_execute: TxnIndex,
@@ -262,9 +265,8 @@ where
         versioned_cache: &MVHashMap<T::Key, T::Tag, T::Value, DelayedFieldID>,
         abort_manager: &mut AbortManager,
     ) -> Result<(), PanicError> {
-        // The order of applying new group writes versus clearing previous writes is reversed
-        // in BlockSTMv2 as opposed to V1, which avoids the necessity to clone group keys and
-        // previous tags.
+        // BlockSTMv2 同样先处理上一 incarnation 的资源组 key/tag，再应用本次写入，避免克隆旧的
+        // group key 和 tag 集合。
 
         let mut resource_group_write_set = maybe_output.map_or(Ok(HashMap::new()), |output| {
             output
@@ -277,11 +279,11 @@ where
             |group_key_ref, prev_tags| {
                 match resource_group_write_set.remove_entry(group_key_ref) {
                     Some((group_key, (group_metadata_op, group_size, group_ops))) => {
-                        // Current incarnation overwrites the previous write to a group.
-                        // TODO(BlockSTMv2): After MVHashMap refactoring, expose a single API
-                        // for groups handling everything (inner resources, metadata & size).
+                        // 当前 incarnation 覆盖上一 incarnation 对同一资源组的写入。
+                        // TODO(BlockSTMv2)：MVHashMap 重构后应暴露单一 group API，同时处理内部资源、
+                        // metadata 和 size。
                         abort_manager.invalidate_dependencies(
-                            // Invalidate the readers of group metadata.
+                            // 失效读取 group metadata 的后续交易。
                             versioned_cache.data().write_v2::<true>(
                                 group_key.clone(),
                                 idx_to_execute,
@@ -302,9 +304,9 @@ where
                         )?;
                     },
                     None => {
-                        // Clean up the write from previous incarnation.
+                        // 清理上一 incarnation 的资源组写入。
                         abort_manager.invalidate_dependencies(
-                            // Invalidate the readers of group metadata.
+                            // 失效读取 group metadata 的后续交易。
                             versioned_cache
                                 .data()
                                 .remove_v2::<_, true>(group_key_ref, idx_to_execute)?,
@@ -322,11 +324,11 @@ where
             },
         )?;
 
-        // Handle any remaining entries in resource_group_write_set (new group writes)
+        // 剩余项是本次 incarnation 新增的资源组写入。
         for (group_key, (group_metadata_op, group_size, group_ops)) in resource_group_write_set {
-            // New group write that wasn't in previous incarnation
+            // 上一 incarnation 没有该 group 写入，需要同时写 metadata 和内部资源。
             abort_manager.invalidate_dependencies(
-                // Invalidate the readers of group metadata.
+                // 失效读取 group metadata 的后续交易。
                 versioned_cache.data().write_v2::<true>(
                     group_key.clone(),
                     idx_to_execute,
@@ -341,7 +343,7 @@ where
                 incarnation,
                 group_ops.into_iter(),
                 group_size,
-                HashSet::new(), // No previous tags since this is a new group write
+                HashSet::new(), // 新 group 写入没有上一 incarnation 的 tag 集合。
             )?)?;
         }
 
@@ -360,12 +362,10 @@ where
             .delayed_field_keys(idx_to_execute)
             .map_or_else(HashSet::new, |keys| keys.collect());
 
-        // TODO[agg_v2](optimize): see if/how we want to incorporate DeltaHistory from read set into
-        // versioned_delayed_fields. Without it, currently, materialized reads cannot check history
-        // and fail early.
+        // TODO[agg_v2]：评估是否把 read set 中的 `DeltaHistory` 纳入
+        // `versioned_delayed_fields`。当前缺少 history，物化读取无法提前检测历史冲突。
         //
-        // We can extract histories with something like the code below, and then include history in
-        // change.into_entry_no_additional_history().
+        // 可以用类似下面的逻辑提取 history，再把它纳入 `change.into_entry_no_additional_history()`。
         //
         // for id in read_set.get_delayed_field_keys() {
         //     if !delayed_field_change_set.contains_key(id) {
@@ -380,7 +380,7 @@ where
 
                 let entry = change.into_entry_no_additional_history();
 
-                // TODO[agg_v2](optimize): figure out if it is useful for change to update needs_suffix_validation
+                // TODO[agg_v2]：确认 delayed field change 是否应更新 `needs_suffix_validation`。
                 if let Err(e) =
                     versioned_cache
                         .delayed_fields()
@@ -457,24 +457,21 @@ where
             Self::process_execution_result(&execution_result, &mut read_set, idx_to_execute)?;
 
         if is_speculative_failure {
-            // Recording in order to check the invariant that the final, committed incarnation
-            // of each transaction is not a speculative failure.
+            // 记录推测失败，用于最终提交时检查“每笔交易的最终 incarnation 不能是 speculative
+            // failure”这一不变量。
             last_input_output.record_speculative_failure(idx_to_execute);
-            // Ignoring module validation requirements since speculative failure
-            // anyway requires re-execution.
+            // speculative failure 一定会触发重执行，因此这里不处理 module validation requirement。
             let _ = scheduler.finish_execution(abort_manager)?;
             return Ok(());
         }
 
-        // Verify that all pre-written keys were actually written by the transaction.
-        // If not, fallback to sequential execution to avoid speculative reads seeing
-        // incorrect pre-write values. Only needed when pre-writes are enabled, as
-        // the check guards against stale pre-write data in the MVHashMap.
+        // 启用 pre-write 时，确认交易真实写集覆盖所有预写 key；否则回退顺序执行，避免其它交易读到
+        // MVHashMap 中残留的错误 pre-write 值。
         if config.local.enable_pre_write {
             Self::verify_pre_writes(txn, maybe_output)?;
         }
 
-        // TODO: BlockSTMv2: use estimates for delayed field reads? (see V1 update on abort).
+        // TODO(BlockSTMv2)：评估 delayed field 读取是否使用 estimate，参考 V1 abort 更新路径。
         Self::process_delayed_field_output(
             maybe_output,
             idx_to_execute,
@@ -500,16 +497,16 @@ where
             &mut abort_manager,
         )?;
 
-        // Legacy aggregator v1 handling.
+        // legacy aggregator v1 处理。
         let mut prev_modified_aggregator_v1_keys = last_input_output
             .modified_aggregator_v1_keys(idx_to_execute)
             .map_or_else(HashSet::new, |keys| keys.collect());
         if let Some(output) = maybe_output {
             let output_before_guard = output.before_materialization()?;
 
-            // Apply aggregator v1 writes and deltas, using versioned data's V1 (write/add_delta) APIs.
-            // AggregatorV1 is not push-validated, but follows the same logic as delayed fields, i.e.
-            // commit-time validation in BlockSTMv2.
+            // 使用 versioned data 的 V1 API（`write`/`add_delta`）应用 aggregator v1 写入和 delta。
+            // AggregatorV1 不做 push validation，而是与 delayed fields 一样在 BlockSTMv2 commit
+            // 时校验。
             for (key, value) in output_before_guard.aggregator_v1_write_set().into_iter() {
                 prev_modified_aggregator_v1_keys.remove(&key);
 
@@ -538,11 +535,10 @@ where
             txn.user_txn_bytes_len() as u64,
         )?;
 
-        // It is important to call finish_execution after recording the input/output.
-        // CAUTION: once any update has been applied to the shared data structures, there should
-        // be no short circuits until the record succeeds and scheduler is notified that the
-        // execution is finished. This allows cleaning up the shared data structures before
-        // applying the updates from next incarnation (which can also be the block epilogue txn).
+        // 必须在记录 input/output 后调用 `finish_execution`。
+        //
+        // 注意：一旦已经更新共享数据结构，就不能在 `record` 成功并通知 scheduler 前短路返回。
+        // 这样下一次 incarnation（也可能是 block epilogue 交易）应用更新前，才能先清理旧共享状态。
         if let Some(module_validation_requirements) = scheduler.finish_execution(abort_manager)? {
             Self::module_validation_v2(
                 idx_to_execute,
@@ -568,8 +564,7 @@ where
         incarnation: Incarnation,
         txn: &T,
         auxiliary_info: &A,
-        // Passed for BlockSTMv1 during speculative execution, and used to record when the
-        // transaction starts processing the outputs, as well as when the execution is finished.
+        // BlockSTMv1 推测执行时传入，用于记录交易何时开始处理输出以及何时执行完成。
         maybe_scheduler: Option<&Scheduler>,
         last_input_output: &TxnLastInputOutput<T, E::Output>,
         versioned_cache: &MVHashMap<T::Key, T::Tag, T::Value, DelayedFieldID>,
@@ -587,7 +582,7 @@ where
     ) -> Result<SchedulerTask, PanicError> {
         let _timer = TASK_EXECUTE_SECONDS.start_timer();
 
-        // VM execution.
+        // 调用 VM 执行交易；所有状态读取会被 `LatestView` 捕获到 read set 中。
         let sync_view = LatestView::new(
             base_view,
             global_module_cache,
@@ -608,10 +603,8 @@ where
         let (processed_output, _) =
             Self::process_execution_result(&execution_result, &mut read_set, idx_to_execute)?;
 
-        // Verify that all pre-written keys were actually written by the transaction.
-        // If not, fallback to sequential execution to avoid speculative reads seeing
-        // incorrect pre-write values. Only needed when pre-writes are enabled, as
-        // the check guards against stale pre-write data in the MVHashMap.
+        // 启用 pre-write 时，确认交易真实写集覆盖所有预写 key；否则回退顺序执行，避免其它交易读到
+        // MVHashMap 中残留的错误 pre-write 值。
         if config.local.enable_pre_write {
             Self::verify_pre_writes(txn, processed_output)?;
         }
@@ -624,14 +617,12 @@ where
             .into_iter()
             .collect();
 
-        // CAUTION: start shared output critical section.
-        // If control flow reaches below and changes are applied to the shared data structures,
-        // it should be guaranteed that the process will complete fully, completed by
-        // recording of the input/outputs and lastly, by finish_execution. Hence, in the below
-        // "critical section", e.g. returning with Ok status after observing the scheduler has halted
-        // would be incorrect and lead to a PanicError if the block prologue txn were to be
-        // executed later at the same index (after block cutting).
-        // TODO(BlockSTMv2): Replace with a compile-time check if possible, or custom clippy lint.
+        // 注意：共享输出临界区从这里开始。
+        //
+        // 一旦下面开始修改 MVHashMap 等共享结构，控制流就必须完整走到 input/output 记录以及
+        // `finish_execution`。例如观察到 scheduler 已 halt 后直接返回 `Ok` 会留下半更新状态；若
+        // block cutting 后 block prologue 在同一索引重新执行，就可能触发 panic。
+        // TODO(BlockSTMv2)：尽量用编译期检查或自定义 clippy lint 约束该规则。
         Self::process_delayed_field_output(
             processed_output,
             idx_to_execute,
@@ -641,10 +632,9 @@ where
             false,
         )?;
 
-        // For tracking whether it's required to (re-)validate the suffix of transactions in the block.
-        // May happen, for instance, when the recent execution wrote outside of the previous write/delta
-        // set (vanilla Block-STM rule), or if resource group size or metadata changed from an estimate
-        // (since those resource group validations rely on estimates).
+        // 跟踪是否需要重新验证当前交易之后的 suffix。触发条件包括：本次执行写出了上一
+        // incarnation 未写过的 key/delta，或资源组 size/metadata 从 estimate 变为新值，因为这些
+        // 读依赖估计值的后续交易可能已经推测执行。
         let mut needs_suffix_validation = false;
         let mut apply_updates = |output: &E::Output| -> Result<(), PanicError> {
             let output_before_guard = output.before_materialization()?;
@@ -654,7 +644,7 @@ where
                 let prev_tags = prev_modified_group_keys
                     .remove(&group_key)
                     .unwrap_or_else(|| {
-                        // Previously no write to the group at all.
+                        // 上一 incarnation 完全没有写过该资源组，后续 suffix 需要重校验。
                         needs_suffix_validation = true;
                         HashSet::new()
                     });
@@ -682,7 +672,7 @@ where
 
             let resource_write_set = output_before_guard.resource_write_set();
 
-            // Then, process resource & aggregator_v1 writes.
+            // 接着处理普通资源写和 aggregator v1 写。
             for (k, v, maybe_layout) in resource_write_set
                 .into_iter()
                 .map(|(k, (v, maybe_layout))| (k, v, maybe_layout))
@@ -701,7 +691,7 @@ where
                     .write(k, idx_to_execute, incarnation, v, maybe_layout)?;
             }
 
-            // Then, apply deltas.
+            // 最后应用 aggregator v1 delta。
             for (k, d) in output_before_guard.aggregator_v1_delta_set().into_iter() {
                 if !prev_modified_resource_keys.remove(&k) {
                     needs_suffix_validation = true;
@@ -716,22 +706,14 @@ where
             apply_updates(output)?;
         }
 
-        // Remove entries from previous write/delta set that were not overwritten.
+        // 移除上一 incarnation 写过但本次没有覆盖的普通资源或 delta。
         for k in prev_modified_resource_keys {
             versioned_cache.data().remove(&k, idx_to_execute);
         }
         for (k, tags) in prev_modified_group_keys {
-            // A change in state observable during speculative execution
-            // (which includes group metadata and size) changes, suffix
-            // re-validation is needed. For resources where speculative
-            // execution waits on estimates, having a write that was there
-            // but not anymore does not qualify, as it can only cause
-            // additional waiting but not an incorrect speculation result.
-            // However, a group size or metadata might be read, and then
-            // speculative group update might be removed below. Without
-            // triggering suffix re-validation, a later transaction might
-            // end up with the incorrect read result (corresponding to the
-            // removed group information from an incorrect speculative state).
+            // 资源组 metadata/size 属于推测执行可观察状态；如果上一 incarnation 的资源组写入被本次
+            // 移除，后续交易可能已经读到该错误推测信息。普通资源读等待 estimate 时，缺失旧写入
+            // 只会增加等待，不会导致错误结果；资源组 metadata/size 则必须触发 suffix 重校验。
             needs_suffix_validation = true;
 
             versioned_cache.data().remove(&k, idx_to_execute);
@@ -750,8 +732,7 @@ where
         if let Some(scheduler) = maybe_scheduler {
             scheduler.finish_execution(idx_to_execute, incarnation, needs_suffix_validation)
         } else {
-            // Final re-execution of the txn does not require scheduler,
-            // or need to return a task.
+            // 最终重执行不需要 scheduler，也不需要返回真实后续任务。
             Ok(SchedulerTask::Retry)
         }
     }
@@ -770,12 +751,11 @@ where
         >,
         versioned_cache: &MVHashMap<T::Key, T::Tag, T::Value, DelayedFieldID>,
     ) -> Result<bool, PanicError> {
-        // The previous read-set must be recorded because:
-        // 1. The transaction has finished at least one execution in order for it
-        // to be eligible for module validation (status must have been executed).
-        // 2. The only possible time to take the read-set from txn_last_input_output
-        // is in prepare_and_queue_commit_ready_txn (applying module publishing output).
-        // However, required module validation necessarily occurs before the commit.
+        // 必须已经记录上一 read set，原因如下：
+        // 1. 交易至少完成过一次执行，才可能需要 module validation。
+        // 2. `prepare_and_queue_commit_ready_txn` 应用模块发布输出时，是唯一能从
+        //    `txn_last_input_output` 取出 read set 的时机。
+        // 但真正需要的 module validation 必须发生在 commit 前。
         let (read_set, is_speculative_failure) =
             last_input_output.read_set(idx_to_validate).ok_or_else(|| {
                 code_invariant_error(format!(
@@ -783,16 +763,15 @@ where
                     idx_to_validate, incarnation_to_validate
                 ))
             })?;
-        // Perform invariant checks or return early based on read set's incarnation.
+        // 根据 read set 中记录的 incarnation 做不变量检查，或在更新 incarnation 已存在时提前返回。
         let blockstm_v2_incarnation = read_set.blockstm_v2_incarnation().ok_or_else(|| {
             code_invariant_error(
                 "BlockSTMv2 must be enabled in CapturedReads when validating module reads",
             )
         })?;
         if blockstm_v2_incarnation > incarnation_to_validate || is_speculative_failure {
-            // No need to validate as a newer incarnation has already been executed
-            // and recorded its output, or the incarnation has resulted in a speculative
-            // failure, which means there will be a further re-execution.
+            // 更新的 incarnation 已经执行并记录输出，或当前 incarnation 是 speculative failure 并会
+            // 继续重执行，因此无需校验旧 read set。
             return Ok(true);
         }
         if blockstm_v2_incarnation < incarnation_to_validate {
@@ -840,12 +819,10 @@ where
             "Incorrect use must be handled after execution"
         );
 
-        // Note: we validate delayed field reads only at try_commit.
-        // TODO[agg_v2](optimize): potentially add some basic validation.
-        // TODO[agg_v2](optimize): potentially add more sophisticated validation, but if it fails,
-        // we mark it as a soft failure, requires some new statuses in the scheduler
-        // (i.e. not re-execute unless some other part of the validation fails or
-        // until commit, but mark as estimates).
+        // delayed field reads 只在 `try_commit` 阶段校验。
+        // TODO[agg_v2]：可考虑增加基础校验。
+        // TODO[agg_v2]：更复杂校验失败时应标记为 soft failure，需要 scheduler 新增状态表示“除非
+        // 其它校验失败或进入 commit，否则不立即重执行，但将读取标记为 estimate”。
 
         read_set.validate_data_reads(versioned_cache.data(), idx_to_validate)
             && read_set.validate_group_reads(versioned_cache.group_data(), idx_to_validate)
@@ -882,9 +859,10 @@ where
         }
     }
 
-    /// Validates delayed fields read-set. If validation is successful, commits delayed field
-    /// changes to multi-version data structure and returns true. If validation or commit fails,
-    /// returns false (indicating that transaction needs to be re-executed).
+    /// 校验 delayed field read set，并在成功后把 delayed field 变更提交到多版本结构。
+    ///
+    /// 返回 true 表示校验和提交都成功；返回 false 表示交易需要重执行。代码不变量错误仍以
+    /// `PanicError` 返回。
     fn validate_and_commit_delayed_fields(
         txn_idx: TxnIndex,
         versioned_cache: &MVHashMap<T::Key, T::Tag, T::Value, DelayedFieldID>,
@@ -930,11 +908,9 @@ where
         Ok(true)
     }
 
-    // A transaction may have to be re-executed here outside of the regular worker loop
-    // flow. For now, the two possible callers are prepare_and_queue_commit_ready_txn
-    // and finalize_parallel_execution (for block epilogue txn). In both cases, all
-    // txns below the index are committed, and the contents of the multi-versioned data
-    // structure must reflect the corresponding final (committed) outputs.
+    // 某些交易需要在常规 worker loop 之外重执行。目前调用方包括
+    // `prepare_and_queue_commit_ready_txn` 和 `finalize_parallel_execution`（block epilogue）。
+    // 两种情况下，索引之前的交易都已经提交，多版本数据结构必须反映这些最终 committed 输出。
     fn execute_txn_after_commit(
         txn: &T,
         auxiliary_info: &A,
@@ -966,8 +942,8 @@ where
 
         match scheduler.as_v2() {
             None => {
-                // We are ignoring _needs_suffix_validation, as the caller will reduce the
-                // validation index unconditionally after execute_txn_after_commit call.
+                // 忽略 `_needs_suffix_validation`：调用方会在 `execute_txn_after_commit` 返回后
+                // 无条件降低 validation index，因此这里不需要重复读取该返回值。
                 Self::execute(
                     txn_idx,
                     incarnation,
@@ -1019,16 +995,15 @@ where
         Ok(())
     }
 
-    /// This method may be executed by different threads / workers, but is guaranteed to be executed
-    /// non-concurrently by the scheduling in parallel executor. This allows to perform light logic
-    /// related to committing a transaction in a simple way and without excessive synchronization
-    /// overhead. On the other hand, materialization that happens after commit (& after this method)
-    /// is concurrent and deals with logic such as patching delayed fields / resource groups
-    /// in outputs, which is heavier (due to serialization / deserialization, copies, etc). Moreover,
-    /// since prepare_and_queue_commit_ready_txns takes care of synchronization in the flat-combining
-    /// way, the materialization can be almost embarrassingly parallelizable.
+    /// 准备顺序提交已就绪交易，并把后续可并行物化的工作排队。
     ///
-    /// Returns true if the block is fully committed, and the block epilogue txn should be created.
+    /// 该方法可能由不同 worker 调用，但 scheduler 保证同一时间只有一个调用在处理 commit hook。
+    /// 因此这里可以用较轻的逻辑推进顺序提交，而无需在每个字段上加重同步。方法之后的物化阶段会
+    /// 并发执行 delayed field/resource group patch、序列化和复制等较重工作；由于本方法用
+    /// flat-combining 完成同步，物化阶段几乎可以完全并行。
+    ///
+    /// 返回成功表示该交易的提交准备完成；是否整块完成和是否创建 block epilogue 由
+    /// `last_input_output.commit()` 通过共享状态推进。
     fn prepare_and_queue_commit_ready_txn(
         &self,
         txn_idx: TxnIndex,
@@ -1054,7 +1029,7 @@ where
             last_input_output,
             scheduler.is_v2(),
         )? {
-            // Transaction needs to be re-executed, one final time.
+            // delayed field/aggregator 校验失败，交易需要在已提交前缀之上最终重执行一次。
             side_effect_at_commit = true;
 
             scheduler.abort_pre_final_reexecution::<T, E>(
@@ -1082,8 +1057,8 @@ where
             )?;
         }
 
-        // Publish modules before we decrease validation index (in V1) so that validations observe
-        // the new module writes as well.
+        // 在 V1 中，必须先发布模块再降低 validation index，保证后续 validation 能观察到新的模块
+        // 写入。
         if last_input_output.publish_module_write_set(
             txn_idx,
             global_module_cache,
@@ -1114,28 +1089,22 @@ where
         versioned_cache: &MVHashMap<T::Key, T::Tag, T::Value, DelayedFieldID>,
         base_view: &S,
     ) -> Vec<(T::Key, WriteOp)> {
-        // Materialize all the aggregator v1 deltas.
+        // 物化所有 aggregator v1 delta，生成最终写入。
         let mut aggregator_v1_delta_writes = Vec::with_capacity(4);
         if let Some(aggregator_v1_delta_keys_iter) =
             last_input_output.aggregator_v1_delta_keys(txn_idx)
         {
             for k in aggregator_v1_delta_keys_iter {
-                // Note that delta materialization happens concurrently, but under concurrent
-                // commit_hooks (which may be dispatched by the coordinator), threads may end up
-                // contending on delta materialization of the same aggregator. However, the
-                // materialization is based on previously materialized values and should not
-                // introduce long critical sections. Moreover, with more aggregators, and given
-                // that the commit_hook will be performed at dispersed times based on the
-                // completion of the respective previous tasks of threads, this should not be
-                // an immediate bottleneck - confirmed by an experiment with 32 core and a
-                // single materialized aggregator. If needed, the contention may be further
-                // mitigated by batching consecutive commit_hooks.
+                // delta 物化可能并发发生；如果 coordinator 分发多个 commit hook，线程可能争用同一
+                // aggregator 的物化。但物化基于已物化值，不应引入长临界区。随着 aggregator 数量
+                // 增加，以及各线程前置任务完成时间错开，该争用通常不会立刻成为瓶颈；32 核单
+                // aggregator 实验也验证了这一点。必要时可通过批量处理连续 commit hook 继续缓解。
                 let committed_delta = versioned_cache
                     .data()
                     .materialize_delta(&k, txn_idx)
                     .unwrap_or_else(|op| {
-                        // TODO[agg_v1](cleanup): this logic should improve with the new AGGR data structure
-                        // TODO[agg_v1](cleanup): and the ugly base_view parameter will also disappear.
+                        // TODO[agg_v1]：新的 AGGR 数据结构应改进这里的回退逻辑，并移除丑陋的
+                        // `base_view` 参数。
                         let storage_value = base_view
                             .get_state_value(&k)
                             .expect("Error reading the base value for committed delta in storage");
@@ -1154,7 +1123,7 @@ where
                             .expect("Materializing delta w. base value set must succeed")
                     });
 
-                // Must contain committed value as we set the base value above.
+                // 上面已经设置 base value，因此这里必须能得到 committed value。
                 aggregator_v1_delta_writes.push((
                     k,
                     WriteOp::legacy_modification(serialize(&committed_delta).into()),
@@ -1164,12 +1133,9 @@ where
         aggregator_v1_delta_writes
     }
 
-    // If output_idx is set, then the finalized output is recorded at that index,
-    // which might be different from txn_idx. This is used for block epilogue txn,
-    // because the block may be cut, necessitating the block epilogue txn to be
-    // virtually executed at a different index (right after the block cut point).
-    // In this case, the data is stored at txn_idx, but finalized output will
-    // still appear at the end of the block.
+    // 如果设置了 `output_idx`，最终输出会记录到该索引，可能不同于 `txn_idx`。block epilogue
+    // 可能因为 block cutting 被虚拟执行在 cut point 之后；此时中间数据仍存放在 `txn_idx`，但
+    // 最终输出要出现在 block 末尾。
     fn materialize_txn_commit(
         &self,
         txn_idx: TxnIndex,
@@ -1179,19 +1145,16 @@ where
     ) -> Result<(), PanicError> {
         let last_input_output = shared_sync_params.last_input_output;
 
-        // Do a final validation for safety as a part of (parallel) post-processing.
-        // Delayed fields are already validated in the sequential commit hook.
+        // 作为并行后处理的安全网，再做一次最终校验。delayed fields 已在顺序 commit hook 中校验。
         if !Self::validate(
             txn_idx,
             last_input_output,
             shared_sync_params.global_module_cache,
             shared_sync_params.versioned_cache,
-            // Module cache is not versioned (published at commit), so validation after
-            // commit might observe later publishes (higher txn index) and be incorrect.
-            // Hence, we skip the paranoid module validation after commit.
-            // TODO(BlockSTMv2): Do the additional checking in sequential commit hook,
-            // when modules have been published. Update the comment here as skipping
-            // in V2 is needed for a different, code cache implementation related reason.
+            // module cache 不带版本（commit 时发布），commit 后 validation 可能观察到更高 txn index
+            // 的模块发布，导致错误判断。因此这里跳过 paranoid module validation。
+            // TODO(BlockSTMv2)：在模块发布后的顺序 commit hook 中补充检查；V2 跳过的原因还涉及
+            // 不同 code cache 实现，需要同步更新说明。
             true,
         ) {
             return Err(code_invariant_error(format!(
@@ -1206,8 +1169,8 @@ where
             shared_sync_params.start_shared_counter,
             shared_sync_params.delayed_field_id_counter,
             0,
-            // Incarnation does not matter here (no re-execution & interrupts)
-            // TODO(BlockSTMv2): we could still provide the latest incarnation.
+            // 这里不会发生重执行或 interrupt，incarnation 不参与正确性。
+            // TODO(BlockSTMv2)：仍可考虑传入最新 incarnation，便于调试。
         );
         let latest_view = LatestView::new(
             shared_sync_params.base_view,
@@ -1260,9 +1223,8 @@ where
             shared_sync_params.base_view,
         );
 
-        // This call finalizes the output and may not be concurrent with any other
-        // accesses to the output (e.g. querying the write-set, events, etc), as
-        // these read accesses are not synchronized and assumed to have terminated.
+        // 该调用会最终消费输出，不能与其它读取输出的访问并发，例如查询写集或事件。这些读取本身
+        // 没有额外同步，必须已经全部结束。
         let trace = last_input_output.record_materialized_txn_output(
             txn_idx,
             aggregator_v1_delta_writes,
@@ -1274,33 +1236,29 @@ where
         )?;
 
         if environment.async_runtime_checks_enabled() && !trace.is_empty() {
-            // Note that the trace may be empty (if block was small and executor decides not to
-            // collect the trace and replay, or if the VM decides it is not profitable to do this
-            // check for this particular transaction), so we check it in advance.
+            // trace 可能为空：例如 block 太小、executor 不收集 replay trace，或 VM 判定该交易做
+            // 异步检查不划算。因此先检查是否为空。
 
-            // Retrieve the read-set that was captured during execution. This contains the snapshot
-            // of all modules accessed at execution time. It is important to use this view so that
-            // replay does not see potentially different newer state.
+            // 取出执行时捕获的 read set。它包含当时访问过的模块快照；replay 必须使用该视图，避免
+            // 看到后续发布的更新模块。
             let (read_set, _) = last_input_output.read_set(txn_idx).ok_or_else(|| {
                 code_invariant_error("Read set must be recorded for trace replay")
             })?;
 
-            // Create a module view that resolves modules from the read-set snapshot, ensuring that
-            // the replay sees the same module versions as execution. This prevents race conditions
-            // where modules are published between execution and post-commit processing.
+            // 创建基于 read-set 快照解析模块的视图，确保 replay 看到与执行时相同的模块版本，避免
+            // 执行和 post-commit 之间发布模块造成竞态。
             let snapshot_view =
                 SnapshotModuleView::new(&read_set, environment.runtime_environment());
 
             let result = {
                 counters::update_txn_trace_counters(&trace);
                 let _timer = TRACE_REPLAY_SECONDS.start_timer();
-                // Use snapshot_view instead of latest_view to avoid module cache race.
+                // 使用 `snapshot_view` 而不是 `latest_view`，避免 module cache 竞态。
                 TypeChecker::new(&snapshot_view).replay(&trace)
             };
 
-            // In case of runtime type check errors, fallback to sequential execution. There errors
-            // are supposed to be unlikely so this fallback is fine, and is mostly needed to make
-            // sure transaction epilogue runs after failure, etc.
+            // 运行时类型检查失败时回退顺序执行。这类错误应很少见；回退主要是为了保证失败后仍按
+            // 正常交易流程运行 epilogue。
             if let Err(err) = result {
                 alert!(
                     "Runtime type check failed during replay of transaction {}: {:?}",
@@ -1353,7 +1311,7 @@ where
     ) -> Result<(), PanicOr<ParallelBlockExecutionError>> {
         let num_txns = block.num_txns();
 
-        // Shared environment used by each executor.
+        // 每个 executor task 共享的运行时环境快照。
         let runtime_environment = environment.runtime_environment();
 
         let versioned_cache = shared_sync_params.versioned_cache;
@@ -1381,9 +1339,7 @@ where
         loop {
             if let SchedulerTask::ValidationTask(txn_idx, incarnation, _) = &scheduler_task {
                 if *incarnation as usize > num_workers.pow(2) + num_txns + 30 {
-                    // Something is wrong if we observe high incarnations (e.g. a bug
-                    // might manifest as an execution-invalidation cycle). Break out
-                    // to fallback to sequential execution.
+                    // incarnation 过高通常表示执行/失效循环等 bug，退出并回退顺序执行。
                     error!("Observed incarnation {} of txn {txn_idx}", *incarnation);
                     return Err(PanicOr::Or(ParallelBlockExecutionError::IncarnationTooHigh));
                 }
@@ -1426,6 +1382,8 @@ where
                         last_input_output,
                         global_module_cache,
                         versioned_cache,
+                        // 该标志只是模块读校验的优化开关；`Relaxed` 不发布模块缓存或写集数据，
+                        // 真正的调度同步由 validation index 回退和交易状态锁完成。
                         skip_module_reads_validation.load(Ordering::Relaxed),
                     );
                     Self::update_on_validation(
@@ -1467,10 +1425,10 @@ where
                     {
                         let (lock, cvar) = &*condvar;
 
-                        // Mark dependency resolved.
+                        // 标记依赖已经解除。
                         let mut lock = lock.lock();
                         *lock = DependencyStatus::Resolved;
-                        // Wake up the process waiting for dependency.
+                        // 唤醒正在等待该依赖的执行任务。
                         cvar.notify_one();
                     }
 
@@ -1499,7 +1457,7 @@ where
 
         let _work_with_task_timer = WORK_WITH_TASK_SECONDS.start_timer();
 
-        // Shared environment used by each executor.
+        // 每个 executor task 共享的运行时环境快照。
         let runtime_environment = environment.runtime_environment();
 
         let scheduler_wrapper = SchedulerWrapper::V2(scheduler, worker_id);
@@ -1510,7 +1468,7 @@ where
 
         loop {
             while scheduler.commit_hooks_try_lock() {
-                // Perform sequential commit hooks.
+                // 顺序执行 commit hooks。V2 中 commit hook 负责 delayed field/模块发布等最终边界。
                 let blocked_by_validation = loop {
                     match scheduler.start_commit()? {
                         CommitResult::Ready(txn_idx, incarnation) => {
@@ -1533,10 +1491,9 @@ where
 
                 scheduler.commit_hooks_unlock();
 
-                // When blocked by cold validation, break out of the try_lock loop.
-                // Otherwise commit_hooks_unlock re-arms (the txn is Executed), and
-                // we'd spin: try_lock succeeds, start_commit returns
-                // BlockedByValidation, unlock re-arms, repeat.
+                // 如果被 cold validation 阻塞，需要跳出 try_lock 循环。否则 `commit_hooks_unlock`
+                // 会重新 armed 已执行交易，导致 try_lock 成功、`start_commit` 返回
+                // `BlockedByValidation`、unlock 再次 armed 的自旋。
                 if blocked_by_validation {
                     break;
                 }
@@ -1545,9 +1502,7 @@ where
             match scheduler.next_task(worker_id)? {
                 TaskKind::Execute(txn_idx, incarnation) => {
                     if incarnation > num_workers.pow(2) + num_txns + 30 {
-                        // Something is wrong if we observe high incarnations (e.g. a bug
-                        // might manifest as an execution-invalidation cycle). Break out
-                        // to fallback to sequential execution.
+                        // incarnation 过高通常表示执行/失效循环等 bug，退出并回退顺序执行。
                         error!("Observed incarnation {} of txn {txn_idx}", incarnation);
                         return Err(PanicOr::Or(ParallelBlockExecutionError::IncarnationTooHigh));
                     }
@@ -1585,7 +1540,7 @@ where
                     self.record_finalized_output(txn_idx, txn_idx, shared_sync_params)?;
                 },
                 TaskKind::NextTask => {
-                    // TODO: Anything intelligent to do here?.
+                    // TODO：这里目前只继续轮询；后续可考虑自适应让出或统计空转。
                 },
                 TaskKind::ModuleValidation(txn_idx, incarnation, modules_to_validate) => {
                     Self::module_validation_v2(
@@ -1601,7 +1556,7 @@ where
                         worker_id,
                         txn_idx,
                         incarnation,
-                        false, // Was not deferred (obtained as a task).
+                        false, // 这是直接取得的任务，不是 deferred cold validation。
                     )?;
                 },
                 TaskKind::Done => {
@@ -1613,9 +1568,11 @@ where
         Ok(())
     }
 
-    /// Common finalization logic for both BlockSTM and BlockSTMv2 parallel execution.
-    /// Handles commit task validation, error checking, state updates, and cleanup.
-    /// maybe_executor must be initialized if there was no error during parallel execution.
+    /// BlockSTM 和 BlockSTMv2 并行执行后的公共收尾逻辑。
+    ///
+    /// 这里检查 commit task 是否清空、输出长度是否一致、补 block epilogue、执行最终物化和清理。
+    /// 如果并行执行阶段没有错误，`maybe_executor` 必须为 `Some`，因为 block epilogue 最终重执行
+    /// 需要使用同一个 executor task。
     fn finalize_parallel_execution(
         &self,
         maybe_executor: Option<E>,
@@ -1645,8 +1602,7 @@ where
         }
 
         if final_results.dereference().len() != num_txns + 1 {
-            // If this error fires, then the final results length mismatch is
-            // due to a bug in the executor.
+            // final results 长度不匹配只能是 executor 内部 bug。
             return Err(code_invariant_error(format!(
                 "Final results length mismatch: {} != {} + 1",
                 final_results.dereference().len(),
@@ -1654,8 +1610,8 @@ where
             )));
         }
 
-        // TODO: test block epilogue append logic once its generation is made a trait
-        // method on T (and can be easily mocked).
+        // TODO：当 block epilogue 生成逻辑抽成 `T` 上的 trait 方法并容易 mock 后，补测试覆盖
+        // append 逻辑。
         if let Some(epilogue_txn_idx) = *shared_sync_params
             .maybe_block_epilogue_txn_idx
             .dereference()
@@ -1668,9 +1624,8 @@ where
                     .after_materialization()?
                     .has_new_epoch_event()
             {
-                // If this error fires, and epilogue_txn_idx is not 0 or > num_txns,
-                // then is_retry_check_after_commit would have created a panic error,
-                // internally logging the reason.
+                // 如果触发该错误，且 `epilogue_txn_idx` 不是 0 或超过 `num_txns`，说明
+                // `is_retry_check_after_commit` 本应已经创建 panic error 并记录原因。
                 return Err(code_invariant_error(format!(
                             "Output preceding epilogue txn {} must neither be retry nor have new epoch event",
                             epilogue_txn_idx
@@ -1692,7 +1647,7 @@ where
                 environment,
             )? {
                 let block_epilogue_aux_info = if num_txns > 0 {
-                    // Sample a few transactions to check the auxiliary info pattern
+                    // 采样前几笔交易判断 auxiliary info 使用旧格式还是新格式。
                     let sample_aux_infos: Vec<_> = (0..std::cmp::min(num_txns, 3))
                         .map(|i| signature_verified_block.get_auxiliary_info(i as TxnIndex))
                         .collect();
@@ -1702,14 +1657,14 @@ where
                         .all(|info| info.transaction_index().is_none());
 
                     if all_auxiliary_infos_are_none {
-                        // If existing auxiliary infos are None, use None for consistency (version 0 behavior)
+                        // version 0 行为：已有 auxiliary info 都是 `None`，epilogue 也保持 `None`。
                         A::new_empty()
                     } else {
-                        // Otherwise, use the standard function (version 1 behavior)
+                        // version 1 行为：按最终输出位置生成标准 auxiliary info。
                         A::auxiliary_info_at_txn_index(num_txns as u32)
                     }
                 } else {
-                    // Fallback if no transactions in block
+                    // 空块没有可采样交易，退回空 auxiliary info。
                     A::new_empty()
                 };
 
@@ -1758,7 +1713,7 @@ where
             }
         }
         if maybe_block_epilogue_txn.is_none() {
-            // Remove the placeholder output if the block epilogue txn was not executed.
+            // 没有执行 block epilogue 时移除预留占位输出。
             final_results.acquire().dereference_mut().pop();
         }
 
@@ -1773,9 +1728,7 @@ where
         module_cache_manager_guard: &mut AptosModuleCacheManagerGuard,
     ) -> Result<BlockOutput<T, E::Output>, ()> {
         let _timer = PARALLEL_EXECUTION_SECONDS.start_timer();
-        // BlockSTMv2 should have less restrictions on the number of workers but we
-        // still sanity check that it is not instantiated w. concurrency level 1.
-        // (since it makes sense to use sequential execution in this case).
+        // BlockSTMv2 对 worker 数限制更少，但并发度为 1 时顺序执行更合理，因此仍做 sanity check。
         assert!(
             self.config.local.concurrency_level > 1,
             "Must use sequential execution"
@@ -1787,7 +1740,7 @@ where
         }
 
         let num_workers = self.config.local.concurrency_level.min(num_txns / 2).max(2) as u32;
-        // +1 for potential BlockEpilogue txn.
+        // 为可能生成的 BlockEpilogue 交易额外预留一个输出槽。
         let final_results = ExplicitSyncWrapper::new(
             (0..num_txns + 1)
                 .map(|_| E::Output::skip_output())
@@ -1805,16 +1758,18 @@ where
         let start_delayed_field_id_counter = gen_id_start_value(false);
         let delayed_field_id_counter = AtomicU32::new(start_delayed_field_id_counter);
 
+        // 跨 worker 汇总是否出现错误。它不保护任何共享输出；`SeqCst` 只是让错误标记、
+        // scheduler halt 和 scope 结束后的读取有清晰的全序观察。
         let shared_maybe_error = AtomicBool::new(false);
 
-        // +1 for potential BlockEpilogue txn.
+        // 为可能生成的 BlockEpilogue 交易额外预留一个 input/output 槽。
         let last_input_output = TxnLastInputOutput::new(num_txns + 1);
         let mut versioned_cache = MVHashMap::new();
         if self.config.local.enable_pre_write {
             for txn_idx in 0..num_txns {
                 let values = T::pre_write_values(signature_verified_block.get_txn(txn_idx));
                 for (k, v) in values {
-                    // pre-write doesn't need to use write_v2 because there's no dependencies.
+                    // pre-write 尚未有依赖者，不需要使用会返回依赖失效集合的 `write_v2`。
                     versioned_cache
                         .data()
                         .write(k, txn_idx, 0, triomphe::Arc::new(v), None)
@@ -1867,17 +1822,19 @@ where
                 &scheduler,
                 &shared_sync_params,
             ) {
-                // If there are multiple errors, they all get logged: FatalVMError is
-                // logged at construction, below we log CodeInvariantErrors.
+                // 多个错误会分别记录：`FatalVMError` 在构造时记录，下面额外记录
+                // `CodeInvariantError`。
                 if let PanicOr::CodeInvariantError(err_msg) = err {
                     alert!(
                         "[BlockSTMv2] worker loop: CodeInvariantError({:?})",
                         err_msg
                     );
                 }
+                // 只发布“已有 worker 出错”这个控制标志；共享状态清理由 scheduler halt 和
+                // worker pool scope 的汇合保证。
                 shared_maybe_error.store(true, Ordering::SeqCst);
 
-                // Make sure to halt the scheduler if it hasn't already been halted.
+                // 确保 scheduler 停止，即使其它 worker 尚未观察到错误。
                 scheduler.halt();
             }
 
@@ -1900,7 +1857,7 @@ where
                 &shared_sync_params,
             ) {
                 Ok(maybe_block_epilogue_txn) => {
-                    // Update state counters & insert verified modules into cache (safe after error check).
+                    // 错误检查完成后，再更新状态指标并把已验证模块插入缓存。
                     counters::update_state_counters(versioned_cache.stats(), true);
                     (
                         module_cache_manager_guard
@@ -1914,14 +1871,14 @@ where
             }
         };
 
-        // Explicit async drops even when there is an error.
+        // 即使出错也显式异步 drop 大对象，避免错误路径阻塞执行线程。
         DEFAULT_DROPPER.schedule_drop((last_input_output, scheduler, versioned_cache));
 
         if has_error {
             return Err(());
         }
 
-        // Return final result
+        // 返回最终输出和可选 block epilogue 交易。
         Ok(BlockOutput::new(
             final_results.into_inner(),
             maybe_block_epilogue_txn,
@@ -1936,10 +1893,8 @@ where
         module_cache_manager_guard: &mut AptosModuleCacheManagerGuard,
     ) -> Result<BlockOutput<T, E::Output>, ()> {
         let _timer = PARALLEL_EXECUTION_SECONDS.start_timer();
-        // Using parallel execution with 1 thread currently will not work as it
-        // will only have a coordinator role but no workers for rolling commit.
-        // Need to special case no roles (commit hook by thread itself) to run
-        // w. concurrency_level = 1 for some reason.
+        // V1 并行执行在 1 线程下无法工作：该线程只会承担 coordinator 角色，没有 worker 推进
+        // rolling commit。并发度为 1 的场景应走顺序执行。
         assert!(
             self.config.local.concurrency_level > 1,
             "Must use sequential execution"
@@ -1973,10 +1928,12 @@ where
             self.config.onchain.block_gas_limit_override(),
             num_txns + 1,
         ));
+        // 跨 worker 汇总是否出现错误。它不保护任何共享输出；`SeqCst` 只是让错误标记、
+        // scheduler halt 和 scope 结束后的读取有清晰的全序观察。
         let shared_maybe_error = AtomicBool::new(false);
 
         let final_results = ExplicitSyncWrapper::new(
-            // +1 for potential BlockEpilogue txn.
+            // 为可能生成的 BlockEpilogue 交易额外预留一个输出槽。
             (0..(num_txns + 1))
                 .map(|_| E::Output::skip_output())
                 .collect::<Vec<_>>(),
@@ -1987,7 +1944,7 @@ where
         let num_txns = num_txns as u32;
 
         let skip_module_reads_validation = AtomicBool::new(true);
-        // +1 for potential BlockEpilogue txn.
+        // 为可能生成的 BlockEpilogue 交易额外预留一个 input/output 槽。
         let last_input_output = TxnLastInputOutput::new(num_txns + 1);
         let scheduler = Scheduler::new(num_txns);
 
@@ -2033,15 +1990,16 @@ where
                 &shared_sync_params,
                 num_workers,
             ) {
-                // If there are multiple errors, they all get logged:
-                // ModulePathReadWriteError and FatalVMError variant is logged at construction,
-                // and below we log CodeInvariantErrors.
+                // 多个错误会分别记录：`ModulePathReadWriteError` 和 `FatalVMError` 在构造时记录，
+                // 下面额外记录 `CodeInvariantError`。
                 if let PanicOr::CodeInvariantError(err_msg) = err {
                     alert!("[BlockSTM] worker loop: CodeInvariantError({:?})", err_msg);
                 }
+                // 只发布“已有 worker 出错”这个控制标志；共享状态清理由 scheduler halt 和
+                // worker pool scope 的汇合保证。
                 shared_maybe_error.store(true, Ordering::SeqCst);
 
-                // Make sure to halt the scheduler if it hasn't already been halted.
+                // 确保 scheduler 停止，即使其它 worker 尚未观察到错误。
                 scheduler.halt();
             }
 
@@ -2064,7 +2022,7 @@ where
                 &shared_sync_params,
             ) {
                 Ok(maybe_block_epilogue_txn) => {
-                    // Update state counters & insert verified modules into cache (safe after error check).
+                    // 错误检查完成后，再更新状态指标并把已验证模块插入缓存。
                     counters::update_state_counters(versioned_cache.stats(), true);
                     (
                         module_cache_manager_guard
@@ -2078,14 +2036,14 @@ where
             }
         };
 
-        // Explicit async drops even when there is an error.
+        // 即使出错也显式异步 drop 大对象，避免错误路径阻塞执行线程。
         DEFAULT_DROPPER.schedule_drop((last_input_output, scheduler, versioned_cache));
 
         if has_error {
             return Err(());
         }
 
-        // Return final result
+        // 返回最终输出和可选 block epilogue 交易。
         Ok(BlockOutput::new(
             final_results.into_inner(),
             maybe_block_epilogue_txn,
@@ -2101,7 +2059,7 @@ where
         block_end_info: TBlockEndInfoExt<T::Key>,
         features: &Features,
     ) -> Result<T, PanicError> {
-        // TODO(grao): Remove this check once AIP-88 is fully enabled.
+        // TODO(grao)：AIP-88 完全启用后移除该兼容检查。
         if !self
             .config
             .onchain
@@ -2119,20 +2077,15 @@ where
 
         let mut amount = BTreeMap::new();
 
-        // TODO(HotState): there are three possible paths where the block epilogue
-        // output is passed to the DB:
-        //   1. a block from consensus is executed: the VM outputs the block end info
-        //      and the block epilogue transaction and output are generated here.
-        //   2. a chunk re-executed: The VM will see the block epilogue transaction and
-        //      should output the transaction output by looking at the block end info
-        //      embedded in the epilogue transaction (and maybe the state view).
-        //   3. a chunk replayed by transaction output: we get the transaction output
-        //      directly.
+        // TODO(HotState)：block epilogue output 进入 DB 有三种路径：
+        // 1. 共识执行 block：VM 输出 block end info，本函数生成 block epilogue 交易和输出。
+        // 2. chunk 重新执行：VM 会看到 block epilogue 交易，应根据交易内嵌的 block end info
+        //    （可能还需要 state view）生成输出。
+        // 3. 按 transaction output replay chunk：直接使用已下载的 transaction output。
 
         for (i, output) in outputs.enumerate().take(epilogue_txn_idx as usize) {
-            // TODO(grao): Also include other transactions that is "Keep" if we are confident
-            // that we successfully charge enough gas amount as it appears in the FeeStatement
-            // for every corner cases.
+            // TODO(grao)：当能确认所有 corner case 都已按 `FeeStatement` 成功收取足够 gas 后，
+            // 可把其它 `Keep` 交易也纳入分配。
             if !output.is_materialized_and_success() {
                 continue;
             }
@@ -2145,14 +2098,10 @@ where
                 if let Some(proposer_index) = auxiliary_info.proposer_index() {
                     let gas_price = user_txn.gas_unit_price();
                     let total_gas_unit = fee_statement.gas_used();
-                    // Total gas unit here includes the storage fee (deposit), which is not
-                    // available for distribution. Only the execution gas and IO gas are available
-                    // to distribute. Note here we deliberately NOT use the execution gas and IO
-                    // gas value from the fee statement, because they might round up during the
-                    // calculation and the sum of them could be larger than the actual value we
-                    // burn. Instead we use the total amount (which is the total we've burnt)
-                    // minus the storage deposit (round up), to avoid over distribution.
-                    // We burn a fix amount of gas per gas unit.
+                    // `total_gas_unit` 包含 storage deposit，这部分不能分配；可分配的只有 execution
+                    // gas 和 IO gas。这里刻意不用 fee statement 中的 execution/IO gas 值，因为它们
+                    // 可能在计算中向上取整，二者之和大于实际 burn。改用总 burn 量减去向上取整的
+                    // storage deposit，避免过度分配。每个 gas unit 会 burn 固定 gas price。
                     let gas_price_to_burn = self.config.onchain.gas_price_to_burn();
                     if gas_price > gas_price_to_burn {
                         let gas_unit_available_to_distribute = total_gas_unit
@@ -2326,7 +2275,7 @@ where
                         "Sequential execution FatalVMError by transaction {}",
                         idx as TxnIndex
                     );
-                    // Record the status indicating the unrecoverable VM failure.
+                    // 记录不可恢复 VM 失败状态，并中止整个顺序执行。
                     return Err(SequentialBlockExecutionError::ErrorToReturn(
                         BlockExecutionError::FatalVMError(err),
                     ));
@@ -2351,7 +2300,7 @@ where
                 },
                 ExecutionStatus::Success(mut output) | ExecutionStatus::SkipRest(mut output) => {
                     let output_before_guard = output.before_materialization()?;
-                    // Calculating the accumulated gas costs of the committed txns.
+                    // 累计已提交交易的 gas 和 block limit 相关成本。
 
                     let approx_output_size = self
                         .config
@@ -2391,7 +2340,7 @@ where
                         approx_output_size,
                     );
 
-                    // Drop to acquire a write lock, then re-assign the output_before_guard.
+                    // 先 drop 读 guard，释放后才能重新获取写锁并物化 aggregator v1 delta。
                     drop(output_before_guard);
                     output.legacy_sequential_materialize_agg_v1(&latest_view);
                     let output_before_guard = output.before_materialization()?;
@@ -2403,9 +2352,8 @@ where
                     );
 
                     if resource_group_bcs_fallback {
-                        // Dynamic change set optimizations are enabled, and resource group serialization
-                        // previously failed in bcs serialization for preparing final transaction outputs.
-                        // TODO: remove this fallback when txn errors can be created from block executor.
+                        // 动态 change set 优化已启用，且之前为最终交易输出准备资源组 BCS 序列化时失败。
+                        // TODO：当 block executor 能直接构造交易错误后，移除该 fallback。
 
                         let finalize = |group_key| -> (BTreeMap<_, _>, ResourceGroupSize) {
                             let (group, size) = unsync_map.finalize_group(&group_key);
@@ -2429,7 +2377,7 @@ where
                             )
                         };
 
-                        // The IDs are not exchanged but it doesn't change the types (Bytes) or size.
+                        // 这里 ID 尚未替换为真实值，但不改变类型（Bytes）或大小。
                         let serialization_error = output_before_guard
                             .group_reads_needing_delayed_field_exchange()
                             .iter()
@@ -2481,8 +2429,8 @@ where
                                 });
 
                         if serialization_error {
-                            // The corresponding error / alert must already be triggered, the goal in sequential
-                            // fallback is to just skip any transactions that would cause such serialization errors.
+                            // 对应错误/告警应已在并行路径触发；顺序 fallback 的目标只是跳过会导致该
+                            // 序列化错误的交易。
                             alert!("Discarding transaction because serialization failed in bcs fallback");
                             ret.push(E::Output::discard_output(
                                 StatusCode::DELAYED_FIELD_OR_BLOCKSTM_CODE_INVARIANT_ERROR,
@@ -2492,7 +2440,7 @@ where
                         }
                     };
 
-                    // Apply the writes.
+                    // 应用本交易写入到顺序 map，供后续交易读取。
                     let resource_write_set = output_before_guard.resource_write_set();
                     Self::apply_output_sequential(
                         idx as TxnIndex,
@@ -2503,7 +2451,7 @@ where
                         resource_write_set.clone(),
                     )?;
 
-                    // If dynamic change set materialization part (indented for clarity/variable scope):
+                    // 动态 change set 物化阶段：用单独作用域限制临时变量和 guard 生命周期。
                     {
                         let finalized_groups = groups_to_finalize!(output_before_guard,)
                             .map(|((group_key, metadata_op), is_read_needing_exchange)| {
@@ -2530,25 +2478,23 @@ where
                             output_before_guard,
                             unsync_map,
                         )?;
-                        // Replace delayed field id with values in resource write set and read set.
+                        // 将资源写集和读集中的 delayed field id 替换为最终值。
                         let materialized_resource_write_set = map_id_to_values_in_write_set(
                             resource_writes_to_materialize,
                             &latest_view,
                         )?;
 
-                        // Replace delayed field id with values in events
+                        // 将事件中的 delayed field id 替换为最终值。
                         let materialized_events = map_id_to_values_events(
                             Box::new(output_before_guard.get_events().into_iter()),
                             &latest_view,
                         )?;
-                        // Output before guard holds a read lock, drop before incorporating materialized
-                        // output which needs a write lock.
+                        // `output_before_guard` 持有读锁；合并物化输出需要写锁，因此必须先 drop。
                         drop(output_before_guard);
 
                         let trace = output.incorporate_materialized_txn_output(
-                            // No aggregator v1 delta writes are needed for sequential execution.
-                            // They are already handled because we passed materialize_deltas=true
-                            // to execute_transaction.
+                            // 顺序执行不需要额外 aggregator v1 delta 写入；调用
+                            // `execute_transaction` 时已经通过 `materialize_deltas=true` 处理。
                             vec![],
                             materialized_resource_write_set
                                 .into_iter()
@@ -2557,7 +2503,7 @@ where
                             materialized_events,
                         )?;
 
-                        // Sequential execution never collects any traces.
+                        // 顺序执行不应收集 trace。
                         if !trace.is_empty() {
                             let err = code_invariant_error(
                                 "Sequential execution should not record any traces",
@@ -2565,7 +2511,7 @@ where
                             return Err(err.into());
                         }
                     }
-                    // If dynamic change set is disabled, this can be used to assert nothing needs patching instead:
+                    // 如果动态 change set 被关闭，可用下面的调用断言没有需要 patch 的内容：
                     //   output.set_txn_output_for_non_dynamic_change_set();
 
                     if sequential_reads.incorrect_use {
@@ -2657,7 +2603,7 @@ where
                 )
             };
 
-            // If parallel gave us result, return it
+            // 并行执行成功时直接返回。
             if let Ok(output) = parallel_result {
                 return Ok(output);
             }
@@ -2666,11 +2612,10 @@ where
                 panic!("Parallel execution failed and fallback is not allowed");
             }
 
-            // All logs from the parallel execution should be cleared and not reported.
-            // Clear by re-initializing the speculative logs.
+            // 并行执行产生的 speculative logs 不应上报；通过重新初始化清空。
             init_speculative_logs(signature_verified_block.num_txns() + 1);
 
-            // Flush all caches to re-run from the "clean" state.
+            // 清空所有缓存，从干净状态重新顺序执行。
             module_cache_manager_guard
                 .environment()
                 .runtime_environment()
@@ -2682,7 +2627,7 @@ where
             info!("parallel execution requiring fallback");
         }
 
-        // If we didn't run parallel, or it didn't finish successfully - run sequential
+        // 未运行并行或并行失败时，改走顺序执行。
         let sequential_result = self.execute_transactions_sequential(
             signature_verified_block,
             base_view,
@@ -2691,7 +2636,7 @@ where
             false,
         );
 
-        // If sequential gave us result, return it
+        // 顺序执行成功时直接返回。
         let sequential_error = match sequential_result {
             Ok(output) => {
                 return Ok(output);
@@ -2701,10 +2646,8 @@ where
                     panic!("Parallel execution failed and fallback is not allowed");
                 }
 
-                // TODO[agg_v2](cleanup): check if sequential execution logs anything in the speculative logs,
-                // and whether clearing them below is needed at all.
-                // All logs from the first pass of sequential execution should be cleared and not reported.
-                // Clear by re-initializing the speculative logs.
+                // TODO[agg_v2]：确认顺序执行是否会写 speculative logs，以及这里是否仍需要清理。
+                // 第一轮顺序执行的日志不应上报，重新初始化以清空。
                 init_speculative_logs(signature_verified_block.num_txns());
 
                 let sequential_result = self.execute_transactions_sequential(
@@ -2715,7 +2658,7 @@ where
                     true,
                 );
 
-                // If sequential gave us result, return it
+                // 第二轮顺序执行成功时直接返回。
                 match sequential_result {
                     Ok(output) => {
                         return Ok(output);
@@ -2732,8 +2675,8 @@ where
         };
 
         if self.config.local.discard_failed_blocks {
-            // We cannot execute block, discard everything (including block metadata and validator transactions)
-            // (TODO: maybe we should add fallback here to first try BlockMetadataTransaction alone)
+            // block 已无法执行，丢弃全部交易（包括 block metadata 和 validator transaction）。
+            // TODO：可考虑先尝试仅执行 `BlockMetadataTransaction` 的 fallback。
             let error_code = match sequential_error {
                 BlockExecutionError::FatalBlockExecutorError(_) => {
                     StatusCode::DELAYED_FIELD_OR_BLOCKSTM_CODE_INVARIANT_ERROR
@@ -2751,10 +2694,11 @@ where
         Err(sequential_error)
     }
 
-    /// Helper method that generates and prepares the block epilogue transaction.
-    /// Returns Some(Transaction) if a block epilogue should be created, None otherwise.
-    /// If Some(Transaction) is returned, it is guaranteed that any concurrent speculative
-    /// changes are either all applied to shared state or will never be applied.
+    /// 生成并准备 block epilogue 交易。
+    ///
+    /// 需要创建 epilogue 时返回 `Some(Transaction)`，否则返回 `None`。返回 `Some` 时，所有并发
+    /// 推测变更要么已经完整应用到共享状态，要么保证永远不会再被应用，避免 epilogue 基于半更新
+    /// 状态生成。
     fn generate_block_epilogue_if_needed<'a>(
         &self,
         block: &TP,
@@ -2764,9 +2708,8 @@ where
         block_limit_processor: &ExplicitSyncWrapper<BlockGasLimitProcessor<T>>,
         environment: &AptosEnvironment,
     ) -> Result<Option<T>, PanicError> {
-        // We only do this for block (when the block_id is returned). For other cases
-        // like state sync or replay, the BlockEpilogue txn should already in the input
-        // and we don't need to add one here.
+        // 仅在 block 执行路径追加 epilogue（能拿到 block_id 时）。state sync 或 replay 场景中，
+        // `BlockEpilogue` 交易应已在输入里，不需要这里补充。
         if let Some(block_id) = transaction_slice_metadata.append_state_checkpoint_to_block() {
             let epilogue_txn = self.gen_block_epilogue(
                 block_id,
@@ -2784,13 +2727,10 @@ where
     }
 }
 
-/// Returns true if runtime checks for transactions in this block can be performed asynchronously.
+/// 判断该 block 内交易的运行时检查是否可异步执行。
 ///
-/// The returned value is based on a heuristic that determines if the optimization will have
-/// performance benefits for the block and is currently the following:
-///   - Runtime checks are allowed to be performed done during post-commit hook, and
-///   - Block is large enough to contain some use transactions (should be at least 4 to have a pair
-///     of user transactions, block prologue and block epilogue).
+/// 这是性能启发式：必须全局允许 post-commit runtime checks，且 block 足够大，至少能容纳一对用户
+/// 交易以及 block prologue/epilogue。小块记录 trace 和 replay 的开销通常大于收益。
 fn should_perform_async_runtime_checks_for_block(
     environment: &AptosEnvironment,
     num_txns: u32,

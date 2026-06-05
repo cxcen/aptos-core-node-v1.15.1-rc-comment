@@ -31,30 +31,27 @@ use std::{
     },
 };
 
-/// This structure serves a dual purpose.
+/// 账本信息，同时承担两个职责。
 ///
-/// First, if this structure is signed by 2f+1 validators it signifies the state of the ledger at
-/// version `version` -- it contains the transaction accumulator at that version which commits to
-/// all historical transactions. This structure may be expanded to include other information that
-/// is derived from that accumulator (e.g. the current time according to the time contract) to
-/// reduce the number of proofs a client must get.
+/// 首先，当该结构获得 2f+1 validator 签名时，它表示 `version` 处的账本状态。
+/// 其中包含该版本的交易 accumulator root，间接承诺了从创世到该版本的全部历史交易。
+/// 未来如果需要减少客户端额外获取的证明数量，也可以在这里加入由 accumulator 派生出的其它信息，
+/// 例如时间合约认定的当前时间。
 ///
-/// Second, the structure contains a `consensus_data_hash` value. This is the hash of an internal
-/// data structure that represents a block that is voted on in Consensus. If 2f+1 signatures are
-/// gathered on the same ledger info that represents a Quorum Certificate (QC) on the consensus
-/// data.
+/// 其次，结构中还携带 `consensus_data_hash`。这是共识内部投票数据结构的哈希，
+/// 对应某个正在 Consensus 中被投票的 block。如果同一个 `LedgerInfo` 收集到
+/// 2f+1 签名，这些签名不仅证明提交到 `version` 的账本状态，也在共识层形成该投票数据的
+/// Quorum Certificate (QC)。
 ///
-/// Combining these two concepts, when a validator votes on a block, B it votes for a
-/// LedgerInfo with the `version` being the latest version that will be committed if B gets 2f+1
-/// votes. It sets `consensus_data_hash` to represent B so that if those 2f+1 votes are gathered a
-/// QC is formed on B.
+/// 因此，validator 对 block `B` 投票时，实际签署的是一个 `LedgerInfo`：
+/// `version` 表示 `B` 获得 2f+1 票后会提交到的最新版本，`consensus_data_hash`
+/// 则表示 `B` 自身。只有签名验证和投票权检查都通过后，外部组件才能把它当作可信提交证明使用。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct LedgerInfo {
     commit_info: BlockInfo,
 
-    /// Hash of consensus specific data that is opaque to all parts of the system other than
-    /// consensus.
+    /// 共识专用数据的哈希；除 consensus 外，其它系统组件只应把它视为 opaque 值。
     consensus_data_hash: HashValue,
 }
 
@@ -81,7 +78,7 @@ impl LedgerInfo {
         self.commit_info.is_empty() && self.consensus_data_hash == HashValue::zero()
     }
 
-    /// Constructs a `LedgerInfo` object based on the given commit info and vote data hash.
+    /// 根据提交信息和共识投票数据哈希构造 `LedgerInfo`；此步骤本身不附带任何签名信任。
     pub fn new(commit_info: BlockInfo, consensus_data_hash: HashValue) -> Self {
         Self {
             commit_info,
@@ -89,8 +86,7 @@ impl LedgerInfo {
         }
     }
 
-    /// Create a new LedgerInfo at genesis with the given genesis state and
-    /// initial validator set.
+    /// 使用创世状态 root 和初始 validator set 构造创世 `LedgerInfo`。
     pub fn genesis(genesis_state_root_hash: HashValue, validator_set: ValidatorSet) -> Self {
         Self::new(
             BlockInfo::genesis(genesis_state_root_hash, validator_set),
@@ -103,13 +99,12 @@ impl LedgerInfo {
         Self::new(BlockInfo::mock_genesis(validator_set), HashValue::zero())
     }
 
-    /// The `BlockInfo` of a committed block.
+    /// 已提交 block 的 `BlockInfo`；其可信度来自外层签名或 waypoint 验证。
     pub fn commit_info(&self) -> &BlockInfo {
         &self.commit_info
     }
 
-    /// A series of wrapper functions for the data stored in the commit info. For the detailed
-    /// information, please refer to `BlockInfo`
+    /// 以下是一组访问 `commit_info` 内字段的薄包装；字段语义以 `BlockInfo` 为准。
     pub fn epoch(&self) -> u64 {
         self.commit_info.epoch()
     }
@@ -146,7 +141,7 @@ impl LedgerInfo {
         self.next_epoch_state().is_some()
     }
 
-    /// Returns hash of consensus voting data in this `LedgerInfo`.
+    /// 返回该 `LedgerInfo` 中的共识投票数据哈希。
     pub fn consensus_data_hash(&self) -> HashValue {
         self.consensus_data_hash
     }
@@ -161,7 +156,7 @@ impl LedgerInfo {
     }
 }
 
-/// Wrapper around LedgerInfoWithScheme to support future upgrades, this is the data being persisted.
+/// 支持未来升级的 `LedgerInfoWith...` 包装层，也是当前持久化存储使用的数据形态。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LedgerInfoWithSignatures {
     V0(LedgerInfoWithV0),
@@ -175,7 +170,7 @@ impl Display for LedgerInfoWithSignatures {
     }
 }
 
-// proxy to create LedgerInfoWithbls12381::
+// 兼容入口：当前版本统一创建 `LedgerInfoWithV0`。
 impl LedgerInfoWithSignatures {
     pub fn new(ledger_info: LedgerInfo, signatures: AggregateSignature) -> Self {
         LedgerInfoWithSignatures::V0(LedgerInfoWithV0::new(ledger_info, signatures))
@@ -189,7 +184,7 @@ impl LedgerInfoWithSignatures {
     }
 }
 
-/// Helper function to generate LedgerInfoWithSignature from a set of validator signers used for testing
+/// 测试辅助函数：从一组 validator signer 生成带聚合签名的 `LedgerInfoWithSignatures`。
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn generate_ledger_info_with_sig(
     validators: &[ValidatorSigner],
@@ -212,8 +207,7 @@ pub fn generate_ledger_info_with_sig(
     )
 }
 
-// Temporary hack to avoid massive changes, it won't work when new variant comes and needs proper
-// dispatch at that time.
+// 临时兼容：避免当前大量调用点迁移；新增变体后这里必须改为显式分发。
 impl Deref for LedgerInfoWithSignatures {
     type Target = LedgerInfoWithV0;
 
@@ -232,16 +226,14 @@ impl DerefMut for LedgerInfoWithSignatures {
     }
 }
 
-/// The validator node returns this structure which includes signatures
-/// from validators that confirm the state.  The client needs to only pass back
-/// the LedgerInfo element since the validator node doesn't need to know the signatures
-/// again when the client performs a query, those are only there for the client
-/// to be able to verify the state
+/// validator 节点返回给客户端的账本信息，包含用于确认状态的 validator 聚合签名。
+///
+/// 客户端使用这些签名验证状态可信度；后续向 validator 节点发起查询时通常只需要带回
+/// `LedgerInfo` 本体，因为节点不需要再次看到客户端已经用过的签名材料。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LedgerInfoWithV0 {
     ledger_info: LedgerInfo,
-    /// Aggregated BLS signature of all the validators that signed the message. The bitmask in the
-    /// aggregated signature can be used to find out the individual validators signing the message
+    /// 对该消息签名的 validator 的聚合 BLS 签名；聚合签名中的 bitmask 可反查具体签名者。
     signatures: AggregateSignature,
 }
 
@@ -266,13 +258,11 @@ impl LedgerInfoWithV0 {
         }
     }
 
-    /// Create a new `LedgerInfoWithSignatures` at genesis with the given genesis
-    /// state and initial validator set.
+    /// 使用创世状态和初始 validator set 构造创世 `LedgerInfoWithSignatures`。
     ///
-    /// Note that the genesis `LedgerInfoWithSignatures` is unsigned. Validators
-    /// and FullNodes are configured with the same genesis transaction and generate
-    /// an identical genesis `LedgerInfoWithSignatures` independently. In contrast,
-    /// Clients will likely use a waypoint generated from the genesis `LedgerInfo`.
+    /// 注意：创世 `LedgerInfoWithSignatures` 没有签名。Validator 和 FullNode
+    /// 通过相同创世交易配置独立生成完全一致的创世值；客户端通常使用由创世 `LedgerInfo`
+    /// 生成的 waypoint 建立初始信任锚。
     pub fn genesis(genesis_state_root_hash: HashValue, validator_set: ValidatorSet) -> Self {
         Self::new(
             LedgerInfo::genesis(genesis_state_root_hash, validator_set),
@@ -323,8 +313,10 @@ impl LedgerInfoWithV0 {
     }
 }
 
-/// Contains the ledger info and partially aggregated signature from a set of validators, this data
-/// is only used during the aggregating the votes from different validators and is not persisted in DB.
+/// 包含账本信息以及来自一组 validator 的部分签名。
+///
+/// 该结构只在聚合不同 validator 投票的过程中使用，不作为 `LedgerInfoWithSignatures`
+/// 持久化到 DB。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LedgerInfoWithVerifiedSignatures {
     ledger_info: LedgerInfo,
@@ -386,8 +378,8 @@ impl LedgerInfoWithVerifiedSignatures {
 pub struct SignatureWithStatus {
     signature: bls12381::Signature,
     #[derivative(PartialEq = "ignore")]
-    // false if the signature not verified.
-    // true if the signature is verified.
+    // `false` 表示该签名尚未单独验证，`true` 表示已经验证。
+    // 所有读写都使用 `SeqCst`，为 optimistic verification 中共享状态位的切换提供单一全局顺序。
     verification_status: Arc<AtomicBool>,
 }
 
@@ -431,12 +423,11 @@ impl<'de> Deserialize<'de> for SignatureWithStatus {
     }
 }
 
-/// This data structure is used to support the optimistic signature verification feature.
-/// Contains the ledger info and the signatures received on the ledger info from different validators.
-/// Some of the signatures could be verified before inserting into this data structure. Some of the signatures
-/// are not verified. Rather than verifying the signatures immediately, we aggregate all the signatures and
-/// verify the aggregated signature at once. If the aggregated signature is invalid, then we verify each individual
-/// unverified signature and remove the invalid signatures.
+/// 支持 optimistic signature verification 的签名聚合器。
+///
+/// 该结构保存待验证数据以及不同 validator 对该数据提交的签名。有些签名插入前已经单独验证，
+/// 有些仍是未验证状态。为降低开销，流程会优先聚合全部签名并一次性验证聚合签名；如果聚合签名无效，
+/// 再回退到逐个验证未验证签名，并移除无效签名。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignatureAggregator<T> {
     data: T,
@@ -512,8 +503,10 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
         self.signatures = verifier.filter_invalid_signatures(&self.data, signatures);
     }
 
-    /// Try to aggregate all signatures if the voting power is enough. If the aggregated signature is
-    /// valid, return the aggregated signature. Also merge valid unverified signatures into verified.
+    /// 在投票权足够时尝试聚合所有签名。
+    ///
+    /// 如果聚合签名有效，则返回聚合签名；如果第一次聚合验证失败，则过滤无效签名后再次尝试。
+    /// 只有被单独验证过的签名才会被标记为 verified。
     pub fn aggregate_and_verify(
         &mut self,
         verifier: &ValidatorVerifier,
@@ -522,8 +515,8 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
 
         match verifier.verify_multi_signatures(&self.data, &aggregated_sig) {
             Ok(_) => {
-                // We are not marking all the signatures as "verified" here, as two malicious
-                // voters can collude and create a valid aggregated signature.
+                // 这里不把所有签名都标记为 verified：两个恶意 voter 可能合谋构造有效聚合签名，
+                // 但这并不能证明每个未验证的单签名都独立有效。
                 Ok((self.data.clone(), aggregated_sig))
             },
             Err(_) => {
@@ -541,7 +534,7 @@ impl<T: Clone + Send + Sync + Serialize + CryptoHash> SignatureAggregator<T> {
 }
 
 //
-// Arbitrary implementation of LedgerInfoWithV0 (for fuzzing)
+// `LedgerInfoWithV0` 的 `Arbitrary` 实现，仅用于 fuzzing。
 //
 
 use crate::aggregate_signature::{AggregateSignature, PartialSignatures};
@@ -585,7 +578,7 @@ impl Arbitrary for LedgerInfoWithV0 {
 mod tests {
     use super::*;
     use crate::{validator_signer::ValidatorSigner, validator_verifier::ValidatorConsensusInfo};
-    // Write a test case to serialize and deserialize SignatureWithStatus
+    // 验证 `SignatureWithStatus` 的 BCS 序列化与反序列化行为。
     #[test]
     fn test_signature_with_status_bcs() {
         let signature = bls12381::Signature::dummy_signature();
@@ -639,7 +632,7 @@ mod tests {
         let ledger_info = LedgerInfo::new(BlockInfo::empty(), HashValue::random());
 
         const NUM_SIGNERS: u8 = 7;
-        // Generate NUM_SIGNERS random signers.
+        // 生成 `NUM_SIGNERS` 个随机 signer。
         let validator_signers: Vec<ValidatorSigner> = (0..NUM_SIGNERS)
             .map(|i| ValidatorSigner::random([i; 32]))
             .collect();
@@ -655,7 +648,7 @@ mod tests {
             partial_sig.add_signature(validator.author(), validator.sign(&ledger_info).unwrap());
         }
 
-        // Let's assume our verifier needs to satisfy at least 5 quorum voting power
+        // 构造一个至少需要 5 个投票权才能达到 quorum 的 verifier。
         let validator_verifier =
             ValidatorVerifier::new_with_quorum_voting_power(validator_infos, 5)
                 .expect("Incorrect quorum size.");
@@ -667,7 +660,7 @@ mod tests {
         let ledger_info_with_signatures =
             LedgerInfoWithV0::new(ledger_info.clone(), aggregated_signature);
 
-        // Add the signatures in reverse order and ensure the serialization matches
+        // 以反向顺序加入签名，确认聚合后序列化结果保持一致。
         partial_sig = PartialSignatures::empty();
         for validator in validator_signers.iter().rev() {
             partial_sig.add_signature(validator.author(), validator.sign(&ledger_info).unwrap());
@@ -696,7 +689,7 @@ mod tests {
     fn test_signature_aggregator() {
         let ledger_info = LedgerInfo::new(BlockInfo::empty(), HashValue::random());
         const NUM_SIGNERS: u8 = 7;
-        // Generate NUM_SIGNERS random signers.
+        // 生成 `NUM_SIGNERS` 个随机 signer。
         let validator_signers: Vec<ValidatorSigner> = (0..NUM_SIGNERS)
             .map(|i| ValidatorSigner::random([i; 32]))
             .collect();

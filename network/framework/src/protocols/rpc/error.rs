@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Rpc protocol errors
+//! RPC 协议错误类型。
 
 use crate::peer_manager::PeerManagerError;
 use anyhow::anyhow;

@@ -1,6 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 单对端入站限流器按 bucket 配置延迟或拒绝消息，保护 RPC、DirectSend 和 stream 入口
+//! 不被单个远端对端占满。限流只作用于已经认证的连接；被延迟的消息仍需依赖 async wake
+//! 重新进入处理流程，被拒绝的消息只更新指标并向上返回错误。
+
 use crate::{
     counters,
     peer_manager::PeerManagerError,
@@ -13,11 +17,11 @@ use aptos_logger::debug;
 use aptos_time_service::{TimeService, TimeServiceTrait};
 use aptos_token_bucket::TokenBucket;
 
-// Label constants for the two token bucket types
+// 两类 token bucket 的指标标签。
 const MESSAGES_BUCKET_LABEL: &str = "messages";
 const BYTES_BUCKET_LABEL: &str = "bytes";
 
-/// A simple inbound rate limiter backed by token buckets for bytes and messages
+/// 基于消息数和字节数 token bucket 的简单入站限流器。
 pub struct InboundMessageRateLimiter {
     bytes_bucket: Option<TokenBucket>,
     messages_bucket: Option<TokenBucket>,
@@ -25,29 +29,28 @@ pub struct InboundMessageRateLimiter {
 }
 
 impl InboundMessageRateLimiter {
-    /// Creates a new rate limiter with the given message and byte limits
+    /// 根据消息数/字节数限制创建限流器；两个限制都为空时返回 None。
     pub fn new(
         messages_per_sec: Option<u64>,
         bytes_per_sec: Option<u64>,
         time_service: TimeService,
     ) -> Option<Self> {
-        // If both limits are missing, return none
+        // 没有任何限制时不需要在 Peer hot path 中保留限流器。
         if bytes_per_sec.is_none() && messages_per_sec.is_none() {
             return None;
         }
-
-        // Otherwise, create token buckets for the provided limits
+        // 只为配置存在的限制创建 token bucket。
         let messages_bucket = messages_per_sec.map(|messages| {
             TokenBucket::new(
-                messages, // Initial capacity
-                messages, // Refill rate per second
+                messages, // 初始容量。
+                messages, // 每秒补充速率。
                 time_service.clone(),
             )
         });
         let bytes_bucket = bytes_per_sec.map(|bytes| {
             TokenBucket::new(
-                bytes, // Initial capacity
-                bytes, // Refill rate per second
+                bytes, // 初始容量。
+                bytes, // 每秒补充速率。
                 time_service.clone(),
             )
         });
@@ -59,15 +62,14 @@ impl InboundMessageRateLimiter {
         })
     }
 
-    /// Sleeps until both token buckets can handle the given multiplex message
+    /// 等待消息数和字节数两个 bucket 都有足够 token。
     pub async fn throttle(
         &mut self,
         message: &Result<MultiplexMessage, ReadError>,
     ) -> Result<(), PeerManagerError> {
-        // Calculate the message count and bytes for the given message
+        // 先从 multiplex message 中计算本次需要消耗的消息数和字节数。
         let (message_count, message_bytes) = get_message_count_and_bytes(message);
-
-        // Verify we have enough tokens to process the message
+        // 消息数 bucket 用于限制完整消息数量；stream fragment 不消耗该 bucket。
         if let Some(messages_bucket) = &mut self.messages_bucket {
             if message_count > 0 {
                 wait_for_tokens(
@@ -79,6 +81,7 @@ impl InboundMessageRateLimiter {
                 .await?;
             }
         }
+        // 字节数 bucket 覆盖普通消息、stream header 中首帧数据以及后续 fragment。
         if let Some(bytes_bucket) = &mut self.bytes_bucket {
             if message_bytes > 0 {
                 wait_for_tokens(
@@ -95,17 +98,16 @@ impl InboundMessageRateLimiter {
     }
 }
 
-/// Returns the message count and bytes for the given multiplex message
+/// 返回给定 multiplex message 应消耗的消息数和字节数。
 fn get_message_count_and_bytes(message: &Result<MultiplexMessage, ReadError>) -> (u64, u64) {
-    // Calculate the number of messages (required to handle stream messages)
+    // stream header 代表一条新的完整消息，后续 fragment 不再重复计数。
     let message_count: u64 = match message {
         Ok(MultiplexMessage::Message(_)) => 1,
         Ok(MultiplexMessage::Stream(StreamMessage::Header(_))) => 1,
         Ok(MultiplexMessage::Stream(StreamMessage::Fragment(_))) => 0,
         Err(_) => 0,
     };
-
-    // Calculate the number of bytes in the message
+    // 字节数按当前 frame 实际携带的数据计算。
     let message_bytes: u64 = match message {
         Ok(MultiplexMessage::Message(msg)) => msg.data_len() as u64,
         Ok(MultiplexMessage::Stream(StreamMessage::Header(header))) => {
@@ -120,7 +122,7 @@ fn get_message_count_and_bytes(message: &Result<MultiplexMessage, ReadError>) ->
     (message_count, message_bytes)
 }
 
-/// Loops until the bucket has enough tokens, sleeping between attempts
+/// 循环等待 bucket 中可用 token 足够，等待期间按 bucket 类型记录限流指标。
 async fn wait_for_tokens(
     bucket: &mut TokenBucket,
     requested: u64,
@@ -128,10 +130,9 @@ async fn wait_for_tokens(
     bucket_label: &'static str,
 ) -> Result<(), PeerManagerError> {
     loop {
-        // Attempt to acquire the tokens
+        // 尝试一次性获取本消息需要的全部 token。
         let result = bucket.try_acquire_all(requested);
-
-        // Process the acquisition result
+        // Some(time) 表示未来可满足，None 表示容量上限永远无法满足请求。
         match result {
             Ok(()) => return Ok(()),
             Err(Some(ready_at_time)) => {
@@ -139,15 +140,13 @@ async fn wait_for_tokens(
                     "Failed to acquire {} tokens from the {} bucket. Throttling until {:?}.",
                     requested, bucket_label, ready_at_time
                 );
-
-                // Update the metrics to record that this message was throttled
+                // 记录一次实际发生的限流等待。
                 counters::inc_inbound_rate_limiter_throttled(bucket_label);
-
-                // Sleep until the tokens will be available
+                // 睡到 token bucket 预计可满足请求的时间点。
                 time_service.sleep_until(ready_at_time).await
             },
             Err(None) => {
-                // The bucket will never have enough tokens
+                // 单条消息大于 bucket 容量时无法通过等待解决。
                 counters::inc_inbound_rate_limiter_capacity_exceeded(bucket_label);
                 return Err(PeerManagerError::RateLimitCapacityExceeded);
             },
@@ -194,7 +193,7 @@ mod tests {
 
     #[test]
     fn test_get_message_count_and_bytes_error_message() {
-        // Error messages should contribute 0 to both counts
+        // 读取错误不应消耗消息数或字节数 token。
         let io_err = io::Error::other("test error");
         let (count, bytes) = get_message_count_and_bytes(&Err(ReadError::IoError(io_err)));
         assert_eq!(count, 0);
@@ -221,24 +220,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_throttle_passes_immediately_within_limit() {
-        // Create an inbound message rate limiter
+        // 构造同时启用消息数和字节数限制的限流器。
         let messages_per_sec = 10;
         let bytes_per_sec = 1000;
         let (mut rate_limiter, _) = create_rate_limiter(messages_per_sec, bytes_per_sec);
-
-        // First message should pass without any waiting
+        // 第一条消息在初始容量内，应立即通过。
         let message = create_direct_send_message(100);
         rate_limiter.throttle(&message).await.unwrap();
     }
 
     #[tokio::test]
     async fn test_throttle_error_exceeds_byte_capacity() {
-        // Create an inbound message rate limiter
+        // 构造字节容量小于单条消息大小的限流器。
         let messages_per_sec = 50;
         let bytes_per_sec = 1;
         let (mut rate_limiter, _) = create_rate_limiter(messages_per_sec, bytes_per_sec);
-
-        // Verify that a message exceeding the byte capacity immediately errors
+        // 单条消息超过字节 bucket 容量时立即报错。
         let message = create_direct_send_message(100);
         let result = rate_limiter.throttle(&message).await;
         assert!(matches!(
@@ -249,12 +246,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_throttle_error_exceeds_message_capacity() {
-        // Create an inbound message rate limiter
-        let messages_per_sec = 0; // Don't allow any messages
+        // 构造不允许任何完整消息通过的限流器。
+        let messages_per_sec = 0; // 不允许任何消息通过。
         let bytes_per_sec = 1000;
         let (mut rate_limiter, _) = create_rate_limiter(messages_per_sec, bytes_per_sec);
-
-        // Verify that any message exceeding the message capacity immediately errors
+        // 任意完整消息都会超过消息 bucket 容量。
         let message = create_direct_send_message(100);
         let result = rate_limiter.throttle(&message).await;
         assert!(matches!(
@@ -265,12 +261,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_throttle_waits_and_resumes_after_time_advance() {
-        // Create an inbound message rate limiter
+        // 构造每秒只能通过 100 字节的限流器。
         let messages_per_sec = 100;
         let bytes_per_sec = 100;
         let (mut rate_limiter, mock_time) = create_rate_limiter(messages_per_sec, bytes_per_sec);
-
-        // Drain the byte bucket and then block on the next message
+        // 第一条消息耗尽字节 bucket，第二条会阻塞等待 refill。
         let throttle_task = tokio::spawn(async move {
             rate_limiter
                 .throttle(&create_direct_send_message(100))
@@ -280,25 +275,21 @@ mod tests {
                 .throttle(&create_direct_send_message(100))
                 .await
         });
-
-        // Yield so the spawned task runs and blocks on the sleep
+        // 让 spawned task 运行到 sleep_until。
         tokio::task::yield_now().await;
-
-        // Advance mock time by 1 second to trigger the refill
+        // 推进 mock time 触发 token refill。
         mock_time.advance_secs_async(1).await;
-
-        // The throttle should now complete successfully
+        // refill 后限流等待应成功完成。
         throttle_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
     async fn test_throttle_waits_for_message_token_refill() {
-        // Create an inbound message rate limiter
+        // 构造每秒只能通过一条完整消息的限流器。
         let messages_per_sec = 1;
         let bytes_per_sec = 1000;
         let (mut rate_limiter, mock_time) = create_rate_limiter(messages_per_sec, bytes_per_sec);
-
-        // Consume the message slot and then block on the next message
+        // 第一条消息耗尽 message bucket，第二条等待 refill。
         let throttle_task = tokio::spawn(async move {
             rate_limiter
                 .throttle(&create_direct_send_message(1))
@@ -306,25 +297,21 @@ mod tests {
                 .unwrap();
             rate_limiter.throttle(&create_direct_send_message(1)).await
         });
-
-        // Yield so the spawned task runs and blocks on the sleep
+        // 让 spawned task 运行到 sleep_until。
         tokio::task::yield_now().await;
-
-        // Advance 1 second to refill
+        // 推进 1 秒补充 message token。
         mock_time.advance_secs_async(1).await;
-
-        // Verify that the message now passes
+        // 第二条消息应在 refill 后通过。
         throttle_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
     async fn test_stream_fragment_does_not_count_as_message() {
-        // Create an inbound message rate limiter
-        let messages_per_sec = 0; // Don't allow any messages
+        // 构造不允许完整消息通过但允许字节通过的限流器。
+        let messages_per_sec = 0; // 不允许任何消息通过。
         let bytes_per_sec = 1000;
         let (mut rate_limiter, _) = create_rate_limiter(messages_per_sec, bytes_per_sec);
-
-        // Multiple fragments should pass without consuming message tokens
+        // stream fragment 不消耗 message token，因此可以连续通过。
         for _ in 0..10 {
             rate_limiter
                 .throttle(&create_stream_fragment(0))
@@ -335,12 +322,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_fragment_byte_accounting() {
-        // Create an inbound message rate limiter
+        // 构造 fragment 字节也会被限流的限流器。
         let messages_per_sec = 1000;
         let bytes_per_sec = 50;
         let (mut rate_limiter, mock_time) = create_rate_limiter(messages_per_sec, bytes_per_sec);
-
-        // Drain the byte bucket and then block on the next fragment
+        // 第一片 fragment 耗尽字节 bucket，第二片等待 refill。
         let throttle_task = tokio::spawn(async move {
             rate_limiter
                 .throttle(&create_stream_fragment(50))
@@ -348,18 +334,15 @@ mod tests {
                 .unwrap();
             rate_limiter.throttle(&create_stream_fragment(50)).await
         });
-
-        // Yield so the spawned task runs and blocks on the sleep
+        // 让 spawned task 运行到 sleep_until。
         tokio::task::yield_now().await;
-
-        // Advance 1 second to refill
+        // 推进 1 秒补充 byte token。
         mock_time.advance_secs_async(1).await;
-
-        // Verify that the message now passes
+        // 第二片 fragment 应在 refill 后通过。
         throttle_task.await.unwrap().unwrap();
     }
 
-    /// Creates a direct send message with the given payload size
+    /// 创建指定 payload 大小的 DirectSend 消息。
     fn create_direct_send_message(num_bytes: usize) -> Result<MultiplexMessage, ReadError> {
         Ok(MultiplexMessage::Message(NetworkMessage::DirectSendMsg(
             DirectSendMsg {
@@ -370,7 +353,7 @@ mod tests {
         )))
     }
 
-    /// Creates a stream header with the given payload size
+    /// 创建指定 payload 大小的 stream header。
     fn create_stream_header(num_bytes: usize) -> Result<MultiplexMessage, ReadError> {
         let message = NetworkMessage::DirectSendMsg(DirectSendMsg {
             protocol_id: ProtocolId::ConsensusDirectSendJson,
@@ -386,7 +369,7 @@ mod tests {
         )))
     }
 
-    /// Creates a stream fragment with the given payload size
+    /// 创建指定 payload 大小的 stream fragment。
     fn create_stream_fragment(num_bytes: usize) -> Result<MultiplexMessage, ReadError> {
         Ok(MultiplexMessage::Stream(StreamMessage::Fragment(
             StreamFragment {
@@ -397,7 +380,7 @@ mod tests {
         )))
     }
 
-    /// Creates a rate limiter with a mock time service
+    /// 创建带 mock time service 的限流器。
     fn create_rate_limiter(
         messages_per_sec: u64,
         bytes_per_sec: u64,

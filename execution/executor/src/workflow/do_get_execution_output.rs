@@ -56,6 +56,11 @@ use std::sync::Arc;
 pub struct DoGetExecutionOutput;
 
 impl DoGetExecutionOutput {
+    /// 执行交易并整理成 executor 后续阶段消费的 `ExecutionOutput`。
+    ///
+    /// 输入交易可能是未分片或已分片形态。未分片路径会直接走 `VMBlockExecutor`，分片路径会把
+    /// 状态视图包进 `Arc` 后交给 sharded executor。函数返回前会异步更新指标；指标任务只持有
+    /// 输出副本，不参与提交正确性。
     pub fn by_transaction_execution<V: VMBlockExecutor>(
         executor: &V,
         transactions: ExecutableTransactions,
@@ -77,7 +82,8 @@ impl DoGetExecutionOutput {
                     transaction_slice_metadata,
                 )?
             },
-            // TODO: Execution with auxiliary info is yet to be supported properly here for sharded transactions
+            // TODO：分片执行路径尚未完整支持 auxiliary info；当前只把原始辅助信息继续交给
+            // 解析阶段，不能在这里假定每个 shard 都已经生成最终持久化辅助数据。
             ExecutableTransactions::Sharded(txns) => Self::by_transaction_execution_sharded::<V>(
                 txns,
                 auxiliary_infos,
@@ -129,33 +135,32 @@ impl DoGetExecutionOutput {
         if let Some(block_epilogue_txn) = block_epilogue_txn {
             transactions.push(block_epilogue_txn.into_inner());
 
-            // Check if all existing auxiliary infos are None to maintain consistency
+            // 如果输入交易的辅助信息全部是 `None`，说明上游仍处在旧版本编码模式；block
+            // epilogue 也必须保持 `None`，否则同一个 block 内会混用两种持久化格式。
             let all_auxiliary_infos_are_none = auxiliary_infos
                 .iter()
                 .all(|info| matches!(info.persisted_info(), PersistedAuxiliaryInfo::None));
 
             let block_epilogue_aux_info = if all_auxiliary_infos_are_none {
-                // If all other auxiliary infos are None, use None for consistency (version 0 behavior)
+                // version 0 行为：所有辅助信息都为空，block epilogue 也不额外分配索引。
                 AuxiliaryInfo::new(PersistedAuxiliaryInfo::None, None)
             } else {
-                // Otherwise, use the standard function (version 1 behavior)
+                // version 1 行为：按交易在最终提交列表中的位置生成标准辅助信息。
                 AuxiliaryInfo::auxiliary_info_at_txn_index(transactions.len() as u32 - 1)
             };
 
             auxiliary_infos.push(block_epilogue_aux_info);
         }
 
-        // Manually create hotness write sets for block epilogue transaction(s), based on the block
-        // end info saved. Note that even if we are re-executing transactions during a state sync,
-        // the block end info is not re-computed and has to come from the previous execution.
+        // 根据保存下来的 block end info 手动为 block epilogue 交易补齐 hotness 写集。
         //
-        // If the input transactions are from a normal block, the last one should be the epilogue.
-        // If they are from a chunk (i.e. we are re-executing transactions during state sync), then
-        // there could be zero or more block epilogue transactions, and we need to handle all of
-        // them.
+        // 普通 block 的输入最后一笔应当是 epilogue；state sync 重新执行 chunk 时，chunk 可能
+        // 切在任意位置，因此可能包含零个或多个历史 block epilogue。重新执行不会重新计算
+        // block end info，必须复用上一次执行留下的数据，否则 hot state 更新会和原始提交不一致。
         //
-        // TODO(HotState): it might be better to do this in AptosVM::execute_single_transaction,
-        // but we need to figure out how to properly construct `VMOutput` from block end info.
+        // TODO(HotState)：长期看这段逻辑更适合放到
+        // `AptosVM::execute_single_transaction`，但需要先明确如何从 block end info 构造完整
+        // `VMOutput`，避免 executor 层和 VM 层对同一字段各自补丁。
         for (transaction, output) in transactions.iter().zip_eq(transaction_outputs.iter_mut()) {
             if let Transaction::BlockEpilogue(payload) = transaction {
                 assert!(output.status().is_kept(), "Block epilogue must be kept");
@@ -200,12 +205,14 @@ impl DoGetExecutionOutput {
             onchain_config,
         )?;
 
-        // TODO(Manu): Handle state checkpoint here.
+        // TODO：分片执行路径尚未在这里直接处理 state checkpoint；当前由后续解析/状态阶段
+        // 按 append 标记继续补齐。
 
-        // TODO(skedia) add logic to emit counters per shard instead of doing it globally.
+        // TODO：后续应按 shard 维度上报指标；当前全局计数只能反映整块执行开销。
 
-        // Unwrapping here is safe because the execution has finished and it is guaranteed that
-        // the state view is not used anymore.
+        // 这里可以取回 `CachedStateView` 的所有权，因为分片执行已经同步结束，所有持有
+        // `Arc` 克隆的执行任务都已退出。若未来执行改为后台异步返回，必须重新审视这个
+        // `try_unwrap` 的生命周期前提。
         let state_view = Arc::try_unwrap(state_view_arc).unwrap();
         Parser::parse(
             state_view.next_version(),
@@ -275,8 +282,10 @@ impl DoGetExecutionOutput {
         }
     }
 
-    /// Executes the block of [Transaction]s using the [VMBlockExecutor] and returns
-    /// a vector of [TransactionOutput]s.
+    /// 使用 `VMBlockExecutor` 执行 block，并返回每笔交易的 `TransactionOutput`。
+    ///
+    /// 该函数只是 executor workflow 到 VM 的同步边界：它不解析 keep/retry/discard，也不写入
+    /// 存储。VM 执行失败会以错误返回给上层，由上层决定是否 fallback 或中止流水线。
     #[cfg(not(feature = "consensus-only-perf-test"))]
     fn execute_block<V: VMBlockExecutor>(
         executor: &V,
@@ -294,10 +303,11 @@ impl DoGetExecutionOutput {
         )?)
     }
 
-    /// In consensus-only mode, executes the block of [Transaction]s using the
-    /// [VMBlockExecutor] only if its a genesis block. In all other cases, this
-    /// method returns an [TransactionOutput] with an empty [WriteSet], constant
-    /// gas and a [ExecutionStatus::Success] for each of the [Transaction]s.
+    /// `consensus-only-perf-test` 模式下的执行替身。
+    ///
+    /// 除 genesis block 外，该路径不会运行真实 VM，而是为每笔交易构造空 `WriteSet`、固定 gas
+    /// 和 `ExecutionStatus::Success`。它只用于共识性能测试，不能作为状态正确性或 VM 语义的
+    /// 依据。
     #[cfg(feature = "consensus-only-perf-test")]
     fn execute_block<V: VMBlockExecutor>(
         executor: &V,
@@ -313,7 +323,7 @@ impl DoGetExecutionOutput {
         };
 
         let transaction_outputs = match state_view.id() {
-            // this state view ID implies a genesis block in non-test cases.
+            // 非测试环境中该 `StateViewId` 表示 genesis，需要走真实 VM 初始化链上状态。
             StateViewId::Miscellaneous => executor.execute_block(
                 txn_provider,
                 state_view,
@@ -354,7 +364,8 @@ impl Parser {
     ) -> Result<ExecutionOutput> {
         let _timer = OTHER_TIMERS.timer_with(&["parse_raw_output"]);
 
-        // Collect all statuses.
+        // 先保留输入交易对应的原始状态序列；后续会把 retry/discard 从提交集合中剥离，但共识
+        // 仍需要知道输入 payload 中每笔交易的执行结果。
         let mut statuses_for_input_txns = {
             let _timer = OTHER_TIMERS.timer_with(&["parse_raw_output__all_statuses"]);
             transaction_outputs
@@ -369,7 +380,8 @@ impl Parser {
             .map(|info| info.into_persisted_info())
             .collect();
 
-        // Isolate retries and discards.
+        // 把 `Retry` 和 `Discard` 从可提交交易中隔离出来。该操作会压缩原始向量，只保留
+        // `Keep` 交易供状态和 ledger 阶段继续处理。
         let (to_retry, to_discard) = Self::extract_retries_and_discards(
             &mut transactions,
             &mut transaction_outputs,
@@ -384,7 +396,8 @@ impl Parser {
             }
         }
 
-        // The rest is to be committed, attach block epilogue as needed and optionally get next EpochState.
+        // 剩余交易进入提交集合。`TransactionsToKeep::index` 会附加必要的 block epilogue 语义，
+        // 并在检测到 reconfiguration 时为后续 epoch 切换解析 `EpochState`。
         let to_commit = {
             let _timer = OTHER_TIMERS.timer_with(&["parse_raw_output__to_commit"]);
             let to_commit = TransactionsWithOutput::new(
@@ -407,12 +420,10 @@ impl Parser {
             if prime_state_cache {
                 PrimingPolicy::All
             } else {
-                // Most of the transaction reads should already be in the cache, but some module
-                // reads in the transactions might be done via the global module cache instead of
-                // cached state view, so they are not present in the cache.
-                // Therfore, we must prime the cache for the keys that we are going to promote into
-                // hot state, regardless of `prime_state_cache`, because the write sets have only
-                // the keys, not the values.
+                // 大多数交易读已经被 `CachedStateView` 记住，但模块读取可能来自全局 module
+                // cache，而没有出现在当前 state view 的缓存里。准备提升为 hot state 的 key
+                // 只有写集中的 key，没有 value，因此即使不做全量 priming，也必须把这些 key
+                // 对应的值补进缓存，保证后续 `update_with_memorized_reads` 能构造完整状态。
                 PrimingPolicy::MakeHotOnly
             },
         )?;
@@ -496,13 +507,16 @@ impl Parser {
         transaction_outputs.truncate(num_keep_txns);
         persisted_auxiliary_infos.truncate(num_keep_txns);
 
-        // Sanity check transactions with the Discard status:
+        // 对 `Discard` 交易做一致性检查：这些交易不会进入提交集合，但如果 VM 返回了异常形态，
+        // 这里需要记录错误以便暴露执行器或状态机 bug。
         to_discard.iter().for_each(|(t, o, _)| {
-            // In case a new status other than Retry, Keep and Discard is added:
+            // 如果未来新增了 `Retry`、`Keep`、`Discard` 之外的状态，当前解析逻辑会先按
+            // discard 处理并打日志，避免静默写入未知语义的输出。
             if !matches!(o.status(), TransactionStatus::Discard(_)) {
                 error!("Status other than Retry, Keep or Discard; Transaction discarded.");
             }
-            // VM shouldn't have output anything for discarded transactions, log if it did.
+            // `Discard` 交易不应携带写集或事件；若 VM 返回了这些数据，说明执行层违反了
+            // “丢弃交易不改变链上状态”的边界。
             if !o.write_set().is_empty() || !o.events().is_empty() {
                 error!(
                     "Discarded transaction has non-empty write set or events. \

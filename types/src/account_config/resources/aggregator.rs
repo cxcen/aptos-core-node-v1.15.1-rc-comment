@@ -6,6 +6,7 @@ use move_core_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// 当前 aggregator 资源的 Rust 表示。
 pub struct AggregatorResource<T> {
     value: T,
     max_value: T,
@@ -26,19 +27,19 @@ impl<T> AggregatorResource<T> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+/// 表示 aggregator snapshot 资源的 Rust 映射。
 pub struct AggregatorSnapshotResource<T> {
     pub value: T,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+/// 派生字符串 snapshot 资源的 Rust 表示。
 pub struct DerivedStringSnapshotResource {
     value: String,
     padding: Vec<u8>,
 }
 
-/// Deprecated:
-
-/// Rust representation of Aggregator Move struct.
+/// 已废弃：Aggregator Move 结构的 Rust 表示。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AggregatorV1Resource {
     handle: AccountAddress,
@@ -51,20 +52,20 @@ impl AggregatorV1Resource {
         Self { handle, key, limit }
     }
 
-    /// Helper function to return the state key where the actual value is stored.
+    /// 返回实际值存储位置的 state key。
     pub fn state_key(&self) -> StateKey {
         StateKey::table_item(&TableHandle(self.handle), self.key.as_ref())
     }
 }
 
-/// Rust representation of Integer Move struct.
+/// 表示 Integer Move 结构的 Rust 映射。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct IntegerResource {
     pub value: u128,
     limit: u128,
 }
 
-/// Rust representation of OptionalAggregator Move struct.
+/// 表示 OptionalAggregator Move 结构的 Rust 映射。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OptionalAggregatorV1Resource {
     pub aggregator: Option<AggregatorV1Resource>,

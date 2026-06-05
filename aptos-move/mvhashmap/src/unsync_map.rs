@@ -31,24 +31,31 @@ use std::{
 };
 use triomphe::Arc as TriompheArc;
 
-/// UnsyncMap is designed to mimic the functionality of MVHashMap for sequential execution.
-/// In this case only the latest recorded version is relevant, simplifying the implementation.
+/// `UnsyncMap` 在顺序执行中模拟 `MVHashMap` 的功能。
+///
+/// 顺序路径没有并发 incarnation，也不需要为同一 key 保留多版本链；只有最新记录版本会被读取，
+/// 因此实现可以用 `RefCell<HashMap<...>>` 保存可变状态。该类型不提供跨线程同步，调用方必须
+/// 保证它只在顺序执行上下文中使用。
 pub struct UnsyncMap<
     K: ModulePath,
     T: Hash + Clone + Debug + Eq + Serialize,
     V: TransactionWrite,
     I: Copy,
 > {
-    // Only use Arc to provide unified interfaces with the MVHashMap.
+    // 只为与 MVHashMap 统一接口而使用 Arc；这里不依赖 Arc 做并发共享。
     resource_map: RefCell<HashMap<K, ValueWithLayout<V>>>,
     group_cache: RefCell<HashMap<K, RefCell<(HashMap<T, ValueWithLayout<V>>, ResourceGroupSize)>>>,
     delayed_field_map: RefCell<HashMap<I, DelayedFieldValue>>,
 
-    // Code caches for modules and scripts.
+    // 模块和脚本 code cache，服务顺序执行的 LatestView。
     module_cache:
         UnsyncModuleCache<ModuleId, CompiledModule, Module, AptosModuleExtension, Option<TxnIndex>>,
     script_cache: UnsyncScriptCache<[u8; 32], CompiledScript, Script>,
 
+    // 顺序执行路径中的 base value 近似内存占用统计。
+    //
+    // 这里沿用并行 `MVHashMap` 的原子字段形状以统一统计接口，但 `UnsyncMap` 本身不跨线程共享。
+    // 因此所有 `Relaxed` 读写都只更新指标/统计值，不发布 map 内容，也不参与正确性同步。
     total_base_resource_size: AtomicU64,
     total_base_delayed_field_size: AtomicU64,
 }
@@ -84,7 +91,7 @@ impl<
         Self::default()
     }
 
-    /// Returns the module cache for this [UnsyncMap].
+    /// 返回该 [UnsyncMap] 的模块 cache。
     pub fn module_cache(
         &self,
     ) -> &UnsyncModuleCache<ModuleId, CompiledModule, Module, AptosModuleExtension, Option<TxnIndex>>
@@ -92,12 +99,12 @@ impl<
         &self.module_cache
     }
 
-    /// Returns the script cache for this [UnsyncMap].
+    /// 返回该 [UnsyncMap] 的脚本 cache。
     pub fn script_cache(&self) -> &UnsyncScriptCache<[u8; 32], CompiledScript, Script> {
         &self.script_cache
     }
 
-    /// Returns all modules stored inside [UnsyncMap].
+    /// 消耗 [UnsyncMap] 并返回其中保存的全部模块。
     pub fn into_modules_iter(
         self,
     ) -> impl Iterator<
@@ -115,6 +122,7 @@ impl<
             num_resource_groups: self.group_cache.borrow().len(),
             num_delayed_fields: self.delayed_field_map.borrow().len(),
             num_modules: self.module_cache.num_modules(),
+            // `Relaxed` 读取只汇总统计值；顺序路径的数据可见性由 `RefCell` 借用关系保证。
             base_resources_size: self.total_base_resource_size.load(Ordering::Relaxed),
             base_delayed_fields_size: self.total_base_delayed_field_size.load(Ordering::Relaxed),
         }
@@ -195,7 +203,7 @@ impl<
         )
     }
 
-    /// Contains the latest group ops for the given group key.
+    /// 返回指定 group key 下的最新 group ops 及其 group size。
     pub fn finalize_group(
         &self,
         group_key: &K,
@@ -327,6 +335,7 @@ impl<
         let cur_size = value.bytes_len();
         if self.resource_map.borrow_mut().insert(key, value).is_none() {
             if let Some(cur_size) = cur_size {
+                // 仅统计 base resource 近似大小，`Relaxed` 不参与 map entry 的发布或读取同步。
                 self.total_base_resource_size
                     .fetch_add(cur_size as u64, Ordering::Relaxed);
             }
@@ -338,6 +347,7 @@ impl<
     }
 
     pub fn set_base_delayed_field(&self, id: I, value: DelayedFieldValue) {
+        // 仅统计 base delayed field 近似大小，顺序 map 内容仍由 `RefCell` 写入维护。
         self.total_base_delayed_field_size.fetch_add(
             value.get_approximate_memory_size() as u64,
             Ordering::Relaxed,
@@ -359,7 +369,7 @@ mod test {
         map.finalize_group(key).0.collect()
     }
 
-    // TODO[agg_v2](test) Add tests with non trivial layout
+    // TODO[agg_v2](test): 增加非平凡 layout 的测试。
     #[test]
     fn group_commit_idx() {
         let ap = KeyType(b"/foo/f".to_vec());
@@ -367,7 +377,7 @@ mod test {
 
         map.set_group_base_values(
             ap.clone(),
-            // base tag 1, 2, 3
+            // base tag 1、2、3。
             (1..4).map(|i| (i, TestValue::with_kind(i, true))),
         )
         .unwrap();
@@ -375,8 +385,8 @@ mod test {
         assert_ok!(map.insert_group_op(&ap, 3, TestValue::with_kind(203, false), None));
         let committed = finalize_group_as_hashmap(&map, &ap);
 
-        // // The value at tag 1 is from base, while 2 and 3 are from txn 3.
-        // // (Arc compares with value equality)
+        // tag 1 的值来自 base，tag 2 和 3 的值来自交易写入。
+        // Arc 按值相等进行比较。
         assert_eq!(committed.len(), 3);
         assert_some_eq!(
             committed.get(&1),
@@ -491,7 +501,7 @@ mod test {
 
         map.set_group_base_values(
             ap.clone(),
-            // base tag 1, 2, 3, 4
+            // base tag 1、2、3、4。
             (1..5).map(|i| (i, TestValue::creation_with_len(1))),
         )
         .unwrap();
@@ -573,7 +583,7 @@ mod test {
         let ap = KeyType(b"/foo/f".to_vec());
         let map = UnsyncMap::<KeyType<Vec<u8>>, usize, TestValue, ()>::new();
 
-        // Uninitialized before group is set, TagNotFound afterwards
+        // group 设置前返回 Uninitialized；设置后缺少 tag 时返回 TagNotFound。
         assert_err_eq!(
             map.fetch_group_tagged_data(&ap, &1),
             UnsyncGroupError::Uninitialized
@@ -581,7 +591,7 @@ mod test {
 
         map.set_group_base_values(
             ap.clone(),
-            // base tag 1, 2, 3, 4
+            // base tag 1、2、3、4。
             (1..5).map(|i| (i, TestValue::creation_with_len(i))),
         )
         .unwrap();
@@ -618,7 +628,7 @@ mod test {
             ValueWithLayout::Exchanged(TriompheArc::new(TestValue::creation_with_len(9)), None,)
         );
 
-        // others unaffected.
+        // 其他 tag 不受影响。
         assert_err_eq!(
             map.fetch_group_tagged_data(&ap, &0),
             UnsyncGroupError::TagNotFound,

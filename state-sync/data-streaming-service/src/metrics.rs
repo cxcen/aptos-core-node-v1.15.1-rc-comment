@@ -9,23 +9,22 @@ use aptos_metrics_core::{
 use once_cell::sync::Lazy;
 use std::time::Instant;
 
-// Subscription stream termination labels
+// subscription stream 终止原因 label。
 pub const MAX_CONSECUTIVE_REQUESTS_LABEL: &str = "max_consecutive_requests";
 
-// Histogram buckets for tracking chunk sizes of data responses
+// data response chunk size 的 histogram 分桶。
 const DATA_RESPONSE_CHUNK_SIZE_BUCKETS: &[f64] = &[
     1.0, 2.0, 4.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0,
     7500.0, 10_000.0, 12_500.0, 15_000.0, 17_500.0, 20_000.0, 25_000.0, 30_000.0, 35_000.0,
     40_000.0, 45_000.0, 50_000.0, 75_000.0, 100_000.0,
 ];
 
-// Latency buckets for network latencies (i.e., the defaults only go up
-// to 10 seconds, but we usually require more).
+// 网络延迟 histogram 分桶。默认分桶只到 10 秒，而同步请求通常需要更长观察窗口。
 const NETWORK_LATENCY_BUCKETS: [f64; 14] = [
     0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 40.0, 60.0,
 ];
 
-/// Counter for the number of active data streams
+/// 当前活跃 data stream 数量的 gauge。
 pub static ACTIVE_DATA_STREAMS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_data_streaming_service_active_data_streams",
@@ -34,7 +33,7 @@ pub static ACTIVE_DATA_STREAMS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for the number of times there was a send failure
+/// data stream notification 发送失败次数的 counter。
 pub static DATA_STREAM_SEND_FAILURE: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_data_streaming_service_stream_send_failure",
@@ -43,7 +42,7 @@ pub static DATA_STREAM_SEND_FAILURE: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for the creation of new data streams
+/// 新建 data stream 次数的 counter。
 pub static CREATE_DATA_STREAM: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_data_streaming_service_create_data_stream",
@@ -53,7 +52,7 @@ pub static CREATE_DATA_STREAM: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for the creation of new subscription streams
+/// 新建 subscription stream 次数的 counter。
 pub static CREATE_SUBSCRIPTION_STREAM: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_data_streaming_service_create_subscription_stream",
@@ -62,7 +61,7 @@ pub static CREATE_SUBSCRIPTION_STREAM: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for the termination of existing data streams
+/// data stream 终止次数的 counter。
 pub static TERMINATE_DATA_STREAM: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_data_streaming_service_terminate_data_stream",
@@ -72,7 +71,7 @@ pub static TERMINATE_DATA_STREAM: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for the termination of existing subscription streams
+/// subscription stream 终止次数的 counter。
 pub static TERMINATE_SUBSCRIPTION_STREAM: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_data_streaming_service_terminate_subscription_stream",
@@ -82,7 +81,7 @@ pub static TERMINATE_SUBSCRIPTION_STREAM: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for stream progress check errors
+/// stream progress 检查错误次数的 counter。
 pub static CHECK_STREAM_PROGRESS_ERROR: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_data_streaming_service_check_progress_error",
@@ -92,7 +91,7 @@ pub static CHECK_STREAM_PROGRESS_ERROR: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for global data summary errors
+/// global data summary 检查错误次数的 counter。
 pub static GLOBAL_DATA_SUMMARY_ERROR: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_data_streaming_service_global_summary_error",
@@ -102,7 +101,7 @@ pub static GLOBAL_DATA_SUMMARY_ERROR: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking sent data requests
+/// 已发送 data request 数量的 counter。
 pub static SENT_DATA_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_data_streaming_service_sent_data_requests",
@@ -112,7 +111,7 @@ pub static SENT_DATA_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking sent data requests for missing data
+/// 为补齐缺失数据而发送的 data request 数量 counter。
 pub static SENT_DATA_REQUESTS_FOR_MISSING_DATA: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_data_streaming_service_sent_data_requests_for_missing_data",
@@ -122,8 +121,9 @@ pub static SENT_DATA_REQUESTS_FOR_MISSING_DATA: Lazy<IntCounterVec> = Lazy::new(
     .unwrap()
 });
 
-/// Counter for tracking data requests that were retried (including
-/// the new timeouts).
+/// 被重试的 data request 数量 counter。
+///
+/// label 中包含重试后使用的新 timeout，便于观察指数退避行为。
 pub static RETRIED_DATA_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_data_streaming_service_retried_data_requests",
@@ -133,7 +133,7 @@ pub static RETRIED_DATA_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for the number of max concurrent prefetching requests
+/// 当前动态 prefetch 允许的最大并发请求数 gauge。
 pub static MAX_CONCURRENT_PREFETCHING_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_data_streaming_service_max_concurrent_prefetching_requests",
@@ -142,7 +142,7 @@ pub static MAX_CONCURRENT_PREFETCHING_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for the number of pending data responses
+/// pending data response 总数 gauge。
 pub static PENDING_DATA_RESPONSES: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_data_streaming_service_pending_data_responses",
@@ -151,7 +151,7 @@ pub static PENDING_DATA_RESPONSES: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for the number of complete pending data responses
+/// 已完成但仍在队列中等待顺序处理的 pending response 数量 gauge。
 pub static COMPLETE_PENDING_DATA_RESPONSES: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_data_streaming_service_complete_pending_data_responses",
@@ -160,7 +160,7 @@ pub static COMPLETE_PENDING_DATA_RESPONSES: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking received data responses
+/// 已收到 data response 数量 counter。
 pub static RECEIVED_DATA_RESPONSE: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_data_streaming_service_received_data_response",
@@ -170,7 +170,7 @@ pub static RECEIVED_DATA_RESPONSE: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking the sizes of received data chunks
+/// 已收到 data chunk 大小 histogram。
 pub static RECEIVED_DATA_RESPONSE_CHUNK_SIZE: Lazy<HistogramVec> = Lazy::new(|| {
     let histogram_opts = histogram_opts!(
         "aptos_data_streaming_service_received_data_chunk_sizes",
@@ -180,7 +180,7 @@ pub static RECEIVED_DATA_RESPONSE_CHUNK_SIZE: Lazy<HistogramVec> = Lazy::new(|| 
     register_histogram_vec!(histogram_opts, &["request_type", "response_type"]).unwrap()
 });
 
-/// Counter for tracking received data responses
+/// data response 错误数量 counter。
 pub static RECEIVED_RESPONSE_ERROR: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_data_streaming_service_received_response_error",
@@ -190,7 +190,7 @@ pub static RECEIVED_RESPONSE_ERROR: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter that keeps track of the subscription stream lag (versions)
+/// subscription stream lag gauge，单位为版本数。
 pub static SUBSCRIPTION_STREAM_LAG: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_data_streaming_service_subscription_stream_lag",
@@ -199,7 +199,7 @@ pub static SUBSCRIPTION_STREAM_LAG: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Time it takes to process a data request
+/// 处理 data request 的耗时 histogram。
 pub static DATA_REQUEST_PROCESSING_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     let histogram_opts = histogram_opts!(
         "aptos_data_streaming_service_data_request_processing_latency",
@@ -209,7 +209,7 @@ pub static DATA_REQUEST_PROCESSING_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(histogram_opts, &["request_type"]).unwrap()
 });
 
-/// Time it takes to send a data notification after a successful data response
+/// data response 成功后发送 notification 的耗时 histogram。
 pub static DATA_NOTIFICATION_SEND_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_data_streaming_service_data_notification_send_latency",
@@ -220,12 +220,12 @@ pub static DATA_NOTIFICATION_SEND_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Increments the given counter with the single label value.
+/// 使用单个 label 递增 counter。
 pub fn increment_counter(counter: &Lazy<IntCounterVec>, label: &str) {
     counter.with_label_values(&[label]).inc();
 }
 
-/// Increments the given counter with two label values.
+/// 使用两个 label 递增 counter。
 pub fn increment_counter_multiple_labels(
     counter: &Lazy<IntCounterVec>,
     first_label: &str,
@@ -236,14 +236,14 @@ pub fn increment_counter_multiple_labels(
         .inc();
 }
 
-/// Adds a new observation for the given histogram and label
+/// 向 histogram 写入从 `start_time` 到当前时间的耗时观测。
 pub fn observe_duration(histogram: &Lazy<HistogramVec>, label: &str, start_time: Instant) {
     histogram
         .with_label_values(&[label])
         .observe(start_time.elapsed().as_secs_f64());
 }
 
-/// Adds a new observation for the given histogram, labels and value
+/// 向带两个 label 的 histogram 写入数值观测。
 pub fn observe_values(
     histogram: &Lazy<HistogramVec>,
     first_label: &str,
@@ -255,32 +255,32 @@ pub fn observe_values(
         .observe(value as f64);
 }
 
-/// Sets the number of active data streams
+/// 设置当前活跃 data stream 数。
 pub fn set_active_data_streams(value: usize) {
     ACTIVE_DATA_STREAMS.set(value as i64);
 }
 
-/// Sets the number of max concurrent requests
+/// 设置动态 prefetch 最大并发请求数。
 pub fn set_max_concurrent_requests(value: u64) {
     MAX_CONCURRENT_PREFETCHING_REQUESTS.set(value as i64);
 }
 
-/// Sets the number of complete pending data responses
+/// 设置已完成 pending response 数。
 pub fn set_complete_pending_data_responses(value: u64) {
     COMPLETE_PENDING_DATA_RESPONSES.set(value as i64);
 }
 
-/// Sets the number of pending data responses
+/// 设置 pending response 总数。
 pub fn set_pending_data_responses(value: u64) {
     PENDING_DATA_RESPONSES.set(value as i64);
 }
 
-/// Sets the subscription stream lag
+/// 设置 subscription stream lag。
 pub fn set_subscription_stream_lag(value: u64) {
     SUBSCRIPTION_STREAM_LAG.set(value as i64);
 }
 
-/// Starts the timer for the provided histogram and label values.
+/// 为指定 histogram 和 label 启动 timer。
 pub fn start_timer(histogram: &Lazy<HistogramVec>, label: String) -> HistogramTimer {
     histogram.with_label_values(&[&label]).start_timer()
 }

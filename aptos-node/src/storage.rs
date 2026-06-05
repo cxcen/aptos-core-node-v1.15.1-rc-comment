@@ -24,7 +24,9 @@ pub(crate) fn maybe_apply_genesis(
     db_rw: &DbReaderWriter,
     node_config: &NodeConfig,
 ) -> Result<Option<LedgerInfoWithSignatures>> {
-    // We read from the storage genesis waypoint and fallback to the node config one if it is none
+    // 优先使用 execution.storage 中的 genesis waypoint；缺失时回退到 base waypoint。
+    // genesis 只应在空库或尚未完成 bootstrap 的库上应用，`maybe_bootstrap` 会负责判断
+    // 是否需要真正写入。这里返回的 ledger info 代表本次启动新应用的 genesis 提交结果。
     let genesis_waypoint = node_config
         .execution
         .genesis_waypoint
@@ -80,7 +82,9 @@ pub(crate) fn bootstrap_db(
             maybe_apply_genesis(&DbReaderWriter::from_arc(temp_db), node_config)?;
             let (db_arc, db_rw) = DbReaderWriter::wrap(fast_sync_db_wrapper);
             let fast_sync_db = db_arc.get_fast_sync_db();
-            // FastSyncDB requires ledger info at epoch 0 to establish provenance to genesis
+            // FastSyncDB 需要 epoch 0 的 ledger info 来证明临时 genesis DB 与正式 fast sync
+            // DB 的来源一致。该 ledger info 只建立到 genesis 的 provenance，不代表节点已
+            // 同步到最新链状态。
             let ledger_info = db_arc
                 .get_temporary_db_with_genesis()
                 .get_epoch_ending_ledger_info(0)
@@ -91,8 +95,8 @@ pub(crate) fn bootstrap_db(
                 .expect("should returns Ok results")
                 .is_none()
             {
-                // it means the DB is empty and we need to
-                // commit the genesis ledger info to the DB.
+                // fast sync DB 为空时，先写入 genesis ledger info，使后续同步可以从明确的
+                // epoch 0 边界开始验证。
                 fast_sync_db.commit_genesis_ledger_info(&ledger_info)?;
             }
             let db_backup_service = start_backup_service(
@@ -112,8 +116,10 @@ pub(crate) fn bootstrap_db(
     ))
 }
 
-/// In consensus-only mode, return a in-memory based [FakeAptosDB] and
-/// do not run the backup service.
+/// consensus-only 模式下返回基于内存包装的 `FakeAptosDB`，且不启动 backup service。
+///
+/// 该模式用于共识性能测试，不提供完整持久化语义。底层仍打开普通 AptosDB 以复用存储
+/// 接口，但通过 fake DB 隔离提交路径，调用方不能把它当作生产节点数据库。
 #[cfg(feature = "consensus-only-perf-test")]
 pub(crate) fn bootstrap_db(
     node_config: &NodeConfig,
@@ -136,32 +142,33 @@ pub(crate) fn bootstrap_db(
     Ok((aptos_db, db_rw, None))
 }
 
-/// Creates a RocksDb checkpoint for the consensus_db, state_sync_db,
-/// ledger_db and state_merkle_db and saves it to the checkpoint_path.
-/// Also, changes the working directory to run the node on the new path,
-/// so that the existing data won't change. For now this is a test-only feature.
+/// 为 AptosDB、ConsensusDB 和 StateSyncDB 创建 RocksDB checkpoint，并切换工作目录。
+///
+/// checkpoint 会把当前数据目录复制到新的 `working_dir`，随后节点在新目录上运行，从而
+/// 避免测试或本地实验修改原始数据。该能力目前只作为测试辅助使用；切换 data dir 后，
+/// 后续存储、共识和 state sync metadata 都会从 checkpoint 目录打开。
 fn create_rocksdb_checkpoint_and_change_working_dir(
     node_config: &mut NodeConfig,
     working_dir: impl AsRef<Path>,
 ) {
-    // Update the source and checkpoint directories
+    // 先记录源目录，再把配置的数据目录切到 checkpoint 目录；后续打开 DB 都会使用新路径。
     let source_dir = node_config.storage.dir();
     node_config.set_data_dir(working_dir.as_ref().to_path_buf());
     let checkpoint_dir = node_config.storage.dir();
     assert!(source_dir != checkpoint_dir);
 
-    // Create rocksdb checkpoint directory
+    // 创建 checkpoint 目标目录。目录存在性错误会直接 panic，避免静默覆盖或落到旧路径。
     fs::create_dir_all(&checkpoint_dir).unwrap();
 
-    // Open the database and create a checkpoint
+    // 创建主 AptosDB checkpoint，覆盖 ledger、state merkle 和 state kv 等存储列族。
     AptosDB::create_checkpoint(&source_dir, &checkpoint_dir)
         .expect("AptosDB checkpoint creation failed.");
 
-    // Create a consensus db checkpoint
+    // 创建 consensus DB checkpoint，保证共识持久化状态与主库版本边界一致。
     aptos_consensus::create_checkpoint(&source_dir, &checkpoint_dir)
         .expect("ConsensusDB checkpoint creation failed.");
 
-    // Create a state sync db checkpoint
+    // 创建 state sync metadata checkpoint，保留同步 driver 的恢复进度。
     let state_sync_db =
         aptos_state_sync_driver::metadata_storage::PersistentMetadataStorage::new(&source_dir);
     state_sync_db
@@ -169,9 +176,11 @@ fn create_rocksdb_checkpoint_and_change_working_dir(
         .expect("StateSyncDB checkpoint creation failed.");
 }
 
-/// Creates any rocksdb checkpoints, opens the storage database,
-/// starts the backup service, handles genesis initialization and returns
-/// the various handles.
+/// 处理 checkpoint、打开存储、启动 backup service、应用 genesis，并返回启动所需 handle。
+///
+/// 返回的 `DbReaderWriter` 会被 execution、state sync、API、mempool 和 storage service
+/// 共享；backup runtime 需要由外层持有以保持服务存活；waypoint 始终来自配置中的
+/// genesis waypoint，供 state sync 和执行路径建立初始信任边界。
 pub fn initialize_database_and_checkpoints(
     node_config: &mut NodeConfig,
 ) -> Result<(
@@ -181,18 +190,17 @@ pub fn initialize_database_and_checkpoints(
     Option<InternalIndexerDB>,
     Option<WatchReceiver<(Instant, Version)>>,
 )> {
-    // If required, create RocksDB checkpoints and change the working directory.
-    // This is test-only.
+    // 测试场景可要求先创建 RocksDB checkpoint 并把节点切到临时工作目录。
     if let Some(working_dir) = node_config.base.working_dir.clone() {
         create_rocksdb_checkpoint_and_change_working_dir(node_config, working_dir);
     }
 
-    // Open the database
+    // 打开数据库并完成可能的 genesis bootstrap；该步骤必须先于 VM 配置和服务启动完成。
     let instant = Instant::now();
     let (_aptos_db, db_rw, backup_service, indexer_db_opt, update_receiver) =
         bootstrap_db(node_config)?;
 
-    // Log the duration to open storage
+    // 记录存储启动耗时，便于区分 DB 打开、genesis 和 backup service 启动导致的延迟。
     debug!(
         "Storage service started in {} ms",
         instant.elapsed().as_millis()

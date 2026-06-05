@@ -1,15 +1,18 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides traits that define the behavior of a schema and its associated key and
-//! value types, along with helpers to define a new schema with ease.
+//! 本模块定义 schema、key codec、value codec 和 seek key codec。
+//!
+//! `KeyCodec` 的输出不仅用于存取，也决定 RocksDB 的排序和前缀 seek 边界；`ValueCodec`
+//! 负责把 column family 中的 bytes 解释为 schema value。实现这些 trait 时不能只考虑
+//! BCS 往返，还必须确认字节序满足调用方的范围扫描需求。
 use crate::ColumnFamilyName;
 use anyhow::Result;
 use std::fmt::Debug;
 
-/// Macro for defining a SchemaDB schema.
+/// 定义 SchemaDB schema 的宏。
 ///
-/// `define_schema!` allows a schema to be defined in the following syntax:
+/// `define_schema!` 可以按以下语法定义 schema：
 /// ```
 /// use anyhow::Result;
 /// use aptos_schemadb::{
@@ -17,13 +20,13 @@ use std::fmt::Debug;
 ///     schema::{KeyCodec, SeekKeyCodec, ValueCodec},
 /// };
 ///
-/// // Define key type and value type for a schema with derived traits (Clone, Debug, Eq, PartialEq)
+/// // 定义 schema 的 key/value 类型，并派生 Clone、Debug、Eq 和 PartialEq。
 /// #[derive(Clone, Debug, Eq, PartialEq)]
 /// pub struct Key;
 /// #[derive(Clone, Debug, Eq, PartialEq)]
 /// pub struct Value;
 ///
-/// // Implement KeyCodec/ValueCodec traits for key and value types
+/// // 为 key/value 类型实现 KeyCodec/ValueCodec trait。
 /// impl KeyCodec<ExampleSchema> for Key {
 ///     fn encode_key(&self) -> Result<Vec<u8>> {
 ///         Ok(vec![])
@@ -44,15 +47,15 @@ use std::fmt::Debug;
 ///     }
 /// }
 ///
-/// // And finally define a schema type and associate it with key and value types, as well as the
-/// // column family name, by generating code that implements the `Schema` trait for the type.
+/// // 最后定义 schema 类型，将它与 key/value 类型和 column family 名称关联；
+/// // 宏会生成为该类型实现 `Schema` trait 的代码。
 /// define_schema!(ExampleSchema, Key, Value, "example_cf_name");
 ///
-/// // SeekKeyCodec is automatically implemented for KeyCodec,
-/// // so you can seek an iterator with the Key type:
+/// // SeekKeyCodec 会自动由 KeyCodec 实现，
+/// // 因此可以用 Key 类型 seek iterator：
 /// // iter.seek(&Key);
 ///
-/// // Or if seek-by-prefix is desired, you can implement your own SeekKey
+/// // 如果需要按前缀 seek，也可以自行实现 SeekKey。
 /// #[derive(Clone, Eq, PartialEq, Debug)]
 /// pub struct PrefixSeekKey;
 ///
@@ -61,7 +64,7 @@ use std::fmt::Debug;
 ///         Ok(vec![])
 ///     }
 /// }
-/// // and seek like this:
+/// // 然后这样 seek：
 /// // iter.seek(&PrefixSeekKey);
 /// ```
 #[macro_export]
@@ -94,51 +97,53 @@ macro_rules! define_pub_schema {
     };
 }
 
-/// This trait defines a type that can serve as a [`Schema::Key`].
+/// 可作为 [`Schema::Key`] 的类型必须实现的编码接口。
 pub trait KeyCodec<S: Schema + ?Sized>: Sized + PartialEq + Debug {
-    /// Converts `self` to bytes to be stored in DB.
+    /// 将 key 编码为 RocksDB 中实际存储和排序的 bytes。
     fn encode_key(&self) -> Result<Vec<u8>>;
-    /// Converts bytes fetched from DB to `Self`.
+    /// 将 RocksDB 读取出的 raw key 解码回 typed key。
     fn decode_key(data: &[u8]) -> Result<Self>;
 }
 
-/// This trait defines a type that can serve as a [`Schema::Value`].
+/// 可作为 [`Schema::Value`] 的类型必须实现的编码接口。
 pub trait ValueCodec<S: Schema + ?Sized>: Sized + PartialEq + Debug {
-    /// Converts `self` to bytes to be stored in DB.
+    /// 将 value 编码为 RocksDB 中的 raw bytes。
     fn encode_value(&self) -> Result<Vec<u8>>;
-    /// Converts bytes fetched from DB to `Self`.
+    /// 将 RocksDB 读取出的 raw value 解码回 typed value。
     fn decode_value(data: &[u8]) -> Result<Self>;
 }
 
-/// This defines a type that can be used to seek a [`SchemaIterator`](crate::SchemaIterator), via
-/// interfaces like [`seek`](crate::SchemaIterator::seek).
+/// 可用于 [`SchemaIterator`](crate::SchemaIterator) seek 的 key 类型。
+///
+/// seek key 可以是完整 key，也可以是前缀 key；它只负责产生 RocksDB raw seek bytes，不参与
+/// 迭代结果的解码。
 pub trait SeekKeyCodec<S: Schema + ?Sized>: Sized {
-    /// Converts `self` to bytes which is used to seek the underlying raw iterator.
+    /// 将 seek key 编码为底层 raw iterator 使用的 seek bytes。
     fn encode_seek_key(&self) -> Result<Vec<u8>>;
 }
 
-/// All keys can automatically be used as seek keys.
+/// 完整 schema key 默认也可作为 seek key。
 impl<S, K> SeekKeyCodec<S> for K
 where
     S: Schema,
     K: KeyCodec<S>,
 {
-    /// Delegates to [`KeyCodec::encode_key`].
+    /// 直接复用 [`KeyCodec::encode_key`]。
     fn encode_seek_key(&self) -> Result<Vec<u8>> {
         <K as KeyCodec<S>>::encode_key(self)
     }
 }
 
-/// This trait defines a schema: an association of a column family name, the key type and the value
-/// type.
+/// schema 定义：绑定 column family 名称、key 类型和值类型。
 pub trait Schema: Debug + Send + Sync + 'static {
-    /// The column family name associated with this struct.
-    /// Note: all schemas within the same SchemaDB must have distinct column family names.
+    /// 与该 schema 绑定的 column family 名称。
+    ///
+    /// 同一个 SchemaDB 内所有 schema 的 column family 名称必须互不相同。
     const COLUMN_FAMILY_NAME: ColumnFamilyName;
 
-    /// Type of the key.
+    /// schema key 类型。
     type Key: KeyCodec<Self>;
-    /// Type of the value.
+    /// schema value 类型。
     type Value: ValueCodec<Self>;
 }
 

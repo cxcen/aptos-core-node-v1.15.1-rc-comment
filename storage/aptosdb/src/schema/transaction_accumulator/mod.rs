@@ -1,10 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for the transaction accumulator.
+//! 本模块定义交易累加器内部节点哈希的物理存储 schema。
 //!
-//! A hash value is stored on each position.
-//! See `storage/accumulator/lib.rs` for details.
+//! 每个 post-order `Position` 存一个 `HashValue`，用于恢复和校验 transaction accumulator。
+//! 位置含义由 `storage/accumulator/lib.rs` 定义；本 schema 只负责保持位置的字节序排序。
 //! ```text
 //! |<----------key--------->|<-value->|
 //! | position in post order |   hash  |

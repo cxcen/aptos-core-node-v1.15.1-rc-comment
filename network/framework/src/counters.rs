@@ -13,11 +13,11 @@ use aptos_short_hex_str::AsShortHexStr;
 use aptos_types::PeerId;
 use once_cell::sync::Lazy;
 
-// some type labels
+// 请求/响应类型标签，仅用于 metrics 维度。
 pub const REQUEST_LABEL: &str = "request";
 pub const RESPONSE_LABEL: &str = "response";
 
-// some state labels
+// 请求状态标签，仅用于 metrics 维度。
 pub const CANCELED_LABEL: &str = "canceled";
 pub const DECLINED_LABEL: &str = "declined";
 pub const EXPIRED_LABEL: &str = "expired";
@@ -27,20 +27,20 @@ pub const SUCCEEDED_LABEL: &str = "succeeded";
 pub const FAILED_LABEL: &str = "failed";
 pub const UNKNOWN_LABEL: &str = "unknown";
 
-// Connection operation labels
+// 连接操作标签。
 pub const DIAL_LABEL: &str = "dial";
 pub const DIAL_PEER_LABEL: &str = "dial_peer";
 pub const DISCONNECT_LABEL: &str = "disconnect";
 
-// Direction labels
+// 连接方向标签。
 pub const INBOUND_LABEL: &str = "inbound";
 pub const OUTBOUND_LABEL: &str = "outbound";
 
-// Peer ping labels
+// peer ping 阶段标签。
 const CONNECTED_LABEL: &str = "connected";
 const PRE_DIAL_LABEL: &str = "pre_dial";
 
-// Serialization labels
+// 序列化操作标签。
 pub const SERIALIZATION_LABEL: &str = "serialization";
 pub const DESERIALIZATION_LABEL: &str = "deserialization";
 
@@ -92,7 +92,7 @@ static APTOS_PRIORITY_PEER_EVICTIONS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Updates the counter for priority peer evictions
+/// 更新 priority peer eviction 计数器。
 pub fn update_priority_peer_evictions(network_context: &NetworkContext) {
     APTOS_PRIORITY_PEER_EVICTIONS
         .with_label_values(&[
@@ -124,7 +124,7 @@ pub fn peer_connected(network_context: &NetworkContext, remote_peer_id: &PeerId,
     }
 }
 
-/// Increments the counter based on `NetworkContext`
+/// 按 `NetworkContext` 维度递增指定 counter。
 pub fn inc_by_with_context(
     counter: &IntCounterVec,
     network_context: &NetworkContext,
@@ -162,7 +162,7 @@ pub fn pending_connection_upgrades(
     ])
 }
 
-/// A simple counter for tracking network connection operations
+/// 跟踪网络连接操作的简单计数器。
 pub static APTOS_NETWORK_CONNECTION_OPERATIONS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_network_connection_operations",
@@ -172,7 +172,7 @@ pub static APTOS_NETWORK_CONNECTION_OPERATIONS: Lazy<IntCounterVec> = Lazy::new(
     .unwrap()
 });
 
-/// Updates the network connection operation metrics with the given operation and label
+/// 使用给定 operation 和 label 更新网络连接操作指标。
 pub fn update_network_connection_operation_metrics(
     network_context: &NetworkContext,
     operation: String,
@@ -377,8 +377,7 @@ pub fn direct_send_bytes(
     ])
 }
 
-/// Counters(queued,dequeued,dropped) related to inbound network notifications for RPCs and
-/// DirectSends.
+/// RPC 和 DirectSend 入站网络通知的 pending/queued/dequeued/dropped 相关计数器。
 pub static PENDING_NETWORK_NOTIFICATIONS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_network_pending_network_notifications",
@@ -388,7 +387,7 @@ pub static PENDING_NETWORK_NOTIFICATIONS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of pending requests in Network Provider
+/// Network Provider 中 pending requests 的计数器。
 pub static PENDING_NETWORK_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_network_pending_requests",
@@ -398,7 +397,7 @@ pub static PENDING_NETWORK_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of pending network events to Health Checker.
+/// 发往 Health Checker 的 pending network events 计数器。
 pub static PENDING_HEALTH_CHECKER_NETWORK_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_network_pending_health_check_events",
@@ -408,7 +407,7 @@ pub static PENDING_HEALTH_CHECKER_NETWORK_EVENTS: Lazy<IntCounterVec> = Lazy::ne
     .unwrap()
 });
 
-/// Counter of pending network events to Discovery.
+/// 发往 Discovery 的 pending network events 计数器。
 pub static PENDING_DISCOVERY_NETWORK_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_network_pending_discovery_events",
@@ -418,7 +417,7 @@ pub static PENDING_DISCOVERY_NETWORK_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| 
     .unwrap()
 });
 
-/// Counter of pending requests in Peer Manager
+/// Peer Manager 中 pending requests 的计数器。
 pub static PENDING_PEER_MANAGER_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_network_pending_peer_manager_requests",
@@ -432,7 +431,7 @@ pub static PENDING_PEER_MANAGER_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
 // Channel Counters
 //
 
-/// Counter of pending requests in Connectivity Manager
+/// Connectivity Manager 中 pending requests 的 gauge。
 pub static PENDING_CONNECTIVITY_MANAGER_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_connectivity_manager_requests",
@@ -441,7 +440,7 @@ pub static PENDING_CONNECTIVITY_MANAGER_REQUESTS: Lazy<IntGauge> = Lazy::new(|| 
     .unwrap()
 });
 
-/// Counter of pending Connection Handler notifications to PeerManager.
+/// 发往 PeerManager 的 pending Connection Handler notifications gauge。
 pub static PENDING_CONNECTION_HANDLER_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_connection_handler_notifications",
@@ -450,7 +449,7 @@ pub static PENDING_CONNECTION_HANDLER_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(
     .unwrap()
 });
 
-/// Counter of pending dial requests in Peer Manager
+/// Peer Manager 中 pending dial requests 的 gauge。
 pub static PENDING_PEER_MANAGER_DIAL_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_peer_manager_dial_requests",
@@ -459,7 +458,7 @@ pub static PENDING_PEER_MANAGER_DIAL_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of messages pending in queue to be sent out on the wire.
+/// 待发送到 wire 上的 queued messages 计数器。
 pub static PENDING_WIRE_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_network_pending_wire_messages",
@@ -469,7 +468,7 @@ pub static PENDING_WIRE_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of messages pending in queue to be sent out on the multiplex channel
+/// multiplex channel 中 pending messages 的 gauge。
 pub static PENDING_MULTIPLEX_MESSAGE: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_multiplex_messages",
@@ -478,7 +477,7 @@ pub static PENDING_MULTIPLEX_MESSAGE: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of stream messages pending in queue to be sent out on the multiplex channel
+/// multiplex channel 中 pending stream messages 的 gauge。
 pub static PENDING_MULTIPLEX_STREAM: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_multiplex_stream",
@@ -487,7 +486,7 @@ pub static PENDING_MULTIPLEX_STREAM: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of pending requests in Direct Send
+/// Direct Send 中 pending requests 的 gauge。
 pub static PENDING_DIRECT_SEND_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_direct_send_requests",
@@ -496,7 +495,7 @@ pub static PENDING_DIRECT_SEND_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of pending Direct Send notifications to Network Provider
+/// 发往 Network Provider 的 pending Direct Send notifications gauge。
 pub static PENDING_DIRECT_SEND_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_direct_send_notifications",
@@ -505,7 +504,7 @@ pub static PENDING_DIRECT_SEND_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of pending requests in RPC
+/// RPC 中 pending requests 的 gauge。
 pub static PENDING_RPC_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_rpc_requests",
@@ -514,7 +513,7 @@ pub static PENDING_RPC_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of pending RPC notifications to Network Provider
+/// 发往 Network Provider 的 pending RPC notifications gauge。
 pub static PENDING_RPC_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_rpc_notifications",
@@ -523,7 +522,7 @@ pub static PENDING_RPC_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of pending requests for each remote peer
+/// 每个 remote peer 的 pending requests gauge。
 pub static PENDING_PEER_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_peer_requests",
@@ -532,7 +531,7 @@ pub static PENDING_PEER_REQUESTS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of pending RPC events from Peer to Rpc actor.
+/// Peer 发往 RPC actor 的 pending RPC events gauge。
 pub static PENDING_PEER_RPC_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_peer_rpc_notifications",
@@ -541,7 +540,7 @@ pub static PENDING_PEER_RPC_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of pending DirectSend events from Peer to DirectSend actor..
+/// Peer 发往 DirectSend actor 的 pending DirectSend events gauge。
 pub static PENDING_PEER_DIRECT_SEND_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_peer_direct_send_notifications",
@@ -550,7 +549,7 @@ pub static PENDING_PEER_DIRECT_SEND_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(||
     .unwrap()
 });
 
-/// Counter of pending connection notifications from Peer to NetworkProvider.
+/// Peer 发往 NetworkProvider 的 pending connection notifications gauge。
 pub static PENDING_PEER_NETWORK_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_network_pending_peer_network_notifications",
@@ -559,7 +558,7 @@ pub static PENDING_PEER_NETWORK_NOTIFICATIONS: Lazy<IntGauge> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Number of inbound messages throttled (delayed) by the per-peer rate limiter
+/// 被 per-peer rate limiter 延迟的入站消息数量。
 pub static APTOS_NETWORK_INBOUND_RATE_LIMITER_THROTTLED_COUNT: Lazy<IntCounterVec> =
     Lazy::new(|| {
         register_int_counter_vec!(
@@ -570,14 +569,14 @@ pub static APTOS_NETWORK_INBOUND_RATE_LIMITER_THROTTLED_COUNT: Lazy<IntCounterVe
         .unwrap()
     });
 
-/// Increments the throttled-message counter for the given bucket type
+/// 递增指定 bucket type 的 throttled-message 计数器。
 pub fn inc_inbound_rate_limiter_throttled(bucket_label: &str) {
     APTOS_NETWORK_INBOUND_RATE_LIMITER_THROTTLED_COUNT
         .with_label_values(&[bucket_label])
         .inc();
 }
 
-/// Number of inbound messages rejected because they exceed the bucket's maximum capacity
+/// 因超过 bucket 最大容量而被拒绝的入站消息数量。
 pub static APTOS_NETWORK_INBOUND_RATE_LIMITER_CAPACITY_EXCEEDED_COUNT: Lazy<IntCounterVec> =
     Lazy::new(|| {
         register_int_counter_vec!(
@@ -588,7 +587,7 @@ pub static APTOS_NETWORK_INBOUND_RATE_LIMITER_CAPACITY_EXCEEDED_COUNT: Lazy<IntC
         .unwrap()
     });
 
-/// Increments the capacity-exceeded counter for the given bucket type
+/// 递增指定 bucket type 的 capacity-exceeded 计数器。
 pub fn inc_inbound_rate_limiter_capacity_exceeded(bucket_label: &str) {
     APTOS_NETWORK_INBOUND_RATE_LIMITER_CAPACITY_EXCEEDED_COUNT
         .with_label_values(&[bucket_label])
@@ -666,7 +665,7 @@ pub fn network_application_outbound_traffic(
         .observe(size as f64);
 }
 
-/// Time it takes to perform message serialization and deserialization
+/// 消息序列化和反序列化耗时指标。
 pub static NETWORK_APPLICATION_SERIALIZATION_METRIC: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_network_serialization_metric",
@@ -677,14 +676,14 @@ pub static NETWORK_APPLICATION_SERIALIZATION_METRIC: Lazy<HistogramVec> = Lazy::
     .unwrap()
 });
 
-/// Starts and returns the timer for serialization/deserialization
+/// 启动并返回 serialization/deserialization 计时器。
 pub fn start_serialization_timer(protocol_id: ProtocolId, operation: &str) -> HistogramTimer {
     NETWORK_APPLICATION_SERIALIZATION_METRIC
         .with_label_values(&[protocol_id.as_str(), operation])
         .start_timer()
 }
 
-/// Counters related to peer ping times (before and after dialing)
+/// peer ping time 相关指标，覆盖拨号前和已连接两个阶段。
 pub static NETWORK_PEER_PING_TIMES: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_network_peer_ping_times",
@@ -694,17 +693,17 @@ pub static NETWORK_PEER_PING_TIMES: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Observes the ping time for a connected peer
+/// 记录已连接 peer 的 ping time。
 pub fn observe_connected_ping_time(network_context: &NetworkContext, ping_latency_secs: f64) {
     observe_ping_time(network_context, ping_latency_secs, CONNECTED_LABEL);
 }
 
-/// Observes the ping time for a peer before dialing
+/// 记录拨号前 peer 的 ping time。
 pub fn observe_pre_dial_ping_time(network_context: &NetworkContext, ping_latency_secs: f64) {
     observe_ping_time(network_context, ping_latency_secs, PRE_DIAL_LABEL);
 }
 
-/// Observes the ping time for the given label
+/// 按指定 label 记录 ping time。
 fn observe_ping_time(network_context: &NetworkContext, ping_latency_secs: f64, label: &str) {
     NETWORK_PEER_PING_TIMES
         .with_label_values(&[network_context.network_id().as_str(), label])

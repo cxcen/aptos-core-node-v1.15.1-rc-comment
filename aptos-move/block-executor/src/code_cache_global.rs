@@ -23,13 +23,12 @@ use std::{
     },
 };
 
-/// Entry stored in [GlobalModuleCache]. Can be invalidated by module publishing.
+/// 存放在 [GlobalModuleCache] 中的条目，可被同一 block 内的模块发布标记为覆盖。
 struct Entry<Deserialized, Verified, Extension> {
-    /// False if this code is "valid" within the block execution context (i.e., there has been no
-    /// republishing of this module so far). If true, executor needs to read the module from the
-    /// per-block module caches.
+    /// `false` 表示该 code 在当前 block 执行上下文中仍有效，即尚未出现对同一模块的重新发布。
+    /// 变为 `true` 后，后续读取必须绕过全局 cache，改从 per-block module cache 读取当前版本。
     overridden: AtomicBool,
-    /// Cached verified module. Must always be verified.
+    /// 已验证模块的缓存结果；构造入口会拒绝未 verified 的模块。
     module: Arc<ModuleCode<Deserialized, Verified, Extension>>,
 }
 
@@ -38,7 +37,7 @@ where
     Verified: Deref<Target = Arc<Deserialized>>,
     Extension: WithSize,
 {
-    /// Returns a new valid module. Returns a (panic) error if the module is not verified.
+    /// 构造新的有效缓存条目；如果模块尚未 verified，则返回 panic error。
     fn new(module: Arc<ModuleCode<Deserialized, Verified, Extension>>) -> Result<Self, PanicError> {
         if !module.code().is_verified() {
             return Err(PanicError::CodeInvariantError(
@@ -52,17 +51,23 @@ where
         })
     }
 
-    /// Marks the module as overridden.
+    /// 将模块标记为已被当前 block 覆盖。
+    ///
+    /// 使用 `Release` 发布覆盖状态，和读取端的 `Acquire` 配对，确保其他线程看到覆盖标记后不再
+    /// 依赖这个全局条目的模块版本。
     fn mark_overridden(&self) {
         self.overridden.store(true, Ordering::Release)
     }
 
-    /// Returns true if the module is not overridden.
+    /// 返回模块是否仍未被覆盖。
+    ///
+    /// `Acquire` 与写入端 `Release` 配对；这里的原子位只保护“是否可从全局 cache 读取”的决策，
+    /// 模块对象本身通过 `Arc` 保证只读共享。
     fn is_not_overridden(&self) -> bool {
         !self.overridden.load(Ordering::Acquire)
     }
 
-    /// Returns the module code stored is this [Entry].
+    /// 返回该条目持有的模块 code。
     fn module_code(&self) -> &Arc<ModuleCode<Deserialized, Verified, Extension>> {
         &self.module
     }
@@ -83,16 +88,18 @@ where
     }
 }
 
-/// A global cache for verified code and derived information (such as layouts) that is concurrently
-/// accessed during the block execution. Module cache is read-only, and modified safely only at
-/// block boundaries. Layout cache can be modified during execution of the block.
+/// 全局 verified code 与派生信息（例如 layout）的 hot cache。
+///
+/// Block 执行期间多个 worker 可以并发读取模块 cache；模块集合本身只在 block 边界由 manager
+/// 独占更新，执行中只允许通过 `overridden` 原子位让某个全局条目失效。layout cache 使用
+/// `DashMap`，可以在执行期间按需并发填充，并在模块发布或内存上限触发时整体清空。
 pub struct GlobalModuleCache<K, D, V, E> {
-    /// Module cache containing the verified code.
+    /// 保存 verified code 的模块 cache。
     module_cache: HashMap<K, Entry<D, V, E>>,
-    /// Sum of serialized sizes (in bytes) of all cached modules.
+    /// 所有已缓存模块序列化大小之和，单位为 byte。
     size: usize,
-    /// Cached layouts of structs or enums. This cache stores roots only and is invalidated when
-    /// modules are published.
+    /// struct/enum layout 的缓存。这里仅缓存根 layout；模块发布会让 layout 语义失效，因此需要
+    /// 清空或删除相关条目。
     struct_layouts: DashMap<StructKey, LayoutCacheEntry>,
 }
 
@@ -102,7 +109,7 @@ where
     V: Deref<Target = Arc<D>>,
     E: WithSize,
 {
-    /// Returns new empty module cache.
+    /// 返回空的全局模块 cache。
     pub fn empty() -> Self {
         Self {
             module_cache: HashMap::new(),
@@ -111,24 +118,24 @@ where
         }
     }
 
-    /// Returns true if the key exists in cache and the corresponding module is not overridden.
+    /// 如果 key 存在且对应模块未被当前 block 覆盖，则返回 true。
     pub fn contains_not_overridden(&self, key: &K) -> bool {
         self.module_cache
             .get(key)
             .is_some_and(|entry| entry.is_not_overridden())
     }
 
-    /// Marks the cached module (if it exists) as overridden. As a result, all subsequent calls to
-    /// the cache for the associated key will result in a cache miss. If an entry does not exist,
-    /// it is a no-op.
+    /// 将已缓存模块标记为被覆盖。
+    ///
+    /// 标记后，同一 key 的后续 `get` 会表现为 cache miss，调用方必须去 per-block cache 读取模块
+    /// 发布后的版本。条目不存在时不做任何事。
     pub fn mark_overridden(&self, key: &K) {
         if let Some(entry) = self.module_cache.get(key) {
             entry.mark_overridden();
         }
     }
 
-    /// Returns the module stored in cache. If the module has not been cached, or it exists but is
-    /// overridden, [None] is returned.
+    /// 返回缓存中的模块。未缓存或已被覆盖时返回 [None]。
     pub fn get<Q>(&self, key: &Q) -> Option<Arc<ModuleCode<D, V, E>>>
     where
         Q: Hash + Equivalent<K>,
@@ -140,35 +147,34 @@ where
         })
     }
 
-    /// Returns the number of entries in the cache.
+    /// 返回模块 cache 中的条目数，包含已被覆盖但尚未替换的条目。
     pub fn num_modules(&self) -> usize {
         self.module_cache.len()
     }
 
-    /// Returns the number of layout entries in the cache.
+    /// 返回 layout cache 中的条目数。
     pub fn num_cached_layouts(&self) -> usize {
         self.struct_layouts.len()
     }
 
-    /// Returns the sum of serialized sizes of modules stored in cache.
+    /// 返回模块 cache 中模块序列化大小之和。
     pub fn size_in_bytes(&self) -> usize {
         self.size
     }
 
-    /// Flushes all caches.
+    /// 清空模块 cache 和 layout cache。
     pub fn flush_all_caches(&mut self) {
         self.module_cache.clear();
         self.size = 0;
         self.struct_layouts.clear();
     }
 
-    /// Flushes only layout caches. Used for memory management only (flush when
-    /// cache size gets too large).
+    /// 只清空 layout cache。该操作只用于内存管理，例如 layout 条目过多时释放空间。
     pub fn flush_layout_cache(&self) {
         self.struct_layouts.clear();
     }
 
-    /// Returns layout entry if it exists in global cache.
+    /// 如果全局 layout cache 中存在对应条目，则返回它；未命中会记录指标。
     pub(crate) fn get_struct_layout_entry(&self, key: &StructKey) -> Option<LayoutCacheEntry> {
         match self.struct_layouts.get(key) {
             None => {
@@ -194,11 +200,12 @@ where
         self.struct_layouts.remove(key);
     }
 
-    /// Inserts modules into the cache.
-    /// Notes:
-    ///   1. Only verified modules are inserted.
-    ///   2. Not overridden modules should not be removed, and new modules should have unique
-    ///      ownership. If these constraints are violated, a panic error is returned.
+    /// 将一批模块写入全局 cache。
+    ///
+    /// 约束：
+    /// 1. 只有 verified module 会被插入。
+    /// 2. 未被覆盖的模块不能被替换；新模块必须由该 cache 独占接收。如果违反这些约束，会返回
+    ///    panic error，避免全局 hot cache 与 per-block 发布结果混淆。
     pub fn insert_verified(
         &mut self,
         modules: impl Iterator<Item = (K, Arc<ModuleCode<D, V, E>>)>,
@@ -223,14 +230,14 @@ where
                     Entry::new(module).expect("Module has been checked and must be verified");
                 let prev = self.module_cache.insert(key.clone(), entry);
 
-                // At this point, we must have removed the entry, or returned a panic error.
+                // 走到这里时旧条目要么已经被移除，要么之前已经返回 panic error。
                 assert!(prev.is_none())
             }
         }
         Ok(())
     }
 
-    /// Insert the module to cache. Used for tests only.
+    /// 直接插入模块到 cache，仅供测试使用。
     #[cfg(any(test, feature = "testing"))]
     pub fn insert(&mut self, key: K, module: Arc<ModuleCode<D, V, E>>) {
         self.size += module.extension().size_in_bytes();
@@ -240,8 +247,7 @@ where
         );
     }
 
-    /// Removes the module from cache and returns true. If the module does not exist for the
-    /// associated key, returns false. Used for tests only.
+    /// 从 cache 中移除模块并返回是否存在对应 key，仅供测试使用。
     #[cfg(any(test, feature = "testing"))]
     pub fn remove(&mut self, key: &K) -> bool {
         if let Some(entry) = self.module_cache.remove(key) {
@@ -273,7 +279,10 @@ where
     }
 }
 
-/// Converts module write into cached module representation, and adds it to the module cache.
+/// 将模块写入转换成缓存模块表示，并加入 per-block module cache。
+///
+/// 成功插入后会把全局 cache 中的同名模块标记为 overridden，保证当前 block 内后续读取不会再拿到
+/// 发布前的 verified code。
 pub(crate) fn add_module_write_to_module_cache<T: BlockExecutableTransaction>(
     write: &ModuleWrite<T::Value>,
     txn_idx: TxnIndex,
@@ -292,8 +301,7 @@ pub(crate) fn add_module_write_to_module_cache<T: BlockExecutableTransaction>(
         .as_state_value()
         .ok_or_else(|| PanicError::CodeInvariantError("Modules cannot be deleted".to_string()))?;
 
-    // Since we have successfully serialized the module when converting into this transaction
-    // write, the deserialization should never fail.
+    // 该模块已经在转换为 transaction write 时成功序列化，正常情况下这里反序列化不应失败。
     let compiled_module = runtime_environment
         .deserialize_into_compiled_module(state_value.bytes())
         .map_err(|err| {
@@ -348,7 +356,7 @@ mod test {
     fn test_cache_is_not_overridden_and_get() {
         let mut cache = GlobalModuleCache::empty();
 
-        // Set the state.
+        // 准备包含一个有效模块和一个被覆盖模块的初始状态。
         cache.insert(0, mock_verified_code(0, MockExtension::new(8)));
         cache.insert(1, mock_verified_code(1, MockExtension::new(8)));
         cache.mark_overridden(&1);

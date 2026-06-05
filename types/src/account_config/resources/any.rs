@@ -12,6 +12,9 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+/// `0x1::any::Any` Move 资源的 Rust 表示。
+///
+/// `type_name` 和 `data` 保留链上原始字节，调用方负责按对应 Move type tag 解释 BCS 载荷。
 pub struct AnyResource {
     type_name: String,
     data: Vec<u8>,

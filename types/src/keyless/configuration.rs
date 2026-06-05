@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! keyless account 链上 resource group 配置。
+//!
+//! 该配置限制每笔交易的 keyless 签名数量、ephemeral key 过期 horizon、JWT
+//! header/issuer/extra field 大小，以及 training wheels 公钥。它位于 Move
+//! resource group 中，必须通过 `KeylessOnchainConfig` 读取。
+
 use crate::{
     invalid_signature,
     keyless::{
@@ -18,7 +24,7 @@ use move_core_types::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Reflection of aptos_framework::keyless_account::Configuration
+/// `aptos_framework::keyless_account::Configuration` 的 Rust 映射。
 #[derive(Serialize, Deserialize, Eq, PartialEq, Debug)]
 pub struct Configuration {
     pub override_aud_vals: Vec<String>,
@@ -46,8 +52,8 @@ impl AsMoveValue for Configuration {
     }
 }
 
-/// WARNING: This struct uses resource groups on the Move side. Do NOT implement OnChainConfig
-/// for it, since `OnChainConfig::fetch_config` does not work with resource groups (yet).
+/// 警告：该结构在 Move 侧使用 resource group。不要为它实现 `OnChainConfig`，
+/// 因为 `OnChainConfig::fetch_config` 目前尚不能读取 resource group。
 impl MoveStructType for Configuration {
     const MODULE_NAME: &'static IdentStr = ident_str!(KEYLESS_ACCOUNT_MODULE_NAME);
     const STRUCT_NAME: &'static IdentStr = ident_str!("Configuration");
@@ -56,14 +62,14 @@ impl MoveStructType for Configuration {
 impl KeylessOnchainConfig for Configuration {}
 
 impl Configuration {
-    /// Should only be used for testing.
+    /// 仅用于测试的 override `aud`。
     pub const OVERRIDE_AUD_FOR_TESTING: &'static str = "test.recovery.aud";
 
     pub fn new_for_devnet() -> Configuration {
         Configuration {
             override_aud_vals: vec![Self::OVERRIDE_AUD_FOR_TESTING.to_owned()],
             max_signatures_per_txn: 3,
-            max_exp_horizon_secs: 10_000_000, // ~115.74 days
+            max_exp_horizon_secs: 10_000_000, // 约 115.74 天。
             training_wheels_pubkey: None,
             max_commited_epk_bytes: circuit_constants::MAX_COMMITED_EPK_BYTES,
             max_iss_val_bytes: circuit_constants::MAX_ISS_VAL_BYTES,
@@ -74,7 +80,7 @@ impl Configuration {
 
     pub fn new_for_testing() -> Configuration {
         let mut config = Self::new_for_devnet();
-        config.max_exp_horizon_secs = SAMPLE_EXP_HORIZON_SECS + 1; // ~31,689 years
+        config.max_exp_horizon_secs = SAMPLE_EXP_HORIZON_SECS + 1; // 约 31,689 年。
         config
     }
 

@@ -30,54 +30,55 @@ use std::sync::OnceLock;
 static PARANOID_TYPE_CHECKS: OnceCell<bool> = OnceCell::new();
 static PARANOID_REF_CHECKS: OnceCell<bool> = OnceCell::new();
 
-/// Controls when additional checks (such as paranoid type checks) are performed. If set to true,
-/// the trace may be collected during execution and Block-STM may perform the checks during post
-/// commit processing once (instead of for every speculative execution). Note that there are other
-/// factors that influence if checks are done async, such as block size, available workers, etc. If
-/// not set - always performs the checks in-place at runtime.
+/// 控制 paranoid type checks 等额外 runtime checks 的执行时机。
+///
+/// 若为 true，执行阶段可只收集 trace，Block-STM 在 post-commit 阶段统一检查一次，避免每次
+/// speculative execution 都重复做重检查。是否真的异步检查还会受 block size、worker 数等因素影响；
+/// 未设置时总是在运行时原地检查。
 static ASYNC_RUNTIME_CHECKS: OnceCell<bool> = OnceCell::new();
 static TIMED_FEATURE_OVERRIDE: OnceCell<TimedFeatureOverride> = OnceCell::new();
 
-/// Controls whether debugging is enabled. This is thread safe.
+/// 控制 VM debugging 是否启用；通过 `OnceLock` 保证多线程初始化安全。
 static DEBUGGING_ENABLED: OnceLock<bool> = OnceLock::new();
 
-/// If enabled, types layouts are cached in a global long-living cache. Caches ensure the behavior
-/// is the same as without caches, and so, using node config suffices.
+/// 控制是否把 type layout 放入长生命周期全局 cache。
+///
+/// cache 只改变性能，不改变语义，因此使用 node config 控制即可，不需要链上 feature gate。
 static LAYOUT_CACHES: OnceCell<bool> = OnceCell::new();
 
-/// Set the paranoid type check flag.
+/// 设置 paranoid type check flag。
 pub fn set_paranoid_type_checks(enable: bool) {
     PARANOID_TYPE_CHECKS.set(enable).ok();
 }
 
-/// Returns the paranoid type check flag if already set, and true otherwise.
+/// 返回 paranoid type check flag；未设置时默认为 true。
 pub fn get_paranoid_type_checks() -> bool {
     PARANOID_TYPE_CHECKS.get().cloned().unwrap_or(true)
 }
 
-/// Sets the async check flag.
+/// 设置 async runtime check flag。
 pub fn set_async_runtime_checks(enable: bool) {
     ASYNC_RUNTIME_CHECKS.set(enable).ok();
 }
 
-/// Returns the async check flag if already set, and false otherwise.
+/// 返回 async runtime check flag；未设置时默认为 false。
 pub fn get_async_runtime_checks() -> bool {
     ASYNC_RUNTIME_CHECKS.get().cloned().unwrap_or(false)
 }
 
-/// Set the paranoid reference check flag.
+/// 设置 paranoid reference check flag。
 pub fn set_paranoid_ref_checks(enable: bool) {
     PARANOID_REF_CHECKS.set(enable).ok();
 }
 
-/// Returns the paranoid reference check flag if already set, and false otherwise.
+/// 返回 paranoid reference check flag；未设置时默认为 false。
 pub fn get_paranoid_ref_checks() -> bool {
     PARANOID_REF_CHECKS.get().cloned().unwrap_or(false)
 }
 
-/// Set whether debugging is enabled. This can be called from multiple threads. If there
-/// are multiple sets, all must have the same value. Notice that enabling debugging can
-/// make execution slower.
+/// 设置是否启用 VM debugging。
+///
+/// 该函数可从多个线程调用；如果多次设置，所有值必须一致。启用 debugging 可能降低执行性能。
 pub fn set_debugging_enabled(enable: bool) {
     match DEBUGGING_ENABLED.set(enable) {
         Err(old) if old != enable => panic!(
@@ -89,33 +90,34 @@ pub fn set_debugging_enabled(enable: bool) {
     }
 }
 
-/// Returns whether debugging is enabled. Only accessed privately to construct
-/// VMConfig.
+/// 返回 debugging 是否启用；仅用于构造 `VMConfig`。
 fn get_debugging_enabled() -> bool {
     DEBUGGING_ENABLED.get().cloned().unwrap_or(false)
 }
 
-/// Set the timed feature override.
+/// 设置 timed feature override profile。
 pub fn set_timed_feature_override(profile: TimedFeatureOverride) {
     TIMED_FEATURE_OVERRIDE.set(profile).ok();
 }
 
-/// Returns the timed feature override, and [None] if not set.
+/// 返回 timed feature override；未设置时返回 [None]。
 pub fn get_timed_feature_override() -> Option<TimedFeatureOverride> {
     TIMED_FEATURE_OVERRIDE.get().cloned()
 }
 
-/// Set the layout cache flag.
+/// 设置 layout cache flag。
 pub fn set_layout_caches(enable: bool) {
     LAYOUT_CACHES.set(enable).ok();
 }
 
-/// Returns the layout cache flag if already set, and false otherwise.
+/// 返回 layout cache flag；未设置时默认为 false。
 pub fn get_layout_caches() -> bool {
     LAYOUT_CACHES.get().cloned().unwrap_or(false)
 }
 
-/// Returns [TypeBuilder] used by the Aptos blockchain in production.
+/// 返回 Aptos 生产执行使用的 [TypeBuilder]。
+///
+/// gas feature version 决定是否从链上 gas 参数读取 type size/depth limit；较老版本使用默认 limit。
 pub fn aptos_prod_ty_builder(
     gas_feature_version: u64,
     gas_params: &AptosGasParameters,
@@ -135,14 +137,14 @@ pub fn aptos_prod_ty_builder(
     }
 }
 
-/// Returns default [TypeBuilder], used only when:
-///  1. Type size gas parameters are not yet in gas schedule (before 1.15).
-///   2. No gas parameters are found on-chain.
+/// 返回默认 [TypeBuilder]，仅用于：
+///  1. gas schedule 还没有 type size gas parameter 的版本（1.15 之前）；
+///  2. 链上找不到 gas parameters 的兜底路径。
 pub fn aptos_default_ty_builder(check_depth_on_type_counts_v2: bool) -> TypeBuilder {
     TypeBuilder::with_limits(128, 20, check_depth_on_type_counts_v2)
 }
 
-/// Returns [DeserializerConfig] used by the Aptos blockchain in production.
+/// 返回 Aptos 生产执行使用的 [DeserializerConfig]。
 pub fn aptos_prod_deserializer_config(features: &Features) -> DeserializerConfig {
     DeserializerConfig::new(
         features.get_max_binary_format_version(),
@@ -150,7 +152,11 @@ pub fn aptos_prod_deserializer_config(features: &Features) -> DeserializerConfig
     )
 }
 
-/// Returns [VerifierConfig] used by the Aptos blockchain in production.
+/// 返回 Aptos 生产执行使用的 [VerifierConfig]。
+///
+/// verifier limit 同时受普通 feature flag、timed feature 和 gas feature version 影响：feature flag
+/// 表示链上显式开启的语义，timed feature 表示按时间/override 生效的语义，gas feature version
+/// 用于保持 gas schedule 与 VM 计费逻辑兼容。
 pub fn aptos_prod_verifier_config(
     gas_feature_version: u64,
     features: &Features,
@@ -163,7 +169,7 @@ pub fn aptos_prod_verifier_config(
     let enable_resource_access_control =
         features.is_enabled(FeatureFlag::ENABLE_RESOURCE_ACCESS_CONTROL);
     let enable_function_values = features.is_enabled(FeatureFlag::ENABLE_FUNCTION_VALUES);
-    // Note: we reuse the `enable_function_values` flag to set various stricter limits on types.
+    // 注意：这里复用 `enable_function_values` flag 来启用多项更严格的 type limit。
 
     let strict_bounds = timed_features.is_enabled(TimedFeatureFlag::EnableStrictBoundsInProdConfig);
     let revised_bounds = timed_features.is_enabled(TimedFeatureFlag::RevisedBoundsInProdConfig);
@@ -225,8 +231,7 @@ pub fn aptos_prod_verifier_config(
     }
 }
 
-/// Returns [VMConfig] used by the Aptos blockchain in production, based on the set of feature
-/// flags.
+/// 基于 feature flags、timed features 和 gas feature version 返回生产执行使用的 [VMConfig]。
 pub fn aptos_prod_vm_config(
     chain_id: ChainId,
     gas_feature_version: u64,
@@ -250,17 +255,15 @@ pub fn aptos_prod_vm_config(
         256
     };
 
-    // Value runtime depth checks have been introduced together with function values and are only
-    // enabled when the function values are enabled. Previously, checks were performed over types
-    // to bound the value depth (checking the size of a packed struct type bounds the value), but
-    // this no longer applies once function values are enabled. With function values, types can be
-    // shallow while the value can be deeply nested, thanks to captured arguments not visible in a
-    // type. Hence, depth checks have been adjusted to operate on values.
+    // value runtime depth checks 与 function values 一起引入，且只在 function values 启用时启用。
+    // 旧路径通过检查 type 来间接限制 value depth（packed struct type 的大小约束 value），但
+    // function values 启用后不再成立：captured arguments 不体现在 type 中，type 可以很浅而 value
+    // 嵌套很深。因此 depth check 改为直接作用在 value 上。
     let enable_depth_checks = features.is_enabled(FeatureFlag::ENABLE_FUNCTION_VALUES);
     let enable_closure_depth_check = timed_features.is_enabled(TimedFeatureFlag::ClosureDepthCheck);
 
-    // Some feature gating was missed, so for native dynamic dispatch the feature is always on for
-    // testnet after 1.38 release.
+    // native dynamic dispatch 曾遗漏部分 feature gating，因此 testnet 在 1.38 release 后总是启用
+    // function cache。
     let enable_function_caches = features.is_call_tree_and_instruction_vm_cache_enabled();
     let enable_function_caches_for_native_dynamic_dispatch =
         enable_function_caches || (chain_id.is_testnet() && gas_feature_version >= RELEASE_V1_38);
@@ -270,16 +273,15 @@ pub fn aptos_prod_vm_config(
         deserializer_config,
         paranoid_type_checks,
         legacy_check_invariant_in_swap_loc: false,
-        // Note: if updating, make sure the constant is in-sync.
+        // 注意：如果更新这里，必须同步默认常量。
         max_value_nest_depth: Some(DEFAULT_MAX_VM_VALUE_NESTED_DEPTH),
         layout_max_size,
         layout_max_depth: 128,
-        // 5000 limits type tag total size < 5000 bytes and < 50 nodes.
+        // 5000 将 type tag 总大小限制在小于 5000 bytes 且小于 50 nodes。
         type_max_cost: 5000,
         type_base_cost: 100,
         type_byte_cost: 1,
-        // By default, do not use delayed field optimization. Instead, clients should enable it
-        // manually where applicable.
+        // 默认不启用 delayed field optimization；需要该优化的客户端应在合适路径手动启用。
         delayed_field_optimization_enabled: false,
         ty_builder,
         enable_function_caches,
@@ -300,8 +302,7 @@ pub fn aptos_prod_vm_config(
         include_closure_mask_in_cmp: gas_feature_version >= RELEASE_V1_45,
     };
 
-    // Note: if max_value_nest_depth changed, make sure the constant is in-sync. Do not remove this
-    // assertion as it ensures the constant value is set correctly.
+    // 注意：如果修改 `max_value_nest_depth`，必须同步常量。不要删除该断言，它保证常量值保持正确。
     assert_eq!(
         config.max_value_nest_depth,
         Some(DEFAULT_MAX_VM_VALUE_NESTED_DEPTH)
@@ -310,14 +311,14 @@ pub fn aptos_prod_vm_config(
     config
 }
 
-/// A collection of on-chain randomness API configs that VM needs to be aware of.
+/// VM 需要感知的链上 randomness API 配置集合。
 pub struct RandomnessConfig {
     pub randomness_api_v0_required_deposit: Option<u64>,
     pub allow_rand_contract_custom_max_gas: bool,
 }
 
 impl RandomnessConfig {
-    /// Returns randomness config based on the current state.
+    /// 基于当前 state 返回 randomness config。
     pub fn fetch(state_view: &impl StateView) -> Self {
         let randomness_api_v0_required_deposit = RequiredGasDeposit::fetch_config(state_view)
             .unwrap_or_else(RequiredGasDeposit::default_if_missing)

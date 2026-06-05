@@ -1,7 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-/// This module provides various indexes used by Mempool.
+/// 本模块提供 `CoreMempool` 使用的派生索引。
+///
+/// 这些索引只保存能回到交易主存储的轻量指针或排序键，真实 `MempoolTransaction` 仍由
+/// transaction store 持有。插入、删除、commit、reject、eviction 和 GC 必须在同一个
+/// `CoreMempool` 临界区内同步更新所有相关索引，避免 priority queue、timeline、parking lot、
+/// TTL 和 hash 索引之间出现悬空引用或漏删。
 use crate::{
     core_mempool::transaction::{MempoolTransaction, TimelineState},
     counters,
@@ -122,12 +127,11 @@ impl AccountTransactions {
     }
 }
 
-/// PriorityIndex represents the main Priority Queue in Mempool.
-/// It's used to form the transaction block for Consensus.
-/// Transactions are ordered by gas price. Second level ordering is done by expiration time.
+/// `PriorityIndex` 是 mempool 面向 consensus 拉块的主优先队列。
 ///
-/// We don't store the full content of transactions in the index.
-/// Instead we use `OrderedQueueKey` - logical reference to the transaction in the main store.
+/// 索引不保存完整交易，只保存 `OrderedQueueKey` 这样的逻辑引用。排序时优先选择更高
+/// `ranking_score`，再用插入时间、发送方、replay protector 和 hash 做稳定打破平局。任何会影响
+/// key 字段的交易更新都必须先从索引删除旧 key，再插入新 key，否则 `BTreeSet` 的排序不变量会被破坏。
 pub struct PriorityIndex {
     data: BTreeSet<OrderedQueueKey>,
 }
@@ -191,17 +195,17 @@ impl PartialOrd for OrderedQueueKey {
 
 impl Ord for OrderedQueueKey {
     fn cmp(&self, other: &OrderedQueueKey) -> Ordering {
-        // Higher gas preferred
+        // `BTreeSet` 迭代时会再反转，因此这里让更高 gas 排在更“大”的位置。
         match self.gas_ranking_score.cmp(&other.gas_ranking_score) {
             Ordering::Equal => {},
             ordering => return ordering,
         }
-        // Lower insertion time preferred
+        // 同 gas 下更早进入 mempool 的交易优先，减少长期排队交易被新交易挤压。
         match self.insertion_time.cmp(&other.insertion_time).reverse() {
             Ordering::Equal => {},
             ordering => return ordering,
         }
-        // Higher address preferred
+        // 发送方和 replay protector 只用于稳定排序，避免不同交易在集合中比较为相等。
         match self.address.cmp(&other.address) {
             Ordering::Equal => {},
             ordering => return ordering,
@@ -214,11 +218,11 @@ impl Ord for OrderedQueueKey {
     }
 }
 
-/// TTLIndex is used to perform garbage collection of old transactions in Mempool.
-/// Periodically separate GC-like job queries this index to find out transactions that have to be
-/// removed. Index is represented as `BTreeSet<TTLOrderingKey>`, where `TTLOrderingKey`
-/// is a logical reference to TxnInfo.
-/// Index is ordered by `TTLOrderingKey::expiration_time`.
+/// `TTLIndex` 按过期时间组织交易，供周期性 GC 找到需要从 core mempool 删除的条目。
+///
+/// 它同样只保存 `TTLOrderingKey`，也就是能回到主存储的逻辑引用。GC 边界在这里仅产生“应删除的
+/// key 列表”；真正删除交易、更新 timeline/parking lot/priority/hash 以及记录指标，由上层
+/// `CoreMempool` 在持锁状态下一次性完成。
 pub struct TTLIndex {
     data: BTreeSet<TTLOrderingKey>,
     get_expiration_time: Box<dyn Fn(&MempoolTransaction) -> Duration + Send + Sync>,
@@ -243,9 +247,9 @@ impl TTLIndex {
         self.data.remove(&self.make_key(txn));
     }
 
-    /// Garbage collect all old transactions.
+    /// 返回所有系统时间已经过期的交易 key，并把它们从 TTL 索引中移除。
     pub(crate) fn gc(&mut self, now: Duration) -> Vec<TTLOrderingKey> {
-        // Ideally, we should garbage collect all transactions with expiration time < now.
+        // 只清理 expiration_time < now 的条目；减 1 微秒把等于 now 的交易留到下一轮，避免边界误删。
         let max_expiration_time = now.saturating_sub(Duration::from_micros(1));
         let ttl_key = TTLOrderingKey {
             expiration_time: max_expiration_time,
@@ -285,8 +289,8 @@ pub struct TTLOrderingKey {
     pub replay_protector: ReplayProtector,
 }
 
-/// Be very careful with this, to not break the partial ordering.
-/// See:  https://rust-lang.github.io/rust-clippy/master/index.html#derive_ord_xor_partial_ord
+/// 这里手写 `Ord` 必须和派生的 `PartialOrd` 保持完全一致。
+/// 参见：https://rust-lang.github.io/rust-clippy/master/index.html#derive_ord_xor_partial_ord
 #[allow(clippy::derive_ord_xor_partial_ord)]
 impl Ord for TTLOrderingKey {
     fn cmp(&self, other: &TTLOrderingKey) -> Ordering {
@@ -300,20 +304,17 @@ impl Ord for TTLOrderingKey {
     }
 }
 
-/// TimelineId is the unique id of a transaction inserted into a timeline.
-/// It's an auto incrementing counter.
+/// `TimelineId` 是交易进入 timeline 时分配的本地唯一编号。
+/// 它是单调递增计数器，只表达本节点 shared mempool 广播顺序，不是链上版本或全网序号。
 pub type TimelineId = u64;
 
-/// TimelineIndex is an ordered log of all transactions that are "ready" for mempool broadcast.
-/// We only add a transaction to the index if it has a chance to be included in the next consensus
-/// block (which means its status is != NotReady or its sequential to another "ready" transaction).
+/// `TimelineIndex` 是所有“可广播”交易的有序日志。
 ///
-/// It's represented as Map <timeline_id, (Address, Replay Protector)>, where timeline_id is auto
-/// increment unique id of "ready" transaction in local Mempool. (Address, Replay Protector) is a
-/// logical reference to transaction content in main storage.
+/// 只有可能进入下一个 consensus block 的交易才会加入 timeline：状态已经 ready，或在同账户序列上紧跟
+/// ready 交易。shared mempool 通过上次看到的 `TimelineId` 做增量拉取；ACK 后推进对端游标，retry/backoff
+/// 则继续从旧游标附近重试。timeline 本身不拥有交易内容，只保存 `(Address, ReplayProtector)` 逻辑指针。
 pub struct TimelineIndex {
-    // Every transaction inserted into the TimelineIndex gets a unique timeline id.
-    // This id is an auto incrementing counter.
+    // 每个插入 timeline 的交易都会获得一个本地唯一、单调递增的 timeline id。
     next_timeline_id: TimelineId,
     timeline: BTreeMap<TimelineId, (AccountAddress, ReplayProtector, Instant)>,
 }
@@ -326,9 +327,8 @@ impl TimelineIndex {
         }
     }
 
-    /// Read all transactions from the timeline since <timeline_id>.
-    /// At most `count` transactions will be returned.
-    /// If `before` is set, only transactions inserted before this time will be returned.
+    /// 读取 `timeline_id` 之后的交易，最多返回 `count` 个。
+    /// 如果设置了 `before`，只返回早于该时间进入 timeline 的交易，用于广播任务截断本轮快照。
     pub(crate) fn read_timeline(
         &self,
         timeline_id: TimelineId,
@@ -353,7 +353,7 @@ impl TimelineIndex {
         batch
     }
 
-    /// Read transactions from the timeline from `start_timeline_id` (exclusive) to `end_timeline_id` (inclusive).
+    /// 读取 `(start_timeline_id, end_timeline_id]` 范围内的交易。
     pub(crate) fn timeline_range(
         &self,
         start_timeline_id: TimelineId,
@@ -388,13 +388,15 @@ impl TimelineIndex {
     }
 }
 
-/// We use ranking score as a means to prioritize transactions.
-/// At the moment, we use gas_unit_price in the transaction as ranking score.
-/// Transactions with higher ranking score (gas_unit_price) are given higher priority.
+/// `RankingScore` 表示交易的广播和拉块优先级分值。
+/// 当前实现直接使用交易的 `gas_unit_price`，分值越高越优先。
 type RankingScore = u64;
 
-/// We divide the transactions into multiple buckets based on the ranking score.
-/// Transactions with ranking score between bucket_mins[i] and bucket_mins[i+1] are stored in the ith bucket.
+/// `MultiBucketTimelineIndex` 按 `RankingScore` 把 timeline 拆成多个桶。
+///
+/// shared mempool 广播时会优先读取高分桶，同时保留每个桶自己的 timeline id，避免高 gas 交易长期被低 gas
+/// 交易积压。桶边界由 `bucket_mins` 定义，分值位于 `bucket_mins[i]..bucket_mins[i+1]` 的交易进入第 i
+/// 个桶。
 pub struct MultiBucketTimelineIndex {
     timelines: Vec<TimelineIndex>,
     bucket_mins: Vec<RankingScore>,
@@ -428,8 +430,7 @@ impl MultiBucketTimelineIndex {
         })
     }
 
-    /// Read all transactions from the timeline since <timeline_id>.
-    /// At most `count` transactions will be returned.
+    /// 从每个桶的上次 timeline id 之后读取交易，整体最多返回 `count` 个。
     pub(crate) fn read_timeline(
         &self,
         multibucket_timeline_ids: &MultiBucketTimelineIndexIds,
@@ -460,7 +461,7 @@ impl MultiBucketTimelineIndex {
         returned.iter().rev().cloned().collect()
     }
 
-    /// Read transactions from the timeline from `start_timeline_id` (exclusive) to `end_timeline_id` (inclusive).
+    /// 按桶读取 `(start_timeline_id, end_timeline_id]` 范围内的交易并合并返回。
     pub(crate) fn timeline_range(
         &self,
         start_end_pairs: HashMap<TimelineIndexIdentifier, (TimelineId, TimelineId)>,
@@ -523,13 +524,14 @@ impl MultiBucketTimelineIndex {
     }
 }
 
-/// ParkingLotIndex keeps track of "not_ready" transactions, e.g., transactions that
-/// can't be included in the next block because their sequence number is too high.
-/// We keep a separate index to be able to efficiently evict them when Mempool is full.
+/// `ParkingLotIndex` 跟踪当前不能进入下一个 block 的 `NotReady` 交易。
+///
+/// 典型原因是账户序列号高于当前可执行序列，必须等较低序列号 commit/reject 后才可能被唤醒。parking lot
+/// 独立存在，是为了在 mempool 满时优先驱逐这些暂不可用交易；orderless 交易天然 ready，不会进入这里。
 pub struct ParkingLotIndex {
-    // DS invariants:
-    // 1. for each entry (account, txns) in `data`, `txns` is never empty
-    // 2. for all accounts, data.get(account_indices.get(`account`)) == (account, sequence numbers of account's txns)
+    // 数据结构不变量：
+    // 1. `data` 中每个 `(account, txns)` 的 `txns` 都非空。
+    // 2. 对所有账户，`data[account_indices[account]]` 必须正好是该账户的交易集合。
     data: Vec<(AccountAddress, BTreeSet<(u64, HashValue)>)>,
     account_indices: HashMap<AccountAddress, usize>,
     size: usize,
@@ -545,7 +547,7 @@ impl ParkingLotIndex {
     }
 
     pub(crate) fn insert(&mut self, txn: &mut MempoolTransaction) {
-        // Orderless transactions are always in the "ready" state and are not stored in the parking lot.
+        // orderless 交易没有序列号依赖，始终按 ready 处理，不放入 parking lot。
         match txn.get_replay_protector() {
             ReplayProtector::SequenceNumber(sequence_number) => {
                 if txn.insertion_info.park_time.is_none() {
@@ -588,7 +590,7 @@ impl ParkingLotIndex {
     }
 
     pub(crate) fn remove(&mut self, txn: &MempoolTransaction) {
-        // Orderless transactions are always in the "ready" state and are not stored in the parking lot.
+        // orderless 交易没有序列号依赖，始终按 ready 处理，不放入 parking lot。
         match txn.get_replay_protector() {
             ReplayProtector::SequenceNumber(sequence_number) => {
                 let sender = &txn.txn.sender();
@@ -598,13 +600,13 @@ impl ParkingLotIndex {
                             self.size -= 1;
                         }
 
-                        // maintain DS invariant
+                        // 维护 `data` 和 `account_indices` 的双向定位不变量。
                         if txns.is_empty() {
-                            // remove account with no more txns
+                            // 该账户已没有 parked 交易，删除账户槽位。
                             self.data.swap_remove(index);
                             self.account_indices.remove(sender);
 
-                            // update DS for account that was swapped in `swap_remove`
+                            // `swap_remove` 可能把最后一个账户移到当前位置，需要同步修正反向索引。
                             if let Some((swapped_account, _)) = self.data.get(index) {
                                 self.account_indices.insert(*swapped_account, index);
                             }
@@ -622,7 +624,7 @@ impl ParkingLotIndex {
         replay_protector: ReplayProtector,
         hash: HashValue,
     ) -> bool {
-        // Orderless transactions are always in the "ready" state and are not stored in the parking lot.
+        // orderless 交易没有序列号依赖，始终按 ready 处理，不放入 parking lot。
         match replay_protector {
             ReplayProtector::SequenceNumber(seq_num) => self
                 .account_indices
@@ -633,7 +635,7 @@ impl ParkingLotIndex {
         }
     }
 
-    /// Returns a random "non-ready" transaction (with highest sequence number for that account).
+    /// 随机选择一个账户，并返回该账户序列号最高的 not-ready 交易作为可驱逐候选。
     pub(crate) fn get_poppable(&self) -> Option<TxnPointer> {
         let mut rng = rand::thread_rng();
         self.data.choose(&mut rng).and_then(|(sender, txns)| {
@@ -657,8 +659,8 @@ impl ParkingLotIndex {
     }
 }
 
-/// Logical pointer to `MempoolTransaction`.
-/// Includes Account's address and transaction sequence number.
+/// 指向 `MempoolTransaction` 的逻辑指针。
+/// 它包含发送方、`ReplayProtector` 和交易 hash，足以在主存储中重新定位具体交易。
 pub type TxnPointer = TransactionSummary;
 
 impl From<&MempoolTransaction> for TxnPointer {

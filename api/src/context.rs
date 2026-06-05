@@ -67,7 +67,11 @@ use std::{
     time::Instant,
 };
 
-// Context holds application scope context
+// `Context` 持有 API 路由共享的应用级依赖。
+//
+// 这里的字段大多是 `Arc` 或 channel sender：API handler clone `Context` 时不会复制
+// 数据库、mempool 或缓存本体，而是共享同一组后台组件。该结构只负责读取链上状态、
+// 转换响应和把交易提交请求转发给 mempool，不拥有交易最终执行或提交生命周期。
 #[derive(Clone)]
 pub struct Context {
     chain_id: ChainId,
@@ -214,6 +218,10 @@ impl Context {
     }
 
     pub async fn submit_transaction(&self, txn: SignedTransaction) -> Result<SubmissionStatus> {
+        // API 到 mempool 的提交是异步桥接：交易所有权随 `SubmitTransaction` 消息移动
+        // 到 mempool，API 只保留 oneshot 接收端等待接收状态。`send` 失败表示 mempool
+        // 请求通道已关闭；`callback.await` 失败表示 mempool 任务在回复前退出。两者都不
+        // 代表交易已提交，调用方还需要把结果映射成 API 错误。
         let (req_sender, callback) = oneshot::channel();
         self.mp_sender
             .clone()
@@ -223,8 +231,7 @@ impl Context {
         callback.await?
     }
 
-    // For use from external crates where they don't want to handle
-    // the API response error types.
+    // 供外部 crate 使用：调用方只需要普通 `anyhow::Result`，不需要处理 API 层的响应错误类型。
     pub fn get_latest_ledger_info_wrapped(&self) -> anyhow::Result<LedgerInfo> {
         self.get_latest_ledger_info::<crate::response::BasicError>()
             .map_err(|e| e.into())
@@ -305,7 +312,7 @@ impl Context {
         let requested_ledger_version =
             requested_ledger_version.unwrap_or_else(|| latest_ledger_info.version());
 
-        // This is too far in the future, a retriable case
+        // 请求版本超过节点当前可见版本，属于可重试的“未来版本”查询，而不是永久缺失。
         if requested_ledger_version > latest_ledger_info.version() {
             return Err(version_not_found(
                 requested_ledger_version,
@@ -332,7 +339,8 @@ impl Context {
                         E::service_unavailable_with_code_no_info(err, AptosErrorCode::InternalError)
                     })?
                 {
-                    // The internal indexer version can be ahead of the storage committed version since it syncs to db's latest synced version
+                    // 内部 indexer 可能同步到 DB 的 latest synced version，领先当前 committed version；
+                    // API 对外只能暴露存储已经提交的边界，因此这里必须截断到 storage 版本。
                     let last_storage_version =
                         self.get_latest_storage_ledger_info()?.ledger_version.0;
                     latest_version = std::cmp::min(latest_version, last_storage_version);
@@ -364,7 +372,7 @@ impl Context {
                         encryption_key_hex,
                     ));
                 } else {
-                    // Indexer doesn't have data yet as DB is boostrapping.
+                    // DB 仍在 bootstrap，内部 indexer 还没有可对外服务的数据。
                     return Err(E::service_unavailable_with_code_no_info(
                         "DB is bootstrapping",
                         AptosErrorCode::InternalError,
@@ -473,11 +481,11 @@ impl Context {
                 prev_state_key,
                 version,
             )?;
-        // TODO: Consider rewriting this to consider resource groups:
-        // * If a resource group is found, expand
-        // * Return Option<Result<(PathType, StructTag, Vec<u8>)>>
-        // * Count resources and only include a resource group if it can completely fit
-        // * Get next_key as the first struct_tag not included
+        // TODO：分页逻辑后续需要真正感知 resource group：
+        // - 遇到 resource group 时展开内部资源。
+        // - 迭代项返回 `Option<Result<(PathType, StructTag, Vec<u8>)>>`，保留错误边界。
+        // - 只有整个 resource group 能放入当前页时才计入，避免半个 group 跨页。
+        // - `next_key` 应指向第一个未包含的 `struct_tag`，而不是原始 group key。
         let mut resource_iter = account_iter
             .filter_map(|res| match res {
                 Ok((k, v)) => match k.inner() {
@@ -486,7 +494,7 @@ impl Context {
                             Ok(Path::Resource(struct_tag)) => {
                                 Some(Ok((struct_tag, v.bytes().to_vec())))
                             }
-                            // TODO: Consider expanding to Path::Resource
+                            // TODO：这里目前把 resource group 当作单个资源返回，后续应展开为普通资源视图。
                             Ok(Path::ResourceGroup(struct_tag)) => {
                                 Some(Ok((struct_tag, v.bytes().to_vec())))
                             }
@@ -507,16 +515,16 @@ impl Context {
             .take(limit as usize)
             .collect::<Result<Vec<(StructTag, Vec<u8>)>>>()?;
 
-        // We should be able to do an unwrap here, otherwise the above db read would fail.
+        // 前面的 DB 迭代已经证明该版本可读；这里重新构造 state view 是为了取得 converter。
         let state_view = self.state_view_at_version(version)?;
         let converter = state_view.as_converter(self.db.clone(), self.indexer_reader.clone());
 
-        // Extract resources from resource groups and flatten into all resources
+        // 将 resource group 内的资源展开并拍平成 API 返回的资源列表。
         let kvs = kvs
             .into_iter()
             .map(|(tag, value)| {
                 if converter.is_resource_group(&tag) {
-                    // An error here means a storage invariant has been violated
+                    // group 标记已经由 converter 判定，反序列化失败表示存储不变量被破坏。
                     bcs::from_bytes::<ResourceGroup>(&value)
                         .map(|map| map.into_iter().collect::<Vec<_>>())
                         .map_err(|e| e.into())
@@ -655,7 +663,7 @@ impl Context {
     ) -> Result<BcsBlock, E> {
         let ledger_version = latest_ledger_info.ledger_version.0;
 
-        // We can't pull a block in the future, but this shouldn't happen
+        // block 结束版本不能超过当前账本版本；正常入口已做版本校验，触发这里说明上游状态不一致。
         if last_version > ledger_version {
             return Err(block_not_found_by_height(
                 new_block_event.height(),
@@ -671,7 +679,7 @@ impl Context {
             })?;
         let block_timestamp = new_block_event.proposed_time();
 
-        // We can only get the max_transactions page size
+        // 即使 block 内交易更多，单次响应也只能返回配置允许的最大交易页大小。
         let max_txns = std::cmp::min(
             self.node_config.api.max_block_transactions_page_size,
             (last_version - first_version + 1) as u16,
@@ -717,7 +725,7 @@ impl Context {
         let txns: Vec<aptos_api_types::Transaction> = data
             .into_iter()
             .map(|t| {
-                // Update the timestamp if the next block occurs
+                // 遇到新区块元数据时推进渲染时间戳，后续交易沿用该区块时间。
                 if let Some(txn) = t.transaction.try_as_block_metadata_ext() {
                     timestamp = txn.timestamp_usecs();
                 } else if let Some(txn) = t.transaction.try_as_block_metadata() {
@@ -1028,7 +1036,8 @@ impl Context {
         &self,
         txn: TransactionWithProof,
     ) -> Result<TransactionOnChainData> {
-        // the type is Vec<(Transaction, TransactionOutput)> - given we have one transaction here, there should only ever be one value in this array
+        // 存储接口返回 `Vec<(Transaction, TransactionOutput)>`；这里请求数量固定为 1，
+        // 因此数组中按不变量只应存在一个元素。
         let (_, txn_output) = &self
             .db
             .get_transaction_outputs(txn.version, 1, txn.version)?
@@ -1129,7 +1138,7 @@ impl Context {
             return Ok((vec![], vec![], None));
         }
 
-        // This is just an estimation, so we can just skip over errors
+        // gas 价格估算不应因为个别历史读取失败而阻断 API；失败样本会被跳过。
         let limit = std::cmp::min(limit, ledger_version - start_version + 1);
         let txns = self.db.get_transaction_iterator(start_version, limit)?;
         let infos = self
@@ -1200,8 +1209,8 @@ impl Context {
             Ok((prices_and_used, block_end_infos, majority_use_case_fraction)) => {
                 let is_full_block =
                     if majority_use_case_fraction.is_some_and(|fraction| fraction > 0.5) {
-                        // If majority use case is above half of transactions, UseCaseAware block reordering
-                        // will allow other transactions to get in the block (AIP-68)
+                        // 当主导 use case 超过半数时，UseCaseAware block reordering 会为其他
+                        // 交易留出空间，不能简单把该区块当作价格完全打满的样本（AIP-68）。
                         false
                     } else if prices_and_used.len() >= gas_estimation_config.full_block_txns {
                         true
@@ -1255,20 +1264,20 @@ impl Context {
 
         let epoch = ledger_info.epoch.0;
 
-        // 0. (0) Return cached result if it exists
+        // 第一步先读缓存；命中同 epoch 且未过期的数据时避免访问存储。
         let cache = self.gas_estimation_cache.read().unwrap();
         if let Some(cached_gas_estimation) = self.cached_gas_estimation(&cache, epoch) {
             return Ok(cached_gas_estimation);
         }
         drop(cache);
 
-        // 0. (1) Write lock and prepare cache
+        // 未命中后取得写锁，准备刷新缓存。
         let mut cache = self.gas_estimation_cache.write().unwrap();
-        // Retry cached result after acquiring write lock
+        // 获取写锁后再次检查缓存，避免多个请求同时刷新同一 epoch。
         if let Some(cached_gas_estimation) = self.cached_gas_estimation(&cache, epoch) {
             return Ok(cached_gas_estimation);
         }
-        // Clear the cache if the epoch has changed
+        // epoch 切换后旧区块价格样本不再可比，需要清空历史缓存。
         if let Some(cached_epoch) = cache.last_updated_epoch {
             if cached_epoch != epoch {
                 cache.min_inclusion_prices.clear();
@@ -1276,10 +1285,10 @@ impl Context {
         }
 
         let max_block_history = config.aggressive_block_history;
-        // 1. Get the block metadata txns
+        // 收集最近区块边界，后续按区块计算最小入块价格。
         let mut lookup_version = ledger_info.ledger_version.0;
         let mut blocks = vec![];
-        // Skip the first block, which may be partial
+        // 当前最新 block 可能尚不完整，先跳到前一个完整 block。
         if let Ok((first, _, block)) = self.db.get_block_info_by_version(lookup_version) {
             if block.epoch() == epoch {
                 lookup_version = first.saturating_sub(1);
@@ -1318,9 +1327,9 @@ impl Context {
         let blocks_len = blocks.len();
         let remaining = max_block_history - blocks_len;
 
-        // 2. Get gas prices per block
+        // 按区块计算最小入块 gas 价格，并把结果写入 epoch 内缓存。
         let mut min_inclusion_prices = vec![];
-        // TODO: if multiple calls to db is a perf issue, combine into a single call and then split
+        // TODO：如果多次 DB 调用成为性能瓶颈，可合并为一次批量读取后再按 block 切分。
         for (first, last) in blocks {
             let min_inclusion_price = self
                 .block_min_inclusion_price(ledger_info, first, last, config, &execution_config)
@@ -1341,8 +1350,7 @@ impl Context {
             }
         }
 
-        // 3. Get values
-        // (1) low
+        // 从样本中计算低优先级价格。
         let low_price = match min_inclusion_prices
             .iter()
             .take(config.low_block_history)
@@ -1352,7 +1360,7 @@ impl Context {
             None => min_gas_unit_price,
         };
 
-        // (2) market
+        // 取最近 market 窗口的中位数作为常规价格。
         let mut latest_prices: Vec<_> = min_inclusion_prices
             .iter()
             .take(config.market_block_history)
@@ -1373,7 +1381,7 @@ impl Context {
             Some(price) => low_price.max(*price),
         };
 
-        // (3) aggressive
+        // 取更大历史窗口的 P90，并向上对齐到广播 bucket，作为更激进的价格。
         min_inclusion_prices.sort();
         let p90_price = match min_inclusion_prices.get(min_inclusion_prices.len() * 9 / 10) {
             None => {
@@ -1388,7 +1396,7 @@ impl Context {
             },
             Some(price) => market_price.max(*price),
         };
-        // round up to next bucket
+        // 向上取整到下一个广播 bucket，使估算值与 mempool 传播优先级保持一致。
         let aggressive_price = self.next_bucket(p90_price);
 
         let estimation = GasEstimation {
@@ -1396,8 +1404,7 @@ impl Context {
             gas_estimate: market_price,
             prioritized_gas_estimate: Some(aggressive_price),
         };
-        // 4. Update cache
-        // GC old entries
+        // 更新缓存，并裁剪超过历史窗口的旧样本，避免缓存无界增长。
         if cache.min_inclusion_prices.len() > max_block_history {
             for _i in max_block_history..cache.min_inclusion_prices.len() {
                 cache.min_inclusion_prices.pop_first();
@@ -1416,7 +1423,7 @@ impl Context {
         &self,
         ledger_info: &LedgerInfo,
     ) -> Result<(u64, AptosGasParameters), E> {
-        // If it's the same epoch, used the cached results
+        // 同一 epoch 内 gas schedule 不会改变，读锁命中时直接复用缓存。
         {
             let cache = self.gas_schedule_cache.read().unwrap();
             if let (Some(ref last_updated_epoch), Some(gas_params)) =
@@ -1431,10 +1438,10 @@ impl Context {
             }
         }
 
-        // Otherwise refresh the cache
+        // 未命中时进入写锁刷新；写锁同时保证只有一个请求解析链上配置。
         {
             let mut cache = self.gas_schedule_cache.write().unwrap();
-            // If a different thread updated the cache, we can exit early
+            // 取得写锁期间可能已有其他请求完成刷新，因此需要再次检查。
             if let (Some(ref last_updated_epoch), Some(gas_params)) =
                 (cache.last_updated_epoch, &cache.gas_schedule_params)
             {
@@ -1446,7 +1453,7 @@ impl Context {
                 }
             }
 
-            // Retrieve the gas schedule from storage and parse it accordingly
+            // 从指定版本读取链上 gas schedule，并兼容新旧配置格式。
             let state_view = self
                 .db
                 .state_view_at_version(Some(ledger_info.version()))
@@ -1482,7 +1489,7 @@ impl Context {
                 }?
             };
 
-            // Update the cache
+            // 刷新完成后发布到缓存；后续同 epoch 请求可走读锁快路径。
             cache.gas_schedule_params = Some(gas_schedule_params.clone());
             cache.last_updated_epoch = Some(ledger_info.epoch.0);
             Ok((
@@ -1496,7 +1503,7 @@ impl Context {
         &self,
         ledger_info: &LedgerInfo,
     ) -> Result<OnChainExecutionConfig, E> {
-        // If it's the same epoch, use the cached results
+        // 同一 epoch 内执行配置稳定，读锁命中时直接返回缓存副本。
         {
             let cache = self.gas_limit_cache.read().unwrap();
             if let Some(ref last_updated_epoch) = cache.last_updated_epoch {
@@ -1506,17 +1513,17 @@ impl Context {
             }
         }
 
-        // Otherwise refresh the cache
+        // 未命中时刷新执行配置缓存。
         {
             let mut cache = self.gas_limit_cache.write().unwrap();
-            // If a different thread updated the cache, we can exit early
+            // 写锁期间其他请求可能已经刷新成功，先复查以避免重复读取存储。
             if let Some(ref last_updated_epoch) = cache.last_updated_epoch {
                 if *last_updated_epoch == ledger_info.epoch.0 {
                     return Ok(cache.execution_onchain_config.clone());
                 }
             }
 
-            // Retrieve the execution config from storage and parse it accordingly
+            // 从链上状态读取执行配置；缺失时使用默认值以兼容旧版本链上状态。
             let state_view = self
                 .db
                 .state_view_at_version(Some(ledger_info.version()))
@@ -1527,7 +1534,7 @@ impl Context {
             let execution_onchain_config = OnChainExecutionConfig::fetch_config(&state_view)
                 .unwrap_or_else(OnChainExecutionConfig::default_if_missing);
 
-            // Update the cache
+            // 发布新的执行配置缓存，供同 epoch 后续请求复用。
             cache.execution_onchain_config = execution_onchain_config.clone();
             cache.last_updated_epoch = Some(ledger_info.epoch.0);
             Ok(execution_onchain_config)
@@ -1584,7 +1591,10 @@ pub struct GasEstimationCache {
     last_updated_epoch: Option<u64>,
     last_updated_time: Option<Instant>,
     estimation: Option<GasEstimation>,
-    /// (epoch, lookup_version) -> min_inclusion_price
+    /// `(epoch, lookup_version)` 到最小入块 gas 价格的缓存。
+    ///
+    /// key 中的 `lookup_version` 是区块结束版本。缓存只在同一 epoch 内复用，epoch
+    /// 切换时会清空，避免不同 gas schedule 下的价格样本混用。
     min_inclusion_prices: BTreeMap<(u64, u64), u64>,
 }
 
@@ -1593,8 +1603,10 @@ pub struct GasLimitCache {
     execution_onchain_config: OnChainExecutionConfig,
 }
 
-/// This function just calls tokio::task::spawn_blocking with the given closure and in
-/// the case of an error when joining the task converts it into a 500.
+/// 在 blocking 线程池上执行闭包，并把 join 错误转换为 API 内部错误。
+///
+/// 用于把同步存储或 VM 辅助工作移出 async runtime worker。闭包内部返回的业务错误会
+/// 原样传回；只有任务 panic、取消或 join 失败时才映射为 `InternalError`。
 pub async fn api_spawn_blocking<F, T, E>(func: F) -> Result<T, E>
 where
     F: FnOnce() -> Result<T, E> + Send + 'static,
@@ -1674,7 +1686,8 @@ impl FunctionStats {
             .observe(gas as f64);
         if let Some(stats) = &self.stats {
             let (prev_gas, prev_count) = stats.get(&key).unwrap_or_else(|| {
-                // Note, race can occur on inserting new entry, resulting in some lost data, but it should be fine
+                // 并发创建同一个 key 的统计项时可能丢失少量指标增量；这些原子计数只用于
+                // 观测，不参与 API 正确性或请求调度，因此允许这种竞态。
                 let new_gas = Arc::new(AtomicU64::new(0));
                 let new_count = Arc::new(AtomicU64::new(0));
                 stats.insert(key.clone(), (new_gas.clone(), new_count.clone()));

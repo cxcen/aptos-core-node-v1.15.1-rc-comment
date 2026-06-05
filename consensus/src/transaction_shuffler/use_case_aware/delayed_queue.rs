@@ -13,10 +13,10 @@ use std::{
     fmt::Debug,
 };
 
-/// Key used in priority queues.
-/// Part of the key is a txn's input index which guarantees in any priority queue, of use cases or
-/// accounts, there are not two entries that share the same delay key. Also, when `try_delay_till`
-/// is identical, an entry relating to a earlier txn is prioritized.
+/// 优先队列使用的 key。
+///
+/// key 中包含 txn 的输入索引，保证 use case 队列或 account 队列中不会出现相同
+/// `DelayKey`。当 `try_delay_till` 相同，输入更早的 txn 优先。
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct DelayKey {
     try_delay_till: OutputIdx,
@@ -55,8 +55,8 @@ where
 #[derive(Debug)]
 struct Account<Txn> {
     try_delay_till: OutputIdx,
-    /// Head txn input_idx, tracked for use when the txns queue is empty, in which case
-    /// it keeps the value before the last txn was dequeued.
+    /// 队首 txn 的 `input_idx`。当 txns 队列为空时，保留最后一个出队 txn 的值，
+    /// 用于 placeholder 的稳定排序。
     input_idx: InputIdx,
     txns: VecDeque<TxnWithInputIdx<Txn>>,
 }
@@ -126,8 +126,8 @@ where
 #[derive(Debug)]
 struct UseCase {
     try_delay_till: OutputIdx,
-    /// Head account input_idx, tracked for use when the accounts queue is empty, in which case
-    /// it keeps the value before the last account was removed.
+    /// 队首 account 的 `input_idx`。当 accounts 队列为空时，保留最后一个移除 account
+    /// 的值，用于 placeholder 的稳定排序。
     input_idx: InputIdx,
     account_by_delay: BTreeMap<DelayKey, AccountAddress>,
 }
@@ -163,7 +163,7 @@ impl UseCase {
     }
 
     fn delay_key(&self) -> DelayKey {
-        // If head account will be ready later than the use case itself, respect that.
+        // 如果队首 account 比 use case 本身更晚 ready，则以 account 的时间为准。
         let try_delay_till = std::cmp::max(
             self.try_delay_till,
             self.account_by_delay
@@ -177,8 +177,7 @@ impl UseCase {
         }
     }
 
-    /// Expects head account to exist (otherwise panic) and return both the DelayKey and the
-    /// account address for the entry.
+    /// 弹出队首 account；如果不存在则 panic，并返回该 entry 的 `DelayKey` 和地址。
     fn expect_pop_head_account(&mut self) -> (DelayKey, AccountAddress) {
         let (account_delay_key, address) = self.account_by_delay.pop_first().expect("Must exist.");
         if let Some((next_account_delay_key, _)) = self.account_by_delay.first_key_value() {
@@ -208,46 +207,40 @@ impl UseCase {
     }
 }
 
-/// Structure to track:
-///     1. all use cases and accounts that are subject to delaying, no matter they have pending txns
-/// associated or not.
-///     2. all txns that are examined and delayed previously.
+/// 跟踪需要延迟的 use cases、accounts 和已延迟交易。
 ///
-/// Note:
-///     A delayed txn is attached to an account and the account is attached to a priority queue in a use
-/// case, which has an entry in the main priority queue.
-///     Empty accounts and use cases are still tracked for the delay so that a next txn in the
-/// input stream is properly delayed if associated with such an account or use case.
+/// 即使某个 use case/account 当前没有 pending txn，只要它仍处于延迟窗口内，也会用
+/// placeholder 继续跟踪。这样输入流后续出现同一 use case/account 的交易时，仍能继承
+/// 应有的延迟。
+///
+/// 非空延迟 txn 挂在 account 下，account 挂在 use case 的优先队列中，use case 再挂到
+/// 顶层优先队列中。
 #[derive(Debug, Default)]
 pub(crate) struct DelayedQueue<Txn> {
-    /// Registry of all accounts, each of which includes the expected output_idx to delay until and
-    /// a queue (might be empty) of txns by that sender.
+    /// 所有 account 的注册表；每项包含延迟到的 `output_idx`，以及该 sender 的 txn 队列。
     ///
-    /// An empty account address is tracked in `account_placeholders_by_delay` while a non-empty
-    /// account address is tracked under `use_cases`.
+    /// 空 account 地址由 `account_placeholders_by_delay` 跟踪；非空 account 挂在 `use_cases` 下。
     accounts: HashMap<AccountAddress, Account<Txn>>,
-    /// Registry of all use cases, each of which includes the expected output_idx to delay until and
-    /// a priority queue (might be empty) of non-empty accounts whose head txn belongs to that use case.
+    /// 所有 use case 的注册表；每项包含延迟到的 `output_idx`，以及队首 txn 属于该
+    /// use case 的非空 account 优先队列。
     ///
-    /// An empty use case is tracked in `use_case_placeholders_by_delay` while a non-empty use case
-    /// is tracked in the top level `use_cases_by_delay`.
+    /// 空 use case 由 `use_case_placeholders_by_delay` 跟踪；非空 use case
+    /// 由顶层 `use_cases_by_delay` 跟踪。
     use_cases: HashMap<UseCaseKey, UseCase>,
 
-    /// Main delay queue of txns. All use cases are non-empty of non-empty accounts.
-    /// All pending txns are reachable from this nested structure.
+    /// txn 的主延迟队列。这里的 use case 都非空，并且只包含非空 account；
+    /// 所有 pending txn 都可从该嵌套结构到达。
     ///
-    /// The DelayKey is derived from the head account's DelayKey combined with the use case's own
-    /// DelayKey.
+    /// `DelayKey` 由队首 account 的 `DelayKey` 与 use case 自身 `DelayKey` 合成。
     ///
-    /// The head txn of the head account of the head use case in this nested structure is the
-    /// next txn to be possibly ready.
+    /// 顶层队首 use case 的队首 account 的队首 txn，是下一个可能 ready 的 txn。
     use_cases_by_delay: BTreeMap<DelayKey, UseCaseKey>,
-    /// Empty account addresses by the DelayKey (those w/o known delayed txns), kept to track the delay.
+    /// 空 account placeholder，按 `DelayKey` 排序，用来跟踪尚无已知延迟 txn 的延迟窗口。
     account_placeholders_by_delay: BTreeMap<DelayKey, AccountAddress>,
-    /// Empty UseCaseKeys by the DelayKey (those w/o known delayed txns), kept to track the delay.
+    /// 空 use case placeholder，按 `DelayKey` 排序，用来跟踪尚无已知延迟 txn 的延迟窗口。
     use_case_placeholders_by_delay: BTreeMap<DelayKey, UseCaseKey>,
 
-    /// Externally set output index; when an item has try_delay_till <= output_idx, it's deemed ready
+    /// 外部设置的输出索引；当 `try_delay_till <= output_idx` 时，该项视为 ready。
     output_idx: OutputIdx,
 
     config: Config,
@@ -273,7 +266,7 @@ where
         }
     }
 
-    /// Remove stale (empty use cases and accounts with try_delay_till <= self.output_idx) placeholders.
+    /// 移除过期 placeholder，即 `try_delay_till <= self.output_idx` 的空 use case/account。
     fn drain_placeholders(&mut self) {
         let least_to_keep = DelayKey::new(self.output_idx + 1, 0);
 
@@ -296,7 +289,7 @@ where
 
     pub fn bump_output_idx(&mut self, output_idx: OutputIdx) {
         assert!(output_idx >= self.output_idx);
-        // It's possible that the queue returned nothing last round hence the output idx didn't move.
+        // 上一轮可能没有从队列返回任何 txn，因此 output idx 可能没有前进。
         if output_idx > self.output_idx {
             self.output_idx = output_idx;
             self.drain_placeholders();
@@ -304,7 +297,7 @@ where
     }
 
     pub fn pop_head(&mut self, only_if_ready: bool) -> Option<Txn> {
-        // See if any delayed txn exists. If not, return None.
+        // 先检查是否存在延迟 txn；不存在则返回 None。
         let use_case_entry = match self.use_cases_by_delay.first_entry() {
             None => {
                 return None;
@@ -313,14 +306,14 @@ where
         };
         let use_case_delay_key = use_case_entry.key();
 
-        // Check readiness.
+        // 检查队首项是否 ready。
         if only_if_ready && use_case_delay_key.try_delay_till > self.output_idx {
             return None;
         }
 
-        // Gonna return the front txn of the front account of the front use case.
+        // 接下来返回顶层队首 use case 中队首 account 的队首 txn。
 
-        // First, both the use case and account need to be removed from the priority queues.
+        // 先把 use case 和 account 从对应优先队列中移除，更新后再插回。
         let use_case_delay_key = *use_case_delay_key;
         let use_case_key = use_case_entry.remove();
         let use_case = self.use_cases.expect_mut(&use_case_key);
@@ -328,17 +321,17 @@ where
         assert!(account_delay_key.try_delay_till <= use_case_delay_key.try_delay_till);
         assert_eq!(account_delay_key.input_idx, use_case_delay_key.input_idx);
 
-        // Pop first txn from account (for returning it later).
+        // 从 account 弹出队首 txn，稍后返回。
         let account = self.accounts.expect_mut(&address);
         let txn = account.expect_dequeue_txn();
 
-        // Update priorities.
+        // 根据当前 output idx 更新 account/use case 的下一次延迟边界。
         account.update_try_delay_till(self.output_idx + 1 + self.config.sender_spread_factor());
         use_case.update_try_delay_till(
             self.output_idx + 1 + self.config.use_case_spread_factor(&use_case_key),
         );
 
-        // Add account and original use case back to delay queues.
+        // 将 account 和原 use case 放回延迟队列或 placeholder 队列。
 
         if account.is_empty() {
             self.account_placeholders_by_delay
@@ -351,16 +344,16 @@ where
                     .strict_insert(use_case.delay_key(), use_case_key.clone());
             }
         } else {
-            // See if account now belongs to a different use case.
+            // 检查 account 新的队首 txn 是否属于不同 use case。
             let new_use_case_key = account.expect_use_case_key();
             if new_use_case_key == use_case_key {
                 use_case.add_account(address, account);
                 self.use_cases_by_delay
                     .strict_insert(use_case.delay_key(), use_case_key.clone());
             } else {
-                // Account now belongs to a different use case.
+                // account 现在属于另一个 use case。
 
-                // Add original use case back to delay queue.
+                // 先把原 use case 放回延迟队列。
                 if use_case.is_empty() {
                     self.use_case_placeholders_by_delay
                         .strict_insert(use_case.delay_key(), use_case_key.clone());
@@ -369,10 +362,10 @@ where
                         .strict_insert(use_case.delay_key(), use_case_key.clone());
                 }
 
-                // Add the account to the new use case.
+                // 再把 account 加到新的 use case。
                 match self.use_cases.entry(new_use_case_key.clone()) {
                     hash_map::Entry::Occupied(mut occupied_entry) => {
-                        // Existing use case, remove from priority queues.
+                        // 新 use case 已存在，先从优先队列中移除。
                         let new_use_case = occupied_entry.get_mut();
                         if new_use_case.is_empty() {
                             self.use_case_placeholders_by_delay
@@ -381,14 +374,14 @@ where
                             self.use_cases_by_delay
                                 .strict_remove(&new_use_case.delay_key());
                         }
-                        // Add account to use case.
+                        // 将 account 加入该 use case。
                         new_use_case.add_account(address, account);
-                        // Add new use case back to delay queue.
+                        // 将新 use case 放回延迟队列。
                         self.use_cases_by_delay
                             .strict_insert(new_use_case.delay_key(), new_use_case_key.clone());
                     },
                     hash_map::Entry::Vacant(entry) => {
-                        // Use case not tracked previously, try_delay_till = output_idx + 1
+                        // 之前未跟踪该 use case，`try_delay_till = output_idx + 1`。
                         let new_use_case = entry.insert(UseCase::new_with_account(
                             self.output_idx + 1,
                             address,
@@ -404,7 +397,7 @@ where
         Some(txn.txn)
     }
 
-    /// Txn has to be delayed, attach it to respective account and use case.
+    /// txn 必须延迟时，将其挂到对应 account 和 use case 下。
     fn queue_txn(
         &mut self,
         input_idx: InputIdx,
@@ -415,7 +408,7 @@ where
         match self.accounts.get_mut(&address) {
             Some(account) => {
                 if account.is_empty() {
-                    // Account placeholder exists, move it from the placeholder queue to the main queue.
+                    // account placeholder 已存在，将它从 placeholder 队列移动到主队列。
                     self.account_placeholders_by_delay
                         .remove(&account.delay_key());
                     account.queue_txn(input_idx, txn);
@@ -433,10 +426,9 @@ where
                                 .strict_insert(use_case.delay_key(), use_case_key.clone());
                         },
                         hash_map::Entry::Vacant(vacant) => {
-                            // Use case not tracked previously, the use case is ready at the current
-                            // output_idx, instead of output_idx +1 -- it makes a difference if
-                            // a txn later in the input queue that's of the same use case but not
-                            // blocked by account delay is tested for readiness.
+                            // 之前未跟踪该 use case。这里让 use case 在当前 output_idx ready，
+                            // 而不是 output_idx + 1；否则后续同 use case 但不受 account
+                            // 延迟阻塞的 txn 会被错误判断为未 ready。
                             let use_case =
                                 UseCase::new_with_account(self.output_idx, address, account);
                             self.use_cases_by_delay
@@ -445,16 +437,15 @@ where
                         },
                     }
                 } else {
-                    // Account tracked and not empty, so appending a new txn to it won't affect positions
-                    // in delay queues
+                    // account 已跟踪且非空，追加 txn 不会改变延迟队列中的位置。
                     account.queue_txn(input_idx, txn);
                 }
             },
             None => {
-                // Account not previously tracked.
+                // 之前未跟踪该 account。
                 let account = Account::new_with_txn(self.output_idx + 1, input_idx, txn);
-                // Account didn't exist before, so use case must have been tracked, otherwise the
-                // txn whould've been selected for output, bypassing the queue.
+                // account 不存在时，use case 必须已经被跟踪；否则该 txn 会被直接选出，
+                // 不会进入延迟队列。
                 let use_case = self.use_cases.expect_mut(&use_case_key);
                 if use_case.is_empty() {
                     self.use_case_placeholders_by_delay
@@ -471,8 +462,7 @@ where
         }
     }
 
-    /// Txn from input queue directly selected for output, needs to bump delays for relevant
-    /// account and use case.
+    /// 输入队列中的 txn 被直接选为输出后，更新其 account 和 use case 的延迟窗口。
     fn update_delays_for_selected_txn(
         &mut self,
         input_idx: InputIdx,
@@ -486,8 +476,7 @@ where
         match self.use_cases.entry(use_case_key.clone()) {
             hash_map::Entry::Occupied(occupied) => {
                 let use_case = occupied.into_mut();
-                // Txn wouldn't have been selected for output if the use case is empty (tracking
-                // for a try_delay_till > self.output_idx)
+                // 如果 use case 为空且仍在延迟窗口内，该 txn 不会被直接选出。
                 assert!(!use_case.is_empty());
 
                 self.use_cases_by_delay.strict_remove(&use_case.delay_key());
@@ -503,9 +492,8 @@ where
             },
         }
 
-        // Notice this function is called after the txn is selected for output due to no delaying
-        // needed, so the account must not have been tracked before, otherwise it wouldn't have been
-        // selected for output.
+        // 该函数只在 txn 无需延迟而被选出后调用，因此 account 必须此前未被跟踪；
+        // 否则它不会绕过延迟队列。
         let new_account = Account::new_empty(account_try_delay_till, input_idx);
         let new_account_delay_key = new_account.delay_key();
         self.accounts.strict_insert(address, new_account);
@@ -513,8 +501,7 @@ where
             .strict_insert(new_account_delay_key, address);
     }
 
-    /// Return the txn back if relevant use case and sender are not subject to delaying. Otherwise,
-    /// Queue it up.
+    /// 如果相关 use case 和 sender 都不需要延迟，则直接返回 txn；否则入队等待。
     pub fn queue_or_return(&mut self, input_idx: InputIdx, txn: Txn) -> Option<Txn> {
         let address = txn.parse_sender();
         let account_opt = self.accounts.get_mut(&address);
@@ -522,7 +509,7 @@ where
         let use_case_opt = self.use_cases.get_mut(&use_case_key);
 
         let account_should_delay = account_opt.as_ref().is_some_and(|account| {
-            !account.is_empty()  // needs delaying due to queued txns under the same account
+            !account.is_empty()  // 同一 account 下已有排队 txn，因此需要延迟。
                     || account.try_delay_till > self.output_idx
         });
         let use_case_should_delay = use_case_opt

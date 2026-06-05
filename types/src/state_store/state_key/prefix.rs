@@ -4,8 +4,10 @@
 use crate::state_store::state_key::{inner::StateKeyTag, StateKey};
 use move_core_types::account_address::AccountAddress;
 
-// Struct for defining prefix of a state key, which can be used for finding all the values with a
-// particular key prefix
+/// state key 前缀定义，可用于查找所有具有特定 key 前缀的值。
+///
+/// 前缀字节必须与 `StateKey::encoded()` 的物理存储编码一致；这保证前缀扫描与底层 KV
+/// 排序/分片使用同一套字节边界。
 #[derive(Clone, Debug)]
 pub struct StateKeyPrefix {
     tag: StateKeyTag,
@@ -17,18 +19,18 @@ impl StateKeyPrefix {
         Self { tag, bytes }
     }
 
-    /// Serializes to bytes for physical storage.
+    /// 序列化为物理存储使用的字节。
     pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
         let mut out = vec![self.tag.clone() as u8];
         out.extend(self.bytes.clone());
         Ok(out)
     }
 
-    /// Checks if the current prefix is a valid prefix of a particular state_key
+    /// 检查当前前缀是否为某个 state_key 的有效前缀。
     pub fn is_prefix(&self, state_key: &StateKey) -> anyhow::Result<bool> {
         let encoded_key = state_key.encoded();
         let encoded_prefix = self.encode()?;
-        // Check if bytes is a sub-vector of encoded key.
+        // 检查前缀字节是否为 encoded key 的前缀切片。
         if encoded_prefix.len() > encoded_key.len() {
             return Ok(false);
         }

@@ -34,8 +34,7 @@ use move_vm_types::code::WithSize;
 use parking_lot::{Mutex, MutexGuard};
 use std::{hash::Hash, ops::Deref, sync::Arc};
 
-/// Raises an alert with the specified message. In case we run in testing mode, instead prints the
-/// message to standard output.
+/// 用指定消息触发告警；测试模式下改为输出到标准输出，避免测试依赖告警基础设施。
 macro_rules! alert_or_println {
     ($($arg:tt)*) => {
         if cfg!(any(test, feature = "testing")) {
@@ -50,25 +49,22 @@ macro_rules! alert_or_println {
 }
 
 #[cfg(fuzzing)]
-/// This snapshot of the global module cache for fuzzing allows comparison of parallel and sequential
-/// executions of the same block. It captures the cache state before the block is executed for the first
-/// time and rolls it back afterwards.
+/// fuzzing 使用的全局模块 hot cache 快照，用于比较同一 block 的并行和顺序执行。
+/// 它在首次执行 block 前捕获 cache 状态，并在执行后回滚。
 pub type ModuleHotCacheSnapshot =
     GlobalModuleCache<ModuleId, CompiledModule, Module, AptosModuleExtension>;
 
-/// Manages module caches and the execution environment, possibly across multiple blocks.
+/// 管理模块 cache 和执行环境，必要时跨多个连续 block 复用。
 pub struct ModuleCacheManager<K, D, V, E> {
-    /// Records the last observed metadata associated with a batch of executed transactions. When a
-    /// new batch of transactions is about to be executed, the associated metadata can be checked
-    /// to ensure that the execution history is linear.
+    /// 记录上一批已执行交易的元数据。下一批交易开始前会用它检查执行历史是否连续，避免把
+    /// 非线性的状态切片复用到同一个 hot cache 生命周期中。
     transaction_slice_metadata: TransactionSliceMetadata,
 
-    /// The execution environment, initially set to [None]. The environment, as long as it does not
-    /// change, can be kept for multiple block executions.
+    /// 当前执行环境，初始为 [None]。只要链上配置和 verifier 环境不变，就可以跨多个 block
+    /// 复用。
     environment: Option<AptosEnvironment>,
-    /// Module cache, initially empty, that can be used for parallel block execution. It is the
-    /// responsibility of [ModuleCacheManager] to ensure it stays in sync with the environment and
-    /// the state.
+    /// 并行 block 执行可使用的模块 hot cache，初始为空。manager 负责保证它与执行环境和状态
+    /// 切片保持同步。
     module_cache: GlobalModuleCache<K, D, V, E>,
 }
 
@@ -78,7 +74,7 @@ where
     V: Deref<Target = Arc<D>>,
     E: WithSize,
 {
-    /// Returns a new instance of [ModuleCacheManager].
+    /// 返回一个处于空 cache、未知元数据状态的新 manager。
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
@@ -88,29 +84,28 @@ where
         }
     }
 
-    /// Checks if the manager is ready for execution. That is:
-    ///   1. If previously recorded transaction metadata is not immediately before, flushes module
-    ///      and environment.
-    ///   2. Sets the metadata to the new one.
-    ///   3. Checks if environment is set and is the same. If not, resets it. Module caches are
-    ///      flushed in case of resets.
-    ///   4. Checks sizes of type and module caches. If they are too large, caches are flushed.
+    /// 检查 manager 是否可用于即将执行的交易切片。
+    ///
+    /// 处理顺序：
+    /// 1. 如果上一批交易元数据不是当前切片的直接前驱，清空模块 cache 和执行环境。
+    /// 2. 记录新的切片元数据。
+    /// 3. 检查执行环境是否已设置且仍一致；发生变化时重建环境并清空模块 cache。
+    /// 4. 检查 type/module/layout 等 cache 大小，超过本地配置上限时清空对应 cache。
     fn check_ready(
         &mut self,
         storage_environment: AptosEnvironment,
         config: &BlockExecutorModuleCacheLocalConfig,
         transaction_slice_metadata: TransactionSliceMetadata,
     ) -> Result<(), VMStatus> {
-        // If we execute non-consecutive sequence of transactions, we need to flush everything.
+        // 非连续交易切片不能共享 hot cache，否则可能把旧状态版本的模块带入新执行。
         if !transaction_slice_metadata.is_immediately_after(&self.transaction_slice_metadata) {
             self.module_cache.flush_all_caches();
             self.environment = None;
         }
-        // Record the new metadata for this slice of transactions.
+        // 记录当前交易切片元数据，供下一次 check_ready 判断连续性。
         self.transaction_slice_metadata = transaction_slice_metadata;
 
-        // Next, check the environment. If the current environment has not been set, or is
-        // different, we reset it to the new one, and flush the module cache.
+        // 然后检查执行环境。未设置或与存储读出的环境不一致时，重置环境并清空模块 cache。
         let environment_requires_update = self.environment.as_ref() != Some(&storage_environment);
         if environment_requires_update {
             if storage_environment.gas_feature_version() >= RELEASE_V1_34 {
@@ -118,8 +113,7 @@ where
                     e.verifier_config_hash() != storage_environment.verifier_config_hash()
                 });
                 if flush_verifier_cache {
-                    // Additionally, if the verifier config changes, we flush static verifier cache
-                    // as well.
+                    // verifier 配置变化时，Move VM 静态 verifier cache 也必须一起清空。
                     RuntimeEnvironment::flush_verified_module_cache();
                 }
             }
@@ -148,9 +142,8 @@ where
             || num_interned_tys > config.max_interned_tys
             || num_interned_ty_vecs > config.max_interned_ty_vecs
         {
-            // If there are too many interned entries in any of the cache, flush all caches.
-            // This is very important because some caches may store interned data from caches
-            // that are being flushed.
+            // 任一 intern cache 过大时清空全部 runtime/cache 状态。某些 cache 会保存来自其他
+            // intern pool 的数据引用，局部清空会留下跨 pool 的陈旧派生结果。
             runtime_environment.flush_all_caches();
             self.module_cache.flush_all_caches();
         }
@@ -159,12 +152,12 @@ where
         GLOBAL_MODULE_CACHE_SIZE_IN_BYTES.set(module_cache_size_in_bytes as i64);
         GLOBAL_MODULE_CACHE_NUM_MODULES.set(self.module_cache.num_modules() as i64);
 
-        // If module cache stores too many modules, flush everything (including layouts).
+        // 模块 hot cache 超出大小上限时，连同 layout 一起清空。
         if module_cache_size_in_bytes > config.max_module_cache_size_in_bytes {
             self.module_cache.flush_all_caches();
         }
 
-        // If there are too many layouts: flush only them.
+        // layout 条目过多时只清空 layout cache，保留 verified module hot cache。
         let num_layout_entries = self.module_cache.num_cached_layouts();
         GLOBAL_LAYOUT_CACHE_NUM_ENTRIES.set(num_layout_entries as i64);
         if num_layout_entries > config.max_layout_cache_size {
@@ -175,14 +168,16 @@ where
     }
 }
 
-/// Module cache manager used by Aptos block executor. Ensures that only one thread has exclusive
-/// access to it at a time.
+/// Aptos block executor 使用的模块 cache manager。
+///
+/// 外层 `Mutex` 保证同一时间只有一个执行入口能独占更新环境和全局模块 cache；拿不到锁的执行
+/// 会退回线程本地空 cache，不阻塞其他 block 执行。
 pub struct AptosModuleCacheManager {
     inner: Mutex<ModuleCacheManager<ModuleId, CompiledModule, Module, AptosModuleExtension>>,
 }
 
 impl AptosModuleCacheManager {
-    /// Returns a new manager in its default (empty) state.
+    /// 返回默认空状态的 manager。
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
@@ -190,16 +185,17 @@ impl AptosModuleCacheManager {
         }
     }
 
-    /// Tries to lock the manager. If succeeds, checks if the manager (caches, environment, etc.)
-    /// is ready for execution and updates states. If fails, [AptosModuleCacheManagerGuard::None]
-    /// is returned with an empty module cache.
+    /// 尝试锁住 manager。
+    ///
+    /// 成功后会检查并刷新 cache/环境状态；失败时返回带空模块 cache 的
+    /// [AptosModuleCacheManagerGuard::None]，让执行继续走无共享 hot cache 的路径。
     fn try_lock_inner(
         &self,
         state_view: &impl StateView,
         config: &BlockExecutorModuleCacheLocalConfig,
         transaction_slice_metadata: TransactionSliceMetadata,
     ) -> Result<AptosModuleCacheManagerGuard<'_>, VMStatus> {
-        // Get the current environment from storage.
+        // 从 storage view 读取当前执行环境。
         let storage_environment =
             AptosEnvironment::new_with_delayed_field_optimization_enabled(&state_view);
 
@@ -211,8 +207,7 @@ impl AptosModuleCacheManager {
             None => {
                 alert_or_println!("Locking module cache manager failed, fallback to empty caches");
 
-                // If this is true, we failed to acquire a lock, and so default storage environment
-                // and empty (thread-local) module caches will be used.
+                // 获取锁失败时使用当前 storage environment 和空的线程本地模块 cache。
                 AptosModuleCacheManagerGuard::None {
                     environment: storage_environment,
                     module_cache: GlobalModuleCache::empty(),
@@ -221,8 +216,10 @@ impl AptosModuleCacheManager {
         })
     }
 
-    /// Tries to lock the manager using [AptosModuleCacheManager::try_lock_inner]. Additionally, if
-    /// the module cache is empty, can prefetch Aptos framework into it.
+    /// 通过 [AptosModuleCacheManager::try_lock_inner] 获取 guard。
+    ///
+    /// 如果模块 cache 为空且配置开启预取，会把 Aptos framework 预加载进 hot cache，降低冷启动
+    /// 成本。
     pub fn try_lock(
         &self,
         state_view: &impl StateView,
@@ -231,9 +228,8 @@ impl AptosModuleCacheManager {
     ) -> Result<AptosModuleCacheManagerGuard<'_>, VMStatus> {
         let mut guard = self.try_lock_inner(state_view, config, transaction_slice_metadata)?;
 
-        // To avoid cold starts, fetch the framework code. This ensures the state with 0 modules
-        // cached is not possible for block execution (as long as the config enables the framework
-        // prefetch).
+        // 为避免冷启动，预取 framework code。只要配置开启预取，block 执行就不会以 0 模块
+        // hot cache 开始。
         if guard.module_cache().num_modules() == 0 && config.prefetch_framework_code {
             prefetch_aptos_framework(state_view, &mut guard).map_err(|err| {
                 alert_or_println!("Failed to load Aptos framework to module cache: {:?}", err);
@@ -245,17 +241,18 @@ impl AptosModuleCacheManager {
     }
 }
 
-/// A guard that can be acquired from [AptosModuleCacheManager]. Variants represent successful and
-/// no-successful lock acquisition.
+/// 从 [AptosModuleCacheManager] 获取的 guard。
+///
+/// 两个变体分别表示成功持有共享 manager 锁，以及获取失败后使用临时空 cache 的 fallback。
 pub enum AptosModuleCacheManagerGuard<'a> {
-    /// Holds the guard to the [AptosModuleCacheManager], and has exclusive access to it.
+    /// 持有 [AptosModuleCacheManager] 的锁，对共享环境和模块 cache 具有独占访问权。
     Guard {
         guard: MutexGuard<
             'a,
             ModuleCacheManager<ModuleId, CompiledModule, Module, AptosModuleExtension>,
         >,
     },
-    /// Either there is no [AptosModuleCacheManager], or acquiring the lock for it failed.
+    /// 没有可用 manager，或获取锁失败；此时环境和模块 cache 只属于当前执行。
     None {
         environment: AptosEnvironment,
         module_cache: GlobalModuleCache<ModuleId, CompiledModule, Module, AptosModuleExtension>,
@@ -263,7 +260,7 @@ pub enum AptosModuleCacheManagerGuard<'a> {
 }
 
 impl AptosModuleCacheManagerGuard<'_> {
-    /// Returns the references to the environment. If environment is not set, panics.
+    /// 返回执行环境引用。`Guard` 变体要求环境已经设置，否则说明 manager 状态不变量被破坏。
     pub fn environment(&self) -> &AptosEnvironment {
         use AptosModuleCacheManagerGuard::*;
         match self {
@@ -275,7 +272,7 @@ impl AptosModuleCacheManagerGuard<'_> {
         }
     }
 
-    /// Returns the references to the module cache.
+    /// 返回模块 cache 引用。
     pub fn module_cache(
         &self,
     ) -> &GlobalModuleCache<ModuleId, CompiledModule, Module, AptosModuleExtension> {
@@ -286,7 +283,7 @@ impl AptosModuleCacheManagerGuard<'_> {
         }
     }
 
-    /// Returns the mutable references to the module cache.
+    /// 返回模块 cache 的可变引用；只有持有 guard 或临时 fallback cache 时才允许修改。
     pub fn module_cache_mut(
         &mut self,
     ) -> &mut GlobalModuleCache<ModuleId, CompiledModule, Module, AptosModuleExtension> {
@@ -297,16 +294,14 @@ impl AptosModuleCacheManagerGuard<'_> {
         }
     }
 
-    /// A guard in [AptosModuleCacheManagerGuard::None] state with empty module cache and default
-    /// environment. Use for testing only.
+    /// 构造带空模块 cache 和默认环境的 [AptosModuleCacheManagerGuard::None]，仅供测试使用。
     #[cfg(test)]
     pub(crate) fn none() -> Self {
         use aptos_types::state_store::MockStateView;
         Self::none_for_state_view(&MockStateView::empty())
     }
 
-    /// A guard in [AptosModuleCacheManagerGuard::None] state with empty module cache and the
-    /// environment initialized based on the provided state. Use for testing only.
+    /// 构造带空模块 cache、且环境来自指定 state view 的 `None` guard，仅供测试使用。
     #[cfg(test)]
     pub(crate) fn none_for_state_view(state_view: &impl StateView) -> Self {
         AptosModuleCacheManagerGuard::None {
@@ -315,34 +310,30 @@ impl AptosModuleCacheManagerGuard<'_> {
         }
     }
 
-    /// Takes a shallow snapshot of the current global module cache (hot cache).
-    /// Only available under fuzzing. The snapshot shares underlying Arc module code.
+    /// 对当前全局模块 hot cache 做浅快照，仅 fuzzing 可用。快照与原 cache 共享底层 `Arc`
+    /// 模块 code。
     #[cfg(fuzzing)]
     pub fn snapshot_hot_cache(&self) -> ModuleHotCacheSnapshot {
         self.module_cache().clone_for_fuzzing()
     }
 
-    /// Rolls back the global module cache to a previously captured snapshot.
-    /// Only available under fuzzing.
+    /// 将全局模块 hot cache 回滚到先前捕获的快照，仅 fuzzing 可用。
     #[cfg(fuzzing)]
     pub fn rollback_hot_cache(&mut self, snapshot: ModuleHotCacheSnapshot) {
         *self.module_cache_mut() = snapshot;
     }
 }
 
-/// If Aptos framework exists, loads "transaction_validation.move" and all its transitive
-/// dependencies from storage into provided module cache. If loading fails for any reason, a panic
-/// error is returned.
+/// 如果 Aptos framework 存在，则从 storage 加载 `transaction_validation.move` 及其传递依赖，
+/// 并写入给定模块 cache。任何加载失败都会返回 panic error。
 fn prefetch_aptos_framework(
     state_view: &impl StateView,
     guard: &mut AptosModuleCacheManagerGuard,
 ) -> Result<(), PanicError> {
     let code_storage = state_view.as_aptos_code_storage(guard.environment());
 
-    // INVARIANT:
-    //   If framework code exists in storage, the transitive closure will be verified and cached to
-    //   avoid cold starts. From metering perspective, all modules are at special addresses, so we
-    //   do not need to meter anything.
+    // 不变量：如果 storage 中存在 framework code，会验证并缓存其传递闭包以避免冷启动。
+    // 从 metering 角度看，这些模块都位于特殊地址，因此这里不需要计费。
     cfg_if! {
         if #[cfg(fuzzing)] {
             let maybe_loaded = code_storage
@@ -360,8 +351,7 @@ fn prefetch_aptos_framework(
     }
 
     if maybe_loaded.is_some() {
-        // Framework must have been loaded. Drain verified modules from local cache into
-        // global cache.
+        // framework 已经加载；把 code storage 本地 cache 中的 verified modules 转存到全局 cache。
         let verified_module_code_iter = code_storage.into_verified_module_code_iter()?;
         guard
             .module_cache_mut()
@@ -509,7 +499,7 @@ mod test {
     }
 
     fn state_view_with_changed_feature_flag(feature_flag: FeatureFlag) -> MockStateView<StateKey> {
-        // Tweak feature flags to force a different config.
+        // 调整 feature flag，强制构造一个不同的执行环境配置。
         let mut features = Features::default();
 
         if features.is_enabled(feature_flag) {
@@ -544,7 +534,7 @@ mod test {
             max_interned_module_ids: 100,
         };
 
-        // Populate the cache for testing.
+        // 填充 cache，供后续刷新场景验证。
         manager
             .module_cache
             .insert(0, mock_verified_code(0, MockExtension::new(8)));
@@ -555,7 +545,7 @@ mod test {
             .module_cache
             .insert(2, mock_verified_code(2, MockExtension::new(8)));
 
-        // Case 1: Initial set-up, modules should not be cached. Metadata and environment are set.
+        // 场景 1：首次设置时旧模块不能保留，但元数据和环境会被设置。
         let metadata_1 = TransactionSliceMetadata::block_from_u64(0, 1);
         assert_ok!(manager.check_ready(AptosEnvironment::new(&state_view), &config, metadata_1));
         assert_eq!(manager.transaction_slice_metadata, metadata_1);
@@ -572,7 +562,7 @@ mod test {
             .insert(1, mock_verified_code(1, MockExtension::new(8)));
         assert_eq!(manager.module_cache.num_modules(), 2);
 
-        // Case 2: Different metadata => cache is flushed. Here we pass a deep copy of environment.
+        // 场景 2：元数据不连续会清空 cache；这里传入的是等价环境的深拷贝。
         let metadata_2 = TransactionSliceMetadata::block_from_u64(2, 3);
         assert_ok!(manager.check_ready(AptosEnvironment::new(&state_view), &config, metadata_2));
         assert_eq!(manager.transaction_slice_metadata, metadata_2);
@@ -597,8 +587,7 @@ mod test {
             .insert(3, mock_verified_code(3, MockExtension::new(8)));
         assert_eq!(manager.module_cache.num_modules(), 4);
 
-        // Case 3: Metadata follows immediately after and environment is the same. Cache is not
-        //         flushed.
+        // 场景 3：元数据连续且环境一致，cache 不应被清空。
         let metadata_3 = TransactionSliceMetadata::block_from_u64(3, 4);
         assert!(metadata_3.is_immediately_after(&metadata_2));
 
@@ -615,7 +604,7 @@ mod test {
         assert_eq!(manager.module_cache.num_modules(), 5);
         assert_eq!(manager.module_cache.size_in_bytes(), 40);
 
-        // Case 4: Too many modules cached.
+        // 场景 4：模块 hot cache 超过大小上限。
         let metadata_4 = TransactionSliceMetadata::block_from_u64(4, 5);
         assert!(metadata_4.is_immediately_after(&metadata_3));
 
@@ -633,7 +622,7 @@ mod test {
             .insert(1, mock_verified_code(1, MockExtension::new(8)));
         assert_eq!(manager.module_cache.num_modules(), 2);
 
-        // Case 5: Environment changes.
+        // 场景 5：执行环境发生变化。
         let metadata_5 = TransactionSliceMetadata::block_from_u64(5, 6);
         assert!(metadata_5.is_immediately_after(&metadata_4));
 
@@ -658,7 +647,7 @@ mod test {
         assert_eq!(manager.module_cache.num_modules(), 2);
         assert_eq!(manager.module_cache.size_in_bytes(), 16);
 
-        // Case 6: Type cache is too large.
+        // 场景 6：type cache 超过大小上限。
         let metadata_6 = TransactionSliceMetadata::block_from_u64(6, 5);
         assert!(metadata_6.is_immediately_after(&metadata_5));
 
@@ -683,7 +672,7 @@ mod test {
         let metadata_1 = TransactionSliceMetadata::block_from_u64(0, 1);
         assert_ok!(manager.check_ready(AptosEnvironment::new(&state_view), &config, metadata_1));
 
-        // Populate caches with 3 modules.
+        // 用 3 个模块填充模块 cache。
         manager
             .module_cache
             .insert(0, mock_verified_code(0, MockExtension::new(8)));
@@ -695,7 +684,7 @@ mod test {
             .insert(2, mock_verified_code(2, MockExtension::new(8)));
         assert_eq!(manager.module_cache.num_modules(), 3);
 
-        // 3 modules, 3 structs.
+        // 准备 3 个模块标识和 3 个 struct 标识。
         add_module_identifier(&mut manager, "foo");
         add_module_identifier(&mut manager, "bar");
         let idx = add_struct_identifier(&mut manager, "A");
@@ -709,7 +698,7 @@ mod test {
         let num_interned_tys_before = runtime_environment.ty_pool().num_interned_tys();
         let num_interned_ty_vecs_before = runtime_environment.ty_pool().num_interned_ty_vecs();
 
-        // Add 3 types and 3 type vectors.
+        // 额外加入 3 个 type 和 3 个 type vector。
         runtime_environment
             .ty_pool()
             .intern_ty_args(&[Type::Vector(triomphe::Arc::new(Type::Signer)), Type::U8]);
@@ -868,7 +857,7 @@ mod test {
                 move || {
                     let guard = assert_ok!(manager.try_lock_inner(&state_view, &config, metadata));
 
-                    // Wait for all threads to complete.
+                    // 等所有线程都完成 try_lock_inner，再统计成功持有共享锁的数量。
                     counter.fetch_add(1, Ordering::SeqCst);
                     loop {
                         if counter.load(Ordering::SeqCst) == num_threads as u64 {
@@ -892,11 +881,11 @@ mod test {
     #[test]
     fn test_snapshot_and_rollback_hot_cache() {
         use std::sync::Arc;
-        // Use a real state with framework so we can populate the hot cache with verified modules
+        // 使用包含 framework 的真实状态，确保 hot cache 能填入 verified modules。
         let state_view = InMemoryStateStore::from_head_genesis();
         let mut guard = AptosModuleCacheManagerGuard::none_for_state_view(&state_view);
 
-        // Prefetch Aptos framework into the hot cache
+        // 将 Aptos framework 预取到 hot cache。
         assert!(prefetch_aptos_framework(&state_view, &mut guard).is_ok());
         assert!(guard.module_cache().num_modules() > 0);
 
@@ -904,12 +893,12 @@ mod test {
         let size_before = guard.module_cache().size_in_bytes();
         let count_before = guard.module_cache().num_modules();
 
-        // Mutate: mark a known framework module as overridden
+        // 变更 cache：清空一个已知 framework 模块所在的 hot cache。
         let tx_val_id = ModuleId::new(
             AccountAddress::ONE,
             Identifier::new("transaction_validation").unwrap(),
         );
-        // Ensure it's present before mutation
+        // 变更前确认目标模块存在。
         let module = guard
             .module_cache()
             .get(&tx_val_id)
@@ -920,7 +909,7 @@ mod test {
         assert_ne!(guard.module_cache().size_in_bytes(), size_before);
         assert_ne!(guard.module_cache().num_modules(), count_before);
 
-        // Rollback and verify restored state
+        // 回滚并验证 cache 状态已恢复。
         guard.rollback_hot_cache(snapshot);
 
         assert_eq!(guard.module_cache().size_in_bytes(), size_before);

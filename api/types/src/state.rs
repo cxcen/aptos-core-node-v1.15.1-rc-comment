@@ -5,7 +5,9 @@ use crate::HexEncodedBytes;
 use poem_openapi::Object;
 use serde::{Deserialize, Serialize};
 
-/// Table Item request for the GetTableItemRaw API
+/// 原始 state value 读取请求。
+///
+/// `key` 是十六进制编码的 StateKey 字节，API 不在此结构中按 Move type 解码状态值。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct RawStateValueRequest {
     pub key: HexEncodedBytes,

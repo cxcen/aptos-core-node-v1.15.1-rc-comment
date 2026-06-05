@@ -15,6 +15,9 @@ use std::{
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// 区块收尾交易载荷。
+///
+/// V0 只携带持久化的区块结束信息；V1 额外携带热状态预热候选和费用分配信息。
 pub enum BlockEpiloguePayload {
     V0 {
         block_id: HashValue,
@@ -45,9 +48,10 @@ impl BlockEpiloguePayload {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// 区块费用分配信息。
 pub enum FeeDistribution {
     V0 {
-        // Validator index -> Octa
+        // 验证者索引 -> Octa 金额。
         amount: BTreeMap<u64, u64>,
     },
 }
@@ -60,15 +64,16 @@ impl FeeDistribution {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// 区块结束时的资源消耗摘要。
 pub enum BlockEndInfo {
     V0 {
-        /// Whether block gas limit was reached
+        /// 区块是否触达 gas 上限。
         block_gas_limit_reached: bool,
-        /// Whether block output limit was reached
+        /// 区块是否触达输出大小上限。
         block_output_limit_reached: bool,
-        /// Total gas_units block consumed
+        /// 区块消耗的总 gas units。
         block_effective_block_gas_units: u64,
-        /// Total output size block produced
+        /// 区块产生的近似总输出大小。
         block_approx_output_size: u64,
     },
 }
@@ -103,14 +108,17 @@ impl BlockEndInfo {
     }
 }
 
-/// Wrapper type to temporarily host the hot_state_ops which will not serialize until
-/// the hot state is made entirely deterministic
+/// 临时承载 hot_state_ops 的包装类型。
+///
+/// 在热状态完全确定化之前，热状态操作不会被序列化；持久化边界仍然只包含内部的
+/// `BlockEndInfo`，避免把非确定性的热状态淘汰/预热信息写入共识可见输出。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TBlockEndInfoExt<Key: Debug + Ord> {
     inner: BlockEndInfo,
     to_make_hot: BTreeSet<Key>,
 }
 
+/// 使用标准 `StateKey` 的区块结束扩展信息。
 pub type BlockEndInfoExt = TBlockEndInfoExt<StateKey>;
 
 impl<Key: Debug + Ord> TBlockEndInfoExt<Key> {
@@ -161,8 +169,8 @@ impl<Key: Debug + Ord> Arbitrary for TBlockEndInfoExt<Key> {
     type Strategy = BoxedStrategy<Self>;
 
     fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
-        // TODO(HotState): it's used in db tests (encode/decode), so we need to make sure that
-        // serializing the data and then deserializing it reproduces the original value.
+        // TODO(HotState): 该类型用于数据库编解码测试，因此需要确保序列化再反序列化后
+        // 可以复原原始值。
         any::<BlockEndInfo>()
             .prop_map(|inner| Self::new(inner, BTreeSet::new()))
             .boxed()

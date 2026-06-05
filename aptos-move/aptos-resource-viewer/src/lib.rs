@@ -1,9 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Allows to view detailed on-chain information from modules and resources.
-//! The library is not supposed to be used for runtime (e.g., in the VM), but
-//! rather in "static" contexts, such as indexer, DB, etc.
+//! 提供从链上模块和资源字节中查看详细 Move 信息的工具层能力。
+//! 这个 crate 面向 indexer、DB 读取、诊断等“静态”上下文；它不属于 VM
+//! runtime 执行路径，也不应被事务执行逻辑依赖。这里会通过 `StateView`
+//! 读取模块字节并做反序列化/注解展示，但不会承担运行时校验或执行语义。
 
 pub mod module_view;
 
@@ -31,7 +32,7 @@ impl<'a, S: StateView> AptosValueAnnotator<'a, S> {
         Self(MoveValueAnnotator::new(view))
     }
 
-    /// Collect information about tables contained in the value represented by the blob.
+    /// 收集 `blob` 表示的值中包含的 table 信息，用于资源查看和离线展示。
     pub fn collect_table_info(
         &self,
         ty_tag: &TypeTag,
@@ -59,8 +60,8 @@ impl<'a, S: StateView> AptosValueAnnotator<'a, S> {
     pub fn view_resource_group_member(&self, tag: &StructTag) -> Option<StructTag> {
         match self.view_module(&tag.module_id()) {
             Ok(Some(module)) => get_resource_group_member_from_metadata(tag, &module.metadata),
-            // Even if module does not exist, we do not return an error but instead
-            // say that the group tag does not exist.
+            // 即使模块不存在，也不把它提升为错误；静态查看场景只回答该
+            // resource group tag 目前无法解析为成员。
             _ => None,
         }
     }

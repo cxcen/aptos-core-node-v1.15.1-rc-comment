@@ -51,19 +51,20 @@ fn create_signature_aggregator(
     sig_aggregator
 }
 
-// we differentiate buffer items at different stages
-// for better code readability
+// 按 pipeline 阶段区分 buffer item，避免同一个结构在 ordered/executed/signed/aggregated
+// 之间混用字段。状态转换只消费 self，保证旧阶段数据不会被继续使用。
 pub struct OrderedItem {
     pub unverified_votes: HashMap<Author, CommitVote>,
-    // This can happen in the fast forward sync path, where we can receive the commit proof
-    // from peers.
+    // fast forward sync 路径可能直接从 peer 收到 commit proof。
     pub commit_proof: Option<LedgerInfoWithSignatures>,
     pub ordered_blocks: Vec<Arc<PipelinedBlock>>,
     pub ordered_proof: LedgerInfoWithSignatures,
 }
 
 pub struct ExecutedItem {
+    /// 已完成执行但还没有本地 commit vote 签名的 block 序列。
     pub executed_blocks: Vec<Arc<PipelinedBlock>>,
+    /// 从已收到的 commit votes 聚合出的部分证明；未达到 quorum 时继续停留在 Executed/Signed。
     pub partial_commit_proof: SignatureAggregator<LedgerInfo>,
     pub commit_info: BlockInfo,
     pub ordered_proof: LedgerInfoWithSignatures,
@@ -73,6 +74,7 @@ pub struct SignedItem {
     pub executed_blocks: Vec<Arc<PipelinedBlock>>,
     pub partial_commit_proof: SignatureAggregator<LedgerInfo>,
     pub commit_vote: CommitVote,
+    /// commit vote reliable broadcast 的 drop guard；item 被推进/删除时 drop 会停止对应重播任务。
     pub rb_handle: Option<(Instant, DropGuard)>,
 }
 
@@ -82,9 +84,13 @@ pub struct AggregatedItem {
 }
 
 pub enum BufferItem {
+    /// 已排序但未执行；可暂存未来 commit decision 或尚未验证的 commit votes。
     Ordered(Box<OrderedItem>),
+    /// 已执行，等待安全规则签名或更多 commit votes。
     Executed(Box<ExecutedItem>),
+    /// 已签本地 commit vote，等待 quorum 或外部 commit decision。
     Signed(Box<SignedItem>),
+    /// 已聚合 commit proof，buffer manager 应尽快从 buffer 弹出并送往 persisting phase。
     Aggregated(Box<AggregatedItem>),
 }
 
@@ -110,7 +116,7 @@ impl BufferItem {
         }))
     }
 
-    // pipeline functions
+    // pipeline 阶段推进函数。
     pub fn advance_to_executed_or_aggregated(
         self,
         executed_blocks: Vec<Arc<PipelinedBlock>>,
@@ -118,6 +124,9 @@ impl BufferItem {
         epoch_end_timestamp: Option<u64>,
         order_vote_enabled: bool,
     ) -> Self {
+        // Ordered -> Executed/Aggregated 是执行完成后的唯一入口。
+        // 如果 fast forward 已经带来 commit proof，仍必须先确认 executed commit_info 匹配，
+        // 因为 commit decision 不能替代本地执行结果。
         match self {
             Self::Ordered(ordered_item) => {
                 let OrderedItem {
@@ -144,8 +153,7 @@ impl BufferItem {
                     _ => (),
                 }
                 if let Some(commit_proof) = commit_proof {
-                    // We have already received the commit proof in fast forward sync path,
-                    // we can just use that proof and proceed to aggregated
+                    // fast forward 路径可能先收到 commit proof；执行完成并匹配后即可进入 Aggregated。
                     assert_eq!(commit_proof.commit_info().clone(), commit_info);
                     debug!(
                         "{} advance to aggregated from ordered",
@@ -203,7 +211,8 @@ impl BufferItem {
                     ..
                 } = *executed_item;
 
-                // we don't add the signature here, it'll be added when receiving the commit vote from self
+                // 本地签名先形成要广播的 commit vote；真正加入 partial_commit_proof
+                // 仍走收到 self vote 的路径，和远端 vote 使用同一套校验/聚合逻辑。
                 let commit_vote = CommitVote::new_with_signature(
                     author,
                     partial_commit_proof.data().clone(),
@@ -227,8 +236,10 @@ impl BufferItem {
         }
     }
 
-    /// this function assumes block id matches and the validity of ledger_info and that it has the voting power
-    /// it returns an updated item
+    /// 假设调用方已经确认 block id 匹配、ledger info 有效且签名权重满足 quorum。
+    ///
+    /// commit decision 可以早于执行或签名到达：Ordered 阶段只能暂存，Executed/Signed 阶段可在
+    /// commit_info 匹配后直接进入 Aggregated。它不跳过执行阶段。
     pub fn try_advance_to_aggregated_with_ledger_info(
         self,
         commit_proof: LedgerInfoWithSignatures,
@@ -275,7 +286,7 @@ impl BufferItem {
                     .ordered_proof
                     .commit_info()
                     .match_ordered_only(commit_proof.commit_info()));
-                // can't aggregate it without execution, only store the signatures
+                // 还没有执行结果时不能 aggregate，只能暂存 commit decision，等待执行完成后再校验匹配。
                 debug!(
                     "{} received commit decision in ordered stage",
                     commit_proof.commit_info()
@@ -292,6 +303,8 @@ impl BufferItem {
     }
 
     pub fn try_advance_to_aggregated(self, validator: &ValidatorVerifier) -> Self {
+        // 新增 commit vote 后尝试聚合 commit proof。验证通过才会进入 Aggregated；
+        // ProofOfStore/ordering proof 均不能替代这里的 commit proof。
         match self {
             Self::Signed(signed_item) => {
                 if signed_item
@@ -347,7 +360,7 @@ impl BufferItem {
         }
     }
 
-    // generic functions
+    // 通用访问函数。
     pub fn get_blocks(&self) -> &Vec<Arc<PipelinedBlock>> {
         match self {
             Self::Ordered(ordered) => &ordered.ordered_blocks,
@@ -382,10 +395,8 @@ impl BufferItem {
                     .commit_info()
                     .match_ordered_only(target_commit_info)
                 {
-                    // we optimistically assume the vote will be valid in the future.
-                    // when advancing to executed item, we will check if the sigs are valid.
-                    // each author at most stores a single sig for each item,
-                    // so an adversary will not be able to flood our memory.
+                    // Ordered 阶段还没有最终 commit_info，只能按 ordered-only 匹配暂存未验证 vote。
+                    // 推进到 Executed 时会重新验证签名；每个 author 只保留一票，限制内存占用。
                     ordered.unverified_votes.insert(author, vote);
                     return Ok(());
                 }
@@ -405,8 +416,8 @@ impl BufferItem {
                 }
             },
             Self::Aggregated(aggregated) => {
-                // we do not need to do anything for aggregated
-                // but return true is helpful to stop the outer loop early
+                // Aggregated 阶段已经有 commit proof，不需要再更新状态；
+                // 匹配时直接返回成功，帮助外层循环提前停止。
                 if aggregated.commit_proof.commit_info() == target_commit_info {
                     return Ok(());
                 }

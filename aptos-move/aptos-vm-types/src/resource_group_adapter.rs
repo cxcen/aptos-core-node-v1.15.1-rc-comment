@@ -16,11 +16,12 @@ use std::{
     fmt::Debug,
 };
 
-/// Corresponding to different gas features, methods for counting the 'size' of a
-/// resource group. None leads to 0, while AsBlob provides the group size as the
-/// size of the serialized blob of the BTreeMap corresponding to the group.
-/// For AsSum, the size is summed for each resource contained in the group (of
-/// the resource blob, and its corresponding tag, when serialized)
+/// 不同 gas feature 下 resource group 的 size 计量方式。
+///
+/// `None` 表示旧版本不对 group size 计费，始终返回 0；`AsBlob` 使用整个 group 对应
+/// `BTreeMap` blob 的序列化长度；`AsSum` 把 group 内每个成员资源的 tag 和 blob 序列化大小相加。
+/// `AsSum` 是拆分 resource group 写入所需的口径，因为 executor 需要在成员级更新后仍能推导
+/// group 级 storage pricing。
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub enum GroupSizeKind {
     None,
@@ -36,7 +37,7 @@ impl GroupSizeKind {
         if resource_groups_split_in_vm_change_set_enabled {
             GroupSizeKind::AsSum
         } else if gas_feature_version >= 9 {
-            // Keep old caching behavior for replay.
+            // replay 需要保留旧缓存行为和旧 size 口径。
             GroupSizeKind::AsBlob
         } else {
             GroupSizeKind::None
@@ -56,7 +57,7 @@ pub fn group_tagged_resource_size<T: Serialize + Clone + Debug>(
     })? + bcs_size_of_byte_array(value_byte_len)) as u64)
 }
 
-/// Utility method to compute the size of the group as GroupSizeKind::AsSum.
+/// 按 `GroupSizeKind::AsSum` 口径计算 group size。
 pub fn group_size_as_sum<T: Serialize + Clone + Debug>(
     mut group: impl Iterator<Item = (T, usize)>,
 ) -> PartialVMResult<ResourceGroupSize> {
@@ -102,15 +103,13 @@ fn test_group_size_same_as_bcs() {
     }
 }
 
-/// Handles the resolution of ResourceGroupView interfaces. If the gas feature version is
-/// sufficiently new (corresponding to GroupSizeKind::AsSum), maybe_resource_group_view will
-/// be used first, if set (this way, block executor provides the new resolution behavior).
+/// `ResourceGroupView` 接口的适配层。
 ///
-/// If gas feature corresponding to AsSum is not enabled, maybe_resource_group_view is set
-/// to None in any case, as block executor does not support older gas charging behavior.
-/// When maybe_resource_group_view is None, group view resolution happens based on the
-/// resource view interfaces, with an underlying cache. The cache is for efficiency, but
-/// also released to the session for older feature versions (needed to prepare VM output).
+/// 当 gas feature 已支持 `GroupSizeKind::AsSum` 且上层 resolver 声明自己具备 split change set
+/// 能力时，读取会优先转发到 `maybe_resource_group_view`，由 BlockExecutor 提供可验证的成员级视图。
+/// 若 feature 或 resolver 能力不足，则回退到普通 `TResourceView`，把整个 group blob 读入本地 cache。
+/// 这个 cache 既是效率优化，也是旧版本 VM output 构造的一部分：旧路径需要把 group 的完整内容释放给
+/// session，以便最终合并成单个 storage `WriteOp`。
 pub struct ResourceGroupAdapter<'r> {
     maybe_resource_group_view: Option<&'r dyn ResourceGroupView>,
     resource_view: &'r dyn TResourceView<Key = StateKey, Layout = MoveTypeLayout>,
@@ -125,22 +124,17 @@ impl<'r> ResourceGroupAdapter<'r> {
         gas_feature_version: u64,
         resource_groups_split_in_vm_change_set_enabled: bool,
     ) -> Self {
-        // when is_resource_groups_split_in_change_set_capable is false,
-        // but resource_groups_split_in_vm_change_set_enabled is true, we still don't set
-        // group_size_kind to GroupSizeKind::AsSum, meaning that
-        // is_resource_groups_split_in_change_set_capable affects gas charging.
-        // Onchain execution always needs to go through capable resolvers.
+        // 即使 `resource_groups_split_in_vm_change_set_enabled` 为 true，只要 resolver 不具备
+        // `is_resource_groups_split_in_change_set_capable`，也不能使用 `GroupSizeKind::AsSum`。
+        // 这意味着 resolver 能力会影响 gas charging；链上执行必须通过具备能力的 resolver。
 
         let group_size_kind = GroupSizeKind::from_gas_feature_version(
             gas_feature_version,
-            // Even if flag is enabled, if we are in non-capable context, we cannot use AsSum,
-            // and split resource groups in the VMChangeSet.
-            // We are not capable if:
-            // - Block contains single PayloadWriteSet::Direct transaction
-            // - we are not executing blocks for a live network in a gas charging context
-            //     (outside of BlockExecutor) i.e. unit tests, view functions, etc.
-            //     In this case, disabled will lead to a different gas behavior,
-            //     but gas is not relevant for those contexts.
+            // flag 开启但上下文不具备能力时，不能使用 AsSum，也不能在 `VMChangeSet` 中拆分
+            // resource groups。常见非能力上下文包括：
+            // - block 只包含单个 `PayloadWriteSet::Direct` 交易；
+            // - 不在 live network 的 BlockExecutor gas charging 上下文中执行，例如单测、view
+            //   functions 等。此时关闭能力可能带来不同 gas 行为，但这些上下文不依赖链上 gas 结果。
             resource_groups_split_in_vm_change_set_enabled
                 && maybe_resource_group_view
                     .is_some_and(|v| v.is_resource_groups_split_in_change_set_capable()),
@@ -159,8 +153,8 @@ impl<'r> ResourceGroupAdapter<'r> {
         self.group_size_kind.clone()
     }
 
-    // Ensures that the resource group at state_key is cached in self.group_cache. Ok(true)
-    // means the resource was already cached, while Ok(false) means it just got cached.
+    // 确保 `group_key` 对应的 resource group 已进入本地 cache。
+    // `Ok(true)` 表示原本已缓存，`Ok(false)` 表示本次刚从 storage view 读取并缓存。
     fn load_to_cache(&self, group_key: &StateKey) -> PartialVMResult<bool> {
         let already_cached = self.group_cache.borrow().contains_key(group_key);
         if already_cached {
@@ -196,13 +190,13 @@ impl<'r> ResourceGroupAdapter<'r> {
         Ok(false)
     }
 
-    // Provides an API without the unnecessary layout parameter.
+    // 提供一个不携带 layout 参数的内部 API；回退路径需要读整个 group blob，不依赖成员 layout。
     fn get_resource_from_group_impl(
         &self,
         group_key: &StateKey,
         resource_tag: &StructTag,
     ) -> PartialVMResult<Option<Bytes>> {
-        // Should only be called when APIs are not forwarded to a GroupView.
+        // 只应在没有转发到 `ResourceGroupView` 的回退路径调用。
         assert!(self.maybe_resource_group_view.is_none());
 
         self.load_to_cache(group_key)?;
@@ -211,15 +205,14 @@ impl<'r> ResourceGroupAdapter<'r> {
             .borrow()
             .get(group_key)
             .expect("Must be cached")
-            .0 // btreemap
+            .0 // 已缓存的 group BTreeMap。
             .get(resource_tag)
             .cloned())
     }
 }
 
-// TODO: Once R-before-W semantics is relaxed in the Move-VM, implement by forwarding
-// to maybe_resource_group_view resource_size_in_group and resource_exists_in_group APIs
-// (and provide corresponding implementation in the Block Executor).
+// TODO: Move VM 放宽 R-before-W 语义后，可以把 `resource_size_in_group` 和
+// `resource_exists_in_group` 转发给 `maybe_resource_group_view`，并在 BlockExecutor 中补上实现。
 impl TResourceGroupView for ResourceGroupAdapter<'_> {
     type GroupKey = StateKey;
     type Layout = MoveTypeLayout;
@@ -290,14 +283,13 @@ impl TResourceGroupView for ResourceGroupAdapter<'_> {
         &self,
     ) -> Option<HashMap<Self::GroupKey, BTreeMap<Self::ResourceTag, Bytes>>> {
         if self.group_size_kind == GroupSizeKind::AsSum {
-            // Clear the cache, but do not return the contents to the caller. This leads to
-            // the VMChangeSet prepared in a new, granular format that the block executor
-            // can handle (combined as a group update at the end).
+            // 新 split 路径不把 cache 内容交还给 Move session，而是清空本地 cache。这样生成的
+            // `VMChangeSet` 会保留成员级写入，BlockExecutor 在末端再把它组合为 group update。
             self.group_cache.borrow_mut().clear();
             None
         } else {
-            // Returning the contents to the caller leads to preparing the VMChangeSet in the
-            // backwards compatible way (containing the whole group update).
+            // 旧路径把 cache 内容交还给调用方，用完整 group 内容准备向后兼容的 `VMChangeSet`，
+            // 即 write set 中包含整个 group update。
             Some(
                 self.group_cache
                     .borrow_mut()
@@ -309,18 +301,16 @@ impl TResourceGroupView for ResourceGroupAdapter<'_> {
     }
 }
 
-// We set SPECULATIVE_EXECUTION_ABORT_ERROR here, as the error can happen due to
-// speculative reads (and in a non-speculative context, e.g. during commit, it
-// is a more serious error and block execution must abort).
-// BlockExecutor is responsible with handling this error.
+// 这里使用 `SPECULATIVE_EXECUTION_ABORT_ERROR`，因为该错误可能来自并行执行中的 speculative reads。
+// 在非 speculative 上下文（例如 commit）出现同样情况则更严重，BlockExecutor 负责把它解释为
+// 需要中止 block execution 的错误边界。
 fn group_size_arithmetics_error() -> PartialVMError {
     PartialVMError::new(StatusCode::SPECULATIVE_EXECUTION_ABORT_ERROR)
         .with_message("Group size arithmetics error while applying updates".to_string())
 }
 
-// Updates a given ResourceGroupSize (an abstract representation allowing the computation
-// of bcs serialized size) size, to reflect the state after removing a resource in a group
-// with size old_tagged_resource_size.
+// 从 `ResourceGroupSize` 中扣除一个成员资源的 tag+blob 大小，得到删除该成员后的 group size。
+// `ResourceGroupSize` 是可推导 BCS 序列化长度的抽象表示，错误通常意味着 speculative 估计失效。
 pub fn decrement_size_for_remove_tag(
     size: &mut ResourceGroupSize,
     old_tagged_resource_size: u64,
@@ -346,9 +336,8 @@ pub fn decrement_size_for_remove_tag(
     }
 }
 
-// Updates a given ResourceGroupSize (an abstract representation allowing the computation
-// of bcs serialized size) size, to reflect the state after adding a resource in a group
-// with size new_tagged_resource_size.
+// 向 `ResourceGroupSize` 增加一个成员资源的 tag+blob 大小，得到新增该成员后的 group size。
+// `Concrete` 口径不能用于成员级增量更新；出现时表示调用路径和 gas feature 能力不匹配。
 pub fn increment_size_for_add_tag(
     size: &mut ResourceGroupSize,
     new_tagged_resource_size: u64,
@@ -374,7 +363,8 @@ pub fn increment_size_for_add_tag(
     }
 }
 
-// Checks an invariant that iff a resource group exists, it must have a > 0 size.
+// 检查 resource group 的存在性和 size 是否一致：存在当且仅当 size 大于 0。
+// 在并行执行中不一致通常来自错误的 speculative 读取，返回可重试的执行错误。
 pub fn check_size_and_existence_match(
     size: &ResourceGroupSize,
     exists: bool,

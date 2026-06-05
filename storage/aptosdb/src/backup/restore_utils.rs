@@ -1,9 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file contains utilities that are helpful for performing
-//! database restore operations, as required by restore and
-//! state sync v2.
+//! 本文件包含执行 database restore 操作时有用的工具，
+//! restore 和 state sync v2 会用到这些工具。
+//!
+//! 这些函数只负责把已经验证过的恢复数据组装成 schema batch 并写入本地 DB。它们不会验证
+//! waypoint、validator signatures、transaction accumulator proof 或 state snapshot proof；
+//! 上层 restore 流程必须先完成这些校验，再调用这里的持久化辅助函数。
 use crate::{
     ledger_db::{
         ledger_metadata_db::LedgerMetadataDb,
@@ -36,8 +39,10 @@ use aptos_types::{
 };
 use std::sync::Arc;
 
-/// Saves the given ledger infos to the ledger store. If a change set is provided,
-/// a batch of db alterations will be added to the change set without writing them to the db.
+/// 将给定 ledger infos 保存到 ledger store。若提供 change set，则把一批 db 变更加入
+/// change set，而不直接写入 db。
+///
+/// 传入的 ledger infos 应该已经由调用方验证过签名和 epoch/waypoint 链接；本函数只负责落盘。
 pub(crate) fn save_ledger_infos(
     ledger_metadata_db: &LedgerMetadataDb,
     ledger_infos: &[LedgerInfoWithSignatures],
@@ -57,14 +62,17 @@ pub(crate) fn save_ledger_infos(
     Ok(())
 }
 
-/// Updates the latest ledger info iff a ledger info with a higher epoch is found
+/// 仅当发现 epoch 更高的 ledger info 时，更新 latest ledger info。
+///
+/// 这防止恢复较旧 chunk 时把本地 latest 指针回退。它维护的是本地 metadata 选择，
+/// 不替代 ledger info 的签名验证。
 pub(crate) fn update_latest_ledger_info(
     ledger_metadata_db: &LedgerMetadataDb,
     ledger_infos: &[LedgerInfoWithSignatures],
 ) -> Result<()> {
     if let Some(li) = ledger_metadata_db.get_latest_ledger_info_option() {
         if li.ledger_info().epoch() > ledger_infos.last().unwrap().ledger_info().epoch() {
-            // No need to update latest ledger info.
+            // 无需更新 latest ledger info。
             return Ok(());
         }
     }
@@ -73,8 +81,11 @@ pub(crate) fn update_latest_ledger_info(
     Ok(())
 }
 
-/// Confirms or saves the frozen subtrees. If a change set is provided, a batch
-/// of db alterations will be added to the change set without writing them to the db.
+/// 确认或保存 frozen subtrees。若提供 change set，则把一批 db 变更加入 change set，
+/// 而不直接写入 db。
+///
+/// 若对应 position 已存在，必须与传入 hash 完全一致；否则说明本地 accumulator 前缀
+/// 与恢复输入分叉，应立即失败而不是覆盖。
 pub fn confirm_or_save_frozen_subtrees(
     transaction_accumulator_db: &DB,
     num_leaves: LeafCount,
@@ -110,8 +121,12 @@ pub fn confirm_or_save_frozen_subtrees(
     Ok(())
 }
 
-/// Saves the given transactions to the db. If a change set is provided, a batch
-/// of db alterations will be added to the change set without writing them to the db.
+/// 将给定 transactions 保存到 db。若提供 change set，则把一批 db 变更加入
+/// change set，而不直接写入 db。
+///
+/// 无外部 batch 时会先提交 state KV，再提交 ledger batch。这样如果中途失败，ledger
+/// commit progress 不会越过尚未完整落盘的 chunk，restore/truncate 可以根据 metadata
+/// 继续修复。该顺序是恢复容错边界，不是生产共识提交路径。
 pub(crate) fn save_transactions(
     state_store: Arc<StateStore>,
     ledger_db: Arc<LedgerDb>,
@@ -161,8 +176,8 @@ pub(crate) fn save_transactions(
             &mut sharded_kv_schema_batch,
             kv_replay,
         )?;
-        // get the last version and commit to the state kv db
-        // commit the state kv before ledger in case of failure happens
+        // 取得 last version 并提交到 state kv db。
+        // 先提交 state kv，再提交 ledger，以便故障后仍可根据 ledger metadata 安全续跑。
         let last_version = first_version + txns.len() as u64 - 1;
         state_store
             .state_db
@@ -175,7 +190,7 @@ pub(crate) fn save_transactions(
     Ok(())
 }
 
-/// A helper function that saves the ledger infos to the given change set
+/// 将 ledger infos 保存到给定 change set 的辅助函数。
 fn save_ledger_infos_impl(
     ledger_metadata_db: &LedgerMetadataDb,
     ledger_infos: &[LedgerInfoWithSignatures],
@@ -189,7 +204,10 @@ fn save_ledger_infos_impl(
     Ok(())
 }
 
-/// A helper function that saves the transactions to the given change set
+/// 将 transactions 保存到给定 change set 的辅助函数。
+///
+/// 这里假设 `txns`、`txn_infos`、events 和 write sets 已按连续 version 对齐并完成 proof 校验；
+/// 函数只把各列写入相应 schema batch，并更新本地 commit progress。
 pub(crate) fn save_transactions_impl(
     state_store: Arc<StateStore>,
     ledger_db: Arc<LedgerDb>,
@@ -255,23 +273,23 @@ pub(crate) fn save_transactions_impl(
             }
         }
     }
-    // insert changes in write set schema batch
+    // 将变更插入 write set schema batch
     for (idx, ws) in write_sets.iter().enumerate() {
         WriteSetDb::put_write_set(
             first_version + idx as Version,
             ws,
             &mut ledger_db_batch.write_set_db_batches,
-            /*persist_hotness=*/ false, // TODO(HotState): revisit.
+            /*persist_hotness=*/ false, // TODO(HotState): 重新评估。
         )?;
     }
 
     if kv_replay && first_version > 0 && state_store.get_usage(Some(first_version - 1)).is_ok() {
         let (ledger_state, _hot_state_updates) = state_store.calculate_state_and_put_updates(
             &StateUpdateRefs::index_write_sets(first_version, write_sets, write_sets.len(), vec![]),
-            &mut ledger_db_batch.ledger_metadata_db_batches, // used for storing the storage usage
+            &mut ledger_db_batch.ledger_metadata_db_batches, // 用于存储 storage usage
             state_kv_batches,
         )?;
-        // n.b. ideally this is set after the batches are committed
+        // 注意：理想情况下，应在 batches 提交后再设置
         state_store.set_state_ignoring_summary(ledger_state);
     }
 
@@ -292,7 +310,7 @@ pub(crate) fn save_transactions_impl(
     Ok(())
 }
 
-/// A helper function that confirms or saves the frozen subtrees to the given change set
+/// 确认或保存 frozen subtrees 到给定 change set 的辅助函数。
 fn confirm_or_save_frozen_subtrees_impl(
     transaction_accumulator_db: &DB,
     frozen_subtrees: &[HashValue],

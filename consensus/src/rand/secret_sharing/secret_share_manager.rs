@@ -47,6 +47,11 @@ pub type Receiver<T> = UnboundedReceiver<T>;
 type PendingDeriveFut =
     Pin<Box<dyn Future<Output = (Round, TaskResult<SecretShareResult>)> + Send>>;
 
+/// 加密交易 secret sharing 子协议的 epoch 内 manager。
+///
+/// 它接收已排序 block，等待执行流水线派生本地 secret share，广播 share 并聚合解密 key。
+/// 远端 share 可以先于本地 derive 到达，状态由 `SecretShareStore` 暂存；manager 只在 key
+/// 就绪或 round 被标记无需解密后，才把 ordered block 前缀继续送往下游。
 pub struct SecretShareManager {
     author: Author,
     epoch_state: Arc<EpochState>,
@@ -56,11 +61,11 @@ pub struct SecretShareManager {
     network_sender: Arc<NetworkSender>,
     secret_share_request_delay_ms: u64,
 
-    // local channel received from dec_store
+    // 从 secret_share_store 后台聚合任务接收解密 key 或失败重试信息。
     decision_rx: Receiver<SecretShareAggregationResult>,
-    // downstream channels
+    // 向下游发送 secret share 已就绪的 ordered blocks。
     outgoing_blocks: Sender<OrderedBlocks>,
-    // local state
+    // 本地队列、share 状态和异步 self-derive 任务集合。
     secret_share_store: Arc<Mutex<SecretShareStore>>,
     block_queue: BlockQueue,
     pending_derives: FuturesUnordered<PendingDeriveFut>,
@@ -117,8 +122,7 @@ impl SecretShareManager {
         }
     }
 
-    /// Processes a batch of incoming ordered blocks by registering their rounds
-    /// in the store and deferring self-share derivation to `pending_derives`.
+    /// 处理一批 ordered blocks：登记 round，并把本地 self-share 派生 future 放入 `pending_derives`。
     fn process_incoming_blocks(&mut self, blocks: OrderedBlocks) -> anyhow::Result<()> {
         let rounds: Vec<u64> = blocks.ordered_blocks.iter().map(|b| b.round()).collect();
         info!(
@@ -135,8 +139,9 @@ impl SecretShareManager {
         Ok(())
     }
 
-    /// Registers the round in the store so remote shares can accumulate, and
-    /// pushes the self-derive future into `pending_derives` for later resolution.
+    /// 登记该 round 的最高已知边界，并保存 self-derive future。
+    ///
+    /// 这里不立即广播 share，因为派生结果来自执行流水线；在 future 完成前，远端 share 会先累积在 store。
     fn enqueue_self_derive(&mut self, block: &PipelinedBlock) -> anyhow::Result<()> {
         let futures = block.pipeline_futs().ok_or_else(|| {
             anyhow::anyhow!("pipeline futures not set for round {}", block.round())
@@ -153,8 +158,10 @@ impl SecretShareManager {
         Ok(())
     }
 
-    /// Handles a completed self-share derivation: updates the store, broadcasts
-    /// the share, and spawns the share requester task.
+    /// 处理本地 self-share 派生结果。
+    ///
+    /// `Ok(None)` 表示该 block 没有加密交易，round 被标记为 skipped 并立即解除队列阻塞；
+    /// `Ok(Some)` 才会写入 store、广播 self share，并启动缺失 share 请求任务。
     fn process_completed_derive(&mut self, round: Round, result: TaskResult<SecretShareResult>) {
         let share = match result {
             Ok(Some(share)) => share,

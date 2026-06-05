@@ -19,44 +19,45 @@ use futures::future::{AbortHandle, Abortable};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// A simple state sync notification to notify consensus
-/// observer that state syncing has completed.
+/// state sync 完成后发回 consensus observer 的通知。
+///
+/// fallback sync 表示 observer 暂停信任 publisher 推送并按时间窗口追赶；commit sync
+/// 表示 observer 已收到可验证 commit decision，需要同步到该 ledger info。
 pub enum StateSyncNotification {
     FallbackSyncCompleted(LedgerInfoWithSignatures),
     CommitSyncCompleted(LedgerInfoWithSignatures),
 }
 
 impl StateSyncNotification {
-    /// Returns a new state sync notification that fallback syncing has completed
+    /// 构造 fallback sync 完成通知。
     pub fn fallback_sync_completed(ledger_info: LedgerInfoWithSignatures) -> Self {
         Self::FallbackSyncCompleted(ledger_info)
     }
 
-    /// Returns a new state sync notification that syncing to a commit has completed
+    /// 构造同步到 commit 完成通知。
     pub fn commit_sync_completed(ledger_info: LedgerInfoWithSignatures) -> Self {
         Self::CommitSyncCompleted(ledger_info)
     }
 }
 
-/// The manager for interacting with state sync
+/// consensus observer 与 state sync 的交互管理器。
+///
+/// 该结构只负责启动/取消 state sync 任务和保存 active handle。具体同步由
+/// execution client 完成，完成后通过 channel 通知 observer 主循环。
 pub struct StateSyncManager {
-    // The configuration of the consensus observer
+    // observer 配置，包含 fallback sync 时长。
     consensus_observer_config: ConsensusObserverConfig,
 
-    // The execution client to the buffer manager
+    // 连接 buffer manager/state sync 的执行客户端。
     execution_client: Arc<dyn TExecutionClient>,
 
-    // The sender to notify consensus observer that state syncing to
-    // the specified ledger info has completed.
+    // state sync 完成后通知 observer 主循环的发送端。
     state_sync_notification_sender: UnboundedSender<StateSyncNotification>,
 
-    // The active fallback sync handle. If this is set, it means that
-    // we've fallen back to state sync, and we should wait for it to complete.
+    // active fallback sync handle。存在时表示 observer 已进入 fallback 模式。
     fallback_sync_handle: Option<DropGuard>,
 
-    // The active sync to commit handle. If this is set, it means that
-    // we're waiting for state sync to synchronize to a known commit decision.
-    // The flag indicates if the commit will transition us to a new epoch.
+    // active sync-to-commit handle。bool 表示该 commit 是否会跨 epoch。
     sync_to_commit_handle: Option<(DropGuard, bool)>,
 }
 
@@ -75,9 +76,9 @@ impl StateSyncManager {
         }
     }
 
-    /// Resets the handle for any active sync to a commit decision
+    /// 清除 active sync-to-commit handle。
     pub fn clear_active_commit_sync(&mut self) {
-        // If we're not actively syncing to a commit, log an error
+        // 没有 active commit sync 时清除 handle 说明状态机调用顺序异常。
         if !self.is_syncing_to_commit() {
             error!(LogSchema::new(LogEntry::ConsensusObserver)
                 .message("Failed to clear sync to commit decision! No active sync handle found!"));
@@ -86,9 +87,9 @@ impl StateSyncManager {
         self.sync_to_commit_handle = None;
     }
 
-    /// Resets the handle for any active fallback sync
+    /// 清除 active fallback sync handle。
     pub fn clear_active_fallback_sync(&mut self) {
-        // If we're not actively syncing in fallback mode, log an error
+        // 没有 active fallback sync 时清除 handle 说明状态机调用顺序异常。
         if !self.in_fallback_mode() {
             error!(LogSchema::new(LogEntry::ConsensusObserver)
                 .message("Failed to clear fallback sync! No active sync handle found!"));
@@ -97,25 +98,24 @@ impl StateSyncManager {
         self.fallback_sync_handle = None;
     }
 
-    /// Returns true iff state sync is currently executing in fallback mode
+    /// state sync 当前处于 fallback 模式时返回 true。
     pub fn in_fallback_mode(&self) -> bool {
         self.fallback_sync_handle.is_some()
     }
 
-    /// Returns true iff we are waiting for state sync to synchronize
-    /// to a commit decision that will transition us to a new epoch
+    /// 当前 sync-to-commit 会跨 epoch 时返回 true。
     pub fn is_syncing_through_epoch(&self) -> bool {
         matches!(self.sync_to_commit_handle, Some((_, true)))
     }
 
-    /// Returns true iff state sync is currently syncing to a commit decision
+    /// 当前正在同步到 commit decision 时返回 true。
     pub fn is_syncing_to_commit(&self) -> bool {
         self.sync_to_commit_handle.is_some()
     }
 
-    /// Invokes state sync to synchronize in fallback mode
+    /// 启动 fallback state sync。
     pub fn sync_for_fallback(&mut self) {
-        // Log that we're starting to sync in fallback mode
+        // 记录 fallback sync 开始。
         info!(
             LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                 "Started syncing in fallback mode! Syncing duration: {:?} ms!",
@@ -123,30 +123,30 @@ impl StateSyncManager {
             ))
         );
 
-        // Update the state sync fallback counter
+        // 更新 fallback 触发次数。
         metrics::increment_counter_without_labels(&metrics::OBSERVER_STATE_SYNC_FALLBACK_COUNTER);
 
-        // Clone the required components for the state sync task
+        // 克隆异步任务需要的组件。
         let consensus_observer_config = self.consensus_observer_config;
         let execution_client = self.execution_client.clone();
         let sync_notification_sender = self.state_sync_notification_sender.clone();
 
-        // Spawn a task to sync for the fallback
+        // 启动可取消的 fallback sync 任务。
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         tokio::spawn(Abortable::new(
             async move {
-                // Update the state sync metrics now that we're syncing for the fallback
+                // 标记 fallback sync 正在执行。
                 metrics::set_gauge_with_label(
                     &metrics::OBSERVER_STATE_SYNC_EXECUTING,
                     metrics::STATE_SYNCING_FOR_FALLBACK,
-                    1, // We're syncing for the fallback
+                    1, // 正在执行 fallback sync。
                 );
 
-                // Get the fallback duration
+                // 计算 fallback sync 时长。
                 let fallback_duration =
                     Duration::from_millis(consensus_observer_config.observer_fallback_duration_ms);
 
-                // Sync for the fallback duration
+                // 让 state sync 按指定时长追赶。
                 let latest_synced_ledger_info = match execution_client
                     .clone()
                     .sync_for_duration(fallback_duration)
@@ -160,7 +160,7 @@ impl StateSyncManager {
                     },
                 };
 
-                // Notify consensus observer that we've synced for the fallback
+                // 通知 observer fallback sync 已完成。
                 let state_sync_notification =
                     StateSyncNotification::fallback_sync_completed(latest_synced_ledger_info);
                 if let Err(error) = sync_notification_sender.send(state_sync_notification) {
@@ -172,23 +172,23 @@ impl StateSyncManager {
                     );
                 }
 
-                // Clear the state sync metrics now that we're done syncing
+                // 清除 fallback sync 执行标记。
                 metrics::set_gauge_with_label(
                     &metrics::OBSERVER_STATE_SYNC_EXECUTING,
                     metrics::STATE_SYNCING_FOR_FALLBACK,
-                    0, // We're no longer syncing for the fallback
+                    0, // fallback sync 已结束。
                 );
             },
             abort_registration,
         ));
 
-        // Save the sync task handle
+        // 保存 DropGuard；丢弃 handle 会 abort 任务。
         self.fallback_sync_handle = Some(DropGuard::new(abort_handle));
     }
 
-    /// Invokes state sync to synchronize to a new commit decision
+    /// 启动同步到指定 commit decision 的 state sync。
     pub fn sync_to_commit(&mut self, commit_decision: CommitDecision, epoch_changed: bool) {
-        // Log that we're starting to sync to the commit decision
+        // 记录 sync-to-commit 开始。
         info!(
             LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                 "Started syncing to commit: {}!",
@@ -196,26 +196,26 @@ impl StateSyncManager {
             ))
         );
 
-        // Get the commit decision epoch and round
+        // 取 commit decision 的 epoch/round 供日志使用。
         let commit_epoch = commit_decision.epoch();
         let commit_round = commit_decision.round();
 
-        // Clone the required components for the state sync task
+        // 克隆异步任务需要的组件。
         let execution_client = self.execution_client.clone();
         let sync_notification_sender = self.state_sync_notification_sender.clone();
 
-        // Spawn a task to sync to the commit decision
+        // 启动可取消的 sync-to-commit 任务。
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         tokio::spawn(Abortable::new(
             async move {
-                // Update the state sync metrics now that we're syncing to a commit
+                // 标记正在同步到 commit decision。
                 metrics::set_gauge_with_label(
                     &metrics::OBSERVER_STATE_SYNC_EXECUTING,
                     metrics::STATE_SYNCING_TO_COMMIT,
-                    1, // We're syncing to a commit decision
+                    1, // 正在同步到 commit decision。
                 );
 
-                // Sync to the commit decision
+                // 调用 execution client 同步到 commit proof 指定目标。
                 if let Err(error) = execution_client
                     .clone()
                     .sync_to_target(commit_decision.commit_proof().clone())
@@ -230,7 +230,7 @@ impl StateSyncManager {
                     return;
                 }
 
-                // Notify consensus observer that we've synced to the commit decision
+                // 通知 observer 已同步到 commit decision。
                 let state_sync_notification = StateSyncNotification::commit_sync_completed(
                     commit_decision.commit_proof().clone(),
                 );
@@ -243,17 +243,17 @@ impl StateSyncManager {
                     );
                 }
 
-                // Clear the state sync metrics now that we're done syncing
+                // 清除 sync-to-commit 执行标记。
                 metrics::set_gauge_with_label(
                     &metrics::OBSERVER_STATE_SYNC_EXECUTING,
                     metrics::STATE_SYNCING_TO_COMMIT,
-                    0, // We're no longer syncing to a commit decision
+                    0, // sync-to-commit 已结束。
                 );
             },
             abort_registration,
         ));
 
-        // Save the sync task handle
+        // 保存 DropGuard；丢弃 handle 会 abort 任务。
         self.sync_to_commit_handle = Some((DropGuard::new(abort_handle), epoch_changed));
     }
 }

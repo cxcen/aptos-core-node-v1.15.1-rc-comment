@@ -25,6 +25,7 @@ pub fn neg_internal(
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(1, ty_args.len());
+    // 字段/曲线群使用加法逆元；GT 的“取负”在乘法群语义下是求逆。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {
@@ -57,6 +58,7 @@ pub fn neg_internal(
             ALGEBRA_ARK_BLS12_381_G2_PROJ_NEG
         ),
         Some(Structure::BLS12381Gt) => {
+            // GT 元素必须非零且位于子群；inverse 返回 None 表示 native 不变式被破坏。
             let handle = safely_pop_arg!(args, u64) as usize;
             safe_borrow_element!(context, handle, ark_bls12_381::Fq12, element_ptr, element);
             context.charge(ALGEBRA_ARK_BLS12_381_FQ12_INV)?;
@@ -92,6 +94,7 @@ pub fn neg_internal(
             ALGEBRA_ARK_BN254_G2_PROJ_NEG
         ),
         Some(Structure::BN254Gt) => {
+            // BN254 GT 同样用 Fq12 inverse 表示群逆元，失败视为 invariant violation。
             let handle = safely_pop_arg!(args, u64) as usize;
             safe_borrow_element!(context, handle, ark_bn254::Fq12, element_ptr, element);
             context.charge(ALGEBRA_ARK_BN254_FQ12_INV)?;

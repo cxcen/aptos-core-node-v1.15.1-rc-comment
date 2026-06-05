@@ -13,6 +13,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token_event_store 模块 `OptInTransferEvent` legacy 事件的 Rust 表示。
 pub struct OptInTransferEvent {
     opt_in: bool,
 }

@@ -16,8 +16,10 @@ use aptos_vm_environment::{
 use aptos_vm_types::storage::change_set_configs::ChangeSetConfigs;
 use move_vm_runtime::{config::VMConfig, RuntimeEnvironment};
 
-/// Used by genesis to create runtime environment and VM ([GenesisMoveVm]), encapsulating all
-/// configs.
+/// genesis 使用的 runtime environment 和 `GenesisMoveVm` 构造器。
+///
+/// 它把 genesis 所需的 feature、timed feature、native 表和 VM config 固定在同一处，避免
+/// genesis session 与生产交易 session 混用配置。
 pub struct GenesisRuntimeBuilder {
     chain_id: ChainId,
     features: Features,
@@ -25,7 +27,7 @@ pub struct GenesisRuntimeBuilder {
 }
 
 impl GenesisRuntimeBuilder {
-    /// Returns a builder, capable of creating VM and runtime environment to run genesis.
+    /// 返回可运行 genesis 的 builder。
     pub fn new(chain_id: ChainId) -> Self {
         let features = Features::default();
         let timed_features = TimedFeaturesBuilder::enable_all().build();
@@ -38,8 +40,7 @@ impl GenesisRuntimeBuilder {
             aptos_default_ty_builder(true),
         );
 
-        // All genesis sessions run with unmetered gas meter, and here we set
-        // the gas parameters for natives as zeros (because they do not matter).
+        // genesis session 使用 unmetered gas meter，因此 native gas 参数设为 0 即可。
         let mut native_builder = SafeNativeBuilder::new(
             LATEST_GAS_FEATURE_VERSION,
             NativeGasParameters::zeros(),
@@ -57,12 +58,12 @@ impl GenesisRuntimeBuilder {
         }
     }
 
-    /// Returns the runtime environment used for any genesis sessions.
+    /// 返回所有 genesis session 使用的 runtime environment。
     pub fn build_genesis_runtime_environment(&self) -> RuntimeEnvironment {
         self.runtime_environment.clone()
     }
 
-    /// Returns MoveVM for the genesis.
+    /// 返回 genesis 专用 MoveVM 包装。
     pub fn build_genesis_vm(&self) -> GenesisMoveVm {
         GenesisMoveVm {
             chain_id: self.chain_id,
@@ -72,9 +73,10 @@ impl GenesisRuntimeBuilder {
     }
 }
 
-/// MoveVM wrapper which is used to run genesis initializations. Designed as a stand-alone struct
-/// to ensure all genesis configurations are in one place, and are modified accordingly. The VM is
-/// created via [GenesisRuntimeBuilder], and should only be used to run genesis sessions.
+/// 用于运行 genesis 初始化的 MoveVM 包装。
+///
+/// 该结构只应由 `GenesisRuntimeBuilder` 创建，并只用于 genesis session。genesis 执行仍然产出
+/// change set，由调用方决定如何写入初始状态。
 pub struct GenesisMoveVm {
     chain_id: ChainId,
     features: Features,
@@ -82,7 +84,7 @@ pub struct GenesisMoveVm {
 }
 
 impl GenesisMoveVm {
-    /// Returns a new genesis session.
+    /// 返回新的 genesis session。
     pub fn new_genesis_session<'r, R: AptosMoveResolver>(
         &self,
         resolver: &'r R,
@@ -99,13 +101,14 @@ impl GenesisMoveVm {
         )
     }
 
-    /// Returns the set of features used by genesis VM.
+    /// 返回 genesis VM 使用的 feature 集合。
     pub fn genesis_features(&self) -> &Features {
         &self.features
     }
 
-    /// Returns change set configs used by genesis VM sessions. Because genesis sessions are not
-    /// metered, there are no change set (storage) costs.
+    /// 返回 genesis VM session 使用的 change set 配置。
+    ///
+    /// genesis session 不计 gas，因此这里使用无限制配置，不收取 change set/storage 成本。
     pub fn genesis_change_set_configs(&self) -> ChangeSetConfigs {
         ChangeSetConfigs::unlimited_at_gas_feature_version(LATEST_GAS_FEATURE_VERSION)
     }

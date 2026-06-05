@@ -20,13 +20,15 @@ use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
 mod abort_codes {
-    /// String is not a valid Move identifier
+    /// String 不是合法的 Move identifier。
     pub const EINVALID_IDENTIFIER: u64 = 1;
-    /// Function specified in the FunctionInfo doesn't exist on chain
+    /// FunctionInfo 指向的函数在链上不存在或不能被本 native 加载。
     pub const EINVALID_FUNCTION: u64 = 2;
 }
 
-// Extract Identifier from a move value of type &String
+// 从 Move 的 &String 值中取出 Identifier。字段布局/引用读取错误表示 VM invariant
+// violation；bytes 不是合法 Move identifier（包括 UTF-8 或语法不合法）时，按 Move
+// abort 返回给合约层。
 fn identifier_from_ref(v: Value) -> SafeNativeResult<Identifier> {
     let bytes = v
         .value_as::<StructRef>()
@@ -46,6 +48,8 @@ fn identifier_from_ref(v: Value) -> SafeNativeResult<Identifier> {
 pub(crate) fn extract_function_info(
     arguments: &mut VecDeque<Value>,
 ) -> SafeNativeResult<(ModuleId, Identifier)> {
+    // natives 的实参从 VecDeque 尾部弹出；调用者若传入 (lhs, rhs)，这里第一次弹到 rhs。
+    // FunctionInfo 的三个字段分别是 module address、module name、function name。
     match arguments.pop_back() {
         Some(val) => match val.value_as::<StructRef>() {
             Ok(v) => {
@@ -78,8 +82,16 @@ pub(crate) fn extract_function_info(
 /***************************************************************************************************
  * native fun check_dispatch_type_compatibility_impl
  *
- *   Returns true if the function argument types of rhs is the same as (arguments type of lhs || &FunctionInfo)
- *   gas cost: base_cost + unit_cost * type_size
+ *   当 rhs 的类型参数能力、返回类型与 lhs 一致，且 rhs 的参数列表等于 lhs 去掉最后一个
+ *   &FunctionInfo 参数后的参数列表时返回 true。rhs 还必须是 public、非 native，且不能
+ *   与 lhs 位于同一个模块。
+ *
+ *   参数弹栈：先从尾部取 rhs FunctionInfo，再取 lhs FunctionInfo。字符串字段不合法会
+ *   触发 Move abort；FunctionInfo 结构不符合预期或字段引用读取失败属于 invariant
+ *   violation。
+ *
+ *   gas 计费：base_cost；后续加载 lhs/rhs 模块与复制 module id/function name 的精确
+ *   计费模式仍待补齐。
  *
  **************************************************************************************************/
 fn native_check_dispatch_type_compatibility_impl(
@@ -89,9 +101,9 @@ fn native_check_dispatch_type_compatibility_impl(
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     debug_assert!(arguments.len() == 2);
 
-    // TODO: Figure out the correct gas charging schema here.
+    // TODO: 补齐这里的精确 gas 计费方案。
     //
-    // We need to load the modules from lhs and rhs, and cloning the bytes for module id and function name.
+    // 这里需要加载 lhs/rhs 模块，并复制 module id 与 function name 的字节。
     context.charge(FUNCTION_INFO_CHECK_DISPATCH_TYPE_COMPATIBILITY_IMPL_BASE)?;
 
     let (rhs, rhs_id) = {
@@ -181,8 +193,12 @@ fn native_check_dispatch_type_compatibility_impl(
 /***************************************************************************************************
  * native fun is_identifier
  *
- *   Returns true if the string passed in is a valid Move identifier
- *   gas cost: base_cost + unit_cost * num_of_bytes
+ *   判断传入的 bytes 是否是 UTF-8 且构成合法 Move identifier。
+ *
+ *   参数弹栈：从尾部弹出 &vector<u8>/&String 内部 bytes 引用；取 bytes 失败是
+ *   invariant violation。非法 UTF-8 或非法 identifier 不 abort，只返回 false。
+ *
+ *   gas 计费：base_cost + unit_cost * num_of_bytes，在读取 bytes 后按长度扣费。
  *
  **************************************************************************************************/
 fn native_is_identifier(
@@ -213,8 +229,14 @@ fn native_is_identifier(
 /***************************************************************************************************
  * native fun load_function_impl
  *
- *   Load up a module related to the function and charge gas.
- *   gas cost: base_cost + transitive deps size of the function.
+ *   加载 FunctionInfo 指向的模块并为其依赖扣 gas。
+ *
+ *   参数弹栈：从尾部弹出一个 FunctionInfo。FunctionInfo 结构错误是 invariant violation；
+ *   identifier 字段非法会 Move abort。
+ *
+ *   gas 计费：base_cost + function 的传递依赖大小。若 native context 可直接访问 gas
+ *   meter，则在这里 charge_gas_for_dependencies；旧流程返回 LoadModule，让 VM 在模块
+ *   加载路径上扣费。
  *
  **************************************************************************************************/
 fn native_load_function_impl(
@@ -231,7 +253,7 @@ fn native_load_function_impl(
         context.charge_gas_for_dependencies(module_name)?;
         Ok(smallvec![])
     } else {
-        // Legacy flow, VM will charge gas for module loading.
+        // 旧流程：VM 会在模块加载时扣 gas，本 native 通过 LoadModule 通知 VM。
         Err(SafeNativeError::LoadModule { module_name })
     }
 }

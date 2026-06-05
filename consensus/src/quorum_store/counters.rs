@@ -27,6 +27,8 @@ pub const CALLBACK_SUCCESS_LABEL: &str = "callback_success";
 pub const POS_EXPIRED_LABEL: &str = "expired";
 pub const POS_DUPLICATE_LABEL: &str = "duplicate";
 
+// QS 指标主要描述 batch 可用性路径：生成/签收/拉取/过期。
+// ProofOfStore 相关计数不能解读为执行或提交计数；提交统计需要看 block/ledger commit 指标。
 static TRANSACTION_COUNT_BUCKETS: Lazy<Vec<f64>> = Lazy::new(|| {
     exponential_buckets(
         /*start=*/ 1.5, /*factor=*/ 1.5, /*count=*/ 25,
@@ -51,20 +53,20 @@ static BYTE_BUCKETS: Lazy<Vec<f64>> = Lazy::new(|| {
 
 const INLINE_BATCH_COUNT_BUCKETS: &[f64] = &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
 
-// Histogram buckets that expand DEFAULT_BUCKETS with more granularity between 100-2000 ms
+// 在 100-2000 ms 区间比 DEFAULT_BUCKETS 更细的 histogram 桶。
 const QUORUM_STORE_LATENCY_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.65, 0.7,
     0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 5.0, 10.0,
 ];
 
-// Same as QUORUM_STORE_LATENCY_BUCKETS but in milliseconds
+// 与 QUORUM_STORE_LATENCY_BUCKETS 相同，但单位为毫秒。
 const QUORUM_STORE_LATENCY_BUCKETS_IN_MS: &[f64] = &[
     5.0, 10.0, 25.0, 50.0, 100.0, 150.0, 200.0, 250.0, 300.0, 350.0, 400.0, 450.0, 500.0, 550.0,
     650.0, 700.0, 750.0, 1000.0, 1250.0, 1500.0, 2000.0, 2500.0, 5000.0, 10000.0,
 ];
 
-/// Counter for tracking latency of quorum store processing requests from consensus
-/// A 'fail' result means the quorum store's callback response to consensus failed.
+/// 跟踪 quorum store 处理 consensus 请求延迟的 counter。
+/// `fail` 结果表示 quorum store 回调 consensus 的响应失败。
 static QUORUM_STORE_SERVICE_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "quorum_store_service_latency_ms",
@@ -80,7 +82,7 @@ pub fn quorum_store_service_latency(label: &'static str, result: &str, duration:
         .observe(duration.as_secs_f64());
 }
 
-/// Duration of each run of the event loop.
+/// direct mempool quorum store 事件循环每轮运行耗时。
 pub static MAIN_LOOP: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(
         register_histogram!(
@@ -91,7 +93,7 @@ pub static MAIN_LOOP: Lazy<DurationHistogram> = Lazy::new(|| {
     )
 });
 
-/// Duration of each run of the event loop.
+/// proof manager 事件循环每轮运行耗时。
 pub static PROOF_MANAGER_MAIN_LOOP: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(
         register_histogram!(
@@ -142,7 +144,7 @@ pub static PROOF_QUEUE_REMAINING_TXNS_DURATION: Lazy<DurationHistogram> = Lazy::
     )
 });
 
-/// Duration of each run of the event loop.
+/// batch generator 事件循环每轮运行耗时。
 pub static BATCH_GENERATOR_MAIN_LOOP: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(
         register_histogram!(
@@ -154,13 +156,13 @@ pub static BATCH_GENERATOR_MAIN_LOOP: Lazy<DurationHistogram> = Lazy::new(|| {
 });
 
 //////////////////////
-// NEW QUORUM STORE
+// 新版 quorum store 指标。
 //////////////////////
 
-/// Histograms
+/// Histogram 指标。
 
-/// Histogram for the number of batches per (committed) blocks.
-/// types: proof, inline_batch, opt_batch
+/// 统计每个已提交 block 中 batch 数量的 histogram。
+/// 类型包括 proof、inline_batch、opt_batch。
 pub static BATCH_NUM_PER_BLOCK: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "quorum_store_batch_num_per_block",
@@ -171,8 +173,8 @@ pub static BATCH_NUM_PER_BLOCK: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Histogram for the number of txns per batch type in (committed) blocks.
-/// types: proof, inline_batch, opt_batch
+/// 统计已提交 block 中每种 batch 类型包含 txn 数量的 histogram。
+/// 类型包括 proof、inline_batch、opt_batch。
 pub static TXN_NUM_PER_BATCH_TYPE_PER_BLOCK: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "quorum_store_txn_num_per_batch_type_per_block",
@@ -183,8 +185,8 @@ pub static TXN_NUM_PER_BATCH_TYPE_PER_BLOCK: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Histogram for the txn bytes per batch type in (committed) blocks.
-/// types: proof, inline_batch, opt_batch
+/// 统计已提交 block 中每种 batch 类型 txn 字节数的 histogram。
+/// 类型包括 proof、inline_batch、opt_batch。
 pub static TXN_BYTES_PER_BATCH_TYPE_PER_BLOCK: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "quorum_store_txn_bytes_per_batch_type_per_block",
@@ -196,6 +198,9 @@ pub static TXN_BYTES_PER_BATCH_TYPE_PER_BLOCK: Lazy<HistogramVec> = Lazy::new(||
 });
 
 pub fn update_batch_stats(block: &Block) {
+    // 这里统计 committed block 中携带的 QS payload 类型分布。
+    // proof/inline/opt batch 的含义不同：proof 只携带可用性证明，inline 携带本地交易，
+    // opt batch 携带 metadata 并在执行侧按 digest 取 payload。
     let (proof_num, proof_txn_num, proof_txn_bytes) = block.proof_stats();
     BATCH_NUM_PER_BLOCK
         .with_label_values(&["proof"])
@@ -239,7 +244,8 @@ fn update_committed_batches_by_author(block: &Block) {
         return;
     };
 
-    // Helper to record per-author stats for a batch type
+    // 按 batch 类型记录每个 author 的统计值。
+    // 只有进入 committed block 后才按 author 计入 committed batch 指标。
     fn record_batch_author(author: aptos_types::PeerId, num_txns: u64, batch_type: &str) {
         let author_str = author.short_str();
         COMMITTED_BATCHES_BY_AUTHOR
@@ -280,7 +286,7 @@ fn update_committed_batches_by_author(block: &Block) {
     }
 }
 
-/// Histogram for the number of transactions per batch.
+/// 统计每个 batch 内 transaction 数量的 histogram。
 static NUM_TXN_PER_BATCH: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "quorum_store_num_txn_per_batch",
@@ -297,7 +303,7 @@ pub fn num_txn_per_batch(bucket_start: &str, num: usize, batch_version: &str) {
         .observe(num as f64)
 }
 
-/// Histogram for the number of transactions per block when pulled for consensus.
+/// 统计 consensus 拉取时每个 block 内 transaction 数量的 histogram。
 pub static BLOCK_SIZE_WHEN_PULL: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
         "quorum_store_block_size_when_pull",
@@ -316,7 +322,7 @@ pub static TOTAL_BLOCK_SIZE_WHEN_PULL: Lazy<Histogram> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Histogram for the number of transactions per block when pulled for consensus.
+/// 统计 consensus 拉取时包含重复项的 transaction 数量 histogram。
 pub static CONSENSUS_PULL_NUM_TXNS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "quorum_store_consensus_pull_num_txns",
@@ -327,7 +333,7 @@ pub static CONSENSUS_PULL_NUM_TXNS: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Histogram for the number of transactions per block when pulled for consensus.
+/// 统计 consensus 拉取时去重后的 transaction 数量 histogram。
 pub static CONSENSUS_PULL_NUM_UNIQUE_TXNS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "quorum_store_consensus_pull_num_unique_txns",
@@ -403,7 +409,7 @@ pub static PROOF_QUEUE_FULLY_UTILIZED: Lazy<Histogram> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Histogram for the total size of transactions per block when pulled for consensus.
+/// 统计 consensus 拉取时每个 block transaction 总字节数的 histogram。
 pub static BLOCK_BYTES_WHEN_PULL: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
         "quorum_store_block_bytes_when_pull",
@@ -413,7 +419,7 @@ pub static BLOCK_BYTES_WHEN_PULL: Lazy<Histogram> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Histogram for the number of proof-of-store per block when pulled for consensus.
+/// 统计 consensus 拉取时每个 block 内 ProofOfStore 数量的 histogram。
 pub static PROOF_SIZE_WHEN_PULL: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
         "quorum_store_proof_size_when_pull",
@@ -491,7 +497,7 @@ pub static NUM_BATCH_EXPIRED_WHEN_SAVE: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Histogram for the gaps between expiration time and the current block timestamp on commit, and expiration round is lower.
+/// 统计 commit 时 batch 过期时间与当前 block timestamp 间隔的 histogram，此时 expiration round 更低。
 pub static GAP_BETWEEN_BATCH_EXPIRATION_AND_CURRENT_TIME_WHEN_COMMIT: Lazy<Histogram> = Lazy::new(
     || {
         register_histogram!(
@@ -544,7 +550,7 @@ pub fn pos_to_commit(bucket: u64, secs: f64) {
 }
 
 //////////////////////
-// Proof Queue
+// Proof queue 指标。
 //////////////////////
 
 pub static PROOFS_WITHOUT_BATCH_SUMMARY: Lazy<Histogram> = Lazy::new(|| {
@@ -608,7 +614,7 @@ pub static NUM_TXNS_IN_PROOF_QUEUE_AFTER_PULL: Lazy<Histogram> = Lazy::new(|| {
     ).unwrap()
 });
 
-/// Histogram for the number of total txns left after adding or cleaning batches.
+/// 统计添加或清理 batch 后剩余总 txn 数量的 histogram。
 pub static NUM_TOTAL_TXNS_LEFT_ON_UPDATE: Lazy<Histogram> = Lazy::new(|| {
     register_avg_counter(
         "quorum_store_num_total_txns_left_on_update",
@@ -624,7 +630,7 @@ pub static NUM_UNIQUE_TOTAL_TXNS_LEFT_ON_UPDATE: Lazy<Histogram> = Lazy::new(|| 
     ).unwrap()
 });
 
-/// Histogram for the number of total batches/PoS left after adding or cleaning batches.
+/// 统计添加或清理 batch 后剩余总 batches/PoS 数量的 histogram。
 pub static NUM_TOTAL_PROOFS_LEFT_ON_UPDATE: Lazy<Histogram> = Lazy::new(|| {
     register_avg_counter(
         "quorum_store_num_total_proofs_left_on_update",
@@ -632,7 +638,7 @@ pub static NUM_TOTAL_PROOFS_LEFT_ON_UPDATE: Lazy<Histogram> = Lazy::new(|| {
     )
 });
 
-/// Histogram for the number of local txns left after adding or cleaning batches.
+/// 统计添加或清理 batch 后剩余本地 txn 数量的 histogram。
 pub static NUM_LOCAL_TXNS_LEFT_ON_UPDATE: Lazy<Histogram> = Lazy::new(|| {
     register_avg_counter(
         "quorum_store_num_local_txns_left_on_update",
@@ -640,7 +646,7 @@ pub static NUM_LOCAL_TXNS_LEFT_ON_UPDATE: Lazy<Histogram> = Lazy::new(|| {
     )
 });
 
-/// Histogram for the number of local batches/PoS left after adding or cleaning batches.
+/// 统计添加或清理 batch 后剩余本地 batches/PoS 数量的 histogram。
 pub static NUM_LOCAL_PROOFS_LEFT_ON_UPDATE: Lazy<Histogram> = Lazy::new(|| {
     register_avg_counter(
         "quorum_store_num_local_proofs_left_on_update",
@@ -648,14 +654,14 @@ pub static NUM_LOCAL_PROOFS_LEFT_ON_UPDATE: Lazy<Histogram> = Lazy::new(|| {
     )
 });
 
-/// Counters
+/// Counter 指标。
 
-/// Count of how many times txns are pulled.
+/// 统计 txns 被拉取的次数。
 pub static PULLED_TXNS_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!("quorum_store_pulled_txn_count", "Count of the pulled txns.").unwrap()
 });
 
-/// Histogram for the number of txns are pulled.
+/// 统计被拉取 txn 数量的 histogram。
 pub static PULLED_TXNS_NUM: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
         "quorum_store_pulled_txns_num",
@@ -665,7 +671,7 @@ pub static PULLED_TXNS_NUM: Lazy<Histogram> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the pulled empty txns.
+/// 统计拉取到空 txns 的次数。
 pub static PULLED_EMPTY_TXNS_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_pulled_empty_txn_count",
@@ -674,7 +680,7 @@ pub static PULLED_EMPTY_TXNS_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Number of txns (equals max_count) for each time the pull for batches returns full.
+/// 统计 batch 拉取返回 full 时的 txn 数量，此时数量等于 max_count。
 pub static BATCH_PULL_FULL_TXNS: Lazy<Histogram> = Lazy::new(|| {
     register_avg_counter(
         "quorum_store_batch_pull_full_txns",
@@ -682,7 +688,7 @@ pub static BATCH_PULL_FULL_TXNS: Lazy<Histogram> = Lazy::new(|| {
     )
 });
 
-/// Histogram for the number of txns excluded on pull for batches.
+/// 统计按 batch 拉取时被排除 txn 数量的 histogram。
 pub static BATCH_PULL_EXCLUDED_TXNS: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
         "quorum_store_batch_pull_excluded_txns",
@@ -692,7 +698,7 @@ pub static BATCH_PULL_EXCLUDED_TXNS: Lazy<Histogram> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the created batches since last restart, by version and kind.
+/// 按 version 和 kind 统计上次重启以来创建的 batches 数量。
 pub static CREATED_BATCHES_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "quorum_store_created_batch_count",
@@ -702,7 +708,7 @@ pub static CREATED_BATCHES_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of total transactions created, by version and kind.
+/// 按 version 和 kind 统计创建的总 transactions 数量。
 pub static CREATED_TXNS_BY_KIND: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "quorum_store_created_txns_by_kind",
@@ -712,7 +718,7 @@ pub static CREATED_TXNS_BY_KIND: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the created empty batches since last restart.
+/// 统计上次重启以来创建的空 batches 数量。
 pub static CREATED_EMPTY_BATCHES_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_created_empty_batch_count",
@@ -721,7 +727,7 @@ pub static CREATED_EMPTY_BATCHES_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the created proof-of-store (PoS) since last restart.
+/// 统计上次重启以来本地创建的 ProofOfStore 数量。
 static LOCAL_POS_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "quorum_store_local_PoS_count",
@@ -737,7 +743,7 @@ pub fn inc_local_pos_count(bucket: u64, batch_version: &str) {
         .inc()
 }
 
-/// Count of the created proof-of-store (PoS) since last restart.
+/// 统计上次重启以来收到的 ProofOfStore 数量。
 static REMOTE_POS_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "quorum_store_remote_PoS_count",
@@ -766,7 +772,7 @@ pub fn inc_rejected_pos_count(reason: &str) {
     REJECTED_POS_COUNT.with_label_values(&[reason]).inc();
 }
 
-/// Count of the received batches since last restart.
+/// 统计上次重启以来收到的远端 batches 数量。
 pub static RECEIVED_REMOTE_BATCH_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_remote_batch_count",
@@ -775,7 +781,7 @@ pub static RECEIVED_REMOTE_BATCH_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the received batch msg since last restart.
+/// 统计上次重启以来收到的 batch message 数量。
 pub static RECEIVED_BATCH_MSG_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_batch_msg_count",
@@ -784,7 +790,7 @@ pub static RECEIVED_BATCH_MSG_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the received batch since last restart.
+/// 统计上次重启以来收到的 batch 数量。
 pub static RECEIVED_BATCH_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_batch_count",
@@ -793,7 +799,7 @@ pub static RECEIVED_BATCH_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the received batches that failed max limit check.
+/// 统计未通过 max limit 检查的接收 batches 数量。
 pub static RECEIVED_BATCH_MAX_LIMIT_FAILED: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_batch_max_limit_failed",
@@ -802,7 +808,7 @@ pub static RECEIVED_BATCH_MAX_LIMIT_FAILED: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the batch messages that contained transactions rejected by the filter
+/// 统计包含被过滤器拒绝 transactions 的 batch messages 数量。
 pub static RECEIVED_BATCH_REJECTED_BY_FILTER: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_batch_rejected_by_filter",
@@ -811,7 +817,7 @@ pub static RECEIVED_BATCH_REJECTED_BY_FILTER: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the missed batches when execute.
+/// 统计执行时缺失的 batches 数量。
 pub static MISSED_BATCHES_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_missed_batch_count",
@@ -820,7 +826,7 @@ pub static MISSED_BATCHES_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the timeout batches at the sender side.
+/// 统计发送侧超时的 batches 数量。
 pub static TIMEOUT_BATCHES_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_timeout_batch_count",
@@ -829,7 +835,7 @@ pub static TIMEOUT_BATCHES_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the exceeded storage quota.
+/// 统计超过 storage quota 的次数。
 pub static EXCEEDED_STORAGE_QUOTA_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_exceeded_storage_quota_count",
@@ -838,7 +844,7 @@ pub static EXCEEDED_STORAGE_QUOTA_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the exceeded batch quota.
+/// 统计超过 batch quota 的次数。
 pub static EXCEEDED_BATCH_QUOTA_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_exceeded_batch_quota_count",
@@ -847,7 +853,7 @@ pub static EXCEEDED_BATCH_QUOTA_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the number of batch request sent to other nodes.
+/// 统计从 QS DB 读取 batch 的请求数量。
 pub static GET_BATCH_FROM_DB_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_get_batch_from_db_count",
@@ -856,7 +862,7 @@ pub static GET_BATCH_FROM_DB_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the number of batch request sent to other nodes.
+/// 统计发送给其他节点的 batch request 数量。
 pub static SENT_BATCH_REQUEST_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_sent_batch_request_count",
@@ -865,7 +871,7 @@ pub static SENT_BATCH_REQUEST_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the number of batch request retry sent to other nodes.
+/// 统计发送给其他节点的 batch request retry 数量。
 pub static SENT_BATCH_REQUEST_RETRY_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_sent_batch_request_retry_count",
@@ -874,7 +880,7 @@ pub static SENT_BATCH_REQUEST_RETRY_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counters(queued,dequeued,dropped) related to batch retrieval per epoch task
+/// 按 queued/dequeued/dropped 统计 batch retrieval 任务消息。
 pub static BATCH_RETRIEVAL_TASK_MSGS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_quorum_store_batch_retrieval_task_msgs_count",
@@ -884,7 +890,7 @@ pub static BATCH_RETRIEVAL_TASK_MSGS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the number of batch request received from other nodes.
+/// 统计从其他节点收到的 batch request 数量。
 pub static RECEIVED_BATCH_REQUEST_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_batch_request_count",
@@ -893,7 +899,7 @@ pub static RECEIVED_BATCH_REQUEST_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the number of batch request received from other nodes that is timeout.
+/// 统计从其他节点收到且已超时的 batch request 数量。
 pub static RECEIVED_BATCH_REQUEST_TIMEOUT_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_batch_request_timeout_count",
@@ -902,7 +908,7 @@ pub static RECEIVED_BATCH_REQUEST_TIMEOUT_COUNT: Lazy<IntCounter> = Lazy::new(||
     .unwrap()
 });
 
-/// Count of the number of batches received from other nodes.
+/// 统计从其他节点收到的 batches 数量。
 pub static RECEIVED_BATCH_RESPONSE_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_batch_response_count",
@@ -911,7 +917,7 @@ pub static RECEIVED_BATCH_RESPONSE_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the number of batch not found responses received from other nodes.
+/// 统计从其他节点收到的 batch not found 响应数量。
 pub static RECEIVED_BATCH_NOT_FOUND_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_batch_not_found_count",
@@ -920,7 +926,7 @@ pub static RECEIVED_BATCH_NOT_FOUND_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the number of batch expired responses received from other nodes.
+/// 统计从其他节点收到的 batch expired 响应数量。
 pub static RECEIVED_BATCH_EXPIRED_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_batch_expired_count",
@@ -929,7 +935,7 @@ pub static RECEIVED_BATCH_EXPIRED_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Count of the number of error batches received from other nodes.
+/// 统计从其他节点收到的 error batches 数量。
 pub static RECEIVED_BATCH_RESPONSE_ERROR_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "quorum_store_received_batch_response_error_count",
@@ -974,9 +980,9 @@ pub static QS_BACKPRESSURE_DYNAMIC_MAX: Lazy<Histogram> = Lazy::new(|| {
     )
 });
 
-/// Latencies
+/// 延迟指标。
 
-/// Histogram of the time durations for batch creation.
+/// 统计 batch 创建耗时的 histogram。
 pub static BATCH_CREATION_DURATION: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(
         register_histogram!(
@@ -988,7 +994,7 @@ pub static BATCH_CREATION_DURATION: Lazy<DurationHistogram> = Lazy::new(|| {
     )
 });
 
-/// Histogram of the time durations for empty batch creation.
+/// 统计空 batch 创建耗时的 histogram。
 pub static EMPTY_BATCH_CREATION_DURATION: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(
         register_histogram!(
@@ -1009,7 +1015,7 @@ pub static GARBAGE_COLLECTED_IN_PROOF_QUEUE_COUNTER: Lazy<IntCounterVec> = Lazy:
     .unwrap()
 });
 
-/// Histogram of the time it takes to compute bucketed batches after txns are pulled from mempool.
+/// 统计从 mempool 拉取 txns 后计算 bucketed batches 耗时的 histogram。
 pub static BATCH_CREATION_COMPUTE_LATENCY: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(
         register_histogram!(
@@ -1020,7 +1026,7 @@ pub static BATCH_CREATION_COMPUTE_LATENCY: Lazy<DurationHistogram> = Lazy::new(|
     )
 });
 
-/// Histogram of the time it takes to persist batches generated locally to the DB.
+/// 统计把本地生成 batches 持久化到 DB 耗时的 histogram。
 pub static BATCH_CREATION_PERSIST_LATENCY: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(
         register_histogram!(
@@ -1031,7 +1037,7 @@ pub static BATCH_CREATION_PERSIST_LATENCY: Lazy<DurationHistogram> = Lazy::new(|
     )
 });
 
-/// Histogram of the time durations from created batch to created PoS.
+/// 统计从 batch 创建到 PoS 创建耗时的 histogram。
 pub static BATCH_TO_POS_DURATION: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(
         register_histogram!(
@@ -1079,7 +1085,7 @@ pub static TIME_LAG_IN_BATCH_PROOF_QUEUE: Lazy<DurationHistogram> = Lazy::new(||
     )
 });
 
-/// Number of validators for which we received signed replies
+/// 已收到 signed replies 的 validator 数量。
 pub static BATCH_RECEIVED_REPLIES_COUNT: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
         "quorum_store_batch_received_replies_votes",
@@ -1089,7 +1095,7 @@ pub static BATCH_RECEIVED_REPLIES_COUNT: Lazy<Histogram> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Voting power of validators for which we received signed replies
+/// 已收到 signed replies 的 validator voting power。
 pub static BATCH_RECEIVED_REPLIES_VOTING_POWER: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
         "quorum_store_batch_received_replies_voting_power",
@@ -1124,10 +1130,10 @@ pub static REMOTE_BATCH_COORDINATOR_DROPPED_MSGS: Lazy<IntCounter> = Lazy::new(|
     .unwrap()
 });
 
-// Histogram buckets that expand DEFAULT_BUCKETS with more granularity:
-// * 0.3 to 2.0: step 0.1
-// * 2.0 to 4.0: step 0.2
-// * 4.0 to 7.5: step 0.5
+// 比 DEFAULT_BUCKETS 更细的 histogram 桶：
+// * 0.3 到 2.0：步长 0.1
+// * 2.0 到 4.0：步长 0.2
+// * 4.0 到 7.5：步长 0.5
 const BATCH_TRACING_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1,
     1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0, 2.2, 2.4, 2.6, 2.8, 3.0, 3.2, 3.4, 3.6, 3.8, 4.0,
@@ -1154,9 +1160,8 @@ pub static BATCH_VOTE_PROGRESS: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for committed batches per author and type (proof, opt_batch, inline_batch).
-/// Unlike BATCH_PULLED_BY_AUTHOR which counts at proposal pull time, this counts
-/// batches that are actually committed in blocks.
+/// 按 author 和类型（proof、opt_batch、inline_batch）统计已提交 batch 的 counter。
+/// 与在 proposal pull 时计数的 BATCH_PULLED_BY_AUTHOR 不同，这里只统计真正进入已提交 block 的 batch。
 pub static COMMITTED_BATCHES_BY_AUTHOR: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "quorum_store_committed_batches_by_author",
@@ -1166,7 +1171,7 @@ pub static COMMITTED_BATCHES_BY_AUTHOR: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for committed txns per author and type (proof, opt_batch, inline_batch).
+/// 按 author 和类型（proof、opt_batch、inline_batch）统计已提交 txn 的 counter。
 pub static COMMITTED_TXNS_BY_AUTHOR: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "quorum_store_committed_txns_by_author",
@@ -1176,7 +1181,7 @@ pub static COMMITTED_TXNS_BY_AUTHOR: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for batches pulled by author and pull_kind (proof, optbatch, inline).
+/// 按 author 和 pull_kind（proof、optbatch、inline）统计被拉取 batch 的 counter。
 pub static BATCH_PULLED_BY_AUTHOR: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "quorum_store_batch_pulled_by_author",
@@ -1186,7 +1191,7 @@ pub static BATCH_PULLED_BY_AUTHOR: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Histogram for batch age when pulled (in ms), by author and pull_kind.
+/// 按 author 和 pull_kind 统计 batch 被拉取时 age 的 histogram，单位毫秒。
 pub static BATCH_AGE_WHEN_PULLED: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "quorum_store_batch_age_when_pulled_ms",
@@ -1197,7 +1202,7 @@ pub static BATCH_AGE_WHEN_PULLED: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Histogram for batch queue wait time in ms by author (time from insertion to pull).
+/// 按 author 统计 batch 队列等待时间的 histogram，单位毫秒，时间从插入到被拉取。
 pub static BATCH_QUEUE_DURATION: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "quorum_store_batch_queue_duration_ms",
@@ -1208,7 +1213,7 @@ pub static BATCH_QUEUE_DURATION: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Histogram for proof arrival delay in ms relative to batch insertion, by author.
+/// 按 author 统计 proof 相对 batch 插入的到达延迟 histogram，单位毫秒。
 pub static PROOF_DELAY_AFTER_BATCH: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "quorum_store_proof_delay_after_batch_ms",
@@ -1219,7 +1224,7 @@ pub static PROOF_DELAY_AFTER_BATCH: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for batches skipped by min_batch_age filter, by author.
+/// 按 author 统计被 min_batch_age 过滤器跳过的 batch counter。
 pub static BATCH_SKIPPED_TOO_YOUNG: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "quorum_store_batch_skipped_too_young",

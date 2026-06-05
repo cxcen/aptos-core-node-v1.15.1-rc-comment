@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! AptosVM 测试辅助入口。
+//!
+//! 这些工具只在 test 或 `testing` feature 下启用，用于注入 epilogue 错误、构造测试清理输出，
+//! 不改变生产路径的 VM 执行、错误映射或提交边界。
+
 #[cfg(any(test, feature = "testing"))]
 use crate::aptos_vm::{serialized_signer, SerializedSigners};
 use crate::AptosVM;

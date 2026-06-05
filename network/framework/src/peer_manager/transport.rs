@@ -1,5 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
+//! transport handler 把底层 `Transport` 的监听/拨号 future 接入 PeerManager。它不解析应用
+//! 消息，只负责把成功升级后的连接、拨号失败和监听器结束转换成通知。
+//! pending dial 通过请求通道和 oneshot 回传结果；当 PeerManager drop sender 或 shutdown 时，
+//! 未完成 future 会被取消，底层套接字随任务 drop 关闭。
+
 use crate::{
     counters::{self, FAILED_LABEL, SUCCEEDED_LABEL},
     logging::*,
@@ -32,7 +37,7 @@ pub enum TransportRequest {
     ),
 }
 
-/// Responsible for listening for new incoming connections and making outbound connections
+/// 负责监听入站连接并发起出站拨号。
 pub struct TransportHandler<TTransport, TSocket>
 where
     TTransport: Transport,
@@ -40,7 +45,7 @@ where
 {
     network_context: NetworkContext,
     time_service: TimeService,
-    /// [`Transport`] that is used to establish connections
+    /// 用于建立连接的 [`Transport`]。
     transport: TTransport,
     listener: Fuse<TTransport::Listener>,
     transport_reqs_rx: aptos_channels::Receiver<TransportRequest>,
@@ -124,7 +129,7 @@ where
         );
     }
 
-    /// Make an inbound request upgrade future e.g. Noise handshakes
+    /// 构造入站连接升级 future，例如执行 Noise handshake。
     fn upgrade_inbound_connection(
         &self,
         incoming_connection: Result<(TTransport::Inbound, NetworkAddress), TTransport::Error>,
@@ -167,7 +172,7 @@ where
         }
     }
 
-    /// Make an outbound request upgrade future e.g. Noise handshakes
+    /// 发起出站拨号并构造连接升级 future，例如执行 Noise handshake。
     fn dial_peer(
         &self,
         dial_peer_request: TransportRequest,
@@ -219,7 +224,7 @@ where
         }
     }
 
-    /// Notifies `PeerManager` of a completed or failed outbound connection
+    /// 处理出站连接升级完成或失败，并通知 PeerManager/调用方。
     async fn handle_completed_outbound_upgrade(
         &mut self,
         upgrade: Result<Connection<TSocket>, TTransport::Error>,
@@ -230,8 +235,7 @@ where
     ) {
         counters::pending_connection_upgrades(&self.network_context, ConnectionOrigin::Outbound)
             .dec();
-
-        // Ensure that the connection matches the expected `PeerId`
+        // 出站连接升级成功后，必须确认实际连接到的 peer id 与请求目标一致。
         let elapsed_time = (self.time_service.now() - start_time).as_secs_f64();
         let upgrade = match upgrade {
             Ok(connection) => {
@@ -290,7 +294,7 @@ where
         }
     }
 
-    /// Notifies `PeerManager` of a completed or failed inbound connection
+    /// 处理入站连接升级完成或失败，并通知 PeerManager。
     async fn handle_completed_inbound_upgrade(
         &mut self,
         upgrade: Result<Connection<TSocket>, TTransport::Error>,
@@ -328,14 +332,14 @@ where
         }
     }
 
-    /// Send a newly completed connection to `PeerManager`
+    /// 将新完成的连接发送给 PeerManager。
     async fn send_connection_to_peer_manager(
         &mut self,
         connection: Connection<TSocket>,
         addr: &NetworkAddress,
         elapsed_time: f64,
     ) {
-        // Log and record metrics using references before moving the connection
+        // 在移动 connection 前用引用记录日志和指标。
         debug!(
             NetworkSchema::new(&self.network_context)
                 .connection_metadata_with_address(&connection.metadata)
@@ -354,9 +358,7 @@ where
             SUCCEEDED_LABEL,
         )
         .observe(elapsed_time);
-
-        // Clone metadata before moving the connection, so we can log it on error.
-        // The clone cost is justified to preserve diagnostic context.
+        // 移动 connection 前克隆 metadata，便于发送失败时保留诊断上下文。
         let metadata_for_error = connection.metadata.clone();
         let event = TransportNotification::NewConnection(connection);
         if let Err(err) = self.transport_notifs_tx.send(event).await {

@@ -36,58 +36,61 @@ pub mod prelude {
     };
 }
 
-/// The minimal file format version from which the V1 metadata is supported
+/// 支持 V1 metadata 的最低文件格式版本。
 pub const METADATA_V1_MIN_FILE_FORMAT_VERSION: u32 = 6;
 
-// For measuring complexity of a CompiledModule w.r.t. to metadata evaluation.
-// This is for the size of types.
-/// Cost of one node in a type.
+// 用于度量 CompiledModule 在 metadata 校验中的复杂度。
+// 该部分衡量类型结构大小。
+/// 类型中一个节点的成本。
 const NODE_COST: usize = 10;
-/// Cost of one character in the name of struct referred from a type node.
+/// 类型节点引用的 struct 名称中每个字符的成本。
 const IDENT_CHAR_COST: usize = 1;
-/// Overall budget for module complexity, calibrated via tests
+/// 模块复杂度的总预算，通过测试校准。
 const COMPLEXITY_BUDGET: usize = 200000000;
 
-/// The keys used to identify the metadata in the metadata section of the module bytecode.
-/// This is more or less arbitrary, besides we should use some unique key to identify
-/// Aptos specific metadata (`aptos::` here).
+/// 用于在模块字节码 metadata section 中识别 metadata 的 key。
+///
+/// key 的具体文本基本是约定值；边界要求是必须唯一标识 Aptos 专属 metadata，这里使用
+/// `aptos::` 前缀区分。
 pub static APTOS_METADATA_KEY: &[u8] = "aptos::metadata_v0".as_bytes();
 pub static APTOS_METADATA_KEY_V1: &[u8] = "aptos::metadata_v1".as_bytes();
 
-/// Aptos specific metadata attached to the metadata section of file_format.
+/// 附加在 file_format metadata section 中的 Aptos 专属 metadata。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeModuleMetadata {
-    /// The error map containing the description of error reasons as grabbed from the source.
-    /// These are typically only a few entries so no relevant size difference.
+    /// error map，保存从源代码提取的 abort reason 描述。
+    ///
+    /// 这通常只有少量条目，因此 V0/V1 表示之间没有显著体积差异。
     pub error_map: BTreeMap<u64, ErrorDescription>,
 }
 
-/// V1 of Aptos specific metadata attached to the metadata section of file_format.
+/// 附加在 file_format metadata section 中的 Aptos 专属 metadata V1。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RuntimeModuleMetadataV1 {
-    /// The error map containing the description of error reasons as grabbed from the source.
-    /// These are typically only a few entries so no relevant size difference.
+    /// error map，保存从源代码提取的 abort reason 描述。
+    ///
+    /// 提取 abort info 时会先尝试完整错误码，再按兼容规则回退到 reason。
     pub error_map: BTreeMap<u64, ErrorDescription>,
 
-    /// Attributes attached to structs.
+    /// 附加到 struct 的已知属性。
     pub struct_attributes: BTreeMap<String, Vec<KnownAttribute>>,
 
-    /// Attributes attached to functions, by definition index.
+    /// 附加到函数的已知属性，按定义名记录。
     pub fun_attributes: BTreeMap<String, Vec<KnownAttribute>>,
 }
 
-/// Enumeration of potentially known attributes
+/// 可能已知的属性，使用原始 kind 编码保留向前兼容空间。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct KnownAttribute {
     kind: u8,
     args: Vec<String>,
 }
 
-/// Enumeration of known attributes
+/// 当前运行时理解的已知属性枚举。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum KnownAttributeKind {
-    // An older compiler placed view functions at 0. This was then published to
-    // Testnet, and now we need to recognize this as a legacy index.
+    // 旧编译器曾把 view function 放在 0。该编码已经发布到 Testnet，
+    // 因此运行时必须继续识别为 legacy index。
     LegacyViewFunction = 0,
     ViewFunction = 1,
     ResourceGroup = 2,
@@ -195,7 +198,7 @@ thread_local! {
     static V0_METADATA_CACHE: RefCell<LruCache<Vec<u8>, Option<Arc<RuntimeModuleMetadataV1>>>> = RefCell::new(LruCache::new(METADATA_CACHE_SIZE));
 }
 
-/// Extract metadata from the VM, upgrading V0 to V1 representation as needed
+/// 从 VM metadata 中提取 Aptos metadata，并在需要时把 V0 动态升级为 V1 表示。
 pub fn get_metadata(md: &[Metadata]) -> Option<Arc<RuntimeModuleMetadataV1>> {
     if let Some(data) = find_metadata(md, APTOS_METADATA_KEY_V1) {
         V1_METADATA_CACHE.with(|ref_cell| {
@@ -229,8 +232,9 @@ pub fn get_metadata(md: &[Metadata]) -> Option<Arc<RuntimeModuleMetadataV1>> {
     }
 }
 
-/// For the specified entry function, tries to find randomness attribute in its metadata. If it
-/// does not exist, [None] is returned.
+/// 为指定 entry function 查找 metadata 中的 randomness attribute。
+///
+/// 如果该函数没有标注 randomness，返回 [`None`]；如果存在，则解析可选的 `max_gas` 参数。
 pub fn get_randomness_annotation_for_entry_function(
     entry_func: &EntryFunction,
     metadata: &[Metadata],
@@ -249,7 +253,7 @@ pub fn get_randomness_annotation_for_entry_function(
     })
 }
 
-/// Check if the metadata has unknown key/data types
+/// 检查 metadata 是否包含未知 key 或数据类型。
 fn check_metadata_format(module: &CompiledModule) -> Result<(), MalformedError> {
     let mut exist = false;
     let mut compilation_key_exist = false;
@@ -282,15 +286,14 @@ fn check_metadata_format(module: &CompiledModule) -> Result<(), MalformedError> 
     Ok(())
 }
 
-/// Extract metadata from a compiled module or a script, upgrading V0 to V1 representation as
-/// needed.
+/// 从已编译模块或脚本中提取 metadata，并在需要时把 V0 动态升级为 V1 表示。
 pub fn get_metadata_from_compiled_code(
     code: &impl CompiledCodeMetadata,
 ) -> Option<RuntimeModuleMetadataV1> {
     if let Some(data) = find_metadata(code.metadata(), APTOS_METADATA_KEY_V1) {
         let mut metadata = bcs::from_bytes::<RuntimeModuleMetadataV1>(&data.value).ok();
-        // Clear out metadata for v5, since it shouldn't have existed in the first place and isn't
-        // being used. Note, this should have been gated in the verify module metadata.
+        // 清除 v5 中的 metadata，因为它本不应存在，也不会被使用。注意，这本应在
+        // verify module metadata 阶段被 feature gate 拦住。
         if code.version() == 5 {
             if let Some(metadata) = metadata.as_mut() {
                 metadata.struct_attributes.clear();
@@ -299,7 +302,7 @@ pub fn get_metadata_from_compiled_code(
         }
         metadata
     } else if let Some(data) = find_metadata(code.metadata(), APTOS_METADATA_KEY) {
-        // Old format available, upgrade to new one on the fly
+        // 发现旧格式时，就地升级为新表示。
         let data_v0 = bcs::from_bytes::<RuntimeModuleMetadata>(&data.value).ok()?;
         Some(data_v0.upgrade())
     } else {
@@ -307,7 +310,7 @@ pub fn get_metadata_from_compiled_code(
     }
 }
 
-/// Extract compilation metadata from a compiled module or script.
+/// 从已编译模块或脚本中提取 compilation metadata。
 pub fn get_compilation_metadata(code: &impl CompiledCodeMetadata) -> Option<CompilationMetadata> {
     if let Some(data) = find_metadata(code.metadata(), COMPILATION_METADATA_KEY) {
         bcs::from_bytes::<CompilationMetadata>(&data.value).ok()
@@ -555,16 +558,16 @@ impl RuntimeModuleMetadataV1 {
             })
     }
 
-    /// Returns the abort info for the given abort code, if any. Tries the full code first, then
-    /// falls back to the lower 2 bytes (the reason) if the upper 5 bytes are zero.
+    /// 返回给定 abort code 对应的 abort info（如果存在）。
     ///
-    /// This skips compiler-generated codes such as `UNSPECIFIED_ABORT_CODE`, which have a
-    /// non-zero upper 5 bytes and are not associated with any user-defined error.
+    /// 查找时先尝试完整错误码；若高 5 字节为 0，再回退到低 2 字节的 reason。
+    /// 这会跳过 `UNSPECIFIED_ABORT_CODE` 等编译器生成的错误码，因为它们高 5 字节非 0，
+    /// 且不对应用户定义错误。
     pub fn extract_abort_info(&self, code: u64) -> Option<AbortInfo> {
         self.error_map
             .get(&code)
             .or_else(|| {
-                // Only extract the reason for canonical std::error codes (upper 5 bytes zero).
+                // 仅对 canonical std::error code（高 5 字节为 0）提取 reason。
                 if code >> 24 == 0 {
                     let reason = code & 0xFFFF;
                     self.error_map.get(&reason)
@@ -579,7 +582,7 @@ impl RuntimeModuleMetadataV1 {
     }
 }
 
-/// Checks the complexity of a module.
+/// 检查模块复杂度是否仍在 metadata 校验预算内。
 fn check_module_complexity(module: &CompiledModule) -> Result<(), MetaDataValidationError> {
     let mut meter: usize = 0;
     for sig in module.signatures() {
@@ -629,21 +632,20 @@ fn check_module_complexity(module: &CompiledModule) -> Result<(), MetaDataValida
     Ok(())
 }
 
-// Iterate -- without recursion -- through the nodes of a signature token. Any sub-nodes are
-// dealt with via the iterator
+// 以非递归方式遍历 signature token 的节点；所有子节点都交由 iterator 展开处理。
 fn check_sigtok_complexity(
     module: &CompiledModule,
     meter: &mut usize,
     tok: &SignatureToken,
 ) -> Result<(), MetaDataValidationError> {
     for node in tok.preorder_traversal() {
-        // Count the node.
+        // 统计当前节点成本。
         *meter = meter.saturating_add(NODE_COST);
         match node {
             SignatureToken::Struct(idx) | SignatureToken::StructInstantiation(idx, _) => {
                 let shandle = safe_get_table(module.struct_handles(), idx.0)?;
                 let mhandle = safe_get_table(module.module_handles(), shandle.module.0)?;
-                // Count identifier sizes
+                // 统计相关标识符大小。
                 check_ident_complexity(module, meter, shandle.name)?;
                 check_ident_complexity(module, meter, mhandle.name)?
             },
@@ -694,8 +696,9 @@ fn check_budget(meter: usize) -> Result<(), MetaDataValidationError> {
     }
 }
 
-/// The randomness consuming options specified by developers for their entry function.
-/// Examples: `#[randomness(max_gas = 99999)]`, `#[randomness]`.
+/// 开发者为 entry function 指定的 randomness 消耗选项。
+///
+/// 示例：`#[randomness(max_gas = 99999)]`、`#[randomness]`。
 #[derive(Default)]
 pub struct RandomnessAnnotation {
     pub max_gas: Option<u64>,

@@ -27,7 +27,7 @@ use move_vm_types::{
 use smallvec::{smallvec, SmallVec};
 use std::{collections::VecDeque, fmt::Write, ops::Deref};
 
-// Error codes from Move contracts:
+// 来自 Move 合约侧的错误码：
 const EARGS_MISMATCH: u64 = 1;
 const EINVALID_FORMAT: u64 = 2;
 const EUNABLE_TO_FORMAT_DELAYED_FIELD: u64 = 3;
@@ -43,18 +43,16 @@ struct FormatContext<'a, 'b, 'c, 'd, 'e> {
     include_int_type: bool,
 }
 
-/// Converts a `MoveValue::Vector` of `u8`'s to a `String` by wrapping it in double quotes and
-/// escaping double quotes and backslashes.
+/// 将 `MoveValue::Vector<u8>` 对应的 UTF-8 字符串用双引号包住，并转义双引号和反斜杠。
 ///
-/// Examples:
-///  - 'Hello' returns "Hello"
-///  - '"Hello?" What are you saying?' returns "\"Hello?\" What are you saying?"
-///  - '\ and " are escaped' returns "\\ and \" are escaped"
+/// 示例：
+///  - 'Hello' 返回 "Hello"
+///  - '"Hello?" What are you saying?' 返回 "\"Hello?\" What are you saying?"
+///  - '\ and " are escaped' 返回 "\\ and \" are escaped"
 fn bytes_as_escaped_string(buf: &str) -> String {
     let str = String::from(buf);
 
-    // We need to escape displayed double quotes " as \" and, as a result, also escape
-    // displayed \ as \\.
+    // 展示出来的双引号 " 需要转义成 \"；因此展示出来的 \ 也需要转义成 \\。
     str.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
@@ -62,7 +60,7 @@ fn print_space_or_newline(newline: bool, out: &mut String, depth: usize) {
     if newline {
         out.push('\n');
         for _ in 0..depth {
-            // add 2 spaces
+            // 每层缩进 2 个空格。
             write!(out, "  ").unwrap();
         }
     } else {
@@ -182,7 +180,7 @@ fn format_closure_captured_arguments(
     Ok(())
 }
 
-/// Formats enum representation of option as a string
+/// 将 enum 表示的 option 格式化为字符串。
 fn format_enum_option(
     context: &mut FormatContext,
     fields: &[MoveFieldLayout],
@@ -315,7 +313,7 @@ fn native_format_impl(
             let addr = if fix_enabled {
                 val.value_as::<Struct>()?
                     .unpack()?
-                    // The second field of a signer is always the master address regardless of which variants.
+                    // 无论 signer 使用哪个 variant，第 2 个字段始终是 master address。
                     .nth(MASTER_ADDRESS_FIELD_OFFSET)
                     .ok_or_else(|| SafeNativeError::abort(EINVALID_FORMAT))?
                     .value_as::<AccountAddress>()?
@@ -384,8 +382,8 @@ fn native_format_impl(
                     return Ok(());
                 } else if type_.is_option() {
                     if context.context.get_feature_flags().is_enum_option_enabled() {
-                        // This outputs the legacy layout of option for backward compatibility.
-                        // when using enum representation of option, we need different logic to format it
+                        // 为向后兼容，输出仍保持 option 的旧 layout 形式；当底层使用
+                        // enum 表示 option 时，需要走单独逻辑格式化。
                         format_enum_option(context, fields, strct, depth, out)?;
                     } else {
                         let mut v = strct
@@ -488,9 +486,7 @@ fn native_format_impl(
             },
         },
         MoveTypeLayout::Function => {
-            // Notice that we print the undecorated value representation,
-            // avoiding potential loading of the function to get full
-            // decorated type information.
+            // 这里打印未装饰的 value 表示，避免为了取得完整装饰类型信息而潜在加载函数。
             let (fun, args) = val.value_as::<Closure>()?.unpack();
             let captured_layouts = context
                 .context
@@ -513,7 +509,7 @@ fn native_format_impl(
             out.push(')');
         },
 
-        // Return error for native types
+        // native 类型无法安全格式化为字符串，返回 Move abort。
         MoveTypeLayout::Native(..) => {
             return Err(SafeNativeError::abort(EUNABLE_TO_FORMAT_DELAYED_FIELD))
         },
@@ -524,8 +520,8 @@ fn native_format_impl(
     Ok(())
 }
 
-/// For old debug implementation
-/// TODO: remove when old framework is completely removed
+/// 供旧 debug 实现使用。
+/// TODO: 旧 framework 完全移除后删除。
 pub(crate) fn native_format_debug(
     context: &mut SafeNativeContext,
     ty: &Type,
@@ -556,6 +552,10 @@ fn native_format(
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     debug_assert!(ty_args.len() == 1);
 
+    // 入口 native_format<T>(&T, type_tag, canonicalize, single_line, include_int_type)：
+    // VecDeque 从尾部逆序弹栈，先取 include_int_type，最后取 &T。read_ref 失败是
+    // invariant violation；格式化遇到非法格式/无法处理 delayed field/native value 时返回
+    // Move abort。递归格式化期间按节点 base 和字符串 bytes 长度扣 gas。
     let ty = context
         .type_to_fully_annotated_layout(&ty_args[0])?
         .ok_or_else(|| SafeNativeError::abort(EUNABLE_TO_FORMAT_DELAYED_FIELD))?;
@@ -589,6 +589,10 @@ fn native_format_list(
     debug_assert!(ty_args.len() == 1);
     let mut list_ty = &ty_args[0];
 
+    // 入口 native_format_list<List<T>>(&vector<u8> fmt, &List<T> val)：
+    // 从尾部先弹 list 引用，再弹格式串 bytes。格式串不是 UTF-8、括号不匹配或 list
+    // 类型不符合 Cons/NIL 约定时返回 Move abort；引用/布局不一致属于 invariant
+    // violation。格式串 per-byte gas 在解析前扣除，元素格式化复用 native_format_impl 扣费。
     let val = safely_pop_arg!(arguments, Reference);
     let mut val = val
         .read_ref()
@@ -624,10 +628,10 @@ fn native_format_list(
         if in_braces == 1 {
             in_braces = 0;
             if c == '}' {
-                // verify`that the type is a list
+                // 确认当前类型仍是 list 的 Cons 节点。
                 match_list_ty(context, list_ty, "Cons")?;
 
-                // We know that the type is a list, so we can safely unwrap
+                // 上面已经确认类型是 list，因此这里可以安全 unwrap。
                 let ty_args = if let Type::StructInstantiation { ty_args, .. } = list_ty {
                     ty_args
                 } else {

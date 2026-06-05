@@ -1,18 +1,19 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines the physical storage schema for hot state value, it is
-//! similar to the cold state, but note that the version here means
-//! `hot_since_version`, which indicates when the value becomes hot or gets
-//! refreshed in the hot state.
+//! 本模块定义 hot state value 的物理存储 schema。
+//!
+//! key layout 与冷 state 相似，但第二段版本表示 `hot_since_version`：该值进入 hot state
+//! 或在 hot state 中被刷新的版本。它不是 value 的原始写入版本，读取方需要结合 value
+//! 内部的 `value_version` 还原真实状态版本。
 //!
 //! ```text
 //! |<--------------- key ---------------->|<-------- value -------->|
 //! |  state key hash | hot since version  |  Option<HotStateEntry>  |
 //! ```
 //!
-//! `HotStateEntry` is either `Occupied { value, value_version }` or `Vacant`.
-//! `None` means the key was evicted from hot state at that version.
+//! `HotStateEntry` 可以是 `Occupied { value, value_version }` 或 `Vacant`。
+//! 外层 `None` 表示该 key 在该版本从 hot state 被淘汰。
 
 use crate::schema::{ensure_slice_len_eq, HOT_STATE_VALUE_BY_KEY_HASH_CF_NAME};
 use anyhow::Result;

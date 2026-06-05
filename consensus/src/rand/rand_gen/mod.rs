@@ -1,6 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! WVUF 随机数生成路径。
+//!
+//! 模块内 store/manager 处理 share 聚合、augmented data 认证、持久化恢复和 block 队列解锁。
+
 #[cfg(test)]
 pub(crate) mod test_utils;
 

@@ -5,7 +5,11 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Implementation of native functions for value comparison.
+//! Move value 比较 native。
+//!
+//! `compare` 接收两个 VM `Value`，按解引用后的抽象大小扣 gas，再调用 VM value
+//! 比较逻辑并返回 Move `Ordering` variant。参数数量不为 2 表示 VM/native 调用约定
+//! 被破坏，因此返回 invariant violation，而不是 Move abort。
 
 use aptos_gas_schedule::gas_params::natives::move_stdlib::{
     CMP_COMPARE_BASE, CMP_COMPARE_PER_ABS_VAL_UNIT,
@@ -40,6 +44,7 @@ fn native_compare(
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     debug_assert!(args.len() == 2);
     if args.len() != 2 {
+        // native ABI 参数数量错误是 VM 内部不变量破坏。
         return Err(SafeNativeError::InvariantViolation(PartialVMError::new(
             StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
         )));

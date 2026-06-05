@@ -19,19 +19,24 @@ use std::{
     sync::Arc,
 };
 
-/// The status of the block payload
+/// block payload 在 observer 中的校验状态。
 pub enum BlockPayloadStatus {
+    /// payload 已存在且 ProofOfStore 签名已用当前 epoch verifier 校验通过。
     AvailableAndVerified(BlockPayload),
+    /// payload 已存在但还未完成签名校验，不能供执行 pipeline 使用。
     AvailableAndUnverified(BlockPayload),
 }
 
-/// A simple struct to store the block payloads of ordered and committed blocks
+/// observer 的 block payload 缓存。
+///
+/// Quorum Store 开启时，ordered block 和交易 payload 可分开到达。该 store 先缓存
+/// payload，再通过 digest 和 proof signature 校验将其转为可执行输入。
 pub struct BlockPayloadStore {
-    // The configuration of the consensus observer
+    // observer 配置，用于限制 payload 缓存大小。
     consensus_observer_config: ConsensusObserverConfig,
 
-    // Block transaction payloads (indexed by epoch and round).
-    // This is directly accessed by the payload manager.
+    // 按 epoch/round 索引的 block transaction payloads。
+    // payload manager 会直接读取该 map，为执行 pipeline 提供 payload。
     block_payloads: Arc<Mutex<BTreeMap<(u64, Round), BlockPayloadStatus>>>,
 }
 
@@ -43,8 +48,7 @@ impl BlockPayloadStore {
         }
     }
 
-    /// Returns true iff all the payloads for the given blocks
-    /// are available and have been verified.
+    /// 当给定 blocks 的 payload 都存在且已验签时返回 true。
     pub fn all_payloads_exist(&self, blocks: &[Arc<PipelinedBlock>]) -> bool {
         let block_payloads = self.block_payloads.lock();
         blocks.iter().all(|block| {
@@ -56,32 +60,32 @@ impl BlockPayloadStore {
         })
     }
 
-    /// Clears all the payloads from the block payload store
+    /// 清空 block payload store。
     pub fn clear_all_payloads(&self) {
         self.block_payloads.lock().clear();
     }
 
-    /// Returns true iff we already have a payload entry for the given block
+    /// 当指定 block 已有 payload 条目时返回 true。
     pub fn existing_payload_entry(&self, block_payload: &BlockPayload) -> bool {
-        // Get the epoch and round of the payload
+        // 用 payload 的 epoch/round 定位缓存条目。
         let epoch_and_round = (block_payload.epoch(), block_payload.round());
 
-        // Check if a payload already exists in the store
+        // 检查 payload 是否已经存在。
         self.block_payloads.lock().contains_key(&epoch_and_round)
     }
 
-    /// Returns a reference to the block payloads
+    /// 返回 block payload map 的共享句柄。
     pub fn get_block_payloads(&self) -> Arc<Mutex<BTreeMap<(u64, Round), BlockPayloadStatus>>> {
         self.block_payloads.clone()
     }
 
-    /// Inserts the given block payload data into the payload store
+    /// 将 block payload 插入 store。
     pub fn insert_block_payload(
         &mut self,
         block_payload: BlockPayload,
         verified_payload_signatures: bool,
     ) {
-        // Verify that the number of payloads doesn't exceed the maximum
+        // payload 缓存达到上限时丢弃新 payload，避免网络输入无限堆积。
         let max_num_pending_blocks = self.consensus_observer_config.max_num_pending_blocks as usize;
         if self.block_payloads.lock().len() >= max_num_pending_blocks {
             warn!(
@@ -91,10 +95,10 @@ impl BlockPayloadStore {
                     block_payload.block(),
                 ))
             );
-            return; // Drop the block if we've exceeded the maximum
+            return; // 超出上限时丢弃该 payload。
         }
 
-        // Create the new payload status
+        // 根据调用方是否已验签设置 payload 状态。
         let epoch_and_round = (block_payload.epoch(), block_payload.round());
         let payload_status = if verified_payload_signatures {
             BlockPayloadStatus::AvailableAndVerified(block_payload)
@@ -102,36 +106,36 @@ impl BlockPayloadStore {
             BlockPayloadStatus::AvailableAndUnverified(block_payload)
         };
 
-        // Insert the new payload status
+        // 插入或覆盖该 epoch/round 的 payload 状态。
         self.block_payloads
             .lock()
             .insert(epoch_and_round, payload_status);
     }
 
-    /// Removes all blocks up to the specified epoch and round (inclusive)
+    /// 移除指定 epoch/round 及以前的 payload。
     pub fn remove_blocks_for_epoch_round(&self, epoch: u64, round: Round) {
-        // Determine the round to split off
+        // split_off 使用 round + 1，以移除 round 本身。
         let split_off_round = round.saturating_add(1);
 
-        // Remove the blocks from the payload store
+        // 只保留 split key 之后的 payload。
         let mut block_payloads = self.block_payloads.lock();
         *block_payloads = block_payloads.split_off(&(epoch, split_off_round));
     }
 
-    /// Removes the committed blocks from the payload store
+    /// 根据 committed blocks 移除已提交 payload。
     pub fn remove_committed_blocks(&self, committed_blocks: &[Arc<PipelinedBlock>]) {
-        // Get the highest epoch and round for the committed blocks
+        // 取 committed blocks 中最后一个 block 的 epoch/round 作为清理边界。
         let (highest_epoch, highest_round) = committed_blocks
             .last()
             .map_or((0, 0), |block| (block.epoch(), block.round()));
 
-        // Remove the blocks
+        // 移除该边界及以前的 payload。
         self.remove_blocks_for_epoch_round(highest_epoch, highest_round);
     }
 
-    /// Updates the metrics for the payload store
+    /// 更新 payload store 指标。
     pub fn update_payload_store_metrics(&self) {
-        // Update the number of block payloads
+        // 更新 payload 条目数。
         let num_payloads = self.block_payloads.lock().len() as u64;
         metrics::set_gauge_with_label(
             &metrics::OBSERVER_NUM_PROCESSED_BLOCKS,
@@ -139,7 +143,7 @@ impl BlockPayloadStore {
             num_payloads,
         );
 
-        // Update the highest round for the block payloads
+        // 更新 payload store 中最高 round。
         let highest_round = self
             .block_payloads
             .lock()
@@ -153,28 +157,30 @@ impl BlockPayloadStore {
         );
     }
 
-    /// Verifies all block payloads against the given ordered block.
-    /// If verification fails, an error is returned.
+    /// 对照 ordered block 校验所有 block payload。
+    ///
+    /// 这会确认网络 payload 中的 batches、inline batches 和 limit 与 ordered block 内的
+    /// payload 声明完全一致。校验失败表示 publisher 输入不可信或数据不完整。
     pub fn verify_payloads_against_ordered_block(
         &mut self,
         ordered_block: &OrderedBlock,
     ) -> Result<(), Error> {
-        // Verify each of the blocks in the ordered block
+        // 逐个校验 ordered block 中每个 block 的 payload。
         for ordered_block in ordered_block.blocks() {
-            // Get the block epoch and round
+            // 用 block 的 epoch/round 查找 payload。
             let block_epoch = ordered_block.epoch();
             let block_round = ordered_block.round();
 
-            // Fetch the block payload
+            // 获取对应 payload 状态。
             match self.block_payloads.lock().entry((block_epoch, block_round)) {
                 Entry::Occupied(entry) => {
-                    // Get the block transaction payload
+                    // 只接受已验签 payload。
                     let transaction_payload = match entry.get() {
                         BlockPayloadStatus::AvailableAndVerified(block_payload) => {
                             block_payload.transaction_payload()
                         },
                         BlockPayloadStatus::AvailableAndUnverified(_) => {
-                            // The payload should have already been verified
+                            // payload 必须先完成签名校验才能用于 ordered block 校验。
                             return Err(Error::InvalidMessageError(format!(
                                 "Payload verification failed! Block payload for epoch: {:?} and round: {:?} is unverified.",
                                 ordered_block.epoch(),
@@ -183,7 +189,7 @@ impl BlockPayloadStore {
                         },
                     };
 
-                    // Get the ordered block payload
+                    // 取 ordered block 中声明的 payload 元数据。
                     let ordered_block_payload = match ordered_block.block().payload() {
                         Some(payload) => payload,
                         None => {
@@ -195,11 +201,11 @@ impl BlockPayloadStore {
                         },
                     };
 
-                    // Verify the transaction payload against the ordered block payload
+                    // 对照 ordered block payload 校验网络传入的交易 payload。
                     transaction_payload.verify_against_ordered_payload(ordered_block_payload)?;
                 },
                 Entry::Vacant(_) => {
-                    // The payload is missing (this should never happen)
+                    // payload 缺失说明调用方在 all_payloads_exist 之后状态发生异常。
                     return Err(Error::InvalidMessageError(format!(
                         "Payload verification failed! Missing block payload for epoch: {:?} and round: {:?}",
                         ordered_block.epoch(),
@@ -212,20 +218,22 @@ impl BlockPayloadStore {
         Ok(())
     }
 
-    /// Verifies the block payload signatures against the given epoch state.
-    /// If verification is successful, blocks are marked as verified.
+    /// 使用给定 epoch state 校验所有未验签 block payload。
+    ///
+    /// 验签成功的 payload 会重新插入为 `AvailableAndVerified`，失败的 payload 会被移除，
+    /// 防止后续 pending block 因无效 proof 进入执行 pipeline。
     pub fn verify_payload_signatures(&mut self, epoch_state: &EpochState) -> Vec<Round> {
-        // Get the current epoch
+        // 只校验当前 epoch 的 payload。
         let current_epoch = epoch_state.epoch;
 
-        // Gather the keys for the block payloads
+        // 先收集 key，避免遍历时长时间持有 map 锁。
         let payload_epochs_and_rounds: Vec<(u64, Round)> =
             self.block_payloads.lock().keys().cloned().collect();
 
-        // Go through all unverified blocks and attempt to verify the signatures
+        // 遍历未验签 payload 并尝试验签。
         let mut verified_payloads_to_update = vec![];
         for (epoch, round) in payload_epochs_and_rounds {
-            // Check if we can break early (BtreeMaps are sorted by key)
+            // BTreeMap 按 key 排序，超过当前 epoch 后可提前结束。
             if epoch > current_epoch {
                 break;
             }
@@ -238,7 +246,7 @@ impl BlockPayloadStore {
                         entry.get_mut()
                     {
                         if let Err(error) = block_payload.verify_payload_signatures(epoch_state) {
-                            // Log the verification failure
+                            // 记录验签失败。
                             error!(
                                 LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                                     "Failed to verify the block payload signatures for epoch: {:?} and round: {:?}. Error: {:?}",
@@ -246,10 +254,10 @@ impl BlockPayloadStore {
                                 ))
                             );
 
-                            // Remove the block payload from the store
+                            // 移除无效 payload，避免后续被误用。
                             entry.remove();
                         } else {
-                            // Save the block payload for reinsertion
+                            // 保存验签通过的 payload，稍后更新状态。
                             verified_payloads_to_update.push(block_payload.clone());
                         }
                     }
@@ -257,19 +265,18 @@ impl BlockPayloadStore {
             }
         }
 
-        // Collect the rounds of all newly verified blocks
+        // 收集本轮新通过验签的 rounds。
         let verified_payload_rounds: Vec<Round> = verified_payloads_to_update
             .iter()
             .map(|block_payload| block_payload.round())
             .collect();
 
-        // Update the verified block payloads. Note: this will cause
-        // notifications to be sent to any listeners that are waiting.
+        // 重新插入为 verified 状态，并触发等待 payload 的监听方继续处理。
         for verified_payload in verified_payloads_to_update {
             self.insert_block_payload(verified_payload, true);
         }
 
-        // Return the newly verified payload rounds
+        // 返回新通过验签的 payload rounds。
         verified_payload_rounds
     }
 }

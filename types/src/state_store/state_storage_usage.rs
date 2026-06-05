@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Copy, Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(proptest_derive::Arbitrary))]
+/// 状态存储用量。
+///
+/// `Tracked` 精确记录条目数和字节数；`Untracked` 表示当前视图不提供用量统计，此时读出的
+/// items/bytes 以 0 表示，增删操作也保持 no-op。
 pub enum StateStorageUsage {
     Tracked { items: usize, bytes: usize },
     Untracked,

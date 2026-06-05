@@ -12,10 +12,11 @@ pub const GAS_ESTIMATE_DEPRIORITIZED: &str = "deprioritized";
 pub const GAS_ESTIMATE_CURRENT: &str = "current";
 pub const GAS_ESTIMATE_PRIORITIZED: &str = "prioritized";
 
-/// In addition to DEFAULT_BUCKETS, add histogram buckets that are < 5ms:
-/// 0.0001, 0.00025, 0.0005, 0.001, 0.0025
-/// and some more granularity between 100-250 ms:
-/// 0.125, 0.15, 0.2
+/// 在 `DEFAULT_BUCKETS` 之外补充更细的 API 延迟桶。
+///
+/// 小于 5ms 的桶用于观察轻量 ledger/state 查询，100-250ms 的额外粒度用于区分
+/// storage 读取、JSON/BCS 转换和异步 bridge 带来的中等延迟。指标只描述 API
+/// 接入路径耗时，不代表交易最终执行耗时。
 const SUB_MS_BUCKETS: &[f64] = &[
     0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.125, 0.15, 0.2, 0.25,
     0.5, 1.0, 2.5, 5.0, 10.0,

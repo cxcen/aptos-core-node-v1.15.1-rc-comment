@@ -16,6 +16,13 @@ use move_core_types::{account_address::AccountAddress, language_storage::StructT
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 
+/// 标记交易签名静态检查结果的执行输入包装。
+///
+/// `Valid` 表示用户交易已经通过 `SignedTransaction::verify_signature`，系统交易
+/// （如区块元数据、状态检查点和区块尾声）在进入此包装时也被视为有效。`Invalid`
+/// 只保留签名验证失败的用户交易，用于让上层流水线携带原始交易并在后续阶段按无效输入处理。
+/// 这个类型本身不重新证明交易可执行，调用方仍需遵守 VM prologue、replay protection
+/// 和链上认证规则。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum SignatureVerifiedTransaction {
     Valid(Transaction),
@@ -42,6 +49,10 @@ impl PartialEq for SignatureVerifiedTransaction {
 impl Eq for SignatureVerifiedTransaction {}
 
 impl SignatureVerifiedTransaction {
+    /// 取出内部交易，不区分签名验证结果。
+    ///
+    /// 调用方若需要只处理有效交易，应先使用 `is_valid` 或 `expect_valid`，否则可能把
+    /// `Invalid` 用户交易继续传给不接受未验证输入的路径。
     pub fn into_inner(self) -> Transaction {
         match self {
             SignatureVerifiedTransaction::Valid(txn) => txn,
@@ -49,6 +60,7 @@ impl SignatureVerifiedTransaction {
         }
     }
 
+    /// 借用内部交易，不区分签名验证结果。
     pub fn borrow_into_inner(&self) -> &Transaction {
         match self {
             SignatureVerifiedTransaction::Valid(txn) => txn,
@@ -56,6 +68,7 @@ impl SignatureVerifiedTransaction {
         }
     }
 
+    /// 返回该包装是否代表签名检查已通过的交易。
     pub fn is_valid(&self) -> bool {
         match self {
             SignatureVerifiedTransaction::Valid(_) => true,
@@ -63,6 +76,10 @@ impl SignatureVerifiedTransaction {
         }
     }
 
+    /// 仅在有效用户交易上返回 sender。
+    ///
+    /// 系统交易没有用户 sender；无效用户交易也返回 `None`，避免未验证 sender 被误用于
+    /// 调度、计费或权限判断。
     pub fn sender(&self) -> Option<AccountAddress> {
         match self {
             SignatureVerifiedTransaction::Valid(txn) => match txn {
@@ -73,6 +90,7 @@ impl SignatureVerifiedTransaction {
         }
     }
 
+    /// 返回提交哈希，哈希计算不因为 `Valid`/`Invalid` 包装而变化。
     pub fn hash(&self) -> HashValue {
         match self {
             SignatureVerifiedTransaction::Valid(txn) => txn.committed_hash(),
@@ -80,6 +98,9 @@ impl SignatureVerifiedTransaction {
         }
     }
 
+    /// 取得有效交易引用；若包装为 `Invalid` 则 panic。
+    ///
+    /// 这个方法适用于已经由调用方建立“只可能是有效交易”的内部不变量的路径。
     pub fn expect_valid(&self) -> &Transaction {
         match self {
             SignatureVerifiedTransaction::Valid(txn) => txn,
@@ -139,9 +160,9 @@ impl BlockExecutableTransaction for SignatureVerifiedTransaction {
 
         match timestamp {
             Some(ts) => {
-                // Use typed StateKey creation to avoid string parsing.
-                // These unwraps are safe: TimestampResource is a valid MoveResource type,
-                // and u64 serialization via BCS cannot fail.
+                // 使用强类型 `StateKey` 构造，避免通过字符串解析状态路径。
+                // 这里的 unwrap 是安全的：`TimestampResource` 是合法的 `MoveResource`，
+                // 且 `u64` 的 BCS 序列化不会失败。
                 let state_key = StateKey::resource_typed::<TimestampResource>(&AccountAddress::ONE)
                     .expect("TimestampResource is a valid MoveResource");
                 let value = WriteOp::legacy_modification(
@@ -168,10 +189,17 @@ impl From<Transaction> for SignatureVerifiedTransaction {
     }
 }
 
+/// 将一个区块内的交易转换为签名验证结果包装。
+///
+/// 用户交易会在转换时执行签名检查；非用户交易按系统交易处理并标记为 `Valid`。
 pub fn into_signature_verified_block(txns: Vec<Transaction>) -> Vec<SignatureVerifiedTransaction> {
     txns.into_iter().map(|t| t.into()).collect()
 }
 
+/// 为执行器抽象“可提供原始交易引用”的输入来源。
+///
+/// 对 `SignatureVerifiedTransaction`，无效交易不会暴露内部引用，防止调用方绕过 verified
+/// wrapper 的信任边界。
 pub trait TransactionProvider: Debug {
     fn get_transaction(&self) -> Option<&Transaction>;
 }
@@ -214,25 +242,25 @@ mod tests {
         let txn = SignatureVerifiedTransaction::Valid(Transaction::BlockMetadata(block_metadata));
         let pre_write_values = txn.pre_write_values();
 
-        // Should return exactly one pre-write entry for the timestamp
+        // 区块元数据交易应产生且只产生一个 timestamp 预写入项。
         assert_eq!(pre_write_values.len(), 1);
 
         let (state_key, write_op) = &pre_write_values[0];
 
-        // Verify the state key is for the timestamp resource
+        // 预写入的状态键必须指向 timestamp 资源。
         let expected_state_key =
             StateKey::resource_typed::<TimestampResource>(&AccountAddress::ONE)
                 .expect("TimestampResource is a valid MoveResource");
         assert_eq!(state_key, &expected_state_key);
 
-        // Verify the value is the serialized timestamp
+        // 预写入的值必须是 timestamp 的 BCS 序列化结果。
         let expected_value = bcs::to_bytes(&timestamp_usecs).unwrap();
         assert_eq!(write_op.bytes(), Some(&expected_value.into()));
     }
 
     #[test]
     fn test_pre_write_values_for_user_transaction_returns_empty() {
-        // For non-block-metadata transactions, pre_write_values should return empty
+        // 非区块元数据交易不需要 timestamp 预写入。
         let state_checkpoint_txn =
             SignatureVerifiedTransaction::Valid(Transaction::StateCheckpoint(HashValue::zero()));
         assert!(state_checkpoint_txn.pre_write_values().is_empty());

@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 应用侧 peer 元数据存储维护每个 `NetworkId` 下的可信 peer set、连接状态、协议能力
+//! 和健康检查信息。写路径持有 `RwLock` 更新权威 map，然后用 `ArcSwap` 发布只读缓存；
+//! 读路径只读取缓存，避免高频应用查询和 PeerManager 连接通知互相抢锁。
+//! `PeerNetworkId` 同时包含 validator/fullnode 网络身份和 `PeerId`，调用方不能只用
+//! `PeerId` 跨网络查询，否则会混淆不同网络上的同一个账户地址。
+
 use crate::{
     application::{
         error::Error,
@@ -23,70 +29,57 @@ use std::{
     sync::{Arc, RwLockWriteGuard},
 };
 
-/// A simple container that tracks all peers and peer metadata for the node.
-/// This container is updated by both the networking code (e.g., for new
-/// peer connections and lost peer connections), as well as individual
-/// applications (e.g., peer monitoring service).
+/// 跟踪节点已知的所有 peers 及其 metadata 的容器。
 ///
-/// Internally, peer metadata is stored wrapped in `Arc` so that updating the
-/// ArcSwap cache only clones reference-counted pointers instead of deep-copying
-/// every `PeerMetadata` struct (which contains `ConnectionMetadata`,
-/// `NetworkAddress`, `ProtocolIdSet`, etc.).
+/// 该容器同时被网络层连接通知和上层应用更新。权威数据存在写锁保护的 map 中；高频读
+/// 通过 `ArcSwap` 缓存完成，缓存只克隆 `Arc<PeerMetadata>` 指针，不深拷贝连接地址、
+/// 协议集合等 metadata。
 #[derive(Debug)]
 pub struct PeersAndMetadata {
     peers_and_metadata: RwLock<HashMap<NetworkId, HashMap<PeerId, Arc<PeerMetadata>>>>,
     trusted_peers: HashMap<NetworkId, Arc<ArcSwap<PeerSet>>>,
-
-    // We maintain a cached copy of the peers and metadata. This is useful to
-    // reduce lock contention, as we expect very heavy and frequent reads,
-    // but infrequent writes. The cache is updated on all underlying updates.
-    // Using Arc<PeerMetadata> makes cache updates cheap (only Arc pointer clones).
-    //
-    // TODO: should we remove this when generational versioning is supported?
+    // 缓存 peers 和 metadata，降低高频读与低频写之间的锁竞争。
+    // 每次底层 map 更新后都会发布新缓存；`Arc<PeerMetadata>` 让缓存刷新只需克隆指针。
+    // TODO: 支持 generational versioning 后评估是否还能移除这份缓存。
     cached_peers_and_metadata: Arc<ArcSwap<HashMap<NetworkId, HashMap<PeerId, Arc<PeerMetadata>>>>>,
 }
 
 impl PeersAndMetadata {
+    /// 为给定 network IDs 初始化 peers/metadata 容器和 trusted peer set。
     pub fn new(network_ids: &[NetworkId]) -> Arc<PeersAndMetadata> {
-        // Create the container
+        // 创建空容器，随后按 network 初始化内部 map。
         let mut peers_and_metadata = PeersAndMetadata {
             peers_and_metadata: RwLock::new(HashMap::new()),
             trusted_peers: HashMap::new(),
             cached_peers_and_metadata: Arc::new(ArcSwap::from(Arc::new(HashMap::new()))),
         };
-
-        // Initialize each network mapping and trusted peer set
         network_ids.iter().for_each(|network_id| {
-            // Update the peers and metadata map
+            // 初始化每个 network 对应的 metadata map 和 trusted peer set。
             peers_and_metadata
                 .peers_and_metadata
                 .write()
                 .insert(*network_id, HashMap::new());
-
-            // Update the trusted peer set
+            // 为该 network 初始化 trusted peer set。
             peers_and_metadata.trusted_peers.insert(
                 *network_id,
                 Arc::new(ArcSwap::from(Arc::new(PeerSet::new()))),
             );
         });
-
-        // Initialize the cached peers and metadata (cheap: only clones Arc pointers)
+        // 初始化只读缓存；这里克隆的是 map 和 `Arc` 指针，不复制 metadata 内部对象。
         let cached_peers_and_metadata = peers_and_metadata.peers_and_metadata.read().clone();
         peers_and_metadata.set_cached_peers_and_metadata(cached_peers_and_metadata);
-
-        // Return the peers and metadata container
+        // 返回共享容器句柄。
         Arc::new(peers_and_metadata)
     }
 
-    /// Returns all peers. Note: this will return disconnected and unhealthy peers, so
-    /// it is not recommended for applications to use this interface. Instead,
-    /// `get_connected_peers_and_metadata()` should be used.
+    /// 返回所有已登记 peers，包括已断开或不健康的 peers。
+    ///
+    /// 应用通常应使用 `get_connected_peers_and_metadata()`，避免把不可用连接当成发送目标。
     pub fn get_all_peers(&self) -> Vec<PeerNetworkId> {
-        // Get the cached peers and metadata
+        // 从 ArcSwap 读取缓存快照，避免获取写锁。
         let cached_peers_and_metadata = self.cached_peers_and_metadata.load();
-
-        // Collect all peers
         let mut all_peers = Vec::new();
+        // 收集所有 network 下的 peers。
         for (network_id, peers_and_metadata) in cached_peers_and_metadata.iter() {
             for (peer_id, _) in peers_and_metadata.iter() {
                 let peer_network_id = PeerNetworkId::new(*network_id, *peer_id);
@@ -96,15 +89,14 @@ impl PeersAndMetadata {
         all_peers
     }
 
-    /// Returns metadata for all peers currently connected to the node
+    /// 返回当前处于 connected 状态的 peers 及其 metadata 快照。
     pub fn get_connected_peers_and_metadata(
         &self,
     ) -> Result<HashMap<PeerNetworkId, PeerMetadata>, Error> {
-        // Get the cached peers and metadata
+        // 从 ArcSwap 读取缓存快照，避免和连接更新路径抢锁。
         let cached_peers_and_metadata = self.cached_peers_and_metadata.load();
-
-        // Collect all connected peers (deref through Arc to clone the PeerMetadata)
         let mut connected_peers_and_metadata = HashMap::new();
+        // 克隆 connected peers 的 metadata 快照；`Arc` 解引用后只克隆值类型返回。
         for (network_id, peers_and_metadata) in cached_peers_and_metadata.iter() {
             for (peer_id, peer_metadata) in peers_and_metadata.iter() {
                 if peer_metadata.is_connected() {
@@ -116,17 +108,15 @@ impl PeersAndMetadata {
         Ok(connected_peers_and_metadata)
     }
 
-    /// Returns all connected peers that support at least one of
-    /// the given protocols.
+    /// 返回当前已连接且至少支持一个给定协议的 peers。
     pub fn get_connected_supported_peers(
         &self,
         protocol_ids: &[ProtocolId],
     ) -> Result<Vec<PeerNetworkId>, Error> {
-        // Get the cached peers and metadata
+        // 从 ArcSwap 读取缓存快照。
         let cached_peers_and_metadata = self.cached_peers_and_metadata.load();
-
-        // Collect all connected peers that support at least one of the given protocols
         let mut connected_supported_peers = Vec::new();
+        // 只收集当前 connected 且支持至少一个目标协议的 peers。
         for (network_id, peers_and_metadata) in cached_peers_and_metadata.iter() {
             for (peer_id, peer_metadata) in peers_and_metadata.iter() {
                 if peer_metadata.is_connected() && peer_metadata.supports_any_protocol(protocol_ids)
@@ -139,33 +129,29 @@ impl PeersAndMetadata {
         Ok(connected_supported_peers)
     }
 
-    /// Returns the metadata for the specified peer
+    /// 从缓存中读取指定 peer 的 metadata；找不到 network 或 peer 时返回错误。
     pub fn get_metadata_for_peer(
         &self,
         peer_network_id: PeerNetworkId,
     ) -> Result<PeerMetadata, Error> {
-        // Get the cached peers and metadata
+        // 从缓存中读取，不阻塞连接状态写路径。
         let cached_peers_and_metadata = self.cached_peers_and_metadata.load();
-
-        // Fetch the peers and metadata for the given network
         let network_id = peer_network_id.network_id();
+        // 先按 network 定位 metadata map。
         let peer_metadata_for_network = cached_peers_and_metadata
             .get(&network_id)
             .ok_or_else(|| missing_network_metadata_error(&network_id))?;
-
-        // Get the metadata for the peer (deref through Arc to clone the PeerMetadata)
+        // 再按 peer id 取出 metadata，并通过 `Arc` 解引用后克隆快照。
         peer_metadata_for_network
             .get(&peer_network_id.peer_id())
             .map(|arc_meta| (**arc_meta).clone())
             .ok_or_else(|| missing_peer_metadata_error(&peer_network_id))
     }
 
-    /// Returns the networks currently held in the container
+    /// 返回容器当前登记的 networks。
     pub fn get_registered_networks(&self) -> impl Iterator<Item = NetworkId> + '_ {
-        // Get the cached peers and metadata
+        // 从缓存中读取当前登记的 networks。
         let cached_peers_and_metadata = self.cached_peers_and_metadata.load();
-
-        // Collect all registered networks
         cached_peers_and_metadata
             .keys()
             .cloned()
@@ -173,25 +159,23 @@ impl PeersAndMetadata {
             .into_iter()
     }
 
-    /// Updates the connection metadata associated with the given peer.
-    /// If no peer metadata exists, a new one is created.
+    /// 插入或更新指定 peer 的连接 metadata。
+    ///
+    /// 该方法更新权威 map 后立即刷新 `ArcSwap` 缓存；同一 peer 的旧 metadata 会被整份
+    /// 替换，避免读者观察到半更新状态。
     pub fn insert_connection_metadata(
         &self,
         peer_network_id: PeerNetworkId,
         connection_metadata: ConnectionMetadata,
     ) -> Result<(), Error> {
-        // Grab the write lock for the peer metadata
+        // 获取 peer metadata 写锁，准备更新权威 map。
         let mut peers_and_metadata = self.peers_and_metadata.write();
-
-        // Fetch the peer metadata for the given network
+        // 取出该 peer 所在 network 的 metadata map。
         let peer_metadata_for_network =
             get_peer_metadata_for_network(&peer_network_id, &mut peers_and_metadata)?;
-
-        // Update the metadata for the peer or insert a new entry.
-        // We wrap in Arc for cheap cache cloning. Since only one arm executes,
-        // we can move connection_metadata instead of cloning it.
         match peer_metadata_for_network.entry(peer_network_id.peer_id()) {
             Entry::Occupied(mut entry) => {
+                // 只更新连接 metadata，保留当前连接状态和 peer monitoring metadata。
                 let mut updated = (**entry.get()).clone();
                 updated.connection_metadata = connection_metadata;
                 entry.insert(Arc::new(updated));
@@ -200,39 +184,33 @@ impl PeersAndMetadata {
                 entry.insert(Arc::new(PeerMetadata::new(connection_metadata)));
             },
         }
-
-        // Update the cached peers and metadata
+        // 更新缓存；由于 metadata 包在 `Arc` 中，刷新成本主要是指针克隆。
         self.set_cached_peers_and_metadata(peers_and_metadata.clone());
 
         Ok(())
     }
 
-    /// Removes the peer metadata from the container. If the peer
-    /// doesn't exist, or the connection id doesn't match, an error is
-    /// returned. Otherwise, the existing peer metadata is returned.
+    /// 删除指定 peer 的 metadata，并返回删除前的值。
+    ///
+    /// 只有当前活跃 `ConnectionId` 与入参匹配时才会删除，避免旧连接的关闭通知误删新连接。
     pub fn remove_peer_metadata(
         &self,
         peer_network_id: PeerNetworkId,
         connection_id: ConnectionId,
     ) -> Result<PeerMetadata, Error> {
-        // Grab the write lock for the peer metadata
+        // 获取 peer metadata 写锁，准备删除权威 map 中的条目。
         let mut peers_and_metadata = self.peers_and_metadata.write();
-
-        // Fetch the peer metadata for the given network
+        // 取出该 peer 所在 network 的 metadata map。
         let peer_metadata_for_network =
             get_peer_metadata_for_network(&peer_network_id, &mut peers_and_metadata)?;
-
-        // Remove the peer metadata for the peer
         let peer_metadata = if let Entry::Occupied(entry) =
             peer_metadata_for_network.entry(peer_network_id.peer_id())
         {
-            // Don't remove the peer if the connection doesn't match!
-            // For now, remove the peer entirely, we could in the future
-            // have multiple connections for a peer
+            // 只有连接 ID 匹配才删除，避免旧连接关闭事件误删新连接。
             let active_connection_id = entry.get().connection_metadata.connection_id;
             if active_connection_id == connection_id {
                 let arc_peer_metadata = entry.remove();
-                // Unwrap Arc to return owned PeerMetadata, or clone if shared
+                // 如果没有其他读者持有 `Arc`，直接取回内部值；否则克隆快照返回。
                 Arc::try_unwrap(arc_peer_metadata).unwrap_or_else(|arc| (*arc).clone())
             } else {
                 return Err(Error::UnexpectedError(format!(
@@ -241,82 +219,74 @@ impl PeersAndMetadata {
                 )));
             }
         } else {
-            // Unable to find the peer metadata for the given peer
+            // 找不到该 peer 的 metadata 时直接返回错误。
             return Err(missing_peer_metadata_error(&peer_network_id));
         };
-
-        // Update the cached peers and metadata
+        // 删除后刷新缓存，让后续读路径不再看到该 peer。
         self.set_cached_peers_and_metadata(peers_and_metadata.clone());
 
         Ok(peer_metadata)
     }
 
-    /// Updates the connection state associated with the given peer.
-    /// If no peer metadata exists, an error is returned.
+    /// 更新指定 peer 的连接状态；peer 不存在时返回错误。
     pub fn update_connection_state(
         &self,
         peer_network_id: PeerNetworkId,
         connection_state: ConnectionState,
     ) -> Result<(), Error> {
-        // Grab the write lock for the peer metadata
+        // 获取 peer metadata 写锁，准备更新权威 map。
         let mut peers_and_metadata = self.peers_and_metadata.write();
-
-        // Fetch the peer metadata for the given network
+        // 取出该 peer 所在 network 的 metadata map。
         let peer_metadata_for_network =
             get_peer_metadata_for_network(&peer_network_id, &mut peers_and_metadata)?;
-
-        // Update the connection state for the peer
         if let Some(arc_peer_metadata) =
             peer_metadata_for_network.get_mut(&peer_network_id.peer_id())
         {
+            // 替换整份 metadata 快照，保持读路径无锁且不可变。
             let mut updated = (**arc_peer_metadata).clone();
             updated.connection_state = connection_state;
             *arc_peer_metadata = Arc::new(updated);
         } else {
-            // Unable to find the peer metadata for the given peer
+            // 找不到该 peer 的 metadata 时直接返回错误。
             return Err(missing_peer_metadata_error(&peer_network_id));
         }
-
-        // Update the cached peers and metadata (cheap: only clones Arc pointers)
+        // 刷新缓存；这里只克隆 map 和 `Arc` 指针。
         self.set_cached_peers_and_metadata(peers_and_metadata.clone());
 
         Ok(())
     }
 
-    /// Updates the peer monitoring state associated with the given peer.
-    /// If no peer metadata exists, an error is returned.
+    /// 更新指定 peer 的 peer monitoring metadata；peer 不存在时返回错误。
     pub fn update_peer_monitoring_metadata(
         &self,
         peer_network_id: PeerNetworkId,
         peer_monitoring_metadata: PeerMonitoringMetadata,
     ) -> Result<(), Error> {
-        // Grab the write lock for the peer metadata
+        // 获取 peer metadata 写锁，准备更新权威 map。
         let mut peers_and_metadata = self.peers_and_metadata.write();
-
-        // Fetch the peer metadata for the given network
+        // 取出该 peer 所在 network 的 metadata map。
         let peer_metadata_for_network =
             get_peer_metadata_for_network(&peer_network_id, &mut peers_and_metadata)?;
-
-        // Update the peer monitoring metadata for the peer
         if let Some(arc_peer_metadata) =
             peer_metadata_for_network.get_mut(&peer_network_id.peer_id())
         {
+            // 只替换 monitoring metadata，保留连接状态和握手协商出的连接 metadata。
             let mut updated = (**arc_peer_metadata).clone();
             updated.peer_monitoring_metadata = peer_monitoring_metadata;
             *arc_peer_metadata = Arc::new(updated);
         } else {
             return Err(missing_peer_metadata_error(&peer_network_id));
         }
-
-        // Update the cached peers and metadata (cheap: only clones Arc pointers)
+        // 刷新缓存；这里只克隆 map 和 `Arc` 指针。
         self.set_cached_peers_and_metadata(peers_and_metadata.clone());
 
         Ok(())
     }
 
-    /// Updates the cached peers and metadata using the given map.
-    /// Since PeerMetadata is wrapped in Arc, this clone is cheap (only
-    /// bumps reference counts on Arc pointers).
+    /// 使用给定 map 更新 cached peers/metadata。
+    ///
+    /// `PeerMetadata` 包在 `Arc` 中，因此这里发布新缓存时只增加引用计数，不深拷贝每个
+    /// peer 的 metadata。
     fn set_cached_peers_and_metadata(
         &self,
         cached_peers_and_metadata: HashMap<NetworkId, HashMap<PeerId, Arc<PeerMetadata>>>,
@@ -325,14 +295,14 @@ impl PeersAndMetadata {
             .store(Arc::new(cached_peers_and_metadata));
     }
 
-    /// Returns a clone of the trusted peer set for the given network ID
+    /// 返回指定 network 的 trusted peer set 快照。
     pub fn get_trusted_peers(&self, network_id: &NetworkId) -> Result<PeerSet, Error> {
         let trusted_peers = self.get_trusted_peer_set_for_network(network_id)?;
-        // load() returns a guard that derefs to Arc<PeerSet>; deref twice to reach &PeerSet
+        // `load()` 返回可解引用到 `Arc<PeerSet>` 的 guard；解引用两次到达 `PeerSet` 后克隆。
         Ok((**trusted_peers.load()).clone())
     }
 
-    /// Returns the trusted peer set for the given network ID
+    /// 返回指定 network ID 对应的 trusted peer set 存储。
     fn get_trusted_peer_set_for_network(
         &self,
         network_id: &NetworkId,
@@ -345,7 +315,7 @@ impl PeersAndMetadata {
         })
     }
 
-    /// Returns the trusted peer state for the given peer (if one exists)
+    /// 返回指定 peer 在 trusted peer set 中的配置状态；未知 peer 返回 `None`。
     pub fn get_trusted_peer_state(
         &self,
         peer_network_id: &PeerNetworkId,
@@ -358,7 +328,7 @@ impl PeersAndMetadata {
         Ok(trusted_peer_state)
     }
 
-    /// Updates the trusted peer set for the given network ID
+    /// 原子发布指定 network 的新 trusted peer set。
     pub fn set_trusted_peers(
         &self,
         network_id: &NetworkId,
@@ -370,7 +340,7 @@ impl PeersAndMetadata {
     }
 
     #[cfg(test)]
-    /// Returns all internal maps (for testing purposes only)
+    /// 返回所有内部 map，仅用于测试检查缓存和权威状态是否一致。
     pub(crate) fn get_all_internal_maps(
         &self,
     ) -> (
@@ -385,7 +355,9 @@ impl PeersAndMetadata {
         (peers_and_metadata, trusted_peers, cached_peers_and_metadata)
     }
 
-    /// Sorts the give peer slice in the order of decreasing latency.
+    /// 根据 peer monitoring 中记录的平均 ping 延迟对 peers 排序。
+    ///
+    /// 该排序只影响本地发送目标选择，不改变连接状态或 trusted peer set。
     pub fn sort_peers_by_latency(&self, network_id: NetworkId, peers: &mut [PeerId]) {
         let _timer = counters::OP_MEASURE
             .with_label_values(&["sort_peers"])
@@ -415,7 +387,7 @@ impl PeersAndMetadata {
     }
 }
 
-/// Returns the peer metadata for the given network
+/// 返回指定 network 对应的 peer metadata map。
 fn get_peer_metadata_for_network<'a>(
     peer_network_id: &'a PeerNetworkId,
     peers_and_metadata: &'a mut RwLockWriteGuard<
@@ -430,7 +402,7 @@ fn get_peer_metadata_for_network<'a>(
     }
 }
 
-/// A simple helper for returning a missing network metadata error
+/// 构造缺失 network metadata 的错误。
 fn missing_network_metadata_error(network_id: &NetworkId) -> Error {
     Error::UnexpectedError(format!(
         "No metadata was found for the given network: {:?}",
@@ -438,8 +410,7 @@ fn missing_network_metadata_error(network_id: &NetworkId) -> Error {
     ))
 }
 
-/// A simple helper for returning a missing peer metadata error
-/// for the specified peer.
+/// 构造指定 peer metadata 缺失的错误。
 fn missing_peer_metadata_error(peer_network_id: &PeerNetworkId) -> Error {
     Error::UnexpectedError(format!(
         "No metadata was found for the given peer: {:?}",

@@ -194,12 +194,12 @@ pub enum LogEntry {
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogEvent {
-    // Runtime events
+    // runtime 生命周期事件。
     Start,
     Live,
     Terminated,
 
-    // VM reconfig events
+    // VM reconfig 事件；reconfig 只更新校验器配置，不直接修改 core mempool 索引。
     Received,
     Process,
     VMUpdateFail,
@@ -207,11 +207,11 @@ pub enum LogEvent {
     CallbackFail,
     NetworkSendFail,
 
-    // garbage-collect txns events
+    // GC 删除交易事件，区分系统 TTL 和客户端过期时间边界。
     SystemTTLExpiration,
     ClientExpiration,
 
-    // Transaction filter events
+    // 交易过滤器事件；过滤发生在入池和持有 core mempool 锁之前。
     TransactionRejected,
 
     Success,

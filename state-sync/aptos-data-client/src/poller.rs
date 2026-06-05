@@ -31,24 +31,36 @@ use rand::Rng;
 use std::{cmp, collections::HashSet, sync::Arc, time::Duration};
 use tokio::{runtime::Handle, task::JoinHandle};
 
-// Useful constants
+// 常量：poller 循环、日志和指标采样间隔。
 const GLOBAL_DATA_LOG_FREQ_SECS: u64 = 10;
 const GLOBAL_DATA_METRIC_FREQ_SECS: u64 = 1;
 const IN_FLIGHT_METRICS_SAMPLE_FREQ: u64 = 5;
 const NUM_MILLISECONDS_IN_SECONDS: f64 = 1000.0;
 const POLLER_LOG_FREQ_SECS: u64 = 2;
 
-/// A data summary poller that maintains state related to peer polling
+/// 维护 peer storage summary 轮询状态的后台组件。
+///
+/// poller 周期性选择部分 peer，发送 `GetStorageServerSummary` 请求，并把结果写回
+/// `AptosDataClient` 的 `PeerStates`。它同时限制 in-flight poll 数量，避免同一 peer
+/// 被并发重复 poll，也避免 summary 刷新占满网络请求容量。
 #[derive(Clone)]
 pub struct DataSummaryPoller {
-    data_client_config: Arc<AptosDataClientConfig>, // The configuration for the data client
-    data_client: AptosDataClient,                   // The data client through which to poll peers
-    in_flight_priority_polls: Arc<DashSet<PeerNetworkId>>, // The set of priority peers with in-flight polls
-    in_flight_regular_polls: Arc<DashSet<PeerNetworkId>>, // The set of regular peers with in-flight polls
-    peers_and_metadata: Arc<PeersAndMetadata>,            // The peers and metadata
-    runtime: Option<Handle>, // An optional runtime on which to spawn the poller threads
-    storage: Arc<dyn DbReader>, // The reader interface to storage
-    time_service: TimeService, // The service to monitor elapsed time
+    /// data client 配置，决定 poll 频率、并发和超时。
+    data_client_config: Arc<AptosDataClientConfig>,
+    /// 用于发送 summary 请求并更新 peer 状态的 data client。
+    data_client: AptosDataClient,
+    /// 正在 poll 的高优先级 peer 集合。
+    in_flight_priority_polls: Arc<DashSet<PeerNetworkId>>,
+    /// 正在 poll 的普通 peer 集合。
+    in_flight_regular_polls: Arc<DashSet<PeerNetworkId>>,
+    /// 网络层 peer metadata，用于延迟加权和连接状态读取。
+    peers_and_metadata: Arc<PeersAndMetadata>,
+    /// 可选 Tokio runtime；未提供时使用当前 runtime spawn。
+    runtime: Option<Handle>,
+    /// latency monitor 读取本地同步版本和 block timestamp 的 storage 句柄。
+    storage: Arc<dyn DbReader>,
+    /// poller 和 latency monitor 使用的时间源，测试中可替换为 mock。
+    time_service: TimeService,
 }
 
 impl DataSummaryPoller {
@@ -72,15 +84,17 @@ impl DataSummaryPoller {
         }
     }
 
-    /// Returns the next set of peers to poll based on the priorities
+    /// 根据本轮是否处理高优先级 peer，返回下一批要 poll 的 peer。
+    ///
+    /// 该函数只做选择，不修改 in-flight 集合；实际标记在 `poll_peer()` spawn 前完成。
     pub(crate) fn identify_peers_to_poll(
         &self,
         poll_priority_peers: bool,
     ) -> Result<HashSet<PeerNetworkId>, Error> {
-        // Fetch all priority and regular peers
+        // 从 data client 当前连接视图中分离高优先级与普通 peer。
         let (priority_peers, regular_peers) = self.data_client.get_priority_and_regular_peers()?;
 
-        // Identify the peers to poll
+        // 根据本轮类型选择对应集合。
         let peers_to_poll = if poll_priority_peers {
             self.get_priority_peers_to_poll(priority_peers)
         } else {
@@ -90,24 +104,23 @@ impl DataSummaryPoller {
         Ok(peers_to_poll)
     }
 
-    /// Identifies the next set of priority peers to poll from
-    /// the given list of all priority peers.
+    /// 从所有高优先级 peer 中选择下一批要 poll 的 peer。
     fn get_priority_peers_to_poll(
         &self,
         all_priority_peers: HashSet<PeerNetworkId>,
     ) -> HashSet<PeerNetworkId> {
-        // Fetch the number of in-flight polls and update the metrics
+        // 读取当前高优先级 in-flight poll 数并更新指标。
         let num_in_flight_polls = self.in_flight_priority_polls.len() as u64;
         update_in_flight_metrics(PRIORITIZED_PEER, num_in_flight_polls);
 
-        // Ensure we don't go over the maximum number of in-flight polls
+        // 已达到并发上限时，本轮不再选择新的高优先级 peer。
         let data_poller_config = self.data_client_config.data_poller_config;
         let max_num_in_flight_polls = data_poller_config.max_num_in_flight_priority_polls;
         if num_in_flight_polls >= max_num_in_flight_polls {
             return hashset![];
         }
 
-        // Calculate the number of peers to poll this round
+        // 根据剩余并发额度和 peer 总数计算本轮目标 poll 数。
         let max_num_peers_to_poll = max_num_in_flight_polls.saturating_sub(num_in_flight_polls);
         let num_peers_to_poll = calculate_num_peers_to_poll(
             &all_priority_peers,
@@ -115,28 +128,27 @@ impl DataSummaryPoller {
             self.data_client_config.data_poller_config,
         );
 
-        // Select a subset of the priority peers to poll
+        // 在目标数量内选择实际 peer。
         self.select_peers_to_poll(all_priority_peers, num_peers_to_poll as usize)
     }
 
-    /// Identifies the next set of regular peers to poll from
-    /// the given list of all regular peers.
+    /// 从所有普通 peer 中选择下一批要 poll 的 peer。
     fn get_regular_peers_to_poll(
         &self,
         all_regular_peers: HashSet<PeerNetworkId>,
     ) -> HashSet<PeerNetworkId> {
-        // Fetch the number of in-flight polls and update the metrics
+        // 读取当前普通 peer in-flight poll 数并更新指标。
         let num_in_flight_polls = self.in_flight_regular_polls.len() as u64;
         update_in_flight_metrics(REGULAR_PEER, num_in_flight_polls);
 
-        // Ensure we don't go over the maximum number of in-flight polls
+        // 已达到普通 peer 并发上限时，本轮不再选择。
         let data_poller_config = self.data_client_config.data_poller_config;
         let max_num_in_flight_polls = data_poller_config.max_num_in_flight_regular_polls;
         if num_in_flight_polls >= max_num_in_flight_polls {
             return hashset![];
         }
 
-        // Calculate the number of peers to poll this round
+        // 根据剩余并发额度和 peer 总数计算本轮目标 poll 数。
         let max_num_peers_to_poll = max_num_in_flight_polls.saturating_sub(num_in_flight_polls);
         let num_peers_to_poll = calculate_num_peers_to_poll(
             &all_regular_peers,
@@ -144,47 +156,49 @@ impl DataSummaryPoller {
             self.data_client_config.data_poller_config,
         );
 
-        // Select a subset of the regular peers to poll
+        // 在目标数量内选择实际 peer。
         self.select_peers_to_poll(all_regular_peers, num_peers_to_poll as usize)
     }
 
-    /// Selects the peers to poll from the given peer
-    /// list and the number of peers to poll.
+    /// 从给定候选集合中选择本轮要 poll 的 peer。
+    ///
+    /// 先排除所有已经有 in-flight poll 的 peer，避免同一 peer 被重复请求。目标数量大于 1 时，
+    /// 一半随机选择，一半按延迟加权选择，使新 peer 和低延迟 peer 都有机会被刷新。
     fn select_peers_to_poll(
         &self,
         mut potential_peers: HashSet<PeerNetworkId>,
         num_peers_to_poll: usize,
     ) -> HashSet<PeerNetworkId> {
-        // Filter out the peers that have an in-flight request
+        // 过滤掉所有正在被 poll 的 peer。
         let peers_with_in_flight_polls = self.all_peers_with_in_flight_polls();
         potential_peers = potential_peers
             .difference(&peers_with_in_flight_polls)
             .cloned()
             .collect();
 
-        // Select the peers to poll
+        // 根据目标数量选择 peer。
         let maybe_peers_to_poll = match num_peers_to_poll {
-            0 => None, // Don't poll any peers
+            0 => None, // 本轮不 poll 任何 peer。
             1 => {
-                // Choose randomly from the potential peers
+                // 单 peer 情况直接随机选择，避免对缺少 latency metadata 的 peer 不公平。
                 utils::choose_random_peer(potential_peers).map(|peer| hashset![peer])
             },
             num_peers_to_poll => {
-                // Select half the peers randomly, and the other half weighted by latency
+                // 多 peer 情况随机和延迟加权各占一部分。
                 let num_peers_to_poll_randomly = num_peers_to_poll / 2;
                 let num_peers_to_poll_by_latency = num_peers_to_poll - num_peers_to_poll_randomly;
 
-                // Select the random peers
+                // 先随机选择一部分，保证新连接或无 latency 样本的 peer 也会被探测。
                 let random_peers_to_poll =
                     utils::choose_random_peers(num_peers_to_poll_randomly, potential_peers.clone());
 
-                // Remove already selected peers
+                // 从候选中移除已随机选中的 peer，避免重复。
                 let potential_peers = potential_peers
                     .difference(&random_peers_to_poll)
                     .cloned()
                     .collect();
 
-                // Select the latency weighted peers
+                // 剩余部分按 latency 加权，倾向刷新响应更快的 peer。
                 let peers_to_poll_by_latency = utils::choose_peers_by_latency(
                     self.data_client_config.clone(),
                     num_peers_to_poll_by_latency as u64,
@@ -193,7 +207,7 @@ impl DataSummaryPoller {
                     false,
                 );
 
-                // Return all peers to poll
+                // 合并随机选择和延迟选择结果。
                 let all_peers_to_poll = random_peers_to_poll
                     .union(&peers_to_poll_by_latency)
                     .cloned()
@@ -204,16 +218,18 @@ impl DataSummaryPoller {
         maybe_peers_to_poll.unwrap_or(hashset![])
     }
 
-    /// Marks the given peers as having an in-flight poll request
+    /// 标记指定 peer 已有 in-flight poll 请求。
+    ///
+    /// 该标记在 spawn peer poller 前完成，用于阻止主 poll loop 在请求完成前再次选择同一 peer。
     pub(crate) fn in_flight_request_started(&self, is_priority_peer: bool, peer: &PeerNetworkId) {
-        // Get the current in-flight polls
+        // 根据 peer 分类选择对应 in-flight 集合。
         let in_flight_polls = if is_priority_peer {
             self.in_flight_priority_polls.clone()
         } else {
             self.in_flight_regular_polls.clone()
         };
 
-        // Insert the new peer
+        // 插入失败表示已有同 peer 请求未完成，记录错误但保持既有状态。
         if !in_flight_polls.insert(*peer) {
             error!(
                 (LogSchema::new(LogEntry::PeerStates)
@@ -227,11 +243,9 @@ impl DataSummaryPoller {
         }
     }
 
-    /// Marks the pending in-flight request as complete for the specified peer
+    /// 标记指定 peer 的 in-flight poll 已完成。
     pub(crate) fn in_flight_request_complete(&self, peer: &PeerNetworkId) {
-        // The priority of the peer might have changed since we
-        // last polled it, so we attempt to remove it from both
-        // the regular and priority in-flight requests.
+        // peer 的优先级可能在 poll 期间变化，因此同时尝试从两个 in-flight 集合中删除。
         if self.in_flight_priority_polls.remove(peer).is_none()
             && self.in_flight_regular_polls.remove(peer).is_none()
         {
@@ -244,15 +258,15 @@ impl DataSummaryPoller {
         }
     }
 
-    /// Returns all peers with in-flight polls (both priority and regular peers)
+    /// 返回所有当前存在 in-flight poll 的 peer。
     pub(crate) fn all_peers_with_in_flight_polls(&self) -> HashSet<PeerNetworkId> {
-        // Add the priority peers with in-flight polls
+        // 收集高优先级 in-flight peer。
         let mut peers_with_in_flight_polls = hashset![];
         for peer in self.in_flight_priority_polls.iter() {
             peers_with_in_flight_polls.insert(*peer);
         }
 
-        // Add the regular peers with in-flight polls
+        // 收集普通 in-flight peer。
         for peer in self.in_flight_regular_polls.iter() {
             peers_with_in_flight_polls.insert(*peer);
         }
@@ -261,10 +275,12 @@ impl DataSummaryPoller {
     }
 }
 
-/// Runs a thread that continuously polls peers and updates
-/// the global data summary.
+/// 启动持续 poll peer 并刷新全局 data summary 的后台循环。
+///
+/// 循环会先启动 latency monitor，然后按配置间隔交替 poll 高优先级和普通 peer。函数不会主动返回；
+/// 任务生命周期由 Tokio runtime 和进程 shutdown 控制。
 pub async fn start_poller(poller: DataSummaryPoller) {
-    // Create and start the latency monitor
+    // 创建并启动 latency monitor，与 summary poll loop 并行运行。
     start_latency_monitor(
         poller.data_client_config.clone(),
         poller.data_client.clone(),
@@ -273,23 +289,23 @@ pub async fn start_poller(poller: DataSummaryPoller) {
         poller.runtime.clone(),
     );
 
-    // Create the poll loop ticker
+    // 创建 poll loop ticker，控制 summary 刷新节奏。
     let data_poller_config = poller.data_client_config.data_poller_config;
     let data_polling_interval = Duration::from_millis(data_poller_config.poll_loop_interval_ms);
     let poll_loop_ticker = poller.time_service.interval(data_polling_interval);
     futures::pin_mut!(poll_loop_ticker);
 
-    // Start the poller
+    // 启动主 poll loop。
     let mut polling_round: u64 = 0;
     info!((LogSchema::new(LogEntry::DataSummaryPoller).message("Starting the Aptos data poller!")));
     loop {
-        // Wait for the next round before polling
+        // 等待下一轮 poll tick。
         poll_loop_ticker.next().await;
 
-        // Increment the round counter
+        // 轮次计数 wrapping 增加，只用于奇偶交替，不承载持久状态。
         polling_round = polling_round.wrapping_add(1);
 
-        // Update the global storage summary
+        // 先基于上一轮 peer summaries 刷新全局 summary 缓存。
         if let Err(error) = poller.data_client.update_global_summary_cache() {
             sample!(
                 SampleRate::Duration(Duration::from_secs(POLLER_LOG_FREQ_SECS)),
@@ -302,15 +318,13 @@ pub async fn start_poller(poller: DataSummaryPoller) {
             );
         }
 
-        // Update the metrics and logs for the peer states
+        // 刷新 peer 状态相关的指标和日志。
         poller.data_client.update_peer_metrics_and_logs();
 
-        // Determine the peers to poll this round. If the round is even, poll
-        // the priority peers. Otherwise, poll the regular peers. This allows
-        // us to alternate between peer types and load balance requests.
+        // 偶数轮 poll 高优先级 peer，奇数轮 poll 普通 peer，以固定节奏在两类 peer 间分配负载。
         let poll_priority_peers = polling_round.is_multiple_of(2);
 
-        // Identify the peers to poll (if any)
+        // 选择本轮要 poll 的 peer。
         let peers_to_poll = match poller.identify_peers_to_poll(poll_priority_peers) {
             Ok(peers_to_poll) => peers_to_poll,
             Err(error) => {
@@ -327,7 +341,7 @@ pub async fn start_poller(poller: DataSummaryPoller) {
             },
         };
 
-        // Verify that we have at least one peer to poll
+        // 没有候选 peer 时本轮跳过。
         if peers_to_poll.is_empty() {
             sample!(
                 SampleRate::Duration(Duration::from_secs(POLLER_LOG_FREQ_SECS)),
@@ -340,44 +354,44 @@ pub async fn start_poller(poller: DataSummaryPoller) {
             continue;
         }
 
-        // Go through each peer and poll them individually
+        // 为每个 peer 启动独立 poll task。
         for peer in peers_to_poll {
             poll_peer(poller.clone(), poll_priority_peers, peer);
         }
     }
 }
 
-/// Calculates the number of peers to poll this round
+/// 计算本轮应 poll 的 peer 数量。
+///
+/// 目标 poll 速率按 peer 数量分桶增长，并受配置的每秒最大 poll 数和当前 in-flight 剩余额度约束。
+/// 小数部分用概率取整，使长期平均值接近配置目标。
 pub(crate) fn calculate_num_peers_to_poll(
     potential_peers: &HashSet<PeerNetworkId>,
     max_num_peers_to_poll: u64,
     data_poller_config: AptosDataPollerConfig,
 ) -> u64 {
-    // Calculate the total number of peers to poll (per second)
+    // 先根据候选 peer 数量计算目标每秒 poll 数。
     let min_polls_per_second = data_poller_config.min_polls_per_second;
     let peer_bucket_sizes = data_poller_config.peer_bucket_size;
     let additional_polls_per_bucket = data_poller_config.additional_polls_per_peer_bucket;
     let total_polls_per_second = min_polls_per_second
         + (additional_polls_per_bucket * (potential_peers.len() as u64 / peer_bucket_sizes));
 
-    // Bound the number of polls per second by the maximum configurable value
+    // 受配置的每秒最大 poll 数约束。
     let polls_per_second = cmp::min(
         total_polls_per_second,
         data_poller_config.max_polls_per_second,
     );
 
-    // Calculate the number of loop executions per second
+    // 计算每秒 loop 执行次数。由于高优先级和普通 peer 交替 poll，每类只获得一半 loop。
     let mut loops_per_second =
         NUM_MILLISECONDS_IN_SECONDS / (data_poller_config.poll_loop_interval_ms as f64);
-    loops_per_second /= 2.0; // Divide by 2 because we poll priority and regular peers in alternating loops
+    loops_per_second /= 2.0; // 高优先级和普通 peer 交替 poll，因此除以 2。
 
-    // Calculate the number of peers to poll (per round)
+    // 把每秒 poll 数转换为每轮 poll 数。
     let num_peers_to_poll = (polls_per_second as f64) / loops_per_second;
 
-    // Convert the number of peers to poll to a u64. To do this, we round the
-    // fractional part up to the nearest integer with an equal probability. For
-    // example, if the fractional part is 0.7, then we round up to 1 with 70%
-    // probability. This ensures that we poll the correct number of peers on average.
+    // 将小数轮询数概率取整。例如小数部分为 0.7，则以 70% 概率向上取整，长期平均符合目标速率。
     let round_up = rand::thread_rng().gen_bool(num_peers_to_poll.fract());
     let num_peers_to_poll = if round_up {
         num_peers_to_poll.ceil() as u64
@@ -385,29 +399,30 @@ pub(crate) fn calculate_num_peers_to_poll(
         num_peers_to_poll.floor() as u64
     };
 
-    // Bound the number of peers to poll by the given maximum
+    // 最终受当前剩余 in-flight 容量约束。
     cmp::min(num_peers_to_poll, max_num_peers_to_poll)
 }
 
-/// Spawns a dedicated poller for the given peer.
+/// 为指定 peer spawn 一个独立 poll task。
+///
+/// task 完成后必须清理 in-flight 标记；即使请求失败也不能让 peer 永久留在 in-flight 集合中。
 pub(crate) fn poll_peer(
     data_summary_poller: DataSummaryPoller,
     is_priority_peer: bool,
     peer: PeerNetworkId,
 ) -> JoinHandle<()> {
-    // Mark the in-flight poll as started. We do this here to prevent
-    // the main polling loop from selecting the same peer concurrently.
+    // spawn 前标记 in-flight，阻止主 loop 并发选择同一 peer。
     data_summary_poller.in_flight_request_started(is_priority_peer, &peer);
 
-    // Create the poller for the peer
+    // 构造该 peer 的 poll future。
     let runtime = data_summary_poller.runtime.clone();
     let poller = async move {
-        // Construct the request for polling
+        // 构造 storage summary 请求。
         let data_request = DataRequest::GetStorageServerSummary;
         let use_compression = data_summary_poller.data_client_config.use_compression;
         let storage_request = StorageServiceRequest::new(data_request, use_compression);
 
-        // Fetch the storage summary for the peer and stop the timer
+        // 请求该 peer 的 storage summary，并解码为具体响应类型。
         let request_timeout = data_summary_poller.data_client_config.response_timeout_ms;
         let result: crate::error::Result<StorageServerSummary> = data_summary_poller
             .data_client
@@ -415,10 +430,10 @@ pub(crate) fn poll_peer(
             .await
             .map(Response::into_payload);
 
-        // Mark the in-flight poll as now complete
+        // 请求完成后立即清理 in-flight 标记，避免错误路径泄漏。
         data_summary_poller.in_flight_request_complete(&peer);
 
-        // Check the storage summary response
+        // 处理 storage summary 响应错误；失败 peer 不更新 summary。
         let storage_summary = match result {
             Ok(storage_summary) => storage_summary,
             Err(error) => {
@@ -433,12 +448,12 @@ pub(crate) fn poll_peer(
             },
         };
 
-        // Update the summary for the peer
+        // 成功响应写入 data client 的 peer summary。
         data_summary_poller
             .data_client
             .update_peer_storage_summary(peer, storage_summary);
 
-        // Log the new global data summary and update the metrics
+        // 采样输出新的全局 summary，并刷新 advertised data 指标。
         sample!(
             SampleRate::Duration(Duration::from_secs(GLOBAL_DATA_LOG_FREQ_SECS)),
             info!(
@@ -457,7 +472,7 @@ pub(crate) fn poll_peer(
         );
     };
 
-    // Spawn the poller
+    // 在指定 runtime 或当前 runtime 上启动该 peer poll task。
     if let Some(runtime) = runtime {
         runtime.spawn(poller)
     } else {
@@ -465,7 +480,7 @@ pub(crate) fn poll_peer(
     }
 }
 
-/// Spawns the dedicated latency monitor
+/// spawn 专用 latency monitor。
 fn start_latency_monitor(
     data_client_config: Arc<AptosDataClientConfig>,
     data_client: AptosDataClient,
@@ -473,7 +488,7 @@ fn start_latency_monitor(
     time_service: TimeService,
     runtime: Option<Handle>,
 ) -> JoinHandle<()> {
-    // Create the latency monitor
+    // latency monitor 读取 data client summary 和本地 storage，同步计算链上数据延迟。
     let latency_monitor = LatencyMonitor::new(
         data_client_config,
         Arc::new(data_client),
@@ -481,7 +496,7 @@ fn start_latency_monitor(
         time_service,
     );
 
-    // Spawn the latency monitor
+    // 在指定 runtime 或当前 runtime 上启动 monitor。
     if let Some(runtime) = runtime {
         runtime.spawn(async move { latency_monitor.start_latency_monitor().await })
     } else {
@@ -489,10 +504,11 @@ fn start_latency_monitor(
     }
 }
 
-/// Updates the advertised data metrics using the given global
-/// data summary.
+/// 使用给定全局 data summary 更新 advertised data 指标。
+///
+/// 该函数只写 gauge，不修改 data client 状态；传入值是一次 summary 快照。
 fn update_advertised_data_metrics(global_data_summary: GlobalDataSummary) {
-    // Update the optimal chunk sizes
+    // 更新各数据类型的建议 chunk size。
     let optimal_chunk_sizes = &global_data_summary.optimal_chunk_sizes;
     for data_type in DataType::get_all_types() {
         let optimal_chunk_size = match data_type {
@@ -508,7 +524,7 @@ fn update_advertised_data_metrics(global_data_summary: GlobalDataSummary) {
         );
     }
 
-    // Update the highest advertised data
+    // 最高 advertised version 当前由最高 synced ledger info 推导，并写到所有数据类型上。
     let advertised_data = &global_data_summary.advertised_data;
     let highest_advertised_version = advertised_data
         .highest_synced_ledger_info()
@@ -523,10 +539,10 @@ fn update_advertised_data_metrics(global_data_summary: GlobalDataSummary) {
         }
     }
 
-    // Update the lowest advertised data
+    // 更新各数据类型的最低 advertised version。
     for data_type in DataType::get_all_types() {
         let lowest_advertised_version = match data_type {
-            DataType::LedgerInfos => Some(0), // All nodes contain all epoch ending ledger infos
+            DataType::LedgerInfos => Some(0), // 所有节点都应包含全部 epoch ending ledger infos。
             DataType::States => advertised_data.lowest_state_version(),
             DataType::TransactionOutputs => advertised_data.lowest_transaction_output_version(),
             DataType::Transactions => advertised_data.lowest_transaction_version(),
@@ -541,7 +557,7 @@ fn update_advertised_data_metrics(global_data_summary: GlobalDataSummary) {
     }
 }
 
-/// Updates the metrics for the number of in-flight polls
+/// 更新 in-flight poll 数量指标。
 fn update_in_flight_metrics(label: &str, num_in_flight_polls: u64) {
     sample!(
         SampleRate::Frequency(IN_FLIGHT_METRICS_SAMPLE_FREQ),

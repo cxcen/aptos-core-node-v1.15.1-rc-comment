@@ -36,15 +36,15 @@ impl std::fmt::Display for RoundTimeoutReason {
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct RoundTimeout {
-    // The timeout
+    // 被签名的 2-chain timeout 内容。
     timeout: TwoChainTimeout,
     author: Author,
     reason: RoundTimeoutReason,
-    /// Signature on the Timeout
+    /// timeout 签名。
     signature: bls12381::Signature,
 }
 
-// this is required by structured log
+// 结构化日志依赖 `Debug` 输出与 `Display` 保持一致。
 impl std::fmt::Debug for RoundTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}", self)
@@ -117,9 +117,9 @@ impl RoundTimeout {
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct RoundTimeoutMsg {
-    /// The container for the vote (VoteData, LedgerInfo, Signature)
+    /// timeout 投票内容，包含 timeout、作者、原因和签名。
     round_timeout: RoundTimeout,
-    /// Sync info carries information about highest QC, TC and LedgerInfo
+    /// 发送方已知的最高 QC、timeout certificate 和 LedgerInfo。
     sync_info: SyncInfo,
 }
 
@@ -141,7 +141,7 @@ impl RoundTimeoutMsg {
         }
     }
 
-    /// SyncInfo of the given vote message
+    /// 返回该 timeout 消息携带的 `SyncInfo`。
     pub fn sync_info(&self) -> &SyncInfo {
         &self.sync_info
     }
@@ -164,9 +164,8 @@ impl RoundTimeoutMsg {
                 <= self.sync_info.highest_certified_round(),
             "2-chain Timeout hqc should be less or equal than the sync info hqc"
         );
-        // We're not verifying SyncInfo here yet: we are going to verify it only in case we need
-        // it. This way we avoid verifying O(n) SyncInfo messages while aggregating the votes
-        // (O(n^2) signature verifications).
+        // 这里暂不完整验证 SyncInfo，只有真正需要用于同步/推进时才验证。
+        // 聚合 timeout 时若逐个验证 O(n) 个 SyncInfo，会造成 O(n^2) 级签名验证开销。
         self.round_timeout.verify(validator)
     }
 

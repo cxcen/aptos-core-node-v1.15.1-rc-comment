@@ -1,14 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! The handshake module implements the handshake part of the protocol.
-//! This module also implements additional anti-DoS mitigation,
-//! by including a timestamp in each handshake initialization message.
-//! Refer to the module's documentation for more information.
-//! A successful handshake returns a [`NoiseStream`] which is defined in the
-//! [stream] module.
-//!
-//! [stream]: crate::noise::stream
+//! Noise IK 握手实现处理时间戳防重放、身份绑定和 `NoiseStream` 构造。拨号方用已知的
+//! responder 公钥发起握手，监听方在解析远端静态公钥后检查可信对端集合、对端角色
+//! 和 anti-replay timestamp。
+//! 成功路径返回加密流、远端 `PeerId` 与信任级别；失败路径只返回错误，不把 socket 交给
+//! 上层，避免未认证连接进入 PeerManager。
 
 use crate::{
     application::storage::PeersAndMetadata,
@@ -27,35 +24,29 @@ use aptos_types::PeerId;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use std::{collections::HashMap, convert::TryFrom as _, fmt::Debug, sync::Arc};
 
-/// In a mutually authenticated network, a client message is accompanied with a timestamp.
-/// This is in order to prevent replay attacks, where the attacker does not know the client's static key,
-/// but can still replay a handshake message in order to force a peer into performing a few Diffie-Hellman key exchange operations.
+/// mutual-auth 网络中的客户端握手消息会携带 timestamp。
 ///
-/// Thus, to prevent replay attacks a responder will always check if the timestamp is strictly increasing,
-/// effectively considering it as a stateful counter.
-///
-/// If the client timestamp has been seen before, or is not strictly increasing,
-/// we can abort the handshake early and avoid heavy Diffie-Hellman computations.
-/// If the client timestamp is valid, we store it.
+/// 这用于缓解 replay attack：攻击者即使不知道客户端 static key，也可能重放旧握手消息，
+/// 诱导 responder 执行若干次 Diffie-Hellman 计算。responder 因此把 timestamp 当作
+/// 有状态计数器，要求同一客户端公钥的 timestamp 严格递增；见过或倒退的 timestamp 会
+/// 让握手提前失败，避免进入更重的计算。
 #[derive(Default)]
 pub struct AntiReplayTimestamps(HashMap<x25519::PublicKey, u64>);
 
 impl AntiReplayTimestamps {
-    /// The timestamp is sent as a payload, so that it is encrypted.
-    /// Note that a millisecond value is a 16-byte value in rust,
-    /// but as we use it to store a duration since UNIX_EPOCH we will never use more than 8 bytes.
+    /// timestamp 作为加密 payload 发送。
+    ///
+    /// Rust 中毫秒值可表示为 16 字节，但这里保存的是 UNIX_EPOCH 以来的 duration，
+    /// 实际只使用 8 字节。
     pub const TIMESTAMP_SIZE: usize = 8;
 
-    /// obtain the current timestamp
+    /// 获取当前 timestamp。
     pub fn now() -> [u8; Self::TIMESTAMP_SIZE] {
-        let now: u64 = duration_since_epoch().as_millis() as u64; // (TIMESTAMP_SIZE)
-
-        // e.g. [157, 126, 253, 97, 114, 1, 0, 0]
+        let now: u64 = duration_since_epoch().as_millis() as u64; // 后续会截成 TIMESTAMP_SIZE 字节。
         now.to_le_bytes()
     }
 
-    /// Returns true if the timestamp has already been observed for this peer
-    /// or if it's an old timestamp
+    /// 当该 peer 的 timestamp 已见过或不再严格递增时返回 true。
     pub fn is_replay(&self, pubkey: x25519::PublicKey, timestamp: u64) -> bool {
         if let Some(last_timestamp) = self.0.get(&pubkey) {
             &timestamp <= last_timestamp
@@ -64,7 +55,7 @@ impl AntiReplayTimestamps {
         }
     }
 
-    /// Stores the timestamp
+    /// 存储该 peer 最新通过检查的 timestamp。
     pub fn store_timestamp(&mut self, pubkey: x25519::PublicKey, timestamp: u64) {
         self.0
             .entry(pubkey)
@@ -73,28 +64,20 @@ impl AntiReplayTimestamps {
     }
 }
 
-/// Noise handshake authentication mode.
+/// Noise 握手认证模式。
 pub enum HandshakeAuthMode {
-    /// In `Mutual` mode, both sides will authenticate each other with their
-    /// `trusted_peers` set. We also include replay attack mitigation in this mode.
+    /// mutual 模式要求双方都通过 `trusted_peers` 认证，并启用 replay attack 缓解。
     ///
-    /// For example, in the Aptos validator network, validator peers will only
-    /// allow connections from other validator peers. They will use this mode to
-    /// check that inbound connections authenticate to a network public key
-    /// actually contained in the current validator set.
+    /// 例如 Aptos validator 网络只允许 validator peers 互连，会用该模式确认入站连接的
+    /// network public key 确实来自当前 validator set。
     Mutual {
-        // Only use anti replay protection in mutual-auth scenarios. In theory,
-        // this is applicable everywhere; however, we would need to spend some
-        // time making this more sophisticated so it garbage collects old
-        // timestamps and doesn't use unbounded space. These are not problems in
-        // mutual-auth scenarios because we have a bounded set of trusted peers
-        // that rarely changes.
+        // 只在 mutual-auth 场景启用 anti-replay：这里 trusted peer 数量有界且变化较少，
+        // timestamp map 不会无限增长；若扩大到开放网络，需要先补充 GC 策略。
         anti_replay_timestamps: RwLock<AntiReplayTimestamps>,
         peers_and_metadata: Arc<PeersAndMetadata>,
     },
-    /// In `MaybeMutual` mode, the dialer authenticates the server and the server will allow all
-    /// inbound connections from any peer but will mark connections as `Trusted` if the incoming
-    /// connection is apart of its trusted peers set.
+    /// maybe-mutual 模式中，dialer 认证 server；server 接收入站连接，并在连接属于
+    /// trusted peer set 时标记为 trusted，否则按派生 PeerId 和网络角色推断。
     MaybeMutual(Arc<PeersAndMetadata>),
 }
 
@@ -130,37 +113,34 @@ impl HandshakeAuthMode {
         }
     }
 }
-
 // Noise Upgrader
 // --------------
-// Noise by default is not aware of the above or lower protocol layers,
-// We thus need to build this wrapper around Noise to both:
 //
-// - fragment messages that need to be encrypted by noise (due to its maximum 65535-byte messages)
-// - understand how long noise messages we send and receive are,
-//   in order to pass them to the noise implementaiton
+// Noise 本身不知道上下层协议语义，因此这里额外包装：
+// - 对需要加密的消息做分片，避开 Noise 65535 字节消息上限；
+// - 显式携带 Noise 消息长度，使底层 Noise 实现能正确收发握手帧。
 //
 
-/// The Noise configuration to be used to perform a protocol upgrade on an underlying socket.
+/// 对底层 socket 执行 Noise 协议升级所需的配置。
 pub struct NoiseUpgrader {
-    /// The validator's network context
+    /// 本节点的网络上下文。
     pub network_context: NetworkContext,
-    /// Config for executing Noise handshakes. Includes our static private key.
+    /// 执行 Noise 握手的配置，包含本节点 static private key。
     noise_config: noise::NoiseConfig,
-    /// Handshake authentication can be either mutual or server-only authentication.
+    /// 握手认证模式：mutual authentication 或 server-only/maybe-mutual。
     auth_mode: HandshakeAuthMode,
 }
 
 impl NoiseUpgrader {
-    /// The client message consist of the prologue + a noise message with a timestamp as payload.
+    /// client message = prologue + 带 timestamp payload 的 Noise 初始消息。
     const CLIENT_MESSAGE_SIZE: usize =
         Self::PROLOGUE_SIZE + noise::handshake_init_msg_len(AntiReplayTimestamps::TIMESTAMP_SIZE);
-    /// The prologue is the client's peer_id and the remote's expected public key.
+    /// prologue = client peer id + 远端期望的 public key。
     const PROLOGUE_SIZE: usize = PeerId::LENGTH + x25519::PUBLIC_KEY_SIZE;
-    /// The server's message contains no payload.
+    /// server response 不携带 payload。
     const SERVER_MESSAGE_SIZE: usize = noise::handshake_resp_msg_len(0);
 
-    /// Create a new NoiseConfig with the provided keypair and authentication mode.
+    /// 使用给定 keypair 和认证模式创建新的 Noise upgrader。
     pub fn new(
         network_context: NetworkContext,
         key: x25519::PrivateKey,
@@ -173,13 +153,11 @@ impl NoiseUpgrader {
         }
     }
 
-    /// Perform an outbound protocol upgrade on this connection.
+    /// 执行 outbound 协议升级。
     ///
-    /// This runs the "client" side of the Noise IK handshake to establish a
-    /// secure Noise stream and send its static public key to the server.
-    /// In mutual auth scenarios, we will also include an anti replay attack counter in the
-    /// Noise handshake payload. Currently this counter is always a millisecond-
-    /// granularity unix epoch timestamp.
+    /// 该函数运行 Noise IK 的 client 侧：建立安全 Noise stream，并向 server 发送本节点
+    /// static public key。mutual-auth 场景还会在握手 payload 中携带 anti-replay counter，
+    /// 当前 counter 是毫秒粒度的 UNIX epoch timestamp。
     pub async fn upgrade_outbound<TSocket, F>(
         &self,
         mut socket: TSocket,
@@ -191,20 +169,17 @@ impl NoiseUpgrader {
         TSocket: AsyncRead + AsyncWrite + Debug + Unpin,
         F: Fn() -> [u8; AntiReplayTimestamps::TIMESTAMP_SIZE],
     {
-        // buffer to hold prologue + first noise handshake message
+        // 保存 prologue 和第一条 Noise 握手消息的 buffer。
         let mut client_message = [0; Self::CLIENT_MESSAGE_SIZE];
-
-        // craft prologue = self_peer_id | expected_public_key
+        // 构造 prologue：self_peer_id | expected_public_key。
         client_message[..PeerId::LENGTH].copy_from_slice(self.network_context.peer_id().as_ref());
         client_message[PeerId::LENGTH..Self::PROLOGUE_SIZE]
             .copy_from_slice(remote_public_key.as_slice());
 
         let (prologue_msg, client_noise_msg) = client_message.split_at_mut(Self::PROLOGUE_SIZE);
-
-        // craft 8-byte payload as current timestamp (in milliseconds)
+        // 构造 8 字节 payload：当前毫秒 timestamp。
         let payload = time_provider();
-
-        // craft first handshake message  (-> e, es, s, ss)
+        // 构造第一条握手消息：-> e, es, s, ss。
         let mut rng = rand::rngs::OsRng;
         let initiator_state = self
             .noise_config
@@ -216,8 +191,7 @@ impl NoiseUpgrader {
                 client_noise_msg,
             )
             .map_err(NoiseHandshakeError::BuildClientHandshakeMessageFailed)?;
-
-        // send the first handshake message
+        // 发送第一条握手消息。
         trace!(
             "{} noise client: handshake write: remote_public_key: {}",
             self.network_context,
@@ -231,8 +205,7 @@ impl NoiseUpgrader {
             .flush()
             .await
             .map_err(NoiseHandshakeError::ClientFlushFailed)?;
-
-        // receive the server's response (<- e, ee, se)
+        // 接收 server response：<- e, ee, se。
         trace!(
             "{} noise client: handshake read: remote_public_key: {}",
             self.network_context,
@@ -243,8 +216,7 @@ impl NoiseUpgrader {
             .read_exact(&mut server_response)
             .await
             .map_err(NoiseHandshakeError::ClientReadFailed)?;
-
-        // parse the server's response
+        // 解析 server response 并完成握手。
         trace!(
             "{} noise client: handshake finalize: remote_public_key: {}",
             self.network_context,
@@ -254,32 +226,31 @@ impl NoiseUpgrader {
             .noise_config
             .finalize_connection(initiator_state, &server_response)
             .map_err(NoiseHandshakeError::ClientFinalizeFailed)?;
-
-        // finalize the connection
+        // 构造加密 Noise stream。
         let noise_stream = NoiseStream::new(socket, session);
         let peer_role = self.extract_peer_role_from_trusted_peers(remote_peer_id);
 
         Ok((noise_stream, peer_role))
     }
 
-    /// Returns the peer role for the remote peer based on the trusted peer set.
-    /// If the trusted peers is not found, or the trusted peers doesn't contain
-    /// the remote peer, an error is logged and we return an unknown peer role.
+    /// 基于 trusted peer set 返回远端 peer role。
+    ///
+    /// 如果找不到 trusted peer set，或 trusted peer set 不包含远端 peer，则记录错误并返回
+    /// `PeerRole::Unknown`。
     fn extract_peer_role_from_trusted_peers(&self, remote_peer_id: PeerId) -> PeerRole {
-        // Get the peers and metadata struct
+        // 获取 peers/metadata 容器。
         let peers_and_metadata = match &self.auth_mode {
             HandshakeAuthMode::Mutual {
                 peers_and_metadata, ..
             } => peers_and_metadata.clone(),
             HandshakeAuthMode::MaybeMutual(peers_and_metadata) => peers_and_metadata.clone(),
         };
-
-        // Determine the peer role
+        // 从 trusted peer set 推断 peer role。
         match peers_and_metadata.get_trusted_peers(&self.network_context.network_id()) {
             Ok(trusted_peers) => {
                 match trusted_peers.get(&remote_peer_id) {
                     Some(trusted_peer) => {
-                        return trusted_peer.role; // We've found the peer!
+                        return trusted_peer.role; // 已找到该 peer。
                     },
                     None => {
                         error!(NetworkSchema::new(&self.network_context).message(format!(
@@ -297,19 +268,15 @@ impl NoiseUpgrader {
                 )));
             },
         };
-
-        // If we couldn't determine the peer role, return an unknown peer role
+        // 无法确认 peer role 时返回 unknown。
         PeerRole::Unknown
     }
 
-    /// Perform an inbound protocol upgrade on this connection.
+    /// 执行 inbound 协议升级。
     ///
-    /// This runs the "server" side of the Noise IK handshake to establish a
-    /// secure Noise stream and exchange static public keys. If the configuration
-    /// requires mutual authentication, we will only allow connections from peers
-    /// that successfully authenticate to a public key in our `trusted_peers` set.
-    /// In addition, we will expect the client to include an anti replay attack
-    /// counter in the Noise handshake payload in mutual auth scenarios.
+    /// 该函数运行 Noise IK 的 server 侧：建立安全 Noise stream 并交换 static public keys。
+    /// mutual-auth 场景只允许成功认证到 `trusted_peers` 中公钥的连接，并要求客户端在
+    /// payload 中携带 anti-replay counter。
     pub async fn upgrade_inbound<TSocket>(
         &self,
         mut socket: TSocket,
@@ -317,36 +284,27 @@ impl NoiseUpgrader {
     where
         TSocket: AsyncRead + AsyncWrite + Debug + Unpin,
     {
-        // buffer to contain the client first message
+        // 保存客户端第一条消息的 buffer。
         let mut client_message = [0; Self::CLIENT_MESSAGE_SIZE];
-
-        // receive the prologue + first noise handshake message
+        // 接收 prologue + 第一条 Noise 握手消息。
         trace!("{} noise server: handshake read", self.network_context);
         socket
             .read_exact(&mut client_message)
             .await
             .map_err(NoiseHandshakeError::ServerReadFailed)?;
-
-        // extract prologue (remote_peer_id | self_public_key)
+        // 提取 prologue：remote_peer_id | self_public_key。
         let (remote_peer_id, self_expected_public_key) =
             client_message[..Self::PROLOGUE_SIZE].split_at(PeerId::LENGTH);
-
-        // parse the client's peer id
-        // note: in mutual authenticated network, we could verify that their peer_id is in the trust peer set now.
-        // We do this later in this function instead (to batch a number of checks) as there is no known attack here.
+        // 解析客户端 peer id。mutual-auth 场景理论上也可立刻检查 trusted set；这里稍后
+        // 统一做多项检查，目前没有已知攻击面。
         let remote_peer_id = PeerId::try_from(remote_peer_id)
             .map_err(|_| NoiseHandshakeError::InvalidClientPeerId(hex::encode(remote_peer_id)))?;
         let remote_peer_short = remote_peer_id.short_str();
-
-        // reject accidental self-dials
-        // this situation could occur either as a result of our own discovery
-        // mis-configuration or a potentially malicious discovery peer advertising
-        // a (loopback ip or mirror proxy) and our public key.
+        // 拒绝意外自拨号，可能来自 discovery 配置错误或恶意 discovery peer 广播回环地址。
         if remote_peer_id == self.network_context.peer_id() {
             return Err(NoiseHandshakeError::SelfDialDetected);
         }
-
-        // verify that this is indeed our public key
+        // 验证客户端期望连接的确实是本节点 public key。
         let actual_public_key = self.noise_config.public_key();
         if self_expected_public_key != actual_public_key.as_slice() {
             return Err(NoiseHandshakeError::ClientExpectingDifferentPubkey(
@@ -355,15 +313,13 @@ impl NoiseUpgrader {
                 hex::encode(actual_public_key.as_slice()),
             ));
         }
-
-        // parse it
+        // 解析客户端 Noise 初始消息。
         let (prologue, client_init_message) = client_message.split_at(Self::PROLOGUE_SIZE);
         let (remote_public_key, handshake_state, payload) = self
             .noise_config
             .parse_client_init_message(prologue, client_init_message)
             .map_err(|err| NoiseHandshakeError::ServerParseClient(remote_peer_short, err))?;
-
-        // if mutual auth mode, verify the remote pubkey is in our set of trusted peers
+        // mutual-auth 模式下验证远端 public key 是否属于 trusted peer set。
         let network_id = self.network_context.network_id();
         let peer_role = match &self.auth_mode {
             HandshakeAuthMode::Mutual {
@@ -389,35 +345,30 @@ impl NoiseUpgrader {
                         Self::authenticate_inbound(remote_peer_short, &peer, &remote_public_key)
                     },
                     None => {
-                        // The peer is not in the trusted peer set. Verify that the Peer ID is
-                        // constructed correctly from the public key.
+                        // peer 不在 trusted set 中时，先确认 PeerId 是否由 public key 正确派生。
                         let derived_remote_peer_id =
                             aptos_types::account_address::from_identity_public_key(
                                 remote_public_key,
                             );
                         if derived_remote_peer_id != remote_peer_id {
-                            // The peer ID is not constructed correctly from the public key
+                            // PeerId 不是由该 public key 正确构造，拒绝连接。
                             Err(NoiseHandshakeError::ClientPeerIdMismatch(
                                 remote_peer_short,
                                 remote_peer_id,
                                 derived_remote_peer_id,
                             ))
                         } else {
-                            // Try to infer the role from the network context
+                            // PeerId 与 public key 匹配，但不在 trusted set 中，尝试根据网络上下文推断角色。
                             if self.network_context.role().is_validator() {
                                 if network_id.is_vfn_network() {
-                                    // Inbound connections to validators on the VFN network must be VFNs
+                                    // validator 的 VFN 网络入站连接必须来自 VFN。
                                     Ok(PeerRole::ValidatorFullNode)
                                 } else {
-                                    // Otherwise, they're unknown. Validators will connect through
-                                    // authenticated channels (on the validator network) so shouldn't hit
-                                    // this, and PFNs will connect on public networks (which aren't common).
+                                    // 其他 validator 入站通常应走 validator 网络认证通道；无法确认时标为 unknown。
                                     Ok(PeerRole::Unknown)
                                 }
                             } else {
-                                // We're a VFN or PFN. VFNs get no inbound connections on the vfn network
-                                // (so the peer won't be a validator). Thus, we're on the public network
-                                // so mark the peer as unknown.
+                                // VFN/PFN 场景下无法从 public network 的未认证入站连接确认角色。
                                 Ok(PeerRole::Unknown)
                             }
                         }
@@ -425,11 +376,9 @@ impl NoiseUpgrader {
                 }
             },
         }?;
-
-        // if on a mutually authenticated network,
-        // the payload should contain a u64 client timestamp
+        // mutual-auth 网络要求 client payload 携带 u64 timestamp。
         if let Some(anti_replay_timestamps) = self.auth_mode.anti_replay_timestamps() {
-            // check that the payload received as the client timestamp (in seconds)
+            // 检查 payload 是否恰好是客户端 timestamp。
             if payload.len() != AntiReplayTimestamps::TIMESTAMP_SIZE {
                 return Err(NoiseHandshakeError::MissingAntiReplayTimestamp(
                     remote_peer_short,
@@ -439,8 +388,7 @@ impl NoiseUpgrader {
             let mut client_timestamp = [0u8; AntiReplayTimestamps::TIMESTAMP_SIZE];
             client_timestamp.copy_from_slice(&payload);
             let client_timestamp = u64::from_le_bytes(client_timestamp);
-
-            // check the timestamp is not a replay
+            // 检查 timestamp 是否构成 replay。
             let mut anti_replay_timestamps = anti_replay_timestamps.write();
             if anti_replay_timestamps.is_replay(remote_public_key, client_timestamp) {
                 return Err(NoiseHandshakeError::ServerReplayDetected(
@@ -448,12 +396,10 @@ impl NoiseUpgrader {
                     client_timestamp,
                 ));
             }
-
-            // store the timestamp
+            // 通过 replay 检查后存储该 timestamp。
             anti_replay_timestamps.store_timestamp(remote_public_key, client_timestamp);
         }
-
-        // construct the response
+        // 构造 server response。
         let mut rng = rand::rngs::OsRng;
         let mut server_response = [0u8; Self::SERVER_MESSAGE_SIZE];
         let session = self
@@ -462,8 +408,7 @@ impl NoiseUpgrader {
             .map_err(|err| {
                 NoiseHandshakeError::BuildServerHandshakeMessageFailed(remote_peer_short, err)
             })?;
-
-        // send the response
+        // 发送 server response。
         trace!(
             "{} noise server: handshake write: remote_peer_id: {}",
             self.network_context,
@@ -473,8 +418,7 @@ impl NoiseUpgrader {
             .write_all(&server_response)
             .await
             .map_err(|err| NoiseHandshakeError::ServerWriteFailed(remote_peer_short, err))?;
-
-        // finalize the connection
+        // 完成握手并构造加密 stream。
         trace!(
             "{} noise server: handshake finalize: remote_peer_id: {}",
             self.network_context,
@@ -522,7 +466,7 @@ mod test {
 
     const TEST_SEED_2: [u8; 32] = [42; 32];
 
-    /// helper to setup two testing peers
+    /// 构造两个用于测试的 peers。
     fn build_peers(
         is_mutual_auth: bool,
         peers_and_metadata: Option<Arc<PeersAndMetadata>>,
@@ -530,20 +474,18 @@ mod test {
         (NoiseUpgrader, x25519::PublicKey),
         (NoiseUpgrader, x25519::PublicKey),
     ) {
-        // Create a client and server keypair
+        // 创建 client 和 server keypair。
         let mut rng = ::rand::rngs::StdRng::from_seed(TEST_SEED);
         let (client_private_key, client_public_key) = create_key_pair(&mut rng);
         let (server_private_key, server_public_key) = create_key_pair(&mut rng);
 
         let (client_auth, server_auth, client_network_context, server_network_context) =
             if is_mutual_auth {
-                // Create the client and server network context
+                // 创建 client 和 server network context。
                 let insert_trusted_peers = peers_and_metadata.is_none();
                 let (client_network_context, server_network_context, peers_and_metadata) =
                     testutils::create_client_server_network_context(None, None, peers_and_metadata);
-
-                // Update the trusted peers with the client and server
-                // iff we're not using a provided peers_and_metadata struct.
+                // 仅在没有复用外部 peers_and_metadata 时写入 client/server trusted peers。
                 if insert_trusted_peers {
                     let peer_role = PeerRole::Validator;
                     let client = (
@@ -568,7 +510,7 @@ mod test {
                     server_network_context,
                 )
             } else {
-                // Create the client and server network context
+                // server-only 场景也需要 client/server network context，但不启用 mutual auth。
                 let (client_network_context, server_network_context, peers_and_metadata) =
                     testutils::create_client_server_network_context(
                         Some(client_public_key),
@@ -590,14 +532,14 @@ mod test {
         ((client, client_public_key), (server, server_public_key))
     }
 
-    /// Creates a key pair using the given RNG
+    /// 使用给定 RNG 创建 keypair。
     fn create_key_pair(mut rng: &mut StdRng) -> (PrivateKey, PublicKey) {
         let client_private_key = x25519::PrivateKey::generate(&mut rng);
         let client_public_key = client_private_key.public_key();
         (client_private_key, client_public_key)
     }
 
-    /// helper to perform a noise handshake with two peers
+    /// 在两个测试 peer 之间执行一次 Noise 握手。
     fn perform_handshake(
         client: &NoiseUpgrader,
         server: &NoiseUpgrader,
@@ -606,10 +548,9 @@ mod test {
         Result<(NoiseStream<MemorySocket>, PeerRole), NoiseHandshakeError>,
         Result<(NoiseStream<MemorySocket>, PeerId, PeerRole), NoiseHandshakeError>,
     ) {
-        // create an in-memory socket for testing
+        // 创建测试用 in-memory socket 对。
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
-
-        // perform the handshake
+        // 并发执行 client/server 两侧握手。
         block_on(join(
             client.upgrade_outbound(
                 dialer_socket,
@@ -621,18 +562,17 @@ mod test {
         ))
     }
 
-    /// provide a function that will return the same given value as a timestamp
+    /// 返回固定 timestamp 的 provider，用于构造 replay 或过期 timestamp。
     fn bad_timestamp(value: u64) -> impl Fn() -> [u8; AntiReplayTimestamps::TIMESTAMP_SIZE] {
         move || value.to_le_bytes()
     }
 
     #[test]
     fn test_timestamp_replay() {
-        // 1. generate peers
+        // 1. 生成测试 peers。
         let ((client, _), (server, server_public_key)) = build_peers(true, None);
         let server_peer_id = server.network_context.peer_id();
-
-        // 2. perform the handshake with some timestamp, it should work
+        // 2. 使用某个 timestamp 执行握手，预期成功。
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
         let (client_session, server_session) = block_on(join(
             client.upgrade_outbound(
@@ -646,8 +586,7 @@ mod test {
 
         client_session.unwrap();
         server_session.unwrap();
-
-        // 3. perform the handshake again with timestamp in the past, it should fail
+        // 3. 使用更旧 timestamp 再次握手，预期失败。
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
         let (client_session, server_session) = block_on(join(
             client.upgrade_outbound(
@@ -661,8 +600,7 @@ mod test {
 
         client_session.unwrap_err();
         server_session.unwrap_err();
-
-        // 4. perform the handshake again with the same timestamp, it should fail
+        // 4. 使用相同 timestamp 再次握手，预期失败。
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
         let (client_session, server_session) = block_on(join(
             client.upgrade_outbound(
@@ -676,8 +614,7 @@ mod test {
 
         client_session.unwrap_err();
         server_session.unwrap_err();
-
-        // 5. perform the handshake again with a valid timestamp in the future, it should work
+        // 5. 使用未来 timestamp 再次握手，预期成功。
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
         let (client_session, server_session) = block_on(join(
             client.upgrade_outbound(
@@ -694,7 +631,7 @@ mod test {
     }
 
     fn test_handshake_success(is_mutual_auth: bool) {
-        // perform handshake with two testing peers
+        // 使用两个测试 peers 执行握手。
         let ((client, client_public_key), (server, server_public_key)) =
             build_peers(is_mutual_auth, None);
 
@@ -740,8 +677,7 @@ mod test {
         let client_private_key = x25519::PrivateKey::generate(&mut rng);
 
         let ((mut client, _), (server, server_public_key)) = build_peers(true, None);
-
-        // swap in a different keypair, so the connection will be unauthenticated
+        // 替换为未登记 keypair，使连接无法通过 mutual auth。
         client.noise_config = noise::NoiseConfig::new(client_private_key);
         let (client_res, server_res) = perform_handshake(&client, &server, server_public_key);
 
@@ -753,9 +689,7 @@ mod test {
     fn test_handshake_unauthed_peerid_fails_mutual_auth() {
         let mut rng = ::rand::rngs::StdRng::from_seed(TEST_SEED_2);
         let client_private_key = x25519::PrivateKey::generate(&mut rng);
-
-        // build a client with an unrecognized peer id, so the connection will be
-        // unauthenticated
+        // 使用未识别 peer id 构造 client，使连接无法通过 mutual auth。
         let client_peer_id = PeerId::random();
         let client = NoiseUpgrader::new(
             NetworkContext::mock_with_peer_id(client_peer_id),
@@ -784,18 +718,15 @@ mod test {
 
     #[test]
     fn test_handshake_fragmented_reads() {
-        // create an in-memory socket for testing
+        // 创建测试用 in-memory socket。
         let (mut dialer_socket, mut listener_socket) = ReadWriteTestSocket::new_pair();
-
-        // fragment reads
+        // 让两端读取路径分片，验证握手能处理 fragmented reads。
         dialer_socket.set_fragmented_read();
         listener_socket.set_fragmented_read();
-
-        // get peers
+        // 获取测试 peers。
         let ((client, _client_public_key), (server, server_public_key)) = build_peers(false, None);
         let server_peer_id = server.network_context.peer_id();
-
-        // perform the handshake
+        // 执行握手。
         let (client_session, server_session) = block_on(join(
             client.upgrade_outbound(
                 dialer_socket,
@@ -812,30 +743,25 @@ mod test {
 
     #[test]
     fn test_handshake_peer_roles_pfn_dials_vfn() {
-        // Initialize the logger
+        // 初始化测试 logger。
         ::aptos_logger::Logger::init_for_testing();
-
-        // Create a peers and metadata struct
+        // 创建 peers/metadata 容器。
         let network_ids = vec![NetworkId::Vfn, NetworkId::Public];
         let peers_and_metadata = PeersAndMetadata::new(&network_ids);
-
-        // Create a client and server with mutual auth disabled
+        // 创建 mutual auth 关闭的 client/server。
         let ((mut client, _), (mut server, server_public_key)) =
             build_peers(false, Some(peers_and_metadata.clone()));
-
-        // Update the client network context
+        // 更新 client network context。
         let client_peer_id = client.network_context.peer_id();
         let client_network_context =
             NetworkContext::new(RoleType::FullNode, NetworkId::Public, client_peer_id);
         client.network_context = client_network_context;
-
-        // Update the server network context
+        // 更新 server network context。
         let server_peer_id = server.network_context.peer_id();
         let server_network_context =
             NetworkContext::new(RoleType::FullNode, NetworkId::Public, server_peer_id);
         server.network_context = server_network_context;
-
-        // Add the VFN to the trusted peers set
+        // 将 VFN 写入 trusted peer set。
         let server_peer = (
             server_peer_id,
             Peer::new(
@@ -845,11 +771,9 @@ mod test {
             ),
         );
         insert_new_trusted_peers(&peers_and_metadata, NetworkId::Public, vec![server_peer]);
-
-        // Create an in-memory socket for testing
+        // 创建测试用 in-memory socket。
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
-
-        // Create the client connection task
+        // 创建 client 连接任务。
         let client_connection_task = async move {
             let (_, peer_role) = client
                 .upgrade_outbound(
@@ -862,31 +786,26 @@ mod test {
                 .unwrap();
             assert_eq!(peer_role, PeerRole::ValidatorFullNode);
         };
-
-        // Create the server connection task
+        // 创建 server 连接任务。
         let server_connection_task = async move {
             let (_, peer_id, peer_role) = server.upgrade_inbound(listener_socket).await.unwrap();
             assert_eq!(peer_id, client_peer_id);
             assert_eq!(peer_role, PeerRole::Unknown);
         };
-
-        // Perform the handshake
+        // 执行握手。
         block_on(join(client_connection_task, server_connection_task));
     }
 
     #[test]
     fn test_handshake_peer_roles_validator_dials_validator() {
-        // Initialize the logger
+        // 初始化测试 logger。
         ::aptos_logger::Logger::init_for_testing();
-
-        // Create a client and server with mutual auth enabled
+        // 创建 mutual auth 启用的 client/server。
         let ((client, _), (server, server_public_key)) = build_peers(true, None);
         let server_peer_id = server.network_context.peer_id();
-
-        // Create an in-memory socket for testing
+        // 创建测试用 in-memory socket。
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
-
-        // Create the client connection task
+        // 创建 client 连接任务。
         let client_peer_id = client.network_context.peer_id();
         let client_connection_task = async move {
             let (_, peer_role) = client
@@ -900,44 +819,37 @@ mod test {
                 .unwrap();
             assert_eq!(peer_role, PeerRole::Validator);
         };
-
-        // Create the server connection task
+        // 创建 server 连接任务。
         let server_connection_task = async move {
             let (_, peer_id, peer_role) = server.upgrade_inbound(listener_socket).await.unwrap();
             assert_eq!(peer_id, client_peer_id);
             assert_eq!(peer_role, PeerRole::Validator);
         };
-
-        // Perform the handshake
+        // 执行握手。
         block_on(join(client_connection_task, server_connection_task));
     }
 
     #[test]
     fn test_handshake_peer_roles_vfn_dials_validator() {
-        // Initialize the logger
+        // 初始化测试 logger。
         ::aptos_logger::Logger::init_for_testing();
-
-        // Create a peers and metadata struct with no trusted peers
+        // 创建空 trusted peer set 的 peers/metadata 容器。
         let network_ids = vec![NetworkId::Validator, NetworkId::Vfn];
         let peers_and_metadata = PeersAndMetadata::new(&network_ids);
-
-        // Create a client and server with mutual auth disabled
+        // 创建 mutual auth 关闭的 client/server。
         let ((mut client, _), (mut server, server_public_key)) =
             build_peers(false, Some(peers_and_metadata.clone()));
-
-        // Update the client network context
+        // 更新 client network context。
         let client_peer_id = client.network_context.peer_id();
         let client_network_context =
             NetworkContext::new(RoleType::FullNode, NetworkId::Vfn, client_peer_id);
         client.network_context = client_network_context;
-
-        // Update the server network context
+        // 更新 server network context。
         let server_peer_id = server.network_context.peer_id();
         let server_network_context =
             NetworkContext::new(RoleType::Validator, NetworkId::Vfn, server_peer_id);
         server.network_context = server_network_context;
-
-        // Add the validator to the trusted peers set
+        // 将 validator 写入 trusted peer set。
         let server_peer = (
             server_peer_id,
             Peer::new(
@@ -947,11 +859,9 @@ mod test {
             ),
         );
         insert_new_trusted_peers(&peers_and_metadata, NetworkId::Vfn, vec![server_peer]);
-
-        // Create an in-memory socket for testing
+        // 创建测试用 in-memory socket。
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
-
-        // Create the client connection task
+        // 创建 client 连接任务。
         let client_connection_task = async move {
             let (_, peer_role) = client
                 .upgrade_outbound(
@@ -964,44 +874,37 @@ mod test {
                 .unwrap();
             assert_eq!(peer_role, PeerRole::Validator);
         };
-
-        // Create the server connection task
+        // 创建 server 连接任务。
         let server_connection_task = async move {
             let (_, peer_id, peer_role) = server.upgrade_inbound(listener_socket).await.unwrap();
             assert_eq!(peer_id, client_peer_id);
             assert_eq!(peer_role, PeerRole::ValidatorFullNode);
         };
-
-        // Perform the handshake
+        // 执行握手。
         block_on(join(client_connection_task, server_connection_task));
     }
 
     #[test]
     fn test_handshake_peer_roles_vfn_dials_vfn() {
-        // Initialize the logger
+        // 初始化测试 logger。
         ::aptos_logger::Logger::init_for_testing();
-
-        // Create a peers and metadata struct with no trusted peers
+        // 创建空 trusted peer set 的 peers/metadata 容器。
         let network_ids = vec![NetworkId::Vfn, NetworkId::Public];
         let peers_and_metadata = PeersAndMetadata::new(&network_ids);
-
-        // Create a client and server with mutual auth disabled
+        // 创建 mutual auth 关闭的 client/server。
         let ((mut client, client_public_key), (mut server, server_public_key)) =
             build_peers(false, Some(peers_and_metadata.clone()));
-
-        // Update the client network context
+        // 更新 client network context。
         let client_peer_id = client.network_context.peer_id();
         let client_network_context =
             NetworkContext::new(RoleType::FullNode, NetworkId::Public, client_peer_id);
         client.network_context = client_network_context;
-
-        // Update the server network context
+        // 更新 server network context。
         let server_peer_id = server.network_context.peer_id();
         let server_network_context =
             NetworkContext::new(RoleType::FullNode, NetworkId::Public, server_peer_id);
         server.network_context = server_network_context;
-
-        // Add the client VFN and server VFN to the trusted peers set
+        // 将 client VFN 和 server VFN 写入 trusted peer set。
         let client_peer = (
             client_peer_id,
             Peer::new(
@@ -1022,11 +925,9 @@ mod test {
             client_peer,
             server_peer,
         ]);
-
-        // Create an in-memory socket for testing
+        // 创建测试用 in-memory socket。
         let (dialer_socket, listener_socket) = MemorySocket::new_pair();
-
-        // Create the client connection task
+        // 创建 client 连接任务。
         let client_connection_task = async move {
             let (_, peer_role) = client
                 .upgrade_outbound(
@@ -1039,33 +940,29 @@ mod test {
                 .unwrap();
             assert_eq!(peer_role, PeerRole::ValidatorFullNode);
         };
-
-        // Create the server connection task
+        // 创建 server 连接任务。
         let server_connection_task = async move {
             let (_, peer_id, peer_role) = server.upgrade_inbound(listener_socket).await.unwrap();
             assert_eq!(peer_id, client_peer_id);
             assert_eq!(peer_role, PeerRole::ValidatorFullNode);
         };
-
-        // Perform the handshake
+        // 执行握手。
         block_on(join(client_connection_task, server_connection_task));
     }
 
-    /// Inserts the given peers into the trusted peer set for the specified network
+    /// 将给定 peers 插入指定 network 的 trusted peer set。
     fn insert_new_trusted_peers(
         peers_and_metadata: &Arc<PeersAndMetadata>,
         network_id: NetworkId,
         peers: Vec<(AccountAddress, Peer)>,
     ) {
-        // Get a copy of the trusted peers
+        // 读取 trusted peers 的当前副本。
         let mut trusted_peers = peers_and_metadata.get_trusted_peers(&network_id).unwrap();
-
-        // Insert the new peers
+        // 插入新增 peers。
         for (peer_address, peer) in peers {
             trusted_peers.insert(peer_address, peer);
         }
-
-        // Update the trusted peers
+        // 发布更新后的 trusted peers。
         peers_and_metadata
             .set_trusted_peers(&network_id, trusted_peers)
             .unwrap();

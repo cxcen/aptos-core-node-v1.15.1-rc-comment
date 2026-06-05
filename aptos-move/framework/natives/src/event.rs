@@ -1,6 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! event native 的 session-local 缓存。
+//!
+//! event native 不直接提交 storage，而是把序列化后的 `ContractEvent` 放入
+//! `NativeEventContext`，由 VM session 输出阶段收集。参数按逆序弹出：V1 event 先取
+//! message、sequence number、guid；V2 module event 取 message。序列化失败或调用栈
+//! 不满足 module event 规则是 invariant violation；event 大小不可计算则返回 Move
+//! abort code `ECANNOT_CREATE_EVENT`。
+
 use aptos_gas_schedule::gas_params::natives::aptos_framework::*;
 use aptos_native_interface::{
     safely_pop_arg, RawSafeNative, SafeNativeBuilder, SafeNativeContext, SafeNativeError,
@@ -26,10 +34,10 @@ use move_vm_types::{
 use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
-/// Error code from `0x1::events.move`, returned when event creation fails.
+/// `0x1::events.move` 中定义的 event 创建失败 abort code。
 pub const ECANNOT_CREATE_EVENT: u64 = 1;
 
-/// Cached emitted module events.
+/// 当前 VM session 中已发出的 event 缓存。
 #[derive(Default, Tid)]
 pub struct NativeEventContext {
     events: Vec<(ContractEvent, Option<MoveTypeLayout>)>,
@@ -37,30 +45,29 @@ pub struct NativeEventContext {
 
 impl SessionListener for NativeEventContext {
     fn start(&mut self, _session_hash: &[u8; 32], _script_hash: &[u8], _session_counter: u8) {
-        // State is handled by finish-abort, session start does not impact anything.
+        // event 缓存由 finish/abort 边界处理，session start 不需要额外动作。
     }
 
     fn finish(&mut self) {
-        // TODO(sessions): implement
+        // TODO(sessions): 实现 session finish 时的 event 缓存落盘边界。
     }
 
     fn abort(&mut self) {
-        // TODO(sessions): implement
+        // TODO(sessions): 实现 session abort 时的 event 缓存丢弃边界。
     }
 }
 
 impl NativeRuntimeRefCheckModelsCompleted for NativeEventContext {
-    // No native functions in this context return references, so no models to add.
+    // event native 不返回引用，不需要 ref-check model。
 }
 
 impl NativeEventContext {
-    /// Returns events from the current context. Only used for non-continuous sessions which are
-    /// now legacy.
+    /// 返回当前上下文中的 event；仅 legacy 非连续 session 使用。
     pub fn legacy_into_events(self) -> Vec<(ContractEvent, Option<MoveTypeLayout>)> {
         self.events
     }
 
-    /// Returns iterator over all events seen so far.
+    /// 迭代当前 session 已缓存的全部 event。
     pub fn events_iter(&self) -> impl Iterator<Item = &ContractEvent> {
         self.events.iter().map(|(event, _)| event)
     }
@@ -112,7 +119,7 @@ fn native_write_to_event_store(
     let seq_num = safely_pop_arg!(arguments, u64);
     let guid = safely_pop_arg!(arguments, Vec<u8>);
 
-    // TODO(Gas): Get rid of abstract memory size
+    // TODO(Gas): 去掉 abstract memory size 计费。
     context.charge(
         EVENT_WRITE_TO_EVENT_STORE_BASE
             + EVENT_WRITE_TO_EVENT_STORE_PER_ABSTRACT_VALUE_UNIT * context.abs_val_size(&msg)?,
@@ -122,6 +129,8 @@ fn native_write_to_event_store(
         .type_to_type_layout_with_delayed_fields(ty)?
         .unpack();
 
+    // event payload 可能包含 delayed field，因此序列化必须启用 delayed fields serde；
+    // layout 会在输出阶段辅助 delayed value exchange。
     let function_value_extension = context.function_value_extension();
     let max_value_nest_depth = context.max_value_nest_depth();
     let blob = ValueSerDeContext::new(max_value_nest_depth)
@@ -144,7 +153,7 @@ fn native_write_to_event_store(
             "Event v1 size is not computable: type tag may be invalid or too complex",
         )
     })?;
-    // TODO(layouts): avoid cloning layouts for events with delayed fields.
+    // TODO(layouts): 避免为包含 delayed field 的 event 克隆 layout。
     ctx.events.push((
         event,
         contains_delayed_fields.then(|| layout.as_ref().clone()),
@@ -264,7 +273,7 @@ fn native_write_module_event_to_store(
 
     let type_tag = context.type_to_type_tag(ty)?;
 
-    // Additional runtime check for module call.
+    // 运行时额外确认 module event 只能由定义该 event type 的 module 发出。
     let stack_frames = context.stack_frames(1);
     let id = stack_frames
         .stack_trace()
@@ -278,7 +287,7 @@ fn native_write_module_event_to_store(
         })?
         .as_ref()
         .ok_or_else(|| {
-            // If module is not known, this call must come from the script, which is not allowed.
+            // 无 module 信息说明调用来自 script，而 script 不允许发 module event。
             let err = PartialVMError::new_invariant_violation("Scripts cannot emit events");
             SafeNativeError::InvariantViolation(err)
         })?;
@@ -299,6 +308,7 @@ fn native_write_module_event_to_store(
         .type_to_type_layout_with_delayed_fields(ty)?
         .unpack();
 
+    // V2 event 同样保留 delayed field layout，确保最终输出阶段可以正确替换 delayed id。
     let function_value_extension = context.function_value_extension();
     let max_value_nest_depth = context.max_value_nest_depth();
     let blob = ValueSerDeContext::new(max_value_nest_depth)
@@ -318,7 +328,7 @@ fn native_write_module_event_to_store(
             "Event v2 size is not computable: type tag may be invalid or too complex",
         )
     })?;
-    // TODO(layouts): avoid cloning layouts for events with delayed fields.
+    // TODO(layouts): 避免为包含 delayed field 的 event 克隆 layout。
     ctx.events.push((
         event,
         contains_delayed_fields.then(|| layout.as_ref().clone()),

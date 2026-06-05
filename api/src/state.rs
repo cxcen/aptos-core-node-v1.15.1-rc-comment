@@ -27,7 +27,11 @@ use poem_openapi::{
 };
 use std::{convert::TryInto, sync::Arc};
 
-/// API for retrieving individual state
+/// 单项状态读取 API。
+///
+/// 这些接口围绕 `state_view` 在指定 ledger version 读取本地状态。API 层负责解析
+/// 路径、查询参数和 JSON 请求体，校验 version 是否可查，并把 storage/pruner
+/// 边界映射为 HTTP 错误；它不执行交易，也不等待状态未来变更。
 #[derive(Clone)]
 pub struct StateApi {
     pub context: Arc<Context>,
@@ -35,13 +39,12 @@ pub struct StateApi {
 
 #[OpenApi]
 impl StateApi {
-    /// Get account resource
+    /// 获取账户上的单个资源。
     ///
-    /// Retrieves an individual resource from a given account and at a specific ledger version. If the
-    /// ledger version is not specified in the request, the latest ledger version is used.
+    /// 在指定 ledger version 读取账户资源；未指定 version 时使用 latest ledger version。
     ///
-    /// The Aptos nodes prune account state history, via a configurable time window.
-    /// If the requested ledger version has been pruned, the server responds with a 410.
+    /// Aptos 节点会按配置裁剪历史账户状态。如果请求的 ledger version 已被裁剪，
+    /// 服务端返回 410。
     #[oai(
         path = "/accounts/:address/resource/:resource_type",
         method = "get",
@@ -51,13 +54,13 @@ impl StateApi {
     async fn get_account_resource(
         &self,
         accept_type: AcceptType,
-        /// Address of account with or without a `0x` prefix
+        /// 账户地址，可带或不带 `0x` 前缀。
         address: Path<Address>,
-        /// Name of struct to retrieve e.g. `0x1::account::Account`
+        /// 要读取的资源 struct 名，例如 `0x1::account::Account`。
         resource_type: Path<MoveStructTag>,
-        /// Ledger version to get state of account
+        /// 用于读取账户状态的 ledger version。
         ///
-        /// If not provided, it will be the latest version
+        /// 未提供时使用 latest version。
         ledger_version: Query<Option<U64>>,
     ) -> BasicResultWith404<MoveResource> {
         resource_type
@@ -83,13 +86,12 @@ impl StateApi {
         .await
     }
 
-    /// Get account module
+    /// 获取账户上的单个模块。
     ///
-    /// Retrieves an individual module from a given account and at a specific ledger version. If the
-    /// ledger version is not specified in the request, the latest ledger version is used.
+    /// 在指定 ledger version 读取账户发布的模块；未指定 version 时使用 latest ledger version。
     ///
-    /// The Aptos nodes prune account state history, via a configurable time window.
-    /// If the requested ledger version has been pruned, the server responds with a 410.
+    /// Aptos 节点会按配置裁剪历史账户状态。如果请求的 ledger version 已被裁剪，
+    /// 服务端返回 410。
     #[oai(
         path = "/accounts/:address/module/:module_name",
         method = "get",
@@ -99,13 +101,13 @@ impl StateApi {
     async fn get_account_module(
         &self,
         accept_type: AcceptType,
-        /// Address of account with or without a `0x` prefix
+        /// 账户地址，可带或不带 `0x` 前缀。
         address: Path<Address>,
-        /// Name of module to retrieve e.g. `coin`
+        /// 要读取的模块名，例如 `coin`。
         module_name: Path<IdentifierWrapper>,
-        /// Ledger version to get state of account
+        /// 用于读取账户状态的 ledger version。
         ///
-        /// If not provided, it will be the latest version
+        /// 未提供时使用 latest version。
         ledger_version: Query<Option<U64>>,
     ) -> BasicResultWith404<MoveModuleBytecode> {
         verify_module_identifier(module_name.0.as_str())
@@ -123,18 +125,16 @@ impl StateApi {
         .await
     }
 
-    /// Get table item
+    /// 获取 table item。
     ///
-    /// Get a table item at a specific ledger version from the table identified by {table_handle}
-    /// in the path and the "key" (TableItemRequest) provided in the request body.
+    /// 从路径中的 `{table_handle}` 和请求体里的 `key` (`TableItemRequest`) 定位
+    /// 指定 ledger version 下的 table item。
     ///
-    /// This is a POST endpoint because the "key" for requesting a specific
-    /// table item (TableItemRequest) could be quite complex, as each of its
-    /// fields could themselves be composed of other structs. This makes it
-    /// impractical to express using query params, meaning GET isn't an option.
+    /// 这是 POST endpoint，因为 table key 可能是复杂 Move 值，字段也可能继续由
+    /// struct 组成，无法可靠放进 query 参数。请求体仍只用于查询，不代表状态会被修改。
     ///
-    /// The Aptos nodes prune account state history, via a configurable time window.
-    /// If the requested ledger version has been pruned, the server responds with a 410.
+    /// Aptos 节点会按配置裁剪历史账户状态。如果请求的 ledger version 已被裁剪，
+    /// 服务端返回 410。
     #[oai(
         path = "/tables/:table_handle/item",
         method = "post",
@@ -144,13 +144,13 @@ impl StateApi {
     async fn get_table_item(
         &self,
         accept_type: AcceptType,
-        /// Table handle hex encoded 32-byte string
+        /// table handle，十六进制编码的 32 字节字符串。
         table_handle: Path<Address>,
-        /// Table request detailing the key type, key, and value type
+        /// 描述 key type、key 和 value type 的 table 查询请求。
         table_item_request: Json<TableItemRequest>,
-        /// Ledger version to get state of account
+        /// 用于读取 table 状态的 ledger version。
         ///
-        /// If not provided, it will be the latest version
+        /// 未提供时使用 latest version。
         ledger_version: Query<Option<U64>>,
     ) -> BasicResultWith404<MoveValue> {
         table_item_request
@@ -175,16 +175,16 @@ impl StateApi {
         .await
     }
 
-    /// Get raw table item
+    /// 获取原始 table item。
     ///
-    /// Get a table item at a specific ledger version from the table identified by {table_handle}
-    /// in the path and the "key" (RawTableItemRequest) provided in the request body.
+    /// 从路径中的 `{table_handle}` 和请求体里的 raw key (`RawTableItemRequest`) 定位
+    /// 指定 ledger version 下的 table item。
     ///
-    /// The `get_raw_table_item` requires only a serialized key comparing to the full move type information
-    /// comparing to the `get_table_item` api, and can only return the query in the bcs format.
+    /// 与 `get_table_item` 需要完整 Move 类型信息不同，`get_raw_table_item` 只要求
+    /// 已序列化 key，因此无法在 API 层转换为 JSON MoveValue，只支持 BCS 输出。
     ///
-    /// The Aptos nodes prune account state history, via a configurable time window.
-    /// If the requested ledger version has been pruned, the server responds with a 410.
+    /// Aptos 节点会按配置裁剪历史账户状态。如果请求的 ledger version 已被裁剪，
+    /// 服务端返回 410。
     #[oai(
         path = "/tables/:table_handle/raw_item",
         method = "post",
@@ -194,13 +194,13 @@ impl StateApi {
     async fn get_raw_table_item(
         &self,
         accept_type: AcceptType,
-        /// Table handle hex encoded 32-byte string
+        /// table handle，十六进制编码的 32 字节字符串。
         table_handle: Path<Address>,
-        /// Table request detailing the key type, key, and value type
+        /// 携带已序列化 raw key 的 table 查询请求。
         table_item_request: Json<RawTableItemRequest>,
-        /// Ledger version to get state of account
+        /// 用于读取 table 状态的 ledger version。
         ///
-        /// If not provided, it will be the latest version
+        /// 未提供时使用 latest version。
         ledger_version: Query<Option<U64>>,
     ) -> BasicResultWith404<MoveValue> {
         fail_point_poem("endpoint_get_table_item")?;
@@ -226,13 +226,12 @@ impl StateApi {
         .await
     }
 
-    /// Get raw state value.
+    /// 获取原始 state value。
     ///
-    /// Get a state value at a specific ledger version, identified by the key provided
-    /// in the request body.
+    /// 按请求体中的 BCS 编码 state key，在指定 ledger version 读取 state value。
     ///
-    /// The Aptos nodes prune account state history, via a configurable time window.
-    /// If the requested ledger version has been pruned, the server responds with a 410.
+    /// Aptos 节点会按配置裁剪历史账户状态。如果请求的 ledger version 已被裁剪，
+    /// 服务端返回 410。该实验接口只服务原始字节，不提供 JSON 解释。
     #[oai(
         path = "/experimental/state_values/raw",
         method = "post",
@@ -243,11 +242,11 @@ impl StateApi {
     async fn get_raw_state_value(
         &self,
         accept_type: AcceptType,
-        /// Request that carries the state key.
+        /// 携带 BCS 编码 state key 的请求。
         request: Json<RawStateValueRequest>,
-        /// Ledger version at which the value is got.
+        /// 读取 state value 的 ledger version。
         ///
-        /// If not provided, it will be the latest version
+        /// 未提供时使用 latest version。
         ledger_version: Query<Option<U64>>,
     ) -> BasicResultWith404<MoveValue> {
         fail_point_poem("endpoint_get_raw_state_value")?;
@@ -267,10 +266,9 @@ impl StateApi {
 }
 
 impl StateApi {
-    /// Read a resource at the ledger version
+    /// 在指定 ledger version 读取资源。
     ///
-    /// JSON: Convert to MoveResource
-    /// BCS: Leave it encoded as the resource
+    /// JSON：转换成 `MoveResource`；BCS：直接返回资源原始字节。
     fn resource(
         &self,
         accept_type: &AcceptType,
@@ -327,10 +325,9 @@ impl StateApi {
         }
     }
 
-    /// Retrieve the module
+    /// 在指定 ledger version 读取模块。
     ///
-    /// JSON: Parse ABI and bytecode
-    /// BCS: Leave bytecode as is BCS encoded
+    /// JSON：解析 ABI 和 bytecode；BCS：保持 bytecode 原始 BCS 字节。
     pub fn module(
         &self,
         accept_type: &AcceptType,
@@ -377,7 +374,7 @@ impl StateApi {
         }
     }
 
-    /// Retrieve table item for a specific ledger version
+    /// 在指定 ledger version 读取 table item。
     pub fn table_item(
         &self,
         accept_type: &AcceptType,
@@ -385,7 +382,7 @@ impl StateApi {
         table_item_request: TableItemRequest,
         ledger_version: Option<U64>,
     ) -> BasicResultWith404<MoveValue> {
-        // Parse the key and value types for the table
+        // 解析 table 的 key/value Move 类型；解析失败属于客户端输入无效。
         let key_type = (&table_item_request.key_type)
             .try_into()
             .context("Failed to parse key_type")
@@ -400,7 +397,7 @@ impl StateApi {
                 BasicErrorWith404::bad_request_with_code_no_info(err, AptosErrorCode::InvalidInput)
             })?;
 
-        // Retrieve local state
+        // 获取指定 version 的本地 state view；这里会统一处理 latest、未来版本和 pruner 边界。
         let (ledger_info, ledger_version, state_view) = self
             .context
             .state_view(ledger_version.map(|inner| inner.0))?;
@@ -408,7 +405,7 @@ impl StateApi {
         let converter =
             state_view.as_converter(self.context.db.clone(), self.context.indexer_reader.clone());
 
-        // Convert key to lookup version for DB
+        // 将 JSON key 转成 VM 值后再序列化为 storage lookup 使用的 raw key。
         let vm_key = converter
             .try_into_vm_value(&key_type, key.clone())
             .map_err(|err| {
@@ -426,7 +423,7 @@ impl StateApi {
             )
         })?;
 
-        // Retrieve value from the state key
+        // 用 table handle 和 raw key 构造 StateKey 并读取 value 字节。
         let state_key = StateKey::table_item(&TableHandle(table_handle.into()), &raw_key);
         let bytes = state_view
             .get_state_value_bytes(&state_key)
@@ -468,7 +465,7 @@ impl StateApi {
         }
     }
 
-    /// Retrieve table item for a specific ledger version
+    /// 在指定 ledger version 读取 raw table item。
     pub fn raw_table_item(
         &self,
         accept_type: &AcceptType,
@@ -476,7 +473,7 @@ impl StateApi {
         table_item_request: RawTableItemRequest,
         ledger_version: Option<U64>,
     ) -> BasicResultWith404<MoveValue> {
-        // Retrieve local state
+        // 获取指定 version 的本地 state view；raw 接口只做 key 拼接和字节读取。
         let (ledger_info, ledger_version, state_view) = self
             .context
             .state_view(ledger_version.map(|inner| inner.0))?;
@@ -521,14 +518,14 @@ impl StateApi {
         }
     }
 
-    /// Retrieve state value for a specific ledger version
+    /// 在指定 ledger version 读取 raw state value。
     pub fn raw_value(
         &self,
         accept_type: &AcceptType,
         request: RawStateValueRequest,
         ledger_version: Option<U64>,
     ) -> BasicResultWith404<MoveValue> {
-        // Retrieve local state
+        // 获取指定 version 的本地 state view；返回值保持 storage 原始语义。
         let (ledger_info, ledger_version, state_view) = self
             .context
             .state_view(ledger_version.map(|inner| inner.0))?;

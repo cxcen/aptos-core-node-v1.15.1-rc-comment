@@ -3,6 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+//! executor 的状态计算工作流阶段。
+//!
+//! 这里把一段交易从“VM 执行输出”到“可提交 ledger 更新”拆成三个步骤：
+//! - `DoGetExecutionOutput` 调用 VM/Block-STM 或直接接收输出，并整理 keep/retry/discard。
+//! - `DoStateCheckpoint` 根据写集推进状态摘要和 checkpoint root。
+//! - `DoLedgerUpdate` 生成 `TransactionInfo` 与 transaction accumulator 扩展。
+//!
+//! 调用方包括 block executor 和 chunk executor。每个阶段只拥有当前阶段需要的输入；跨阶段
+//! 共享的大对象通过借用或 `Arc` 传递，避免在执行流水线中复制整块状态。
+
 use crate::types::partial_state_compute_result::PartialStateComputeResult;
 use anyhow::Result;
 use aptos_executor_types::execution_output::ExecutionOutput;

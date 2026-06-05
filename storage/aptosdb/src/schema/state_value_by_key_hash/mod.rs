@@ -1,18 +1,17 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines the physical storage schema for state value, which is used
-//! to access the state value directly.
+//! 本模块定义按 state key hash 和版本直接访问 state value 的物理存储 schema。
 //!
-//! An Index Key in this data set has 2 pieces of information:
-//!     1. The state key hash
-//!     2. The version associated with the key
-//! The value associated with the key is the serialized State Value.
+//! key 由两段组成：state key hash 和该 key 对应的版本。value 是序列化的
+//! `Option<StateValue>`；`None` 表示该版本写入了删除标记，而不是 schema 层缺失记录。
 //!
 //! ```text
 //! |<-------- key -------->|<------ value ---->|
 //! |  state key hash | version |  state value  |
 //! ```
+//!
+//! hash 前缀让同一 state key 的多版本值相邻，version 使用 big-endian 保持时间顺序。
 
 use crate::schema::{ensure_slice_len_eq, STATE_VALUE_BY_KEY_HASH_CF_NAME};
 use anyhow::Result;

@@ -64,8 +64,7 @@ impl<'r> WriteOpConverter<'r> {
         let mut new_slot_metadata: Option<StateValueMetadata> = None;
         if is_storage_slot_metadata_enabled {
             if let Some(current_time) = CurrentTimeMicroseconds::fetch_config(remote) {
-                // The deposit on the metadata is a placeholder (0), it will be updated later when
-                // storage fee is charged.
+                // metadata 中的 deposit 先填占位值 0；真正的 storage fee 计费稍后会更新它。
                 new_slot_metadata = Some(StateValueMetadata::placeholder(&current_time));
             }
         }
@@ -86,10 +85,8 @@ impl<'r> WriteOpConverter<'r> {
             let addr = module_id.address();
             let name = module_id.name();
 
-            // INVARIANT:
-            //   No need to charge for module metadata access because the write of a module must
-            //   have been already charged for when processing module bundle. Here, it is used for
-            //   conversion into a write op - if the metadata exists, it is a modification.
+            // 不变量：这里无需为 module metadata 访问计费，因为处理 module bundle 时已经对模块写入
+            // 收费。这里 metadata 只用于 write op 转换：存在表示 modification，不存在表示 creation。
             let state_value_metadata =
                 module_storage.unmetered_get_module_state_value_metadata(addr, name)?;
             let op = if state_value_metadata.is_some() {
@@ -101,19 +98,16 @@ impl<'r> WriteOpConverter<'r> {
             let write_op = self.convert(
                 state_value_metadata,
                 op,
-                // For modules, creation is never a modification.
+                // module 创建永远不能按 modification 兼容处理。
                 false,
             )?;
 
             let state_key = StateKey::module_id(&module_id);
 
-            // Enforce read-before-write:
-            //   Modules can live in global cache, and so the DB may not see a module read even
-            //   when it gets republished. This violates read-before-write property. Here, we on
-            //   purpose enforce this by registering a read to the DB directly.
-            //   Note that we also do it here so that in case of storage errors, only a  single
-            //   transaction fails (e.g., if doing this read before commit in block executor we
-            //   have no way to alter the transaction outputs at that point).
+            // 强制 read-before-write：module 可能已经在全局缓存中，即使被重新发布，DB 也未必看到
+            // module read，这会破坏读后写属性。因此这里直接向 DB 登记一次读取。
+            // 选择在转换阶段登记，是为了遇到存储错误时只让当前交易失败；若等到 block executor
+            // 提交前才读，届时已经无法改写交易输出。
             self.remote.read_state_value(&state_key).map_err(|err| {
                 let msg = format!(
                     "Error when enforcing read-before-write for module {}::{}: {:?}",
@@ -156,14 +150,12 @@ impl<'r> WriteOpConverter<'r> {
         state_key: &StateKey,
         group_changes: BTreeMap<StructTag, MoveStorageOp<BytesWithResourceLayout>>,
     ) -> PartialVMResult<GroupWrite> {
-        // Resource group metadata is stored at the group StateKey, and can be obtained via the
-        // same interfaces at for a resource at a given StateKey.
+        // 资源组 metadata 存在组 `StateKey` 上，可通过普通资源 metadata 接口读取。
         let state_value_metadata = self
             .remote
             .as_executor_view()
             .get_resource_state_value_metadata(state_key)?;
-        // Currently, due to read-before-write and a gas charge on the first read that is based
-        // on the group size, this should simply re-read a cached (speculative) group size.
+        // 由于 read-before-write 和首次按组大小收费，这里应只会重新读取缓存的推测资源组大小。
         let pre_group_size = self.remote.resource_group_size(state_key)?;
         check_size_and_existence_match(&pre_group_size, state_value_metadata.is_some(), state_key)?;
 
@@ -171,13 +163,11 @@ impl<'r> WriteOpConverter<'r> {
         let mut post_group_size = pre_group_size;
 
         for (tag, current_op) in group_changes {
-            // We take speculative group size prior to the transaction, and update it based on the change-set.
-            // For each tagged resource in the change set, we subtract the previous size tagged resource size,
-            // and then add new tagged resource size.
+            // 先取交易前的推测资源组大小，再按 change set 更新。
+            // 对每个 tagged resource，先扣除旧资源大小，再加上新资源大小。
             //
-            // The reason we do not instead get and add the sizes of the resources in the group,
-            // but not in the change-set, is to avoid creating unnecessary R/W conflicts (the resources
-            // in the change-set are already read, but the other resources are not).
+            // 不重新读取组内未出现在 change set 的资源，是为了避免制造不必要的读写冲突；
+            // change set 中的资源已经被读取，其他资源未必被读取。
             if !matches!(current_op, MoveStorageOp::New(_)) {
                 let old_tagged_value_size = self.remote.resource_size_in_group(state_key, &tag)?;
                 let old_size = group_tagged_resource_size(&tag, old_tagged_value_size)?;
@@ -204,7 +194,7 @@ impl<'r> WriteOpConverter<'r> {
             inner_ops.insert(tag, legacy_op);
         }
 
-        // Create an op to encode the proper kind for resource group operation.
+        // 通过 metadata op 编码资源组整体操作类型。
         let metadata_op = if post_group_size.get() == 0 {
             MoveStorageOp::Delete
         } else if pre_group_size.get() == 0 {
@@ -229,7 +219,7 @@ impl<'r> WriteOpConverter<'r> {
         use MoveStorageOp::*;
         let write_op = match (state_value_metadata, move_storage_op) {
             (None, Modify(_) | Delete) => {
-                // Possible under speculative execution, returning speculative error waiting for re-execution.
+                // 推测执行下可能发生：返回推测错误，等待重新执行。
                 return Err(
                     PartialVMError::new(StatusCode::SPECULATIVE_EXECUTION_ABORT_ERROR)
                         .with_message(
@@ -238,7 +228,7 @@ impl<'r> WriteOpConverter<'r> {
                 );
             },
             (Some(_), New(_)) => {
-                // Possible under speculative execution, returning speculative error waiting for re-execution.
+                // 推测执行下可能发生：返回推测错误，等待重新执行。
                 return Err(
                     PartialVMError::new(StatusCode::SPECULATIVE_EXECUTION_ABORT_ERROR)
                         .with_message(
@@ -258,7 +248,7 @@ impl<'r> WriteOpConverter<'r> {
             },
             (Some(metadata), Modify(data)) => WriteOp::modification(data, metadata),
             (Some(metadata), Delete) => {
-                // Inherit metadata even if the feature flags is turned off, for compatibility.
+                // 即使 feature flag 关闭也继承 metadata，以保持兼容性。
                 WriteOp::deletion(metadata)
             },
         };
@@ -278,7 +268,7 @@ impl<'r> WriteOpConverter<'r> {
         let op = match maybe_existing_metadata {
             None => {
                 match &self.new_slot_metadata {
-                    // n.b. Aggregator writes historically did not distinguish Create vs Modify.
+                    // 注意：历史上 aggregator write 不区分 Create 和 Modify。
                     None => WriteOp::legacy_modification(data),
                     Some(metadata) => WriteOp::creation(data, metadata.clone()),
                 }
@@ -321,7 +311,7 @@ mod tests {
         StateValueMetadata::legacy(v, &CurrentTimeMicroseconds { microseconds: v })
     }
 
-    // TODO: Can re-use some of these testing definitions with aptos-vm-types.
+    // TODO：这些测试定义中的一部分可与 aptos-vm-types 复用。
     pub(crate) fn mock_tag_0() -> StructTag {
         StructTag {
             address: AccountAddress::ONE,
@@ -359,28 +349,28 @@ mod tests {
 
     #[test]
     fn test_convert_modules_into_write_ops() {
-        // Create a state value with no metadata.
+        // 创建没有 metadata 的 state value。
         let (a_state_key, a_bytes, a) = module("a");
         let a_state_value = StateValue::new_legacy(a_bytes.clone());
 
-        // Create a state value with legacy metadata.
+        // 创建带 legacy metadata 的 state value。
         let (b_state_key, b_bytes, b) = module("b");
         let b_state_value = StateValue::new_with_metadata(
             b_bytes.clone(),
             StateValueMetadata::legacy(10, &CurrentTimeMicroseconds { microseconds: 100 }),
         );
 
-        // Create a state value with non-legacy metadata.
+        // 创建带非 legacy metadata 的 state value。
         let (c_state_key, c_bytes, c) = module("c");
         let c_state_value = StateValue::new_with_metadata(
             c_bytes.clone(),
             StateValueMetadata::new(20, 30, &CurrentTimeMicroseconds { microseconds: 200 }),
         );
 
-        // Module that does not yet exist.
+        // 尚不存在的 module。
         let (d_state_key, d_bytes, d) = module("d");
 
-        // Create the configuration time resource in the state as well;
+        // 同时在状态中创建配置时间资源。
         let current_time = CurrentTimeMicroseconds { microseconds: 300 };
         let state_key = assert_ok!(StateKey::resource(
             CurrentTimeMicroseconds::address(),
@@ -389,7 +379,7 @@ mod tests {
         let bytes = assert_ok!(bcs::to_bytes(&current_time));
         let state_value = StateValue::new_legacy(bytes.into());
 
-        // Setting up the state.
+        // 准备测试状态。
         let state_view = MockStateView::new(HashMap::from([
             (state_key, state_value),
             (a_state_key.clone(), a_state_value.clone()),
@@ -399,7 +389,7 @@ mod tests {
         let resolver = state_view.as_move_resolver();
         let env = AptosEnvironment::new(&state_view);
         let code_storage = state_view.as_aptos_code_storage(&env);
-        // Storage slot metadata is enabled on the mainnet.
+        // mainnet 上启用 storage slot metadata。
         let woc = WriteOpConverter::new(&resolver, true);
 
         let modules = vec![
@@ -413,8 +403,7 @@ mod tests {
             assert_ok!(woc.convert_modules_into_write_ops(&code_storage, modules.into_iter()));
         assert_eq!(results.len(), 4);
 
-        // For `a`, `b`, and `c`, since they exist, metadata is inherited
-        // the write op is a creation.
+        // `a`、`b`、`c` 已存在，因此 write op 继承原 metadata。
 
         let a_write = assert_some!(results.get(&a_state_key));
         assert!(a_write.write_op().is_modification());
@@ -440,7 +429,7 @@ mod tests {
             &c_state_value.into_metadata()
         );
 
-        // Since `d` does not exist, its metadata is a placeholder.
+        // `d` 不存在，因此 metadata 使用占位值。
         let d_write = assert_some!(results.get(&d_state_key));
         assert!(d_write.write_op().is_creation());
         assert_eq!(assert_some!(d_write.write_op().bytes()), &d_bytes);
@@ -450,7 +439,7 @@ mod tests {
         )
     }
 
-    // TODO[agg_v2](test) make as_resolver_with_group_size_kind support AsSum
+    // TODO[agg_v2](test)：让 `as_resolver_with_group_size_kind` 支持 AsSum。
     // #[test]
     #[allow(unused)]
     fn size_computation_delete_modify_ops() {
@@ -476,7 +465,7 @@ mod tests {
         let resolver = as_resolver_with_group_size_kind(&s, GroupSizeKind::AsSum);
 
         assert_eq!(resolver.resource_group_size(&key).unwrap(), expected_size);
-        // TODO[agg_v2](test): Layout hardcoded to None. Test with layout = Some(..)
+        // TODO[agg_v2](test)：当前 layout 硬编码为 None，后续补充 layout = Some(..) 的测试。
         let group_changes = BTreeMap::from([
             (mock_tag_0(), MoveStorageOp::Delete),
             (
@@ -507,7 +496,7 @@ mod tests {
         );
     }
 
-    // TODO[agg_v2](test) make as_resolver_with_group_size_kind support AsSum
+    // TODO[agg_v2](test)：让 `as_resolver_with_group_size_kind` 支持 AsSum。
     // #[test]
     #[allow(unused)]
     fn size_computation_new_op() {
@@ -548,14 +537,14 @@ mod tests {
         );
     }
 
-    // TODO[agg_v2](test) make as_resolver_with_group_size_kind support AsSum
+    // TODO[agg_v2](test)：让 `as_resolver_with_group_size_kind` 支持 AsSum。
     // #[test]
     #[allow(unused)]
     fn size_computation_new_group() {
         let s = MockStateView::empty();
         let resolver = as_resolver_with_group_size_kind(&s, GroupSizeKind::AsSum);
 
-        // TODO[agg_v2](test): Layout hardcoded to None. Test with layout = Some(..)
+        // TODO[agg_v2](test)：当前 layout 硬编码为 None，后续补充 layout = Some(..) 的测试。
         let group_changes =
             BTreeMap::from([(mock_tag_1(), MoveStorageOp::New((vec![2, 2].into(), None)))]);
         let key = StateKey::raw(&[0]);
@@ -574,7 +563,7 @@ mod tests {
         );
     }
 
-    // TODO[agg_v2](test) make as_resolver_with_group_size_kind support AsSum
+    // TODO[agg_v2](test)：让 `as_resolver_with_group_size_kind` 支持 AsSum。
     // #[test]
     #[allow(unused)]
     fn size_computation_delete_group() {
@@ -601,7 +590,7 @@ mod tests {
             .convert_resource_group_v1(&key, group_changes)
             .unwrap();
 
-        // Deletion should still contain the metadata - for storage refunds.
+        // 删除操作仍应携带 metadata，以便计算 storage refund。
         assert_eq!(group_write.metadata_op().metadata(), &metadata);
         assert_eq!(group_write.metadata_op(), &WriteOp::deletion(metadata));
         assert_none!(group_write.metadata_op().bytes());

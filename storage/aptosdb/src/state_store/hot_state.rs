@@ -118,12 +118,13 @@ where
     }
 }
 
-/// A composite HotStateView: checks the delta first, falls back to the base DashMaps. The delta
-/// covers changes from what's actually in the DashMaps (`merged_state`) to the current committed
-/// state. This enables RCU semantics: the new committed state is published immediately via the
-/// delta overlay, while DashMap mutations are deferred until all old readers are gone.
+/// 组合式 `HotStateView`：先查 delta，再回退到底层 DashMap。
+///
+/// delta 覆盖底层 DashMap 当前反映的 `merged_state` 到最新 committed state 之间的差异。这提供
+/// RCU 风格语义：新 committed state 可通过 delta overlay 立即发布给 reader，而 DashMap 物理变更
+/// 会推迟到所有旧 reader 释放视图之后。
 struct LayeredHotStateView {
-    /// If `Some`, overlay these changes on top of base. If `None`, base is up-to-date.
+    /// 为 `Some` 时在 base 之上叠加这些变更；为 `None` 时 base 已经是最新状态。
     delta: Option<StateDelta>,
     base: Arc<HotStateBase>,
 }
@@ -133,12 +134,12 @@ impl HotStateView for LayeredHotStateView {
         let shard_id = usize::from(key_hash.nibble(0));
         if let Some(delta) = &self.delta {
             if let Some(slot) = delta.shards[shard_id].get(key_hash) {
-                // Delta says this key changed. If hot, return it. If cold/evicted, return None —
-                // do NOT fall through to base, the key was explicitly evicted in committed state.
+                // delta 表示该 key 已变更。hot 时返回该值；cold/evicted 时返回 None，不能继续回退到
+                // base，因为 committed state 已明确驱逐该 key。
                 return if slot.is_hot() { Some(slot) } else { None };
             }
         }
-        // Key not in delta (unchanged) — read from base DashMap.
+        // key 不在 delta 中表示未变化，直接读取 base DashMap。
         self.base
             .get_from_shard(shard_id, key_hash)
             .map(|v| v.clone())
@@ -147,15 +148,15 @@ impl HotStateView for LayeredHotStateView {
 
 enum CommitMsg {
     Commit(State),
-    /// Sent by `hack_reset` to synchronously reset the Committer's `merged_state` and `old_views`.
-    /// The caller blocks on `ack` until the Committer has finished processing the reset.
+    /// 由 `hack_reset` 发送，用于同步重置 Committer 的 `merged_state` 和 `old_views`。
+    /// 调用方会阻塞等待 `ack`，直到 Committer 完成 reset。
     HackReset {
         state: State,
         ack: Sender<()>,
     },
 }
 
-/// Bundles the committed `State` with a `HotStateView` that is consistent with it.
+/// 把 committed `State` 与和它一致的 `HotStateView` 绑定在一起。
 struct CommittedSnapshot {
     state: State,
     view: Arc<LayeredHotStateView>,
@@ -165,8 +166,8 @@ pub struct HotState {
     base: Arc<HotStateBase>,
     committed: Arc<Mutex<CommittedSnapshot>>,
     commit_tx: SyncSender<CommitMsg>,
-    /// Updated by the Committer after each successful DashMap merge. Tests use this to wait for
-    /// the merge to complete before inspecting DashMaps. Only read by test helpers.
+    /// 每次 DashMap merge 成功后由 Committer 更新。测试用它在检查 DashMap 前等待 merge 完成；
+    /// 生产路径不读取该值。
     #[cfg(test)]
     merged_version: Arc<AtomicU64>,
 }
@@ -212,15 +213,15 @@ impl HotState {
         {
             let mut committed = self.committed.lock();
             committed.state = state.clone();
-            // Reset view to base-only (no delta). hack_reset is only called when no commits are in
-            // flight, so DashMaps and committed state are in sync from the readers' perspective.
+            // 重置为仅包含 base 的视图（无 delta）。`hack_reset` 只在没有飞行中的 commit 时调用，
+            // 因此从 reader 视角看 DashMap 与 committed state 是同步的。
             committed.view = Arc::new(LayeredHotStateView {
                 delta: None,
                 base: Arc::clone(&self.base),
             });
         }
-        // Synchronously reset the Committer's merged_state and old_views. Block until processed,
-        // so the caller has a hard guarantee that no stale Committer state remains.
+        // 同步重置 Committer 的 `merged_state` 和 `old_views`，并等待处理完成，保证不会残留旧
+        // Committer 状态。
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         self.commit_tx
             .send(CommitMsg::HackReset { state, ack: ack_tx })
@@ -246,7 +247,7 @@ impl HotState {
             .expect("Failed to queue for hot state commit.")
     }
 
-    /// Wait until DashMaps have been merged up to at least the given version.
+    /// 等待 DashMap 至少 merge 到给定 next version。
     #[cfg(test)]
     pub fn wait_for_merge(&self, next_version: Version) {
         while self.merged_version.load(Ordering::Acquire) < next_version {
@@ -260,50 +261,47 @@ impl HotState {
     }
 }
 
-/// Background thread that merges committed state into the base DashMaps.
+/// 把 committed state 合并到底层 DashMap 的后台线程。
 ///
 /// ```text
 ///   merged_state ──[delta overlay]──> committed.state <── to_commit (incoming)
 ///        |                                  |
-///   base DashMaps                     what readers see
-///   (physical store)                  (via LayeredHotStateView)
+///   base DashMaps                     reader 可见状态
+///   (physical store)                  (通过 LayeredHotStateView)
 /// ```
 ///
-/// The Committer tracks three `State` references:
+/// Committer 跟踪三个 `State` 引用：
 ///
-/// - **`merged_state`** — what the base DashMaps currently reflect.
-/// - **`committed.state`** — latest state published to readers, possibly ahead of `merged_state`.
-///   Readers see it through a `LayeredHotStateView` that overlays
-///   `StateDelta(merged_state -> committed)` on the DashMaps.
-/// - **incoming `to_commit`** — the next state received from the channel.
+/// - **`merged_state`**：base DashMap 当前实际反映的状态。
+/// - **`committed.state`**：已经发布给 reader 的最新状态，可能领先于 `merged_state`。reader 通过
+///   `LayeredHotStateView` 看到叠加在 DashMap 上的 `StateDelta(merged_state -> committed)`。
+/// - **incoming `to_commit`**：从通道收到的下一个待发布状态。
 ///
-/// On each incoming state the Committer builds a new `LayeredHotStateView`, atomically swaps it
-/// into `committed`, and tracks the old view via `Weak`. The Committer can advance `merged_state`
-/// (apply deltas to DashMaps) only when **all** old views have been dropped: each old view's delta
-/// assumes DashMaps = `merged_state`, and keys outside the delta fall through to the DashMaps
-/// directly. Advancing DashMaps while any such view is live would corrupt those fall-through reads.
+/// 每收到一个新状态，Committer 会构造新的 `LayeredHotStateView`，原子替换到 `committed` 中，并用
+/// `Weak` 跟踪旧视图。只有当 **所有** 旧视图都被释放后，Committer 才能推进 `merged_state`
+/// （把 delta 应用到底层 DashMap）：每个旧视图的 delta 都假设 DashMap 等于当时的
+/// `merged_state`，delta 之外的 key 会直接回退读取 DashMap。如果旧视图仍存活时推进 DashMap，
+/// 这些回退读取会被污染。
 ///
-/// In steady state (no forks, fast readers), `old_views` drains immediately and merges are inline.
-/// During a fork or under load, merges are deferred and the Committer retries via `recv_timeout`.
+/// 稳态下（无 fork、reader 很快释放），`old_views` 会立即清空，merge 基本内联完成；fork 或负载下，
+/// merge 会被延迟，Committer 通过 `recv_timeout` 周期性重试。
 struct Committer {
     base: Arc<HotStateBase>,
     committed: Arc<Mutex<CommittedSnapshot>>,
     rx: Receiver<CommitMsg>,
     total_value_bytes: [usize; NUM_STATE_SHARDS],
-    /// Points to the newest entry. `None` if empty.
+    /// 指向最新 hot entry；为空时为 `None`。
     heads: [Option<HashValue>; NUM_STATE_SHARDS],
-    /// Points to the oldest entry. `None` if empty.
+    /// 指向最旧 hot entry；为空时为 `None`。
     tails: [Option<HashValue>; NUM_STATE_SHARDS],
 
-    /// What the base DashMaps currently reflect. May lag behind `committed.state` while a merge
-    /// is deferred.
+    /// base DashMap 当前实际反映的状态；merge 被延迟时可能落后于 `committed.state`。
     merged_state: State,
 
-    /// Weak refs to all previously published views. Merge is deferred until every one is dropped
-    /// (strong_count == 0). See struct doc.
+    /// 所有已发布旧视图的弱引用。只有每个旧视图都被释放（`strong_count == 0`）后才允许 merge。
     old_views: Vec<Weak<LayeredHotStateView>>,
 
-    /// Shared with HotState; updated after each successful DashMap merge.
+    /// 与 `HotState` 共享；每次 DashMap merge 成功后更新。
     merged_version: Arc<AtomicU64>,
 }
 
@@ -351,9 +349,9 @@ impl Committer {
         info!("HotState committer thread started.");
 
         while let Some(to_commit) = self.next_to_commit() {
-            self.try_merge(); // merge any deferred delta to shrink the next one
+            self.try_merge(); // 先合并已延迟的 delta，缩小下一次 delta。
 
-            // Skip if DashMaps already reflect this state (unlikely).
+            // 如果 DashMap 已经反映该状态则跳过；正常情况下很少发生。
             if self.merged_state.is_the_same(&to_commit) {
                 warn!(
                     incoming_version = to_commit.next_version(),
@@ -362,9 +360,8 @@ impl Committer {
                 continue;
             }
 
-            // If merged_state is too old for to_commit (persisted snapshot advanced
-            // while merge was deferred), wait for old views to drain so try_merge
-            // can advance merged_state.
+            // 如果 `merged_state` 对 `to_commit` 来说过旧（merge 延迟期间 persisted snapshot 已推进），
+            // 等待旧视图释放，让 `try_merge` 先推进 `merged_state`。
             let wait_start = Instant::now();
             while !self.merged_state.can_be_delta_base_of(&to_commit) {
                 if !self.try_merge() {
@@ -377,23 +374,22 @@ impl Committer {
                             commit_version = to_commit.next_version(),
                             "Hot-state merge blocked too long, force-clearing old views.",
                         );
-                        // NOTE: this means that we force the base DashMaps to advance and the
-                        // lingering old readers might get inconsistent data from now on, but we
-                        // have to move on to prevent the backpressure from building up.
+                        // 注意：这会强制推进 base DashMap，仍持有旧视图的 reader 之后可能读到不一致
+                        // 数据。但为了避免背压无限累积，超时后必须继续前进。
                         self.old_views.clear();
                         COUNTER.inc_with(&["hot_state_force_merge_clear"]);
                     }
                 }
             }
 
-            // Build a layered view: delta(merged_state -> to_commit) over base DashMaps.
+            // 构造分层视图：在 base DashMap 上叠加 delta(merged_state -> to_commit)。
             let delta = to_commit.make_delta(&self.merged_state);
             let new_view = Arc::new(LayeredHotStateView {
                 delta: Some(delta),
                 base: Arc::clone(&self.base),
             });
 
-            // Atomically publish new view + state; track the old view for deferred merge.
+            // 原子发布新 view + state，并跟踪旧 view 以决定是否延迟 merge。
             {
                 let mut committed = self.committed.lock();
                 Self::swap_view(&mut self.old_views, &mut committed, new_view);
@@ -403,22 +399,18 @@ impl Committer {
             self.try_merge();
         }
 
-        self.try_merge(); // flush any remaining deferred merge before exit
+        self.try_merge(); // 退出前尽量 flush 仍延迟的 merge。
         info!("HotState committer quitting.");
     }
 
-    /// Process a `HackReset` message: synchronize `merged_state` / `old_views` with the caller and
-    /// ack.
+    /// 处理 `HackReset` 消息：把 `merged_state` / `old_views` 与调用方状态同步并发送 ack。
     ///
-    /// `HackReset` is a hack used by `hack_reset` and is only sent when no commits are in flight,
-    /// so it must be the sole message in the channel. `next_to_commit` asserts this before
-    /// calling.
+    /// `HackReset` 是 `hack_reset` 使用的特殊通道消息，只能在没有飞行中 commit 时发送，因此它必须
+    /// 是通道里唯一的消息；`next_to_commit` 会在调用前断言这一点。
     ///
-    // TODO(HotState): The DashMaps and the LRU metadata in `State` are loaded together (from
-    // `load_hot_state_kvs`) but arrive here through separate paths — the DashMaps via
-    // `new_from_loaded` at `PersistedState` construction, the `State` via `hack_reset`. The
-    // assertions below guard against the two getting out of sync. Consider passing them
-    // together through a single path to make consistency structural.
+    // TODO(HotState): 后续需要统一 `DashMap` 与 `State` 中的 LRU metadata；二者都来自 `load_hot_state_kvs`，但到达
+    // 这里的路径不同：DashMap 通过 `PersistedState` 构造时的 `new_from_loaded`，`State` 通过
+    // `hack_reset`。下面的断言用于防止二者失配；后续可考虑用单一路径同时传入二者，让一致性由结构保证。
     fn handle_reset(&mut self, state: State, ack: Sender<()>) {
         for i in 0..NUM_STATE_SHARDS {
             let head = state.latest_hot_key(i);
@@ -464,9 +456,8 @@ impl Committer {
     }
 
     fn next_to_commit(&mut self) -> Option<State> {
-        // Block until we receive the first Commit, retrying merges on timeout.
-        // HackReset messages are processed inline — they are only sent when no commits are in
-        // flight, so we assert the channel is empty after processing one.
+        // 阻塞等待第一个 Commit；超时时重试 merge。HackReset 消息会内联处理，它只应在没有
+        // 飞行中 commit 时发送，因此处理后断言通道为空。
         let first = loop {
             match self.rx.recv_timeout(DEFERRED_MERGE_RETRY_INTERVAL) {
                 Ok(CommitMsg::Commit(state)) => break state,
@@ -485,7 +476,7 @@ impl Committer {
             }
         };
 
-        // Drain backlog — only the latest Commit matters. HackReset must not appear here.
+        // drain backlog；只有最新 Commit 需要保留。这里不允许出现 HackReset。
         let mut ret = first;
         let mut n_backlog = 0;
         while let Ok(msg) = self.rx.try_recv() {
@@ -507,8 +498,9 @@ impl Committer {
         Some(ret)
     }
 
-    /// Replace `committed.view` with `new_view`, tracking the old view via a `Weak` ref so that
-    /// `try_merge` defers DashMap mutations while any reader still holds it.
+    /// 用 `new_view` 替换 `committed.view`，并通过 `Weak` 跟踪旧 view。
+    ///
+    /// 只要仍有 reader 持有旧 view，`try_merge` 就必须延迟 DashMap 物理变更。
     fn swap_view(
         old_views: &mut Vec<Weak<LayeredHotStateView>>,
         committed: &mut CommittedSnapshot,
@@ -518,12 +510,13 @@ impl Committer {
         old_views.push(Arc::downgrade(&old_view));
     }
 
-    /// Advance `merged_state` toward `committed.state` by applying deltas to the base DashMaps —
-    /// but only when all old views have been dropped. After merge, replaces `committed.view` with
-    /// a clean (no-delta) view. Readers who already cloned the old delta-bearing view are
-    /// unaffected: the delta shadows changed keys, and unchanged keys agree between the delta's
-    /// target and the updated DashMaps.
-    /// Returns `false` if blocked by lingering old views, `true` otherwise.
+    /// 通过把 delta 应用到 base DashMap，推进 `merged_state` 追上 `committed.state`。
+    ///
+    /// 该操作只能在所有旧 view 都释放后执行。merge 后会把 `committed.view` 替换成干净的无 delta
+    /// 视图。已经 clone 旧 delta view 的 reader 不受影响：delta 会遮蔽已变化的 key，未变化的 key
+    /// 在 delta 目标状态与更新后的 DashMap 中一致。
+    ///
+    /// 如果仍被旧 view 阻塞则返回 `false`，否则返回 `true`。
     fn try_merge(&mut self) -> bool {
         self.old_views.retain(|v| v.strong_count() > 0);
         if !self.old_views.is_empty() {
@@ -546,8 +539,8 @@ impl Committer {
             "Advanced merged_state.",
         );
 
-        // Publish a clean (delta-free) view so future readers hit the DashMaps directly without
-        // the overhead of a delta lookup, now that the DashMaps are up to date.
+        // DashMap 已更新到最新后，发布干净的无 delta 视图，让后续 reader 直接命中 DashMap，避免
+        // delta 查询开销。
         let clean_view = Arc::new(LayeredHotStateView {
             delta: None,
             base: Arc::clone(&self.base),
@@ -569,7 +562,7 @@ impl Committer {
         );
     }
 
-    /// Apply the delta between `merged_state` and `target` to the base DashMaps.
+    /// 把 `merged_state` 到 `target` 的 delta 应用到底层 DashMap。
     fn apply_delta_to_base(&mut self, target: &State) {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["hot_state_commit"]);
 
@@ -618,7 +611,7 @@ impl Committer {
         self.report_age_metrics();
     }
 
-    /// Reports per-shard MRU/LRU `hot_since_version` gauges and aggregate max/min LRU across shards.
+    /// 上报每个 shard 的 MRU/LRU `hot_since_version`，以及跨 shard 的 LRU 最大/最小值。
     fn report_age_metrics(&self) {
         let mut global_min_lru: Option<Version> = None;
         let mut global_max_lru: Option<Version> = None;
@@ -657,7 +650,7 @@ impl Committer {
         }
     }
 
-    /// Traverses the entire map and checks if all the pointers are correctly linked.
+    /// 遍历整个 map，检查 LRU 指针链是否正确连接。
     fn validate_lru(&self, shard_id: usize) -> Result<()> {
         let head = &self.heads[shard_id];
         let tail = &self.tails[shard_id];
@@ -738,8 +731,8 @@ mod tests {
         })
     }
 
-    /// Create a `StateDelta` for testing `LayeredHotStateView`.
-    /// The delta's shards contain exactly the given entries.
+    /// 为测试 `LayeredHotStateView` 构造 `StateDelta`。
+    /// delta 的 shard 只包含传入 entries。
     fn make_test_delta(entries: &[(StateKey, StateSlot)]) -> StateDelta {
         let mut shard_entries: [Vec<(HashValue, StateSlot)>; NUM_STATE_SHARDS] =
             std::array::from_fn(|_| Vec::new());
@@ -763,9 +756,9 @@ mod tests {
         }
     }
 
-    /// Create an empty `State` that is a descendant of `parent` at the given version. `root` must
-    /// be the original ancestor — it's used as the base layer when spawning children so that
-    /// `make_delta(root)` remains valid for all descendants.
+    /// 构造给定版本下 `parent` 的空后继 `State`。
+    ///
+    /// `root` 必须是原始祖先；生成子层时它作为 base layer，使 `make_delta(root)` 对所有后继都有效。
     fn build_empty_descendant(root: &State, parent: &State, version: Version) -> State {
         let shards: [MapLayer<HashValue, StateSlot>; NUM_STATE_SHARDS] =
             std::array::from_fn(|shard_id| {
@@ -782,7 +775,7 @@ mod tests {
         )
     }
 
-    // ===== LayeredHotStateView tests =====
+    // ===== LayeredHotStateView 测试 =====
 
     #[test]
     fn test_layered_view_no_delta() {
@@ -797,7 +790,7 @@ mod tests {
             base: Arc::clone(&base),
         };
 
-        // Key in base -> returns base value.
+        // key 在 base 中，返回 base value。
         let result = view.get_state_slot(key.crypto_hash_ref());
         assert!(result.is_some());
         assert_eq!(
@@ -805,7 +798,7 @@ mod tests {
             slot.as_state_value_opt()
         );
 
-        // Key not in base -> returns None.
+        // key 不在 base 中，返回 None。
         let missing = StateKey::raw(b"missing");
         assert!(view.get_state_slot(missing.crypto_hash_ref()).is_none());
     }
@@ -814,29 +807,29 @@ mod tests {
     fn test_layered_view_with_delta() {
         let base = Arc::new(HotStateBase::new_empty(100));
 
-        // key_base_only: in base DashMap, NOT in delta.
+        // key_base_only：在 base DashMap 中，不在 delta 中。
         let key_base_only = StateKey::raw(b"base_only");
         let slot_base = make_hot_slot(&key_base_only, 1, b"base_value");
         base.shards[key_base_only.get_shard_id()]
             .insert(*key_base_only.crypto_hash_ref(), slot_base.clone());
 
-        // key_updated: in base DashMap AND in delta (hot) -> delta wins.
+        // key_updated：同时在 base DashMap 和 delta 中，且 delta 为 hot，delta 优先。
         let key_updated = StateKey::raw(b"updated");
         let slot_old = make_hot_slot(&key_updated, 1, b"old_value");
         let slot_new = make_hot_slot(&key_updated, 2, b"new_value");
         base.shards[key_updated.get_shard_id()].insert(*key_updated.crypto_hash_ref(), slot_old);
 
-        // key_evicted: in base DashMap AND in delta (cold) -> returns None.
+        // key_evicted：同时在 base DashMap 和 delta 中，且 delta 为 cold，返回 None。
         let key_evicted = StateKey::raw(b"evicted");
         let slot_was_hot = make_hot_slot(&key_evicted, 1, b"was_hot");
         base.shards[key_evicted.get_shard_id()]
             .insert(*key_evicted.crypto_hash_ref(), slot_was_hot);
 
-        // key_new: NOT in base, in delta (hot) -> returns delta value.
+        // key_new：不在 base 中，在 delta 中且为 hot，返回 delta value。
         let key_new = StateKey::raw(b"new_key");
         let slot_new_key = make_hot_slot(&key_new, 2, b"brand_new");
 
-        // key_missing: NOT in base, NOT in delta -> returns None.
+        // key_missing：既不在 base 中，也不在 delta 中，返回 None。
         let key_missing = StateKey::raw(b"missing");
 
         let delta = make_test_delta(&[
@@ -853,7 +846,7 @@ mod tests {
             base,
         };
 
-        // Key only in base -> falls through to base.
+        // key 只在 base 中，回退读取 base。
         let result = view.get_state_slot(key_base_only.crypto_hash_ref());
         assert!(result.is_some());
         assert_eq!(
@@ -861,7 +854,7 @@ mod tests {
             slot_base.as_state_value_opt()
         );
 
-        // Key updated in delta -> returns delta value.
+        // key 在 delta 中被更新，返回 delta value。
         let result = view.get_state_slot(key_updated.crypto_hash_ref());
         assert!(result.is_some());
         assert_eq!(
@@ -869,10 +862,10 @@ mod tests {
             slot_new.as_state_value_opt()
         );
 
-        // Key evicted in delta -> returns None (even though in base).
+        // key 在 delta 中被驱逐，即使 base 中存在也返回 None。
         assert!(view.get_state_slot(key_evicted.crypto_hash_ref()).is_none());
 
-        // New key in delta -> returns delta value.
+        // 新 key 在 delta 中，返回 delta value。
         let result = view.get_state_slot(key_new.crypto_hash_ref());
         assert!(result.is_some());
         assert_eq!(
@@ -880,13 +873,13 @@ mod tests {
             slot_new_key.as_state_value_opt()
         );
 
-        // Key neither in delta nor base -> returns None.
+        // key 既不在 delta 也不在 base 中，返回 None。
         assert!(view.get_state_slot(key_missing.crypto_hash_ref()).is_none());
     }
 
     #[test]
     fn test_layered_view_hot_vacant_in_delta() {
-        // HotVacant in delta -> is_hot() is true -> returns Some(HotVacant).
+        // delta 中的 HotVacant 满足 `is_hot()`，因此返回 Some(HotVacant)。
         let base = Arc::new(HotStateBase::new_empty(100));
         let key = StateKey::raw(b"hot_vacant");
         let slot = make_hot_vacant(&key, 5);
@@ -902,9 +895,9 @@ mod tests {
         assert!(result.unwrap().is_hot());
     }
 
-    // ===== Deferred merge tests =====
+    // ===== 延迟 merge 测试 =====
 
-    /// Helper: wait for `get_committed()` to return a state at the given version.
+    /// 测试辅助函数：等待 `get_committed()` 返回至少指定版本的 state。
     fn wait_for_committed_version(hot_state: &HotState, target_next_version: Version) {
         loop {
             let (_, committed) = hot_state.get_committed();
@@ -933,135 +926,128 @@ mod tests {
         let state0 = State::new_empty(TEST_CONFIG);
         let hot_state = HotState::new(state0.clone(), TEST_CONFIG);
 
-        // Grab a view — this reader holds a strong ref to the initial view.
+        // 获取一个 view；该 reader 持有初始 view 的强引用。
         let (held_view, _) = hot_state.get_committed();
 
-        // Enqueue two commits.
+        // 连续入队两个 commit。
         let state1 = build_empty_descendant(&state0, &state0, 0);
         let state2 = build_empty_descendant(&state0, &state1, 1);
         hot_state.enqueue_commit(state1);
         hot_state.enqueue_commit(state2);
 
-        // Wait for the Committer to process the commits (view swap).
+        // 等待 Committer 处理 commit，即完成 view swap。
         wait_for_committed_version(&hot_state, 2);
 
-        // Give the Committer time to attempt try_merge (should fail because we hold the old view).
+        // 给 Committer 时间尝试 `try_merge`；由于仍持有旧 view，应当失败。
         std::thread::sleep(Duration::from_millis(100));
 
-        // Merge should NOT have happened yet.
+        // 此时不应完成 merge。
         assert!(hot_state.merged_version.load(Ordering::Acquire) < 2);
 
-        // Drop the old view.
+        // 释放旧 view。
         drop(held_view);
 
-        // Now merge should proceed.
+        // 旧 view 释放后 merge 应继续推进。
         hot_state.wait_for_merge(2);
         assert_eq!(hot_state.merged_version.load(Ordering::Acquire), 2);
     }
 
-    /// Regression test: `try_merge()` must track the delta view it replaces with a clean view.
+    /// 回归测试：`try_merge()` 必须跟踪被 clean view 替换掉的 delta view。
     ///
-    /// Without tracking, a reader holding that delta view becomes invisible to the Committer.
-    /// A subsequent merge advances the DashMaps past the view's target state, corrupting
-    /// fall-through reads for keys not covered by the delta.
+    /// 如果不跟踪，持有该 delta view 的 reader 会对 Committer 不可见；后续 merge 可能把 DashMap
+    /// 推进到该 view 的目标状态之后，污染 delta 未覆盖 key 的回退读取。
     ///
-    /// Timeline (states are empty so deltas are no-ops, but tracking still matters):
+    /// 时间线（state 为空，因此 delta 是 no-op，但跟踪仍然重要）：
     ///
     /// ```text
-    ///   r0 holds V0_clean ──► blocks merge of S1
-    ///   S1 committed        ──► V1_delta published
-    ///   r1 grabs V1_delta
-    ///   drop(r0)            ──► merge to S1 proceeds, try_merge replaces V1_delta with V1_clean
-    ///   S2 committed        ──► V2_delta published
-    ///   assert: merge to S2 blocked by r1 (V1_delta must be tracked)
+    ///   r0 持有 V0_clean ──► 阻塞 S1 merge
+    ///   S1 committed       ──► 发布 V1_delta
+    ///   r1 获取 V1_delta
+    ///   drop(r0)           ──► S1 merge 推进，try_merge 用 V1_clean 替换 V1_delta
+    ///   S2 committed       ──► 发布 V2_delta
+    ///   assert: S2 merge 被 r1 阻塞（必须跟踪 V1_delta）
     /// ```
     #[test]
     fn test_try_merge_tracks_replaced_view() {
         let state0 = State::new_empty(TEST_CONFIG);
         let hot_state = HotState::new(state0.clone(), TEST_CONFIG);
 
-        // Hold the initial view (V0_clean). This blocks merge while S1 is committed,
-        // keeping V1_delta in committed.view long enough for us to grab it.
+        // 持有初始 view（V0_clean）。这会在 S1 commit 时阻塞 merge，让 V1_delta 在
+        // committed.view 中保留足够久以便测试获取。
         let (r0_view, _) = hot_state.get_committed();
 
-        // Commit S1. The Committer publishes V1_delta and tracks Weak(V0_clean).
-        // Merge is deferred because r0_view holds V0_clean.
+        // commit S1。Committer 发布 V1_delta 并跟踪 Weak(V0_clean)；由于 r0_view 持有
+        // V0_clean，merge 被延迟。
         let state1 = build_empty_descendant(&state0, &state0, 0);
         hot_state.enqueue_commit(state1.clone());
         wait_for_committed_version(&hot_state, 1);
 
-        // Grab V1_delta — the delta view currently in committed.view.
+        // 获取 V1_delta，也就是当前 committed.view 中的 delta view。
         let (r1_view, r1_state) = hot_state.get_committed();
         assert_eq!(r1_state.next_version(), 1);
 
-        // Drop r0_view: unblocks merge to S1. The Committer's try_merge() will:
-        //   1. Apply delta S0→S1 to DashMaps (no-op for empty states)
-        //   2. Replace V1_delta with a clean V1_clean via swap_view
-        //   3. swap_view pushes Weak(V1_delta) into old_views
+        // 释放 r0_view，解除 S1 merge 阻塞。Committer 的 `try_merge()` 会：
+        //   1. 把 delta S0->S1 应用到 DashMap（空 state 下为 no-op）
+        //   2. 通过 `swap_view` 用干净的 V1_clean 替换 V1_delta
+        //   3. `swap_view` 把 Weak(V1_delta) 放入 old_views
         drop(r0_view);
         hot_state.wait_for_merge(1);
 
-        // Commit S2. The Committer publishes V2_delta and tracks Weak(V1_clean).
+        // commit S2。Committer 发布 V2_delta 并跟踪 Weak(V1_clean)。
         let state2 = build_empty_descendant(&state0, &state1, 1);
         hot_state.enqueue_commit(state2);
         wait_for_committed_version(&hot_state, 2);
 
-        // Give the Committer time to attempt try_merge for S2.
-        // V1_delta is tracked in old_views (r1_view holds it), so merge must be deferred.
+        // 给 Committer 时间尝试对 S2 执行 `try_merge`。V1_delta 被 old_views 跟踪且 r1_view
+        // 仍持有它，因此必须延迟 merge。
         std::thread::sleep(Duration::from_millis(100));
         assert!(
             hot_state.merged_version.load(Ordering::Acquire) < 2,
             "DashMaps must not advance past S1 while a reader holds V1_delta"
         );
 
-        // Drop r1_view. Now merge to S2 should proceed.
+        // 释放 r1_view；此后 S2 merge 应继续推进。
         drop(r1_view);
         hot_state.wait_for_merge(2);
         assert_eq!(hot_state.merged_version.load(Ordering::Acquire), 2);
     }
 
-    /// Regression test: the committer must not crash when `merged_state` lags behind
-    /// the `base_layer` of an incoming `to_commit`.
+    /// 回归测试：当 `merged_state` 落后于传入 `to_commit` 的 `base_layer` 时，committer 不能崩溃。
     ///
-    /// In production, `State::update()` spawns new `MapLayer` shards with
-    /// `base_layer = persisted_snapshot.layer()`. When old readers prevent
-    /// `try_merge()` from advancing `merged_state`, and `persisted_snapshot`
-    /// has advanced, the committer's `merged_state` can be at a lower layer than
-    /// `to_commit.base_layer`. The fix makes the committer wait for merge before
-    /// building the delta.
+    /// 生产环境中，`State::update()` 会用 `base_layer = persisted_snapshot.layer()` 生成新的
+    /// `MapLayer` shard。当旧 reader 阻止 `try_merge()` 推进 `merged_state`，同时
+    /// `persisted_snapshot` 已经前进时，committer 的 `merged_state` 可能处在比
+    /// `to_commit.base_layer` 更低的 layer。修复逻辑要求 committer 先等待 merge，再构造 delta。
     ///
-    /// Timeline:
+    /// 时间线：
     /// ```text
-    ///   r0 holds V0_clean ──► blocks all merges (merged_state stuck at S0)
-    ///   S1 committed (base_layer=0) ──► delta(S0→S1) OK
-    ///   S2 committed (base_layer=1) ──► delta(S0→S2) would crash without fix
-    ///   drop(r0) ──► merge to S1 proceeds, then delta(S1→S2) OK
+    ///   r0 持有 V0_clean ──► 阻塞所有 merge（merged_state 停在 S0）
+    ///   S1 committed (base_layer=0) ──► delta(S0->S1) 正常
+    ///   S2 committed (base_layer=1) ──► 没有修复时 delta(S0->S2) 会崩溃
+    ///   drop(r0) ──► 先推进 S1 merge，再正常处理 delta(S1->S2)
     /// ```
     #[test]
     fn test_commit_with_advanced_base_layer() {
         let state0 = State::new_empty(TEST_CONFIG);
         let hot_state = HotState::new(state0.clone(), TEST_CONFIG);
 
-        // Hold a view to block all merges (merged_state stays at S0).
+        // 持有 view 来阻塞所有 merge，使 merged_state 停在 S0。
         let (held_view, _) = hot_state.get_committed();
 
-        // S1: spawned with root=S0, so base_layer = S0.layer = 0.
-        // Compatible with merged_state at S0.
+        // S1：用 root=S0 生成，因此 base_layer = S0.layer = 0，与位于 S0 的 merged_state 兼容。
         let state1 = build_empty_descendant(&state0, &state0, 0);
         hot_state.enqueue_commit(state1.clone());
         wait_for_committed_version(&hot_state, 1);
 
-        // S2: spawned with root=S1, simulating persisted_snapshot advancing to S1.
-        // This gives base_layer = S1.layer = 1, incompatible with merged_state
-        // still at S0 (layer 0). Without the fix this panics.
+        // S2：用 root=S1 生成，模拟 persisted_snapshot 推进到 S1。这会得到
+        // base_layer = S1.layer = 1，与仍在 S0（layer 0）的 merged_state 不兼容；没有修复时会 panic。
         let state2 = build_empty_descendant(&state1, &state1, 1);
         hot_state.enqueue_commit(state2);
 
-        // Give the committer time to pick up S2 and hit the incompatible
-        // merged_state. Without the fix, this would panic.
+        // 给 committer 时间取到 S2 并遇到不兼容的 merged_state；没有修复时这里会 panic。
         std::thread::sleep(Duration::from_millis(100));
 
-        // Drop the held view so the committer can merge S0→S1, then process S2.
+        // 释放持有的 view，让 committer 先 merge S0->S1，再处理 S2。
         drop(held_view);
 
         hot_state.wait_for_merge(2);
@@ -1074,10 +1060,10 @@ mod tests {
         let state0 = State::new_empty(TEST_CONFIG);
         let hot_state = HotState::new(state0.clone(), TEST_CONFIG);
 
-        // Grab a view.
+        // 获取一个 view。
         let (held_view, _) = hot_state.get_committed();
 
-        // Rapidly enqueue many commits.
+        // 快速入队多个 commit。
         let mut parent = state0.clone();
         for v in 0..5 {
             let child = build_empty_descendant(&state0, &parent, v);
@@ -1085,18 +1071,18 @@ mod tests {
             parent = child;
         }
 
-        // Wait for committed version to advance to the last enqueued state.
+        // 等待 committed version 推进到最后一个入队状态。
         wait_for_committed_version(&hot_state, 5);
 
-        // get_committed() returns the latest state even while merge is deferred.
+        // 即使 merge 被延迟，`get_committed()` 也应返回最新 state。
         let (_, committed) = hot_state.get_committed();
         assert_eq!(committed.next_version(), 5);
 
-        // Merge deferred because old view is held.
+        // 旧 view 仍被持有，因此 merge 被延迟。
         std::thread::sleep(Duration::from_millis(100));
         assert!(hot_state.merged_version.load(Ordering::Acquire) < 5);
 
-        // Drop old view -> merge should proceed.
+        // 释放旧 view 后，merge 应继续推进。
         drop(held_view);
         hot_state.wait_for_merge(5);
         assert_eq!(hot_state.merged_version.load(Ordering::Acquire), 5);

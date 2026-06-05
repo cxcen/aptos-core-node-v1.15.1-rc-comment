@@ -6,20 +6,19 @@ use aptos_fallible::copy_from_slice::copy_slice_to_vec;
 use num_traits::CheckedAdd;
 use std::cmp::Ordering;
 
-/// ProposerElection incorporates the logic of choosing a leader among multiple candidates.
+/// 在多个候选 validator 中选择每个 round proposer 的接口。
 pub trait ProposerElection {
-    /// If a given author is a valid candidate for being a proposer, generate the info,
-    /// otherwise return None.
-    /// Note that this function is synchronous.
+    /// 判断给定 author 是否是该 round 的合法 proposer。
+    ///
+    /// 该函数同步执行，调用方通常在处理 proposal 前用它做快速准入检查。
     fn is_valid_proposer(&self, author: Author, round: Round) -> bool {
         self.get_valid_proposer(round) == author
     }
 
-    /// Return the valid proposer for a given round (this information can be
-    /// used by e.g., voters for choosing the destinations for sending their votes to).
+    /// 返回给定 round 的合法 proposer；voter 可据此选择 vote 发送目标。
     fn get_valid_proposer(&self, round: Round) -> Author;
 
-    /// Return the chain health: a ratio of voting power participating in the consensus.
+    /// 返回参与共识的 voting power 比例，用作链健康度指标。
     fn get_voting_power_participation_ratio(&self, _round: Round) -> f64 {
         1.0
     }
@@ -35,21 +34,20 @@ pub trait ProposerElection {
     }
 }
 
-// next consumes seed and returns random deterministic u64 value in [0, max) range
+// 消耗 seed，确定性地产生 `[0, max)` 范围内的随机值。
 fn next_in_range(state: Vec<u8>, max: u128) -> u128 {
     // hash = SHA-3-256(state)
     let hash = aptos_crypto::HashValue::sha3_256_of(&state).to_vec();
     let mut temp = [0u8; 16];
     copy_slice_to_vec(&hash[..16], &mut temp).expect("next failed");
-    // return hash[0..16]
+    // 使用 hash 的前 16 字节构造 u128。
     u128::from_le_bytes(temp) % max
 }
 
-// chose index randomly, with given weight distribution
+// 按给定权重分布确定性随机选择索引。
 pub(crate) fn choose_index(mut weights: Vec<u128>, state: Vec<u8>) -> usize {
     let mut total_weight = 0;
-    // Create cumulative weights vector
-    // Since we own the vector, we can safely modify it in place
+    // 将权重原地转为前缀和；函数拥有该 vector，因此可以直接修改。
     for w in &mut weights {
         total_weight = total_weight
             .checked_add(w)
@@ -70,10 +68,10 @@ pub(crate) fn choose_index(mut weights: Vec<u128>, state: Vec<u8>) -> usize {
 
 #[test]
 fn test_bounds() {
-    // check that bounds are correct, and both first and last weight can be selected.
+    // 检查边界正确，首尾权重都能被选中。
     let mut selected = [0, 0];
     let weights = [u64::MAX as u128 * 1000, u64::MAX as u128 * 1000].to_vec();
-    // 10 is enough to get one of each.
+    // 10 次足以覆盖两个候选各至少一次。
     for i in 0i32..10 {
         let state = i.to_le_bytes().to_vec();
         selected[choose_index(weights.clone(), state)] += 1;

@@ -1,22 +1,19 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines the physical storage schema for information related to outdated state
-//! values, which are ready to be pruned after being old enough.
+//! 本模块定义过期 state value 的 pruning 索引 schema。
 //!
-//! An index entry in this data set has 3 pieces of information:
-//!     1. The version since which a state value (in another data set) becomes stale, meaning,
-//! replaced by an updated value.
-//!     2. The version this state value was updated identified by the state key.
-//!     3. The state_key to identify the stale state value.
+//! 每条 key 包含 stale 起始版本、该 state value 原本写入的版本，以及 state key hash。
+//! pruner 先按 `stale_since_version` 顺序扫描，再用后两段定位
+//! `StateValueByKeyHashSchema` 中可删除的历史值。
 //!
 //! ```text
 //! |<-------------------key------------------------>|
 //! | stale_since_version | version | state_key_hash |
 //! ```
 //!
-//! `stale_since_version` is serialized in big endian so that records in RocksDB will be in order of
-//! its numeric value.
+//! `stale_since_version` 和 `version` 都使用 big-endian 编码，保证范围裁剪和同 key 多版本
+//! 定位的字节序边界稳定。
 
 use crate::schema::{ensure_slice_len_eq, STALE_STATE_VALUE_INDEX_BY_KEY_HASH_CF_NAME};
 use anyhow::Result;

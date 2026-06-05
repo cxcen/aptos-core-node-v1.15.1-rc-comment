@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! account_config 下 Move 事件类型的 Rust 映射。
+//!
+//! 每个事件类型的 `MoveStructType` 常量定义其 Move type tag，字段顺序和字节类型保持链上 BCS
+//! 布局，用于兼容 REST/API、indexer 和历史事件解码。新增或修正注释时不要改变这些 type tag、
+//! 字段顺序或序列化语义。
+
 pub mod burn;
 pub mod burn_event;
 pub mod burn_token;

@@ -1,16 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for various data associated with each transaction
-//! version.
+//! 本模块定义按交易版本保存的杂项版本数据 schema。
 //!
 //! ```text
 //! |<--key-->|<--value->|
 //! | version |   data   |
 //! ```
 //!
-//! `Version` is serialized in big endian so that records in RocksDB will be in order of it's
-//! numeric value.
+//! `Version` 使用 big-endian 编码，value 使用 BCS 保存结构化字段；字段增减需要兼顾历史
+//! 数据兼容性。
 
 use super::VERSION_DATA_CF_NAME;
 use crate::schema::ensure_slice_len_eq;

@@ -33,7 +33,10 @@ pub mod remote_state_value;
 pub mod sharded_aggregator_service;
 pub mod sharded_executor_service;
 
-/// Coordinator for sharded block executors that manages multiple shards and aggregates the results.
+/// sharded block executor 的 coordinator。
+///
+/// 它把已分区交易发送给多个 executor shard，等待每个 shard 返回按 round 分组的
+/// `TransactionOutput`，再按全局执行顺序拼接结果。coordinator 只聚合 VM 输出，不直接提交存储。
 pub struct ShardedBlockExecutor<S: StateView + Sync + Send + 'static, C: ExecutorClient<S>> {
     executor_client: C,
     phantom: PhantomData<S>,
@@ -65,8 +68,10 @@ impl<S: StateView + Sync + Send + 'static, C: ExecutorClient<S>> ShardedBlockExe
         self.executor_client.num_shards()
     }
 
-    /// Execute a block of transactions in parallel by splitting the block into num_remote_executors partitions and
-    /// dispatching each partition to a remote executor shard.
+    /// 并行执行一个已分区区块。
+    ///
+    /// 调用方已完成 partitioning；这里按 shard 分发 sub-block，收集 remote/local shard 输出，
+    /// 再追加 global shard 输出。返回值保持交易顺序，仍然只是待提交的执行输出。
     pub fn execute_block(
         &self,
         state_view: Arc<S>,
@@ -92,13 +97,13 @@ impl<S: StateView + Sync + Send + 'static, C: ExecutorClient<S>> ShardedBlockExe
                 onchain_config,
             )?
             .into_inner();
-        // wait for all remote executors to send the result back and append them in order by shard id
+        // 等待所有 executor shard 回传结果，然后按 shard id 和 round 恢复确定性顺序。
         info!("ShardedBlockExecutor Received all results");
         let _aggregation_timer = SHARDED_EXECUTION_RESULT_AGGREGATION_SECONDS.start_timer();
         let num_rounds = sharded_output[0].len();
         let mut aggregated_results = vec![];
         let mut ordered_results = vec![vec![]; num_executor_shards * num_rounds];
-        // Append the output from individual shards in the round order
+        // 先按 round 顺序追加各 shard 输出。
         for (shard_id, results_from_shard) in sharded_output.into_iter().enumerate() {
             for (round, result) in results_from_shard.into_iter().enumerate() {
                 ordered_results[round * num_executor_shards + shard_id] = result;
@@ -109,7 +114,7 @@ impl<S: StateView + Sync + Send + 'static, C: ExecutorClient<S>> ShardedBlockExe
             aggregated_results.extend(result);
         }
 
-        // Lastly append the global output
+        // 最后追加 global shard 输出。
         aggregated_results.extend(global_output);
 
         Ok(aggregated_results)

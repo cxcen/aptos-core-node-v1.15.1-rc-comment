@@ -1,6 +1,19 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 账本数据库分片的装配层。
+//!
+//! `LedgerDb` 维护交易、交易信息、写集、事件、交易 accumulator、辅助数据和账本 metadata
+//! 等多个 RocksDB 实例。调用者通常是 `AptosDB` 的提交、读取、checkpoint 和 pruner 路径；
+//! 本模块负责把这些子库按相同根路径打开，并提供统一的 batch 写入顺序。
+//!
+//! 安全不变量：
+//! - 所有子库共享同一账本版本轴，外层提交路径必须保证同一版本的交易、写集、摘要和 metadata
+//!   在同一逻辑提交边界内可见。
+//! - pruner progress 只能在 fast sync 完成或后台裁剪确认后推进，不能越过仍需服务的最小可读版本。
+//! - 本模块禁止 unsafe；跨线程并行打开数据库时只转移初始化阶段的局部 `Option`，不会暴露部分
+//!   初始化完成的 `LedgerDb`。
+
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -65,13 +78,21 @@ pub const WRITE_SET_DB_NAME: &str = "write_set_db";
 
 #[derive(Debug)]
 pub struct LedgerDbSchemaBatches {
+    /// `ledger_metadata_db` 的 batch，包含 ledger info、epoch、block 和 usage metadata。
     pub ledger_metadata_db_batches: SchemaBatch,
+    /// `event_db` 的 batch，包含事件主表、事件索引和事件 accumulator 更新。
     pub event_db_batches: SchemaBatch,
+    /// 持久化辅助信息 batch，与交易版本一一对齐。
     pub persisted_auxiliary_info_db_batches: SchemaBatch,
+    /// 交易 accumulator 节点 batch，用于账本证明。
     pub transaction_accumulator_db_batches: SchemaBatch,
+    /// 交易辅助数据 batch，保存执行后需要随版本持久化的额外数据。
     pub transaction_auxiliary_data_db_batches: SchemaBatch,
+    /// 交易主表和交易查询索引 batch。
     pub transaction_db_batches: SchemaBatch,
+    /// `TransactionInfo` 摘要 batch，必须与 accumulator 节点同一逻辑边界写入。
     pub transaction_info_db_batches: SchemaBatch,
+    /// 写集 batch，描述状态层需要应用的版本化写入。
     pub write_set_db_batches: SchemaBatch,
 }
 
@@ -98,13 +119,21 @@ impl LedgerDbSchemaBatches {
 
 #[derive(Debug)]
 pub struct LedgerDb {
+    /// ledger info、epoch、block 和状态占用等账本级 metadata。
     ledger_metadata_db: LedgerMetadataDb,
+    /// 事件主表、事件索引和事件 accumulator。
     event_db: EventDb,
+    /// 与交易版本对齐的持久化辅助信息。
     persisted_auxiliary_info_db: PersistedAuxiliaryInfoDb,
+    /// 交易 accumulator 节点，用于交易证明和一致性证明。
     transaction_accumulator_db: TransactionAccumulatorDb,
+    /// 交易辅助数据子库。
     transaction_auxiliary_data_db: TransactionAuxiliaryDataDb,
+    /// 交易主表及按哈希、按账户等索引。
     transaction_db: TransactionDb,
+    /// 每笔交易的提交摘要。
     transaction_info_db: TransactionInfoDb,
+    /// VM 执行输出中的写集。
     write_set_db: WriteSetDb,
 }
 
@@ -242,7 +271,8 @@ impl LedgerDb {
             });
         });
 
-        // TODO(grao): Handle data inconsistency.
+        // TODO(grao): 在这里补充跨子库一致性检查。当前打开阶段假设各子库来自同一次
+        // checkpoint 或同一个提交进度；若后续发现进度不一致，应在构造完成前阻止服务读写。
 
         Ok(Self {
             ledger_metadata_db: LedgerMetadataDb::new(ledger_metadata_db),
@@ -304,7 +334,8 @@ impl LedgerDb {
         Ok(())
     }
 
-    // Only expect to be used by fast sync when it is finished.
+    // 仅供 fast sync 完成后调用，用同一个版本推进所有 ledger 子 pruner 的持久化进度和内存基线。
+    // 该操作不删除数据，只记录“此版本以前可视为已同步且可按配置裁剪”的边界。
     pub(crate) fn write_pruner_progress(&self, version: Version) -> Result<()> {
         info!("Fast sync is done, writing pruner progress {version} for all ledger sub pruners.");
         self.event_db.write_pruner_progress(version)?;
@@ -330,7 +361,7 @@ impl LedgerDb {
         self.ledger_metadata_db.db()
     }
 
-    // TODO(grao): Remove this after sharding migration.
+    // TODO(grao): 分片迁移完成后移除该裸 DB 入口，调用方应通过 `LedgerMetadataDb` 的类型化接口访问。
     pub(crate) fn metadata_db_arc(&self) -> Arc<DB> {
         self.ledger_metadata_db.db_arc()
     }
@@ -339,7 +370,7 @@ impl LedgerDb {
         &self.event_db
     }
 
-    // TODO(grao): Remove this after sharding migration.
+    // TODO(grao): 分片迁移完成后移除该裸 DB 入口，避免外部绕过 `EventDb` 的索引和 accumulator 约束。
     pub(crate) fn event_db_raw(&self) -> &DB {
         self.event_db.db()
     }
@@ -372,7 +403,7 @@ impl LedgerDb {
         &self.transaction_db
     }
 
-    // TODO(grao): Remove this after sharding migration.
+    // TODO(grao): 分片迁移完成后移除该裸 DB 入口，交易表写入应集中在 `TransactionDb` 中维护索引一致性。
     pub(crate) fn transaction_db_raw(&self) -> &DB {
         self.transaction_db.db()
     }
@@ -463,7 +494,8 @@ impl LedgerDb {
             .write_schemas(schemas.transaction_accumulator_db_batches)?;
         self.transaction_auxiliary_data_db
             .write_schemas(schemas.transaction_auxiliary_data_db_batches)?;
-        // TODO: remove this after sharding migration
+        // TODO: 分片迁移完成后移除该特殊顺序入口，由各子库统一通过外层提交器协调。当前顺序保证
+        // ledger metadata 最后写入，使读路径不会先看到比子表更靠前的证明边界。
         self.ledger_metadata_db
             .write_schemas(schemas.ledger_metadata_db_batches)
     }

@@ -13,14 +13,15 @@ use aptos_logger::prelude::*;
 use aptos_secure_storage::{KVStorage, Storage};
 use aptos_types::waypoint::Waypoint;
 
-/// SafetyRules needs an abstract storage interface to act as a common utility for storing
-/// persistent data to local disk, cloud, secrets managers, or even memory (for tests)
-/// Any set function is expected to sync to the remote system before returning.
+/// SafetyRules 的持久化存储封装。
 ///
-/// Note: cached_safety_data is a local in-memory copy of SafetyData. As SafetyData should
-/// only ever be used by safety rules, we maintain an in-memory copy to avoid issuing reads
-/// to the internal storage if the SafetyData hasn't changed. On writes, we update the
-/// cache and internal storage.
+/// 底层存储可以是本地磁盘、云端、密钥管理系统，测试中也可以是内存。所有 set 方法都假定在返回前已把
+/// 数据同步到底层系统，因此 SafetyRules 可以把 last_voted_round、preferred_round、timeout round
+/// 等安全状态当作重启后仍有效的单调约束。
+///
+/// cached_safety_data 是 SafetyData 的本地内存副本。SafetyData 只应由 SafetyRules 使用；
+/// 开启缓存时，如果 SafetyData 未变化就避免重复读取底层存储。写入时会同时更新缓存和底层存储；
+/// 写入失败则清空缓存，避免继续使用可能已经过期的状态。
 pub struct PersistentSafetyStorage {
     enable_cached_safety_data: bool,
     cached_safety_data: Option<SafetyData>,
@@ -28,8 +29,8 @@ pub struct PersistentSafetyStorage {
 }
 
 impl PersistentSafetyStorage {
-    /// Use this to instantiate a PersistentStorage for a new data store, one that has no
-    /// SafetyRules values set.
+    /// 为尚未写入 SafetyRules 数据的新存储初始化 PersistentSafetyStorage。
+    /// 这里会写入 author、consensus 私钥、初始 SafetyData 和 waypoint。
     pub fn initialize(
         mut internal_store: Storage,
         author: Author,
@@ -37,11 +38,11 @@ impl PersistentSafetyStorage {
         waypoint: Waypoint,
         enable_cached_safety_data: bool,
     ) -> Self {
-        // Initialize the keys and accounts
+        // 先写入签名密钥和账户地址，后续 initialize 会用它们和 ValidatorSet 做匹配。
         Self::initialize_keys_and_accounts(&mut internal_store, author, consensus_private_key)
             .expect("Unable to initialize keys and accounts in storage");
 
-        // Create the new persistent safety storage
+        // 新存储从 epoch 1 和 round 0 的安全状态开始。
         let safety_data = SafetyData::new(1, 0, 0, 0, None, 0);
         let mut persisent_safety_storage = Self {
             enable_cached_safety_data,
@@ -49,7 +50,7 @@ impl PersistentSafetyStorage {
             internal_store,
         };
 
-        // Initialize the safety data and waypoint
+        // SafetyData 和 waypoint 都必须落到持久化存储，进程重启后仍用于签名安全判断。
         persisent_safety_storage
             .set_safety_data(safety_data)
             .expect("Unable to initialize safety data");
@@ -66,11 +67,9 @@ impl PersistentSafetyStorage {
         consensus_private_key: bls12381::PrivateKey,
     ) -> Result<(), Error> {
         let result = internal_store.set(CONSENSUS_KEY, consensus_private_key);
-        // Attempting to re-initialize existing storage. This can happen in environments like
-        // forge. Rather than be rigid here, leave it up to the developer to detect
-        // inconsistencies or why they did not reset storage between rounds. Do not repeat the
-        // checks again below, because it is just too strange to have a partially configured
-        // storage.
+        // 重新初始化已有存储可能发生在 forge 等测试环境。
+        // 这里保守返回成功，由调用方判断是否需要在轮次之间清理存储；继续做部分检查反而容易留下
+        // “只初始化了一半”的存储状态。
         if let Err(aptos_secure_storage::Error::KeyAlreadyExists(_)) = result {
             warn!("Attempted to re-initialize existing storage");
             return Ok(());
@@ -80,8 +79,7 @@ impl PersistentSafetyStorage {
         Ok(())
     }
 
-    /// Use this to instantiate a PersistentStorage with an existing data store. This is intended
-    /// for constructed environments.
+    /// 用已有底层存储构造 PersistentSafetyStorage，通常用于已经完成身份和 waypoint 配置的环境。
     pub fn new(internal_store: Storage, enable_cached_safety_data: bool) -> Self {
         Self {
             enable_cached_safety_data,
@@ -201,8 +199,7 @@ mod tests {
     };
     use rusty_fork::rusty_fork_test;
 
-    // Metrics are globally instantiated. We use rusty_fork to prevent concurrent tests
-    // from interfering with the metrics while we run this test.
+    // metrics 是全局实例；用 rusty_fork 隔离测试进程，避免并发测试互相污染计数器。
     rusty_fork_test! {
         #[test]
         fn test_counters() {
@@ -215,7 +212,7 @@ mod tests {
                 Waypoint::default(),
                 true,
             );
-            // they both touch the global counters, running it serially to prevent race condition.
+            // 两个子测试都会写全局 counters，串行执行可以避免竞态。
             test_safety_data_counters(&mut safety_storage);
             test_waypoint_counters(&mut safety_storage);
         }

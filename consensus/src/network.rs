@@ -94,15 +94,14 @@ impl RpcResponder {
     }
 }
 
-/// NOTE:
-/// 1. [`IncomingBlockRetrievalRequest`](DeprecatedIncomingBlockRetrievalRequest) struct was
-/// renamed to `DeprecatedIncomingBlockRetrievalRequest`.
-/// 2. `DeprecatedIncomingBlockRetrievalRequest` is being deprecated in favor of a new [`IncomingBlockRetrievalRequest`](IncomingBlockRetrievalRequest)
-/// struct which supports the new [`BlockRetrievalRequest`](BlockRetrievalRequest) enum for the `req` field
+/// 注意：
+/// 1. 原 [`IncomingBlockRetrievalRequest`](DeprecatedIncomingBlockRetrievalRequest)
+///    已重命名为 `DeprecatedIncomingBlockRetrievalRequest`。
+/// 2. `DeprecatedIncomingBlockRetrievalRequest` 正在被新的 [`IncomingBlockRetrievalRequest`]
+///    替代；新结构的 `req` 字段支持 [`BlockRetrievalRequest`] enum。
 ///
-/// Going forward, please use [`IncomingBlockRetrievalRequest`](IncomingBlockRetrievalRequest)
-/// For more details, see comments above [`BlockRetrievalRequestV1`](BlockRetrievalRequestV1)
-/// TODO @bchocho @hariria can remove after all nodes upgrade to release with enum BlockRetrievalRequest (not struct)
+/// 后续请使用 [`IncomingBlockRetrievalRequest`]。更多细节见 [`BlockRetrievalRequestV1`] 上方说明。
+/// TODO @bchocho @hariria: 所有节点升级到使用 enum `BlockRetrievalRequest` 后可移除。
 #[derive(Debug)]
 pub struct DeprecatedIncomingBlockRetrievalRequest {
     pub req: BlockRetrievalRequestV1,
@@ -110,8 +109,7 @@ pub struct DeprecatedIncomingBlockRetrievalRequest {
     pub response_sender: oneshot::Sender<Result<Bytes, RpcError>>,
 }
 
-/// The block retrieval request is used internally for implementing RPC: the callback is executed
-/// for carrying the response
+/// block retrieval RPC 的内部请求结构；callback 用于携带响应。
 #[derive(Debug)]
 pub struct IncomingBlockRetrievalRequest {
     pub req: BlockRetrievalRequest,
@@ -159,8 +157,8 @@ pub struct IncomingSecretShareRequest {
 
 #[derive(Debug)]
 pub enum IncomingRpcRequest {
-    /// NOTE: This is being phased out in two releases to accommodate `IncomingBlockRetrievalRequestV2`
-    /// TODO @bchocho @hariria can remove after all nodes upgrade to release with enum BlockRetrievalRequest (not struct)
+    /// 注意：为兼容 `IncomingBlockRetrievalRequestV2`，该旧变体会在两个 release 内逐步淘汰。
+    /// TODO @bchocho @hariria: 所有节点升级到使用 enum `BlockRetrievalRequest` 后可移除。
     DeprecatedBlockRetrieval(DeprecatedIncomingBlockRetrievalRequest),
     BatchRetrieval(IncomingBatchRetrievalRequest),
     DAGRequest(IncomingDAGRequest),
@@ -171,7 +169,7 @@ pub enum IncomingRpcRequest {
 }
 
 impl IncomingRpcRequest {
-    /// TODO @bchocho @hariria can remove after all nodes upgrade to release with enum BlockRetrievalRequest (not struct)
+    /// TODO @bchocho @hariria: 所有节点升级到使用 enum `BlockRetrievalRequest` 后可移除。
     pub fn epoch(&self) -> Option<u64> {
         match self {
             IncomingRpcRequest::BatchRetrieval(req) => Some(req.req.epoch()),
@@ -185,10 +183,12 @@ impl IncomingRpcRequest {
     }
 }
 
-/// Just a convenience struct to keep all the network proxy receiving queues in one place.
-/// Will be returned by the NetworkTask upon startup.
+/// 将 network proxy 的接收队列集中放在一起的辅助结构。
+///
+/// `NetworkTask::new` 启动时返回它，epoch manager 再把不同队列交给 consensus、
+/// quorum store 和 RPC 处理器。
 pub struct NetworkReceivers {
-    /// Provide a LIFO buffer for each (Author, MessageType) key
+    /// 为每个 `(Author, MessageType)` key 提供缓冲。
     pub consensus_messages: aptos_channel::Receiver<
         (AccountAddress, Discriminant<ConsensusMsg>),
         (AccountAddress, ConsensusMsg),
@@ -241,13 +241,15 @@ pub trait QuorumStoreSender: Send + Clone {
     );
 }
 
-/// Implements the actual networking support for all consensus messaging.
+/// consensus 消息的实际发送端。
+///
+/// 它封装 direct-send、RPC 和 self-loopback。发送到网络 channel 成功只表示消息已进入
+/// 网络层队列，不代表已经送达远端。
 #[derive(Clone)]
 pub struct NetworkSender {
     author: Author,
     pub(crate) consensus_network_client: ConsensusNetworkClient<NetworkClient<ConsensusMsg>>,
-    // Self sender and self receivers provide a shortcut for sending the messages to itself.
-    // (self sending is not supported by the networking API).
+    // self sender/receiver 提供本地 loopback；底层 networking API 不支持直接发给自己。
     self_sender: aptos_channels::UnboundedSender<Event<ConsensusMsg>>,
     validators: Arc<ValidatorVerifier>,
     time_service: aptos_time_service::TimeService,
@@ -269,8 +271,9 @@ impl NetworkSender {
         }
     }
 
-    /// Tries to retrieve num of blocks backwards starting from id from the given peer: the function
-    /// returns a future that is fulfilled with BlockRetrievalResponse.
+    /// 从指定 peer 拉取从给定 id 开始向父链回溯的若干 blocks。
+    ///
+    /// 返回的 future 在收到并验证 `BlockRetrievalResponse` 后完成。
     pub async fn request_block(
         &self,
         retrieval_request: BlockRetrievalRequest,
@@ -295,7 +298,7 @@ impl NetworkSender {
             _ => return Err(anyhow!("Invalid response to request")),
         };
 
-        // Verify response against retrieval request
+        // 按原始 retrieval request 校验响应。
         response
             .verify(retrieval_request, &self.validators)
             .map_err(|e| {
@@ -352,14 +355,13 @@ impl NetworkSender {
         }
     }
 
-    /// Tries to send the given msg to all the participants.
+    /// 尝试向所有 validator 广播消息。
     ///
-    /// The future is fulfilled as soon as the message is put into the mpsc channel to network
-    /// internal (to provide back pressure), it does not indicate the message is delivered or sent
-    /// out.
+    /// future 在消息进入网络内部 mpsc channel 后完成，用于提供背压；
+    /// 这不表示消息已经发出或送达。
     async fn broadcast(&self, msg: ConsensusMsg) {
         fail_point!("consensus::send::any", |_| ());
-        // Directly send the message to ourself without going through network.
+        // 发给自己的消息走本地 loopback，不经过网络层。
         let self_msg = Event::Message(self.author, msg.clone());
         let mut self_sender = self.self_sender.clone();
         if let Err(err) = self_sender.send(self_msg).await {
@@ -400,7 +402,7 @@ impl NetworkSender {
         counters::CONSENSUS_SENT_MSGS
             .with_label_values(&[msg.name()])
             .inc_by(other_validators.len() as u64);
-        // Broadcast message over direct-send to all other validators.
+        // 通过 direct-send 广播给其他 validators。
         if let Err(err) = self
             .consensus_network_client
             .send_to_many(other_validators, msg)
@@ -409,7 +411,7 @@ impl NetworkSender {
         }
     }
 
-    /// Tries to send msg to given recipients.
+    /// 尝试向指定 recipients 发送消息。
     async fn send(&self, msg: ConsensusMsg, recipients: Vec<Author>) {
         fail_point!("consensus::send::any", |_| ());
         let network_sender = self.consensus_network_client.clone();
@@ -501,14 +503,12 @@ impl NetworkSender {
         self.broadcast(msg).await
     }
 
-    /// Sends the vote to the chosen recipients (typically that would be the recipients that
-    /// we believe could serve as proposers in the next round). The recipients on the receiving
-    /// end are going to be notified about a new vote in the vote queue.
+    /// 将 vote 发送给选定 recipients。
     ///
-    /// The future is fulfilled as soon as the message put into the mpsc channel to network
-    /// internal(to provide back pressure), it does not indicate the message is delivered or sent
-    /// out. It does not give indication about when the message is delivered to the recipients,
-    /// as well as there is no indication about the network failures.
+    /// recipients 通常是下一 round proposer 候选；接收端会在 vote 队列中看到新 vote。
+    ///
+    /// future 在消息进入网络内部 mpsc channel 后完成，只反映本地背压，不表示已发送、
+    /// 已送达或远端无网络故障。
     pub async fn send_vote(&self, vote_msg: VoteMsg, recipients: Vec<Author>) {
         fail_point!("consensus::send::vote", |_| ());
         let msg = ConsensusMsg::VoteMsg(Box::new(vote_msg));
@@ -528,7 +528,7 @@ impl NetworkSender {
         self.send(msg, vec![self.author]).await
     }
 
-    /// Sends the ledger info to self buffer manager
+    /// 将 commit proof 发送给本地 buffer manager。
     pub async fn send_commit_proof(&self, ledger_info: LedgerInfoWithSignatures) {
         fail_point!("consensus::send::commit_decision", |_| ());
         let msg = ConsensusMsg::CommitMessage(Box::new(CommitMessage::Decision(
@@ -561,7 +561,7 @@ impl QuorumStoreSender for NetworkSender {
         let msg = ConsensusMsg::BatchRequestMsg(Box::new(request));
         let response = self.send_rpc(recipient, msg, timeout).await?;
         match response {
-            // TODO: deprecated, remove after another release (likely v1.11)
+            // TODO: 已废弃，预计再过一个 release 后移除（可能是 v1.11）。
             ConsensusMsg::BatchResponse(batch) => {
                 batch.verify_with_digest(request_digest)?;
                 Ok(BatchResponse::Batch(*batch))
@@ -575,7 +575,7 @@ impl QuorumStoreSender for NetworkSender {
                         batch.verify_with_digest(request_digest)?;
                     },
                     BatchResponse::NotFound(_) => {
-                        // Note: NotFound(ledger_info) is verified later with a ValidatorVerifier
+                        // `NotFound(ledger_info)` 稍后会用 ValidatorVerifier 验证。
                     },
                 }
                 Ok(*maybe_batch)
@@ -652,8 +652,7 @@ impl TDAGNetworkSender for NetworkSender {
             .and_then(TConsensusMsg::from_network_message)
     }
 
-    /// Given a list of potential responders, sending rpc to get response from any of them and could
-    /// fallback to more in case of failures.
+    /// 给定候选 responders，向其中一部分发送 RPC；失败时可回退到更多 responders。
     async fn send_rpc_with_fallbacks(
         self: Arc<Self>,
         responders: Vec<Author>,
@@ -748,7 +747,7 @@ pub struct NetworkTask {
 }
 
 impl NetworkTask {
-    /// Establishes the initial connections with the peers and returns the receivers.
+    /// 建立初始网络事件流，并返回各子系统接收队列。
     pub fn new(
         network_service_events: NetworkServiceEvents<ConsensusMsg>,
         self_receiver: aptos_channels::UnboundedReceiver<Event<ConsensusMsg>>,
@@ -760,14 +759,14 @@ impl NetworkTask {
         );
         let (quorum_store_messages_tx, quorum_store_messages) = aptos_channel::new(
             QueueStyle::FIFO,
-            // TODO: tune this value based on quorum store messages with backpressure
+            // TODO: 根据 quorum store 消息背压情况调整该容量。
             50,
             Some(&counters::QUORUM_STORE_CHANNEL_MSGS),
         );
         let (rpc_tx, rpc_rx) =
             aptos_channel::new(QueueStyle::FIFO, 10, Some(&counters::RPC_CHANNEL_MSGS));
 
-        // Verify the network events have been constructed correctly
+        // 验证 network events 构造正确，consensus 当前只消费 validator network。
         let network_and_events = network_service_events.into_network_and_events();
         if (network_and_events.values().len() != 1)
             || !network_and_events.contains_key(&NetworkId::Validator)
@@ -775,7 +774,7 @@ impl NetworkTask {
             panic!("The network has not been setup correctly for consensus!");
         }
 
-        // Collect all the network events into a single stream
+        // 将网络事件和本地 loopback 事件合并为单个 stream。
         let network_events: Vec<_> = network_and_events.into_values().collect();
         let network_events = select_all(network_events).fuse();
         let all_events = Box::new(select(network_events, self_receiver));
@@ -831,7 +830,7 @@ impl NetworkTask {
                                 &self.quorum_store_messages_tx,
                             );
                         },
-                        // Remove after migration to use rpc.
+                        // 迁移到 RPC 后可移除该 direct-send 兼容路径。
                         ConsensusMsg::CommitVoteMsg(commit_vote) => {
                             let (tx, _rx) = oneshot::channel();
                             let req_with_callback =
@@ -901,7 +900,7 @@ impl NetworkTask {
                             }
                             Self::push_msg(peer_id, consensus_msg, &self.consensus_messages_tx);
                         },
-                        // TODO: get rid of the rpc dummy value
+                        // TODO: 移除这里为了进入 RPC 队列而构造的 dummy responder。
                         ConsensusMsg::RandGenMessage(req) => {
                             let (tx, _rx) = oneshot::channel();
                             let req_with_callback =
@@ -918,7 +917,7 @@ impl NetworkTask {
                                 warn!(error = ?e, "aptos channel closed");
                             };
                         },
-                        // TODO: get rid of the rpc dummy value
+                        // TODO: 移除这里为了进入 RPC 队列而构造的 dummy responder。
                         ConsensusMsg::SecretShareMsg(req) => {
                             let (tx, _rx) = oneshot::channel();
                             let req_with_callback = IncomingRpcRequest::SecretShareRequest(
@@ -936,7 +935,7 @@ impl NetworkTask {
                                 warn!(error = ?e, "aptos channel closed");
                             };
                         },
-                        // RPC-only and response variants — unexpected as direct sends.
+                        // 仅 RPC 或响应类变体，不应作为 direct-send 出现。
                         ConsensusMsg::DeprecatedBlockRetrievalRequest(_)
                         | ConsensusMsg::BlockRetrievalResponse(_)
                         | ConsensusMsg::BlockRetrievalRequest(_)
@@ -955,7 +954,7 @@ impl NetworkTask {
                         .with_label_values(&[msg.name()])
                         .inc();
                     let req = match msg {
-                        // TODO @bchocho @hariria revisit deprecation later once BlockRetrievalRequest enum is released
+                        // TODO @bchocho @hariria: `BlockRetrievalRequest` enum 发布后重新评估废弃时间。
                         ConsensusMsg::DeprecatedBlockRetrievalRequest(request) => {
                             debug!(
                                 remote_peer = peer_id,
@@ -1030,7 +1029,7 @@ impl NetworkTask {
                                 response_sender: callback,
                             })
                         },
-                        // Direct-send-only and response variants — unexpected as RPCs.
+                        // 仅 direct-send 或响应类变体，不应作为 RPC 请求出现。
                         ConsensusMsg::ProposalMsg(_)
                         | ConsensusMsg::OptProposalMsg(_)
                         | ConsensusMsg::VoteMsg(_)

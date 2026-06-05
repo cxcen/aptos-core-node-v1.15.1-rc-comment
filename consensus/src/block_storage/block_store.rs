@@ -66,17 +66,19 @@ fn update_counters_for_ordered_blocks(ordered_blocks: &[Arc<PipelinedBlock>]) {
     }
 }
 
-/// Responsible for maintaining all the blocks of payload and the dependencies of those blocks
-/// (parent and previous QC links).  It is expected to be accessed concurrently by multiple threads
-/// and is thread-safe.
+/// 维护共识已知 block 及其依赖关系的线程安全入口。
 ///
-/// Example tree block structure based on parent links.
+/// BlockStore 包装内存 `BlockTree`、持久化 liveness storage、payload manager 和执行客户端。
+/// 外部组件只能通过它插入 block/QC、推进 ordered/commit root 或触发恢复；这样可以保证
+/// “先落盘、后更新内存树”的顺序，以及 pipeline callback 与 prune 的所有权边界。
+///
+/// 基于 parent link 的树结构示例：
 ///                         ╭--> A3
 /// Genesis--> B0--> B1--> B2--> B3
 ///             ╰--> C1--> C2
 ///                         ╰--> D3
 ///
-/// Example corresponding tree block structure for the QC links (must follow QC constraints).
+/// 对应的 QC link 结构示例；QC 必须满足共识安全约束：
 ///                         ╭--> A3
 /// Genesis--> B0--> B1--> B2--> B3
 ///             ├--> C1
@@ -85,12 +87,11 @@ fn update_counters_for_ordered_blocks(ordered_blocks: &[Arc<PipelinedBlock>]) {
 pub struct BlockStore {
     inner: Arc<RwLock<BlockTree>>,
     execution_client: Arc<dyn TExecutionClient>,
-    /// The persistent storage backing up the in-memory data structure, every write should go
-    /// through this before in-memory tree.
+    /// 内存树背后的持久化存储；新增 block/QC 必须先写这里，再更新 `inner`。
     storage: Arc<dyn PersistentLivenessStorage>,
-    /// Used to ensure that any block stored will have a timestamp < the local time
+    /// 用于保证写入的 block 时间戳不超过本地时间。
     time_service: Arc<dyn TimeService>,
-    // consistent with round type
+    // 使用 Round 类型表达投票背压阈值，避免和 block 高度/版本混淆。
     vote_back_pressure_limit: Round,
     max_commit_gap: u64,
     skip_sync_small_gap_rounds: Option<u64>,
@@ -98,7 +99,7 @@ pub struct BlockStore {
     #[cfg(any(test, feature = "fuzzing"))]
     back_pressure_for_test: AtomicBool,
     order_vote_enabled: bool,
-    /// Window Size for Execution Pool
+    /// Execution Pool 需要保留的有序窗口大小；None 表示关闭 execution pool。
     window_size: Option<u64>,
     pending_blocks: Arc<Mutex<PendingBlocks>>,
     pipeline_builder: Option<PipelineBuilder>,
@@ -148,7 +149,7 @@ impl BlockStore {
     }
 
     async fn try_send_for_execution(&self) {
-        // reproduce the same batches (important for the commit phase)
+        // 恢复时按 commit_info round 排序，重放与崩溃前一致的提交批次。
         let mut certs = self.inner.read().get_all_quorum_certs_with_commit_info();
         certs.sort_unstable_by_key(|qc| qc.commit_info().round());
         for qc in certs {
@@ -197,9 +198,9 @@ impl BlockStore {
         let root_block_id = commit_root_block.id();
         let root_block_round = commit_root_block.round();
 
-        //verify root is correct
+        // 校验恢复出的 root 正确。
         assert!(
-            // decoupled execution allows dummy versions
+            // decoupled execution 允许 dummy version。
             root_qc.certified_block().version() == 0
                 || root_qc.certified_block().version() == root_metadata.version(),
             "root qc version {} doesn't match committed trees {}",
@@ -207,7 +208,7 @@ impl BlockStore {
             root_metadata.version(),
         );
         assert!(
-            // decoupled execution allows dummy executed_state_id
+            // decoupled execution 允许 dummy executed_state_id。
             root_qc.certified_block().executed_state_id() == *ACCUMULATOR_PLACEHOLDER_HASH
                 || root_qc.certified_block().executed_state_id() == root_metadata.accu_hash,
             "root qc state id {} doesn't match committed trees {}",
@@ -229,7 +230,7 @@ impl BlockStore {
                 PipelinedBlock::new(
                     *commit_root_block,
                     vec![],
-                    // Create a dummy state_compute_result with necessary fields filled in.
+                    // 创建只填充必要字段的 dummy state_compute_result。
                     result.clone(),
                 )
             },
@@ -237,7 +238,7 @@ impl BlockStore {
                 PipelinedBlock::new(
                     *window_block,
                     vec![],
-                    // Create a dummy state_compute_result with necessary fields filled in.
+                    // 创建只填充必要字段的 dummy state_compute_result。
                     result.clone(),
                 )
             },
@@ -318,7 +319,10 @@ impl BlockStore {
         block_store
     }
 
-    /// Send an ordered block id with the proof for execution, returns () on success or error
+    /// 将带最终性证明的 ordered block 发送给执行层。
+    ///
+    /// 成功后 ordered root 会推进到待提交块；真正 commit root 的推进由
+    /// execution/pipeline 回调驱动。
     pub async fn send_for_execution(
         &self,
         finality_proof: WrappedLedgerInfo,
@@ -328,7 +332,7 @@ impl BlockStore {
             .get_block(block_id_to_commit)
             .ok_or_else(|| format_err!("Committed block id not found"))?;
 
-        // First make sure that this commit is new.
+        // 先确认该提交证明推进了 ordered root，避免重复发送旧提交。
         ensure!(
             block_to_commit.round() > self.ordered_root().round(),
             "Committed block round lower than root"
@@ -377,7 +381,7 @@ impl BlockStore {
         );
         let max_pruned_blocks_in_mem = self.inner.read().max_pruned_blocks_in_mem();
 
-        // Rollover the previous highest TC from the old tree to the new one.
+        // 新树继承旧树中的最高 TC，避免 rebuild/reset 丢失 liveness 进展。
         let prev_2chain_htc = self
             .highest_2chain_timeout_cert()
             .map(|tc| tc.as_ref().clone());
@@ -415,8 +419,7 @@ impl BlockStore {
             "Recovered block already exists"
         );
 
-        // We don't know if the blocks in the window for a committed block will
-        // be available in memory so we set the OrderedBlockWindow to empty
+        // 恢复 committed block 时不保证窗口内祖先仍在内存中，因此使用空窗口。
         let pipelined_block = PipelinedBlock::new_ordered(block, OrderedBlockWindow::empty());
         self.insert_block_inner(pipelined_block).await
     }
@@ -449,14 +452,12 @@ impl BlockStore {
         self.insert_block_inner(pipelined_block).await
     }
 
-    /// Insert a block if it passes all validation tests.
-    /// Returns the Arc to the block kept in the block store after persisting it to storage
+    /// 在通过校验后插入 block，并返回 BlockStore 内保存的共享实例。
     ///
-    /// This function assumes that the ancestors are present (returns MissingParent otherwise).
+    /// 调用方必须先保证祖先块已存在；缺失时返回 MissingParent 类错误。
     ///
-    /// Duplicate inserts will return the previously inserted block (
-    /// note that it is considered a valid non-error case, for example, it can happen if a validator
-    /// receives a certificate for a block that is currently being added).
+    /// 重复插入返回已存在的 block。这不是错误，例如节点可能在本地插入同一 block
+    /// 的过程中又收到了该 block 的证书。
     pub async fn insert_block_inner(
         &self,
         pipelined_block: PipelinedBlock,
@@ -472,13 +473,14 @@ impl BlockStore {
             );
         }
 
-        // build pipeline
+        // 为新 block 构建 decoupled execution pipeline。
         if let Some(pipeline_builder) = &self.pipeline_builder {
             let parent_block = self
                 .get_block(pipelined_block.parent_id())
                 .ok_or_else(|| anyhow::anyhow!("Parent block not found"))?;
 
-            // need weak pointer to break the cycle between block tree -> pipeline block -> callback
+            // callback 需要回写 block tree；这里用 weak pointer 打断
+            // block tree -> pipeline block -> callback -> block tree 的引用环。
             let block_tree = Arc::downgrade(&self.inner);
             let storage = self.storage.clone();
             let id = pipelined_block.id();
@@ -508,7 +510,7 @@ impl BlockStore {
             );
         }
 
-        // ensure local time past the block time
+        // 等到本地时钟越过 block 时间戳后再落盘，避免接受来自未来的 block。
         let block_time = Duration::from_micros(pipelined_block.timestamp_usecs());
         let current_timestamp = self.time_service.get_current_timestamp();
         if let Some(t) = block_time.checked_sub(current_timestamp) {
@@ -527,17 +529,15 @@ impl BlockStore {
         self.inner.write().insert_block(pipelined_block)
     }
 
-    /// Validates quorum certificates and inserts it into block tree assuming dependencies exist.
+    /// 校验并插入单个 QC；调用方需先保证被认证的 block 已在 BlockStore 中。
     pub fn insert_single_quorum_cert(&self, qc: QuorumCert) -> anyhow::Result<()> {
-        // If the parent block is not the root block (i.e not None), ensure the executed state
-        // of a block is consistent with its QuorumCert, otherwise persist the QuorumCert's
-        // state and on restart, a new execution will agree with it.  A new execution will match
-        // the QuorumCert's state on the next restart will work if there is a memory
-        // corruption, for example.
+        // 非 root block 的本地 ordered 状态必须与 QC 认证的状态一致。否则如果只持久化
+        // QC，下一次重启重新执行会接受 QC 状态，而当前内存中的 pipeline 状态可能不同。
+        // decoupled execution 下允许 dummy block info，只比较 ordering 相关字段。
         match self.get_block(qc.certified_block().id()) {
             Some(pipelined_block) => {
                 ensure!(
-                    // decoupled execution allows dummy block infos
+                    // decoupled execution 允许 dummy block info。
                     pipelined_block
                         .block_info()
                         .match_ordered_only(qc.certified_block()),
@@ -567,8 +567,7 @@ impl BlockStore {
         self.inner.write().insert_quorum_cert(qc)
     }
 
-    /// Replace the highest 2chain timeout certificate in case the given one has a higher round.
-    /// In case a timeout certificate is updated, persist it to storage.
+    /// 当输入 TC 的 round 更高时替换本地最高 2-chain TC，并先持久化再更新内存。
     pub fn insert_2chain_timeout_certificate(
         &self,
         tc: Arc<TwoChainTimeoutCertificate>,
@@ -628,7 +627,7 @@ impl BlockStore {
 
     pub async fn abort_pipeline_for_state_sync(&self) {
         let blocks = self.inner.read().get_all_blocks();
-        // the blocks are not ordered by round here, so we need to abort all then wait
+        // 这里读出的块没有按 round 排序；先全部发出 abort，再逐个等待任务退出。
         let futs: Vec<_> = blocks
             .into_iter()
             .filter_map(|b| b.abort_pipeline())
@@ -699,7 +698,7 @@ impl BlockReader for BlockStore {
         )
     }
 
-    /// Return if the consensus is backpressured
+    /// 返回共识是否因 ordered 与 committed 间隔过大而需要投票背压。
     fn vote_back_pressure(&self) -> bool {
         #[cfg(any(test, feature = "fuzzing"))]
         {
@@ -743,7 +742,7 @@ impl BlockReader for BlockStore {
 
         fn latency_from_proposal(proposal_timestamp: Duration, timestamp: Duration) -> Duration {
             if timestamp.is_zero() {
-                // latency not known without non-genesis blocks
+                // 没有非 genesis block 时无法估算 pipeline 延迟。
                 Duration::ZERO
             } else {
                 proposal_timestamp.saturating_sub(timestamp)
@@ -775,12 +774,8 @@ impl BlockReader for BlockStore {
             .observe_duration(oldest_not_committed_spent_in_pipeline);
 
         if pending_rounds > 1 {
-            // TODO cleanup
-            // previous logic was using difference between committed and ordered.
-            // keeping it until we test out the new logic.
-            // latency_to_oldest_not_committed
-            //     .saturating_sub(latency_to_ordered.min(MAX_ORDERING_PIPELINE_LATENCY_REDUCTION))
-
+            // TODO: 清理旧逻辑。之前使用 committed 与 ordered 的时间差；
+            // 新逻辑稳定前保留这段说明，便于回滚对比。
             oldest_not_committed_spent_in_pipeline
         } else {
             Duration::ZERO
@@ -816,22 +811,22 @@ impl BlockReader for BlockStore {
 
 #[cfg(any(test, feature = "fuzzing"))]
 impl BlockStore {
-    /// Returns the number of blocks in the tree
+    /// 返回树中的 block 数量。
     pub(crate) fn len(&self) -> usize {
         self.inner.read().len()
     }
 
-    /// Returns the number of child links in the tree
+    /// 返回树中的 child link 数量。
     pub(crate) fn child_links(&self) -> usize {
         self.inner.read().child_links()
     }
 
-    /// The number of pruned blocks that are still available in memory
+    /// 返回仍留在内存中的已剪枝 block 数量。
     pub(super) fn pruned_blocks_in_mem(&self) -> usize {
         self.inner.read().pruned_blocks_in_mem()
     }
 
-    /// Helper function to insert the block with the qc together
+    /// 测试辅助：同时插入 block 自带的 QC 和 block。
     pub async fn insert_block_with_qc(&self, block: Block) -> anyhow::Result<Arc<PipelinedBlock>> {
         self.insert_single_quorum_cert(block.quorum_cert().clone())?;
         if self.ordered_root().round() < block.quorum_cert().commit_info().round() {
@@ -841,30 +836,30 @@ impl BlockStore {
         self.insert_block(block).await
     }
 
-    /// Prune the tree up to next_root_id (keep next_root_id's block).  Any branches not part of
-    /// the next_root_id's tree should be removed as well.
+    /// 测试辅助：将树剪枝到 `next_root_id`，保留该块自身。
     ///
-    /// For example, root = B0
+    /// 不属于新 root 子树的分支也会被移除。
+    ///
+    /// 例如，root 为 B0：
     /// B0--> B1--> B2
     ///        ╰--> B3--> B4
     ///
-    /// prune_tree(B3) should be left with
-    /// B3--> B4, root = B3
+    /// `prune_tree(B3)` 后应保留：
+    /// B3--> B4（root 为 B3）
     ///
-    /// Returns the block ids of the blocks removed.
+    /// 返回被移除的 block id 列表。
     pub(crate) fn prune_tree(&self, next_root_id: HashValue) -> VecDeque<HashValue> {
         let id_to_remove = self.inner.read().find_blocks_to_prune(next_root_id);
         if let Err(e) = self
             .storage
             .prune_tree(id_to_remove.clone().into_iter().collect())
         {
-            // it's fine to fail here, as long as the commit succeeds, the next restart will clean
-            // up dangling blocks, and we need to prune the tree to keep the root consistent with
-            // executor.
+            // 持久化删除失败不阻塞提交；重启恢复会清理悬挂块。
+            // 内存树仍需推进 root，保持与 executor 一致。
             warn!(error = ?e, "fail to delete block");
         }
 
-        // synchronously update both root_id and commit_root_id
+        // 测试路径同步推进 ordered/commit/window 三个 root。
         let mut wlock = self.inner.write();
         wlock.update_ordered_root(next_root_id);
         wlock.update_commit_root(next_root_id);
@@ -873,22 +868,22 @@ impl BlockStore {
         id_to_remove
     }
 
-    /// Retrieves the `window_root`
-    /// User can provide a `window_size` to override the `BlockStore::window_size`
+    /// 测试辅助：读取 `window_root`。
+    /// 调用方可传入 `window_size` 覆盖 `BlockStore::window_size`。
     pub(crate) fn window_root(&self) -> Arc<PipelinedBlock> {
         self.inner.read().window_root()
     }
 
-    /// Helper function for testing `find_window_root`.
-    /// User can provide a `window_size` to override the `BlockStore::window_size`
+    /// 测试辅助：调用 `find_window_root`。
+    /// 调用方可传入 `window_size` 覆盖 `BlockStore::window_size`。
     pub(crate) fn find_window_root(&self, block_id: HashValue, window_size: Option<u64>) {
         self.inner
             .read()
             .find_window_root(block_id, window_size.or(self.window_size));
     }
 
-    /// Helper function for testing get_ordered_block_window.
-    /// User can provide a `window_size` to override the `BlockStore::window_size`
+    /// 测试辅助：调用 `get_ordered_block_window`。
+    /// 调用方可传入 `window_size` 覆盖 `BlockStore::window_size`。
     pub(crate) fn get_ordered_block_window(
         &self,
         block: &Block,
@@ -899,8 +894,8 @@ impl BlockStore {
             .get_ordered_block_window(block, window_size.or(self.window_size))
     }
 
-    /// Retrieves the state of the `commit_root` and `window_root`
-    /// User can provide a `window_size` to override the `BlockStore::window_size`
+    /// 测试辅助：读取 `commit_root` 与 `window_root` 状态。
+    /// 调用方可传入 `window_size` 覆盖 `BlockStore::window_size`。
     pub(crate) fn get_roots(
         &self,
         block: &Block,
@@ -914,8 +909,8 @@ impl BlockStore {
         (commit_root, Some(window_root))
     }
 
-    /// Helper function for testing commit_callback
-    /// User can provide a `window_size` to override the `BlockStore::window_size`
+    /// 测试 `commit_callback` 的辅助函数。
+    /// 调用方可传入 `window_size` 覆盖 `BlockStore::window_size`。
     pub(crate) fn commit_callback(
         &self,
         block_id: HashValue,

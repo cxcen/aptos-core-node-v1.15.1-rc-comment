@@ -14,6 +14,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token_event_store 模块 `DescriptionMutate` 事件的 Rust 表示。
 pub struct DescriptionMutate {
     creator: AccountAddress,
     collection: String,

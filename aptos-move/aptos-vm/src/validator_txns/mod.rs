@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! validator transaction 的分发入口。
+//!
+//! DKG、Chunky DKG 和 JWK update 都先在 Rust 侧完成 epoch、投票权、签名和版本等安全前置检查，
+//! 再调用对应 Move 系统函数生成 `VMOutput`；本模块不直接提交链上状态。
+
 use crate::{
     move_vm_ext::{AptosMoveResolver, SessionId},
     AptosVM,

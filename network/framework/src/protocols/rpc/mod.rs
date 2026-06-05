@@ -1,47 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Implementation of the unary RPC protocol as per [AptosNet wire protocol v1].
-//!
-//! ## Design:
-//!
-//! The unary RPC protocol is implemented here as two independent async completion
-//! queues: [`InboundRpcs`] and [`OutboundRpcs`].
-//!
-//! The `InboundRpcs` queue is responsible for handling inbound rpc requests
-//! off-the-wire, forwarding the request to the application layer, waiting for
-//! the application layer's response, and then enqueuing the rpc response to-be
-//! written over-the-wire.
-//!
-//! Likewise, the `OutboundRpcs` queue is responsible for handling outbound rpc
-//! requests from the application layer, enqueuing the request for writing onto
-//! the wire, waiting for a corresponding rpc response, and then notifying the
-//! requestor of the arrived response message.
-//!
-//! Both `InboundRpcs` and `OutboundRpcs` are owned and driven by the [`Peer`]
-//! actor. This has a few implications. First, it means that each connection has
-//! its own pair of local rpc completion queues; the queues are _not_ shared
-//! across connections. Second, the queues don't do any IO work. They're purely
-//! driven by the owning `Peer` actor, who calls `handle_` methods on new
-//! [`NetworkMessage`] arrivals and polls for completed rpc requests. The queues
-//! also do not write to the wire directly; instead, they're given a reference to
-//! the [`Peer`] actor's write queue, which they can enqueue a new outbound
-//! [`NetworkMessage`] onto.
-//!
-//! ## Timeouts:
-//!
-//! Both inbound and outbound requests have mandatory timeouts. The tasks in the
-//! async completion queues are each wrapped in a `timeout` future, which causes
-//! the task to complete with an error if the task isn't fulfilled before the
-//! deadline.
-//!
-//! ## Limits:
-//!
-//! We limit the number of pending inbound and outbound RPC tasks to ensure that
-//! resource usage is bounded.
-//!
-//! [AptosNet wire protocol v1]: https://github.com/aptos-labs/aptos-core/blob/main/specifications/network/messaging-v1.md
-//! [`Peer`]: crate::peer::Peer
+//! RPC 协议在同一条对端连接上维护出站请求编号、响应 oneshot 和入站请求
+//! 队列。发送方受 pending RPC 数量和 channel 容量背压，超时会移除等待项；接收方把请求交给
+//! 应用处理，再把响应按原请求编号写回。poll 分支必须同时推进入站消息和已完成请求，
+//! 避免某一侧队列长期占用 wake。
 
 use crate::{
     counters::{
@@ -76,31 +39,16 @@ use std::{cmp::PartialEq, collections::HashMap, fmt::Debug, sync::Arc, time::Dur
 
 pub mod error;
 
-/// A wrapper struct for an inbound rpc request and its associated context.
+/// 入站 RPC 请求及其响应通道。
 #[derive(Debug)]
 pub struct InboundRpcRequest {
-    /// The [`ProtocolId`] for which of our upstream application modules should
-    /// handle (i.e., deserialize and then respond to) this inbound rpc request.
-    ///
-    /// For example, if `protocol_id == ProtocolId::ConsensusRpcBcs`, then this
-    /// inbound rpc request will be dispatched to consensus for handling.
+    /// 应由哪个上层应用模块处理该请求，例如 ConsensusRpcBcs 会分发给 consensus。
     pub protocol_id: ProtocolId,
-    /// The serialized request data received from the sender. At this layer in
-    /// the stack, the request data is just an opaque blob and will only be fully
-    /// deserialized later in the handling application module.
+    /// 发送方传来的序列化请求体；网络层只把它当作不透明字节。
     pub data: Bytes,
-    /// Channel over which the rpc response is sent from the upper application
-    /// layer to the network rpc layer.
+    /// 上层应用通过该通道把 RPC 响应或处理错误交回网络 RPC 层。
     ///
-    /// The rpc actor holds onto the receiving end of this channel, awaiting the
-    /// response from the upper layer. If there is an error in, e.g.,
-    /// deserializing the request, the upper layer should send an [`RpcError`]
-    /// down the channel to signify that there was an error while handling this
-    /// rpc request. Currently, we just log these errors and drop the request.
-    ///
-    /// The upper client layer should be prepared for `res_tx` to be disconnected
-    /// when trying to send their response, as the rpc call might have timed out
-    /// while handling the request.
+    /// 调用方需要能处理发送失败，因为网络层可能已经超时并丢弃了该请求。
     pub res_tx: oneshot::Sender<Result<Bytes, RpcError>>,
 }
 
@@ -114,30 +62,18 @@ impl SerializedRequest for InboundRpcRequest {
     }
 }
 
-/// A wrapper struct for an outbound rpc request and its associated context.
+/// 出站 RPC 请求及其响应通道。
 #[derive(Debug, Serialize)]
 pub struct OutboundRpcRequest {
-    /// The remote peer's application module that should handle our outbound rpc
-    /// request.
-    ///
-    /// For example, if `protocol_id == ProtocolId::ConsensusRpcBcs`, then this
-    /// outbound rpc request should be handled by the remote peer's consensus
-    /// application module.
+    /// 远端应处理该请求的应用协议。
     pub protocol_id: ProtocolId,
-    /// The serialized request data to be sent to the receiver. At this layer in
-    /// the stack, the request data is just an opaque blob.
+    /// 即将发送给远端的序列化请求体；RPC 层不解析其内容。
     #[serde(skip)]
     pub data: Bytes,
-    /// Channel over which the rpc response is sent from the rpc layer to the
-    /// upper client layer.
-    ///
-    /// If there is an error while performing the rpc protocol, e.g., the remote
-    /// peer drops the connection, we will send an [`RpcError`] over the channel.
+    /// RPC 层通过该通道把远端响应或协议错误返回给上层调用方。
     #[serde(skip)]
     pub res_tx: oneshot::Sender<Result<Bytes, RpcError>>,
-    /// The timeout duration for the entire rpc call. If the timeout elapses, the
-    /// rpc layer will send an [`RpcError::TimedOut`] error over the
-    /// `res_tx` channel to the upper client layer.
+    /// 整个 RPC 调用的超时时间，超时后会向上层返回 RpcError::TimedOut。
     pub timeout: Duration,
 }
 
@@ -157,29 +93,22 @@ impl PartialEq for InboundRpcRequest {
     }
 }
 
-/// `InboundRpcs` handles new inbound rpc requests off the wire, notifies the
-/// `PeerManager` of the new request, and stores the pending response on a queue.
-/// If the response eventually completes, `InboundRpc` records some metrics and
-/// enqueues the response message onto the outbound write queue.
+/// 处理从 wire 收到的入站 RPC 请求，并等待应用层生成响应。
 ///
-/// There is one `InboundRpcs` handler per [`Peer`](crate::peer::Peer).
+/// 每个 Peer actor 拥有一个 InboundRpcs，用于限制该连接上的并发入站 RPC 数量。
 pub struct InboundRpcs {
-    /// The network instance this Peer actor is running under.
+    /// 当前 Peer actor 所属的网络实例。
     network_context: NetworkContext,
-    /// A handle to a time service for easily mocking time-related operations.
+    /// 可 mock 的时间服务，用于入站 RPC 超时。
     time_service: TimeService,
-    /// The PeerId of this connection's remote peer. Used for logging.
+    /// 当前连接的远端 peer id，主要用于日志。
     remote_peer_id: PeerId,
-    /// The core async queue of pending inbound rpc tasks. The tasks are driven
-    /// to completion by the `InboundRpcs::next_completed_response()` method.
+    /// 等待应用层响应的入站 RPC completion queue。
     inbound_rpc_tasks:
         FuturesUnordered<BoxFuture<'static, Result<(RpcResponse, ProtocolId), RpcError>>>,
-    /// A blanket timeout on all inbound rpc requests. If the application handler
-    /// doesn't respond to the request before this timeout, the request will be
-    /// dropped.
+    /// 入站请求交给应用层后的兜底超时。
     inbound_rpc_timeout: Duration,
-    /// Only allow this many concurrent inbound rpcs at one time from this remote
-    /// peer.  New inbound requests exceeding this limit will be dropped.
+    /// 单个远端 peer 允许的最大并发入站 RPC 数量。
     max_concurrent_inbound_rpcs: u32,
 }
 
@@ -201,17 +130,16 @@ impl InboundRpcs {
         }
     }
 
-    /// Handle a new inbound `RpcRequest` message off the wire.
+    /// 处理 wire 上收到的新 RpcRequest。
     pub fn handle_inbound_request(
         &mut self,
         peer_notifs_tx: &aptos_channel::Sender<(PeerId, ProtocolId), ReceivedMessage>,
         mut request: ReceivedMessage,
     ) -> Result<(), RpcError> {
         let network_context = &self.network_context;
-
-        // Drop new inbound requests if our completion queue is at capacity.
+        // completion queue 达到容量时直接拒绝新入站请求，避免无限占用内存。
         if self.inbound_rpc_tasks.len() as u32 == self.max_concurrent_inbound_rpcs {
-            // Increase counter of declined requests
+            // 记录因并发上限被拒绝的入站请求。
             counters::rpc_messages(
                 network_context,
                 REQUEST_LABEL,
@@ -242,22 +170,23 @@ impl InboundRpcs {
 
         let timer =
             counters::inbound_rpc_handler_latency(network_context, protocol_id).start_timer();
-
-        // Forward request to PeerManager for handling.
         let (response_tx, response_rx) = oneshot::channel();
         request.rpc_replier = Some(Arc::new(response_tx));
+
+        // 应用层入站队列是 inbound RPC 的第一道背压边界。只有 request 成功进入队列后，
+        // 才登记等待应用回包的 timeout future；push 失败时不会留下悬空 oneshot。
         if let Err(err) = peer_notifs_tx.push((peer_id, protocol_id), request) {
             counters::rpc_messages(network_context, REQUEST_LABEL, INBOUND_LABEL, FAILED_LABEL)
                 .inc();
             return Err(err.into());
         }
 
-        // Create a new task that waits for a response from the upper layer with a timeout.
+        // response_rx 是应用处理任务和 Peer writer 之间的 handover。应用 drop、超时和显式
+        // 错误都会在这里收敛成 `RpcError`，避免 inbound RPC 永久占用并发槽位。
         let inbound_rpc_task = self
             .time_service
             .timeout(self.inbound_rpc_timeout, response_rx)
             .map(move |result| {
-                // Flatten the errors
                 let maybe_response = match result {
                     Ok(Ok(Ok(response_bytes))) => {
                         let rpc_response = RpcResponse {
@@ -271,25 +200,22 @@ impl InboundRpcs {
                     Ok(Err(oneshot::Canceled)) => Err(RpcError::UnexpectedResponseChannelCancel),
                     Err(timeout::Elapsed) => Err(RpcError::TimedOut),
                 };
-                // Only record latency of successful requests
                 match maybe_response {
+                    // 只记录成功请求的处理延迟，失败和超时不污染 latency 分布。
                     Ok(_) => timer.stop_and_record(),
                     Err(_) => timer.stop_and_discard(),
                 };
                 maybe_response
             })
             .boxed();
-
-        // Add that task to the inbound completion queue. These tasks are driven
-        // forward by `Peer` awaiting `self.next_completed_response()`.
+        // 任务由 Peer actor 在 next_completed_response() 中持续推进。
         self.inbound_rpc_tasks.push(inbound_rpc_task);
 
         Ok(())
     }
 
-    /// Updates the inbound RPC request metrics (e.g., messages and bytes received)
+    /// 更新入站 RPC request 的消息数、字节数和应用层入站流量指标。
     fn update_inbound_rpc_request_metrics(&self, protocol_id: ProtocolId, data_len: u64) {
-        // Update the metrics for the new RPC request
         counters::rpc_messages(
             &self.network_context,
             REQUEST_LABEL,
@@ -304,23 +230,18 @@ impl InboundRpcs {
             RECEIVED_LABEL,
         )
         .inc_by(data_len);
-
-        // Update the general network traffic metrics
+        // 同步更新通用网络应用流量指标。
         network_application_inbound_traffic(self.network_context, protocol_id, data_len);
     }
 
-    /// Method for `Peer` actor to drive the pending inbound rpc tasks forward.
-    /// The returned `Future` is a `FusedFuture` so it works correctly in a
-    /// `futures::select!`.
+    /// 供 Peer actor 驱动 pending 入站 RPC 任务；返回 FusedFuture 以兼容 futures::select!。
     pub fn next_completed_response(
         &mut self,
     ) -> impl FusedFuture<Output = Result<(RpcResponse, ProtocolId), RpcError>> + '_ {
         self.inbound_rpc_tasks.select_next_some()
     }
 
-    /// Handle a completed response from the application handler. If successful,
-    /// we update the appropriate counters and enqueue the response message onto
-    /// the outbound write queue.
+    /// 处理应用层完成的入站 RPC 响应，并把响应写入出站队列。
     pub fn send_outbound_response(
         &mut self,
         write_reqs_tx: &mut aptos_channel::Sender<(), NetworkMessage>,
@@ -341,8 +262,7 @@ impl InboundRpcs {
             },
         };
         let res_len = response.raw_response.len() as u64;
-
-        // Send outbound response to remote peer.
+        // 将 RPC response 发回远端 peer。
         trace!(
             NetworkSchema::new(network_context).remote_peer(&self.remote_peer_id),
             "{} Sending rpc response to peer {} for request_id {}",
@@ -352,15 +272,14 @@ impl InboundRpcs {
         );
         let message = NetworkMessage::RpcResponse(response);
         write_reqs_tx.push((), message)?;
-
-        // Update the outbound RPC response metrics
+        // 成功入队后再更新出站 response 指标。
         self.update_outbound_rpc_response_metrics(protocol_id, res_len);
 
         Ok(())
     }
 
+    /// 更新出站 RPC response 的消息数、字节数和应用层出站流量指标。
     fn update_outbound_rpc_response_metrics(&self, protocol_id: ProtocolId, data_len: u64) {
-        // Update the metrics for the new RPC response
         counters::rpc_messages(
             &self.network_context,
             RESPONSE_LABEL,
@@ -375,39 +294,29 @@ impl InboundRpcs {
             SENT_LABEL,
         )
         .inc_by(data_len);
-
-        // Update the general network traffic metrics
+        // 同步更新通用网络应用流量指标。
         network_application_outbound_traffic(self.network_context, protocol_id, data_len);
     }
 }
 
-/// `OutboundRpcs` handles new outbound rpc requests made from the application layer.
+/// 处理应用层发起的出站 RPC 请求。
 ///
-/// There is one `OutboundRpcs` handler per [`Peer`](crate::peer::Peer).
+/// 每个 Peer actor 拥有一个 OutboundRpcs，用于分配 request id、等待远端响应并限制并发量。
 pub struct OutboundRpcs {
-    /// The network instance this Peer actor is running under.
+    /// 当前 Peer actor 所属的网络实例。
     network_context: NetworkContext,
-    /// A handle to a time service for easily mocking time-related operations.
+    /// 可 mock 的时间服务，用于出站 RPC 超时。
     time_service: TimeService,
-    /// The PeerId of this connection's remote peer. Used for logging.
+    /// 当前连接的远端 peer id，主要用于日志。
     remote_peer_id: PeerId,
-    /// Generates the next RequestId to use for the next outbound RPC. Note that
-    /// request ids are local to each connection.
+    /// 为该连接上的出站 RPC 生成本地 request id。
     request_id_gen: U32IdGenerator,
-    /// A completion queue of pending outbound rpc tasks. Each task waits for
-    /// either a successful `RpcResponse` message, handed to it via the channel
-    /// in `pending_outbound_rpcs`, or waits for a timeout or cancellation
-    /// notification. After completion, the task will yield its `RequestId` and
-    /// other metadata (success/failure, success latency, response length) via
-    /// the future from `next_completed_request`.
+    /// 出站 RPC completion queue，任务完成时会返回 request id 和成功/失败结果。
     outbound_rpc_tasks:
         FuturesUnordered<BoxFuture<'static, (RequestId, Result<(f64, u64), RpcError>)>>,
-    /// Maps a `RequestId` into a handle to a task in the `outbound_rpc_tasks`
-    /// completion queue. When a new `RpcResponse` message comes in, we will use
-    /// this map to notify the corresponding task that its response has arrived.
+    /// request id 到远端响应通知通道的映射，收到 RpcResponse 时用它唤醒对应任务。
     pending_outbound_rpcs: HashMap<RequestId, (ProtocolId, oneshot::Sender<RpcResponse>)>,
-    /// Only allow this many concurrent outbound rpcs at one time from this remote
-    /// peer. New outbound requests exceeding this limit will be dropped.
+    /// 单个远端 peer 允许的最大并发出站 RPC 数量。
     max_concurrent_outbound_rpcs: u32,
 }
 
@@ -429,7 +338,7 @@ impl OutboundRpcs {
         }
     }
 
-    /// Handle a new outbound rpc request from the application layer.
+    /// 处理上层应用发起的新出站 RPC。
     pub fn handle_outbound_request(
         &mut self,
         request: OutboundRpcRequest,
@@ -437,8 +346,7 @@ impl OutboundRpcs {
     ) -> Result<(), RpcError> {
         let network_context = &self.network_context;
         let peer_id = &self.remote_peer_id;
-
-        // Unpack request.
+        // 拆出请求上下文，后续 request_id 和 pending map 只绑定这一次调用。
         let OutboundRpcRequest {
             protocol_id,
             data: request_data,
@@ -446,8 +354,7 @@ impl OutboundRpcs {
             res_tx: mut application_response_tx,
         } = request;
         let req_len = request_data.len() as u64;
-
-        // Drop the outbound request if the application layer has already canceled.
+        // 上层已经取消等待时直接丢弃，不再占用 writer 队列和 pending map。
         if application_response_tx.is_canceled() {
             counters::rpc_messages(
                 network_context,
@@ -458,8 +365,7 @@ impl OutboundRpcs {
             .inc();
             return Err(RpcError::UnexpectedResponseChannelCancel);
         }
-
-        // Drop new outbound requests if our completion queue is at capacity.
+        // completion queue 达到容量时拒绝新出站请求。
         if self.outbound_rpc_tasks.len() == self.max_concurrent_outbound_rpcs as usize {
             counters::rpc_messages(
                 network_context,
@@ -468,7 +374,7 @@ impl OutboundRpcs {
                 DECLINED_LABEL,
             )
             .inc();
-            // Notify application that their request was dropped due to capacity.
+            // 通知应用层该请求因并发上限被拒绝。
             let err = Err(RpcError::TooManyPending(self.max_concurrent_outbound_rpcs));
             let _ = application_response_tx.send(err);
             return Err(RpcError::TooManyPending(self.max_concurrent_outbound_rpcs));
@@ -484,63 +390,44 @@ impl OutboundRpcs {
             protocol_id,
             peer_id.short_str(),
         );
-
-        // Start timer to collect outbound RPC latency.
         let timer =
             counters::outbound_rpc_request_latency(network_context, protocol_id).start_timer();
-
-        // Enqueue rpc request message onto outbound write queue.
         let message = NetworkMessage::RpcRequest(RpcRequest {
             protocol_id,
             request_id,
             priority: Priority::default(),
             raw_request: Vec::from(request_data.as_ref()),
         });
+
+        // 先进入 per-peer writer 队列，才登记 pending response。若 writer 队列已关闭或背压拒绝，
+        // 该 RPC 不会占用 `pending_outbound_rpcs`，调用方会通过返回错误观察到失败。
         write_reqs_tx.push((), message)?;
-
-        // Update the outbound RPC request metrics
         self.update_outbound_rpc_request_metrics(protocol_id, req_len);
-
-        // Create channel over which response is delivered to outbound_rpc_task.
         let (response_tx, response_rx) = oneshot::channel::<RpcResponse>();
-
-        // Store send-side in the pending map so we can notify outbound_rpc_task
-        // when the rpc response has arrived.
         self.pending_outbound_rpcs
             .insert(request_id, (protocol_id, response_tx));
 
-        // A future that waits for the rpc response with a timeout. We create the
-        // timeout out here to start the timer as soon as we push onto the queue
-        // (as opposed to whenever it first gets polled on the queue).
+        // response_rx 由入站 RpcResponse 消费；application_response_tx 是调用方等待的 oneshot。
+        // 两者任一侧被 drop 都会取消本次 RPC 的后续交接，完成任务会清理 pending map。
         let wait_for_response = self
             .time_service
             .timeout(timeout, response_rx)
-            .map(|result| {
-                // Flatten errors.
-                match result {
-                    Ok(Ok(response)) => Ok(Bytes::from(response.raw_response)),
-                    Ok(Err(oneshot::Canceled)) => Err(RpcError::UnexpectedResponseChannelCancel),
-                    Err(timeout::Elapsed) => Err(RpcError::TimedOut),
-                }
+            .map(|result| match result {
+                Ok(Ok(response)) => Ok(Bytes::from(response.raw_response)),
+                Ok(Err(oneshot::Canceled)) => Err(RpcError::UnexpectedResponseChannelCancel),
+                Err(timeout::Elapsed) => Err(RpcError::TimedOut),
             });
-
-        // A future that waits for the response and sends it to the application.
         let notify_application = async move {
-            // This future will complete if the application layer cancels the request.
             let mut cancellation = application_response_tx.cancellation().fuse();
-            // Pin the response future to the stack so we don't have to box it.
             tokio::pin!(wait_for_response);
 
             futures::select! {
                 maybe_response = wait_for_response => {
-                    // TODO(philiphayes): Clean up RpcError. Effectively need to
-                    // clone here to pass the result up to application layer, but
-                    // RpcError is not currently cloneable.
+                    // TODO(philiphayes): 整理 RpcError 分层；这里实际需要区分本地超时、远端拒绝和通道关闭。
                     let result_copy = match &maybe_response {
                         Ok(response) => Ok(response.len() as u64),
                         Err(err) => Err(RpcError::Error(anyhow!(err.to_string()))),
                     };
-                    // Notify the application of the results.
                     application_response_tx.send(maybe_response).map_err(|_| RpcError::UnexpectedResponseChannelCancel)?;
                     result_copy
                 }
@@ -549,15 +436,14 @@ impl OutboundRpcs {
         };
 
         let outbound_rpc_task = async move {
-            // Always return the request_id so we can garbage collect the
-            // pending_outbound_rpcs map.
+            // 始终返回 request_id，完成处理时用于清理 pending_outbound_rpcs。
             match notify_application.await {
                 Ok(response_len) => {
                     let latency = timer.stop_and_record();
                     (request_id, Ok((latency, response_len)))
                 },
                 Err(err) => {
-                    // don't record
+                    // 失败、取消或超时时不记录成功 latency。
                     timer.stop_and_discard();
                     (request_id, Err(err))
                 },
@@ -568,9 +454,8 @@ impl OutboundRpcs {
         Ok(())
     }
 
-    /// Updates the outbound RPC request metrics (e.g., messages and bytes sent)
+    /// 更新出站 RPC request 的消息数、字节数和应用层出站流量指标。
     fn update_outbound_rpc_request_metrics(&mut self, protocol_id: ProtocolId, data_len: u64) {
-        // Update the metrics for the new RPC request
         counters::rpc_messages(
             &self.network_context,
             REQUEST_LABEL,
@@ -585,34 +470,24 @@ impl OutboundRpcs {
             SENT_LABEL,
         )
         .inc_by(data_len);
-
-        // Update the general network traffic metrics
+        // 同步更新通用网络应用流量指标。
         network_application_outbound_traffic(self.network_context, protocol_id, data_len);
     }
 
-    /// Method for `Peer` actor to drive the pending outbound rpc tasks forward.
-    /// The returned `Future` is a `FusedFuture` so it works correctly in a
-    /// `futures::select!`.
+    /// 供 Peer actor 驱动 pending 出站 RPC 任务；返回 FusedFuture 以兼容 futures::select!。
     pub fn next_completed_request(
         &mut self,
     ) -> impl FusedFuture<Output = (RequestId, Result<(f64, u64), RpcError>)> + '_ {
         self.outbound_rpc_tasks.select_next_some()
     }
 
-    /// Handle a newly completed task from the `self.outbound_rpc_tasks` queue.
-    /// At this point, the application layer's request has already been fulfilled;
-    /// we just need to clean up this request and update some counters.
+    /// 处理出站 RPC completion queue 中已经完成的任务，并清理状态、更新指标。
     pub fn handle_completed_request(
         &mut self,
         request_id: RequestId,
         result: Result<(f64, u64), RpcError>,
     ) {
-        // Remove request_id from pending_outbound_rpcs if not already removed.
-        //
-        // We don't care about the value from `remove` here. If the request
-        // timed-out or was canceled, it will still be in the pending map.
-        // Otherwise, if we received a response for our request, we will have
-        // removed and triggered the oneshot from the pending map, notifying us.
+        // 超时或取消时 request_id 仍可能在 map 中；正常收到响应时已在 handle_inbound_response 中移除。
         let _ = self.pending_outbound_rpcs.remove(&request_id);
 
         let network_context = &self.network_context;
@@ -647,9 +522,7 @@ impl OutboundRpcs {
             },
             Err(error) => {
                 if let RpcError::UnexpectedResponseChannelCancel = error {
-                    // We don't log when the application has dropped the RPC
-                    // response channel because this is often expected (e.g.,
-                    // on state sync subscription requests that timeout).
+                    // 应用层主动 drop 响应通道很常见，例如 state sync subscription 超时。
                     counters::rpc_messages(
                         network_context,
                         REQUEST_LABEL,
@@ -681,15 +554,13 @@ impl OutboundRpcs {
         }
     }
 
-    /// Handle a new inbound `RpcResponse` message. If we have a pending request
-    /// with a matching request id in the `pending_outbound_rpcs` map, this will
-    /// trigger that corresponding task to wake up and complete in
-    /// `handle_completed_request`.
     pub fn handle_inbound_response(&mut self, response: RpcResponse) {
         let network_context = &self.network_context;
         let peer_id = &self.remote_peer_id;
         let request_id = response.request_id;
 
+        // 只有仍在 pending map 中的 request_id 才能完成 RPC。若本地已经超时、调用方已取消、
+        // 或远端发送了未知 request_id，下面的 send 会失败或找不到项，最终只更新取消指标。
         let is_canceled = if let Some((protocol_id, response_tx)) =
             self.pending_outbound_rpcs.remove(&request_id)
         {
@@ -730,9 +601,8 @@ impl OutboundRpcs {
         }
     }
 
-    /// Updates the inbound RPC response metrics (e.g., messages and bytes received)
+    /// 更新入站 RPC response 的消息数、字节数和应用层入站流量指标。
     fn update_inbound_rpc_response_metrics(&self, protocol_id: ProtocolId, data_len: u64) {
-        // Update the metrics for the new RPC response
         counters::rpc_messages(
             &self.network_context,
             RESPONSE_LABEL,
@@ -747,8 +617,7 @@ impl OutboundRpcs {
             RECEIVED_LABEL,
         )
         .inc_by(data_len);
-
-        // Update the general network traffic metrics
+        // 同步更新通用网络应用流量指标。
         network_application_inbound_traffic(self.network_context, protocol_id, data_len);
     }
 }

@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! rand reliable broadcast 的聚合状态。
+//!
+//! 这里把 aug data 签名聚合成 certified aug data，并为 RequestShare multicast 收集 share。
+//! 聚合状态只处理已由网络层验证过的响应，仍会在 `add` 中重复检查 metadata/author 绑定。
+
 use crate::{
     logging::{LogEvent, LogSchema},
     rand::rand_gen::{
@@ -22,6 +27,7 @@ use aptos_types::{
 };
 use std::{collections::HashSet, sync::Arc};
 
+/// 收集 aug data 签名并在投票权达标后生成 certified aug data。
 pub struct AugDataCertBuilder<D> {
     epoch_state: Arc<EpochState>,
     aug_data: AugData<D>,
@@ -66,6 +72,7 @@ impl<S: TShare, D: TAugmentedData> BroadcastStatus<RandMessage<S, D>, RandMessag
     }
 }
 
+/// 跟踪 certified aug data 广播期间尚未 ack 的 validators。
 pub struct CertifiedAugDataAckState {
     validators: Mutex<HashSet<Author>>,
 }
@@ -92,7 +99,7 @@ impl<S: TShare, D: TAugmentedData> BroadcastStatus<RandMessage<S, D>, RandMessag
             "[RandMessage] Unknown author: {}",
             peer
         );
-        // If receive from all validators, stop the reliable broadcast
+        // 如果已经收到所有 validators 的响应，则停止 reliable broadcast。
         if validators_guard.is_empty() {
             Ok(Some(()))
         } else {

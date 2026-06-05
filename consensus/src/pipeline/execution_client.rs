@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! consensus 与执行 pipeline/state sync 之间的客户端桥接。
+//!
+//! `ExecutionProxyClient` 是 epoch manager 调用执行阶段的门面：start epoch 时创建 rand/buffer/secret share
+//! 管理器和 pipeline channel，finalize order 时把 ordered block 送入 buffer manager，reset/end epoch 时通过
+//! oneshot 等待各管理器确认退出。channel 的所有权保存在 `BufferManagerHandle` 中，drop sender 会终止对应后台任务。
+
 use crate::{
     consensus_observer::publisher::consensus_publisher::ConsensusPublisher,
     counters,
@@ -70,7 +76,10 @@ use tokio::select;
 #[allow(clippy::too_many_arguments)]
 #[async_trait::async_trait]
 pub trait TExecutionClient: Send + Sync {
-    /// Initialize the execution phase for a new epoch.
+    /// 为新 epoch 初始化执行阶段。
+    ///
+    /// 调用会创建该 epoch 专属的 buffer manager、随机数/secret share 管理器和 pipeline builder。
+    /// 旧 epoch 的 sender 必须先通过 `end_epoch()` 或 reset 路径释放，避免 ordered block 被送入错误 epoch。
     async fn start_epoch(
         &self,
         maybe_consensus_key: Arc<PrivateKey>,
@@ -88,10 +97,15 @@ pub trait TExecutionClient: Send + Sync {
         highest_committed_round: Round,
     );
 
-    /// This is needed for some DAG tests. Clean this up as a TODO.
+    /// 返回执行 channel，供部分 DAG 测试直接注入 ordered block。
+    ///
+    /// TODO: 将这些测试改为通过正式接口驱动后删除该逃生口。
     fn get_execution_channel(&self) -> Option<UnboundedSender<OrderedBlocks>>;
 
-    /// Send ordered blocks to the real execution phase through the channel.
+    /// 通过 channel 将已排序 block 发送到真实执行阶段。
+    ///
+    /// 发送成功只代表 buffer manager 接管了 ordered block 所有权；执行、pre-commit 和 commit 结果会在后续 pipeline
+    /// 阶段异步产生。
     async fn finalize_order(
         &self,
         blocks: Vec<Arc<PipelinedBlock>>,
@@ -104,24 +118,31 @@ pub trait TExecutionClient: Send + Sync {
         commit_msg: IncomingCommitRequest,
     ) -> Result<()>;
 
-    /// Synchronizes for the specified duration and returns the latest synced
-    /// ledger info. Note: it is possible that state sync may run longer than
-    /// the specified duration (e.g., if the node is very far behind).
+    /// 运行 state sync 指定时长，并返回最新同步到的 ledger info。
+    ///
+    /// 实际同步可能超过请求时长，例如节点落后很多时 state sync 需要完成正在处理的 chunk。同步成功后会 reset
+    /// rand/buffer manager，使 pipeline 从新的 committed round 继续。
     async fn sync_for_duration(
         &self,
         duration: Duration,
     ) -> Result<LedgerInfoWithSignatures, StateSyncError>;
 
-    /// Synchronize to a commit that is not present locally.
+    /// 同步到本地尚未拥有的目标 commit。
+    ///
+    /// 进入 state sync 前先 reset 当前 rand/buffer manager，避免旧 ordered block 在同步过程中继续推进执行。
     async fn sync_to_target(&self, target: LedgerInfoWithSignatures) -> Result<(), StateSyncError>;
 
-    /// Resets the internal state of the rand and buffer managers.
+    /// 重置 rand、secret share 和 buffer manager 的内部状态。
+    ///
+    /// reset 通过 oneshot 等待每个管理器 ACK；发送端 drop 不是唯一关闭机制，调用方必须等待 ACK 才能认为旧任务退出。
     async fn reset(&self, target: &LedgerInfoWithSignatures) -> Result<()>;
 
-    /// Shutdown the current processor at the end of the epoch.
+    /// 在 epoch 结束时关闭当前处理器。
+    ///
+    /// 该调用会移除 handle 中的 sender，并向后台管理器发送 `Stop`；ACK 返回后才释放 execution proxy 的 epoch 状态。
     async fn end_epoch(&self);
 
-    /// Returns a pipeline builder for the current epoch.
+    /// 返回当前 epoch 的 pipeline builder。
     fn pipeline_builder(&self, signer: Arc<ValidatorSigner>) -> PipelineBuilder;
 }
 
@@ -187,7 +208,7 @@ pub struct ExecutionProxyClient {
     self_sender: aptos_channels::UnboundedSender<Event<ConsensusMsg>>,
     network_sender: ConsensusNetworkClient<NetworkClient<ConsensusMsg>>,
     bounded_executor: BoundedExecutor,
-    // channels to buffer manager
+    // 指向当前 epoch buffer/rand/secret share 管理器的 channel 集合，由 reset/end_epoch 负责替换或清空。
     handle: Arc<RwLock<BufferManagerHandle>>,
     rand_storage: Arc<dyn RandStorage<AugmentedData>>,
     consensus_observer_config: ConsensusObserverConfig,
@@ -664,10 +685,10 @@ impl TExecutionClient for ExecutionProxyClient {
             Err(anyhow::anyhow!("Injected error in sync_for_duration").into())
         });
 
-        // Sync for the specified duration
+        // 运行 state sync 一段时间。失败时不重置 pipeline，让调用方按错误路径决定是否重试或升级同步目标。
         let result = self.execution_proxy.sync_for_duration(duration).await;
 
-        // Reset the rand and buffer managers to the new synced round
+        // 同步成功后把 rand 和 buffer manager 重置到最新已同步 round，避免继续处理同步前的旧 block。
         if let Ok(latest_synced_ledger_info) = &result {
             self.reset(latest_synced_ledger_info).await?;
         }
@@ -680,11 +701,10 @@ impl TExecutionClient for ExecutionProxyClient {
             Err(anyhow::anyhow!("Injected error in sync_to_target").into())
         });
 
-        // Reset the rand and buffer managers to the target round
+        // 先把 rand 和 buffer manager 重置到目标 round，再交给 state sync 拉取缺失 commit。
         self.reset(&target).await?;
 
-        // TODO: handle the state sync error (e.g., re-push the ordered
-        // blocks to the buffer manager when it's reset but sync fails).
+        // TODO: 处理 state sync 错误，例如 reset 已完成但同步失败时，是否需要把 ordered blocks 重新推回 buffer manager。
         self.execution_proxy.sync_to_target(target).await
     }
 
@@ -727,7 +747,7 @@ impl TExecutionClient for ExecutionProxyClient {
         }
 
         if let Some(mut reset_tx) = reset_tx_to_buffer_manager {
-            // reset execution phase and commit phase
+            // reset execution phase 和 commit phase；ACK 返回前，调用方不能继续投递新的 ordered block。
             let (tx, rx) = oneshot::channel::<ResetAck>();
             reset_tx
                 .send(ResetRequest {

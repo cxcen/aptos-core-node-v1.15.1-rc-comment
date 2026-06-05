@@ -5,14 +5,15 @@ use crate::vote::Vote;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Data structure for safety rules to ensure consensus safety.
+/// SafetyRules 持久化的共识安全状态。
+/// 这些 round 单调字段限制验证者在 epoch 内的投票和 timeout 签名，避免回退到不安全分叉。
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize, Clone, Default)]
 pub struct SafetyData {
     pub epoch: u64,
     pub last_voted_round: u64,
-    // highest 2-chain round, used for 3-chain
+    // 最高 2-chain round，供 3-chain 安全规则使用。
     pub preferred_round: u64,
-    // highest 1-chain round, used for 2-chain
+    // 最高 1-chain round，供 2-chain 安全规则使用。
     #[serde(default)]
     pub one_chain_round: u64,
     pub last_vote: Option<Vote>,

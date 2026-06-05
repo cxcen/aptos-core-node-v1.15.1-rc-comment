@@ -1,7 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Convenience Network API for Aptos
+//! NetworkProvider 把 PeerManager 的原始连接事件和协议消息整理成应用可消费的
+//! `NetworkEvent`/`NetworkSender`。它负责按协议分发 DirectSend、RPC 和连接通知，
+//! 并在应用通道满时体现背压或丢弃语义。
 
 pub use crate::protocols::rpc::error::RpcError;
 use crate::{
@@ -30,19 +32,15 @@ use std::{cmp::min, fmt::Debug, future, marker::PhantomData, pin::Pin, sync::Arc
 pub trait Message: DeserializeOwned + Serialize {}
 impl<T: DeserializeOwned + Serialize> Message for T {}
 
-/// Events received by network clients in a validator
+/// validator 内网络客户端收到的应用事件。
 ///
-/// We assume here that for every consumer of this API there's a singleton message type, `TMessage`,
-/// which encapsulates all the messages and RPCs that are received by that consumer.
-/// This struct is received by application code after a message of bytes has been deserialized
-/// into the application code's TMessage struct type.
+/// 每个使用方通常会定义一个聚合消息类型 `TMessage`，封装该模块会接收的 direct-send
+/// 消息和 RPC 请求。网络层在交给应用前会先按 ProtocolId 反序列化到该类型。
 #[derive(Debug)]
 pub enum Event<TMessage> {
-    /// New inbound direct-send message from peer.
+    /// 来自 peer 的入站 direct-send 消息。
     Message(PeerId, TMessage),
-    /// New inbound rpc request. The request is fulfilled by sending the
-    /// serialized response `Bytes` over the `oneshot::Sender`, where the network
-    /// layer will handle sending the response over-the-wire.
+    /// 来自 peer 的入站 RPC 请求；应用通过 oneshot 发送序列化响应，由网络层写回 wire。
     RpcRequest(
         PeerId,
         TMessage,
@@ -51,13 +49,13 @@ pub enum Event<TMessage> {
     ),
 }
 
-/// impl PartialEq for simpler testing
+/// 为测试实现 PartialEq，RPC 响应 sender 不参与比较。
 impl<TMessage: PartialEq> PartialEq for Event<TMessage> {
     fn eq(&self, other: &Event<TMessage>) -> bool {
         use Event::*;
         match (self, other) {
             (Message(pid1, msg1), Message(pid2, msg2)) => pid1 == pid2 && msg1 == msg2,
-            // ignore oneshot::Sender in comparison
+            // oneshot::Sender 没有有意义的值相等语义，比较时忽略。
             (RpcRequest(pid1, msg1, proto1, _), RpcRequest(pid2, msg2, proto2, _)) => {
                 pid1 == pid2 && msg1 == msg2 && proto1 == proto2
             },
@@ -66,12 +64,12 @@ impl<TMessage: PartialEq> PartialEq for Event<TMessage> {
     }
 }
 
-/// Configuration needed for the client side of AptosNet applications
+/// AptosNet 应用客户端侧注册所需配置。
 #[derive(Clone)]
 pub struct NetworkClientConfig {
-    /// Direct send protocols for the application (sorted by preference, highest to lowest)
+    /// direct-send 协议偏好，按从高到低排序。
     pub direct_send_protocols_and_preferences: Vec<ProtocolId>,
-    /// RPC protocols for the application (sorted by preference, highest to lowest)
+    /// RPC 协议偏好，按从高到低排序。
     pub rpc_protocols_and_preferences: Vec<ProtocolId>,
 }
 
@@ -87,14 +85,14 @@ impl NetworkClientConfig {
     }
 }
 
-/// Configuration needed for the service side of AptosNet applications
+/// AptosNet 应用服务端侧注册所需配置。
 #[derive(Clone)]
 pub struct NetworkServiceConfig {
-    /// Direct send protocols for the application (sorted by preference, highest to lowest)
+    /// direct-send 协议偏好，按从高到低排序。
     pub direct_send_protocols_and_preferences: Vec<ProtocolId>,
-    /// RPC protocols for the application (sorted by preference, highest to lowest)
+    /// RPC 协议偏好，按从高到低排序。
     pub rpc_protocols_and_preferences: Vec<ProtocolId>,
-    /// The inbound queue config (from the network to the application)
+    /// 从网络层送往应用层的入站队列配置。
     pub inbound_queue_config: aptos_channel::Config,
 }
 
@@ -112,8 +110,7 @@ impl NetworkServiceConfig {
     }
 }
 
-/// Configuration needed for AptosNet applications to register with the network
-/// builder. Supports client and service side.
+/// 应用向 network builder 注册时使用的完整配置，包含 client 和 service 两侧。
 #[derive(Clone)]
 pub struct NetworkApplicationConfig {
     pub network_client_config: NetworkClientConfig,
@@ -136,8 +133,7 @@ impl NetworkApplicationConfig {
 pub struct ReceivedMessage {
     pub message: NetworkMessage,
     pub sender: PeerNetworkId,
-
-    // unix microseconds
+    /// 收到消息时的 Unix 微秒时间戳。
     pub receive_timestamp_micros: u64,
 
     pub rpc_replier: Option<Arc<oneshot::Sender<Result<Bytes, RpcError>>>>,
@@ -158,10 +154,8 @@ impl ReceivedMessage {
         match &self.message {
             NetworkMessage::Error(_e) => None,
             NetworkMessage::RpcRequest(req) => Some(req.protocol_id),
-            NetworkMessage::RpcResponse(_response) => {
-                // design of RpcResponse lacking ProtocolId requires global rpc counter (or at least per-peer) and requires reply matching globally or per-peer
-                None
-            },
+            // RpcResponse 本身不携带 ProtocolId，只能通过 request id 在 RPC 层匹配。
+            NetworkMessage::RpcResponse(_response) => None,
             NetworkMessage::DirectSendMsg(msg) => Some(msg.protocol_id),
         }
     }
@@ -183,20 +177,20 @@ impl PartialEq for ReceivedMessage {
             && (self.sender == other.sender)
     }
 }
-
-/// A `Stream` of `Event<TMessage>` from the lower network layer to an upper
-/// network application that deserializes inbound network direct-send and rpc
-/// messages into `TMessage`. Inbound messages that fail to deserialize are logged
-/// and dropped.
 #[pin_project]
 pub struct NetworkEvents<TMessage> {
+    /// 已合成的应用事件 stream。
+    ///
+    /// 反序列化任务可能在 blocking pool 中完成；该字段被 pin 后直接委托 `poll_next`，
+    /// wake 注册由内部 stream 负责。
     #[pin]
     event_stream: Pin<Box<dyn Stream<Item = Event<TMessage>> + Send + Sync + 'static>>,
+    /// 记录底层 stream 是否已经返回 `None`。
+    ///
+    /// 一旦结束，后续 poll 必须稳定返回 `None`，避免调用方在 fused 语义上看到重复唤醒。
     done: bool,
     _marker: PhantomData<TMessage>,
 }
-
-/// Trait specifying the signature for `new()` `NetworkEvents`
 pub trait NewNetworkEvents {
     fn new(
         peer_mgr_notifs_rx: aptos_channel::Receiver<(PeerId, ProtocolId), ReceivedMessage>,
@@ -211,7 +205,7 @@ impl<TMessage: Message + Send + Sync + 'static> NewNetworkEvents for NetworkEven
         max_parallel_deserialization_tasks: Option<usize>,
         allow_out_of_order_delivery: bool,
     ) -> Self {
-        // Determine the number of parallel deserialization tasks to use
+        // 没有显式配置时只使用单个反序列化任务，默认保持接收顺序。
         let max_parallel_deserialization_tasks = max_parallel_deserialization_tasks.unwrap_or(1);
 
         let data_event_stream = peer_mgr_notifs_rx.map(|notification| {
@@ -221,12 +215,14 @@ impl<TMessage: Message + Send + Sync + 'static> NewNetworkEvents for NetworkEven
         let data_event_stream: Pin<
             Box<dyn Stream<Item = Event<TMessage>> + Send + Sync + 'static>,
         > = if allow_out_of_order_delivery {
+            // 允许乱序时，先完成的反序列化结果可以先交付，用于降低慢消息阻塞。
             Box::pin(
                 data_event_stream
                     .buffer_unordered(max_parallel_deserialization_tasks)
                     .filter_map(|res| future::ready(res.expect("JoinError from spawn blocking"))),
             )
         } else {
+            // 默认保持网络接收顺序，避免同一 peer/protocol 的消息因反序列化耗时不同而重排。
             Box::pin(
                 data_event_stream
                     .buffered(max_parallel_deserialization_tasks)
@@ -250,6 +246,9 @@ impl<TMessage> Stream for NetworkEvents<TMessage> {
         if *this.done {
             return Poll::Ready(None);
         }
+
+        // `event_stream` 已经被 pin 投影，直接把 poll/wake 委托给内部 stream。这里不缓存
+        // `Pending`，只在首次看到 `None` 时锁定结束状态。
         let item = ready!(this.event_stream.poll_next(context));
         if item.is_none() {
             *this.done = true;
@@ -269,8 +268,7 @@ fn unix_micros() -> u64 {
         .as_micros() as u64
 }
 
-/// Deserialize inbound direct send and rpc messages into the application `TMessage`
-/// type, logging and dropping messages that fail to deserialize.
+/// 将入站 direct-send/RPC 的字节消息反序列化为应用类型；反序列化失败时记录并丢弃。
 fn received_message_to_event<TMessage: Message>(
     message: ReceivedMessage,
 ) -> Option<Event<TMessage>> {
@@ -299,7 +297,7 @@ fn received_message_to_event<TMessage: Message>(
     }
 }
 
-/// Converts a `SerializedRequest` into a network `Event` for sending to other nodes
+/// 将实现 IncomingRequest 的 wire request 转成应用层消息。
 fn request_to_network_event<TMessage: Message, Request: IncomingRequest>(
     peer_id: PeerId,
     request: &Request,
@@ -326,19 +324,10 @@ impl<TMessage> FusedStream for NetworkEvents<TMessage> {
     }
 }
 
-/// `NetworkSender` is the generic interface from upper network applications to
-/// the lower network layer. It provides the full API for network applications,
-/// including sending direct-send messages, sending rpc requests, as well as
-/// dialing or disconnecting from peers and updating the list of accepted public
-/// keys.
+/// 上层网络应用调用底层网络的通用发送接口。
 ///
-/// `NetworkSender` is in fact a thin wrapper around a `PeerManagerRequestSender`, which in turn is
-/// a thin wrapper on `aptos_channel::Sender<(PeerId, ProtocolId), PeerManagerRequest>`,
-/// mostly focused on providing a more ergonomic API. However, network applications will usually
-/// provide their own thin wrapper around `NetworkSender` that narrows the API to the specific
-/// interface they need.
-///
-/// Provide Protobuf wrapper over `[peer_manager::PeerManagerRequestSender]`
+/// NetworkSender 是 PeerManagerRequestSender 和 ConnectionRequestSender 的薄封装，提供
+/// direct-send、RPC、拨号和断连等更符合应用使用习惯的 API。
 #[derive(Clone, Debug)]
 pub struct NetworkSender<TMessage> {
     peer_mgr_reqs_tx: PeerManagerRequestSender,
@@ -346,7 +335,7 @@ pub struct NetworkSender<TMessage> {
     _marker: PhantomData<TMessage>,
 }
 
-/// Trait specifying the signature for `new()` `NetworkSender`s
+/// NetworkSender 构造函数的统一 trait 约束。
 pub trait NewNetworkSender {
     fn new(
         peer_mgr_reqs_tx: PeerManagerRequestSender,
@@ -368,15 +357,13 @@ impl<TMessage> NewNetworkSender for NetworkSender<TMessage> {
 }
 
 impl<TMessage> NetworkSender<TMessage> {
-    /// Request that a given Peer be dialed at the provided `NetworkAddress` and
-    /// synchronously wait for the request to be performed.
+    /// 请求 PeerManager 拨号指定 peer，并等待请求执行完成。
     pub async fn dial_peer(&self, peer: PeerId, addr: NetworkAddress) -> Result<(), NetworkError> {
         self.connection_reqs_tx.dial_peer(peer, addr).await?;
         Ok(())
     }
 
-    /// Request that a given Peer be disconnected and synchronously wait for the request to be
-    /// performed.
+    /// 请求 PeerManager 断开指定 peer，并等待请求执行完成。
     pub async fn disconnect_peer(
         &self,
         peer: PeerId,
@@ -390,8 +377,7 @@ impl<TMessage> NetworkSender<TMessage> {
 }
 
 impl<TMessage: Message + Send + 'static> NetworkSender<TMessage> {
-    /// Send a protobuf message to a single recipient. Provides a wrapper over
-    /// `[peer_manager::PeerManagerRequestSender::send_to]`.
+    /// 序列化应用消息并发送给单个接收方。
     pub fn send_to(
         &self,
         recipient: PeerId,
@@ -402,7 +388,7 @@ impl<TMessage: Message + Send + 'static> NetworkSender<TMessage> {
         self.send_to_raw(recipient, protocol, mdata)
     }
 
-    /// Sends a raw message to a single recipient
+    /// 发送已经序列化好的 raw message 给单个接收方。
     pub fn send_to_raw(
         &self,
         recipient: PeerId,
@@ -414,24 +400,21 @@ impl<TMessage: Message + Send + 'static> NetworkSender<TMessage> {
         Ok(())
     }
 
-    /// Send a protobuf message to a many recipients. Provides a wrapper over
-    /// `[peer_manager::PeerManagerRequestSender::send_to_many]`.
+    /// 序列化应用消息并发送给多个接收方。
     pub fn send_to_many(
         &self,
         recipients: impl Iterator<Item = PeerId>,
         protocol: ProtocolId,
         message: TMessage,
     ) -> Result<(), NetworkError> {
-        // Serialize message.
+        // 只序列化一次，再由 PeerManager fan out 给多个接收方。
         let mdata = protocol.to_bytes(&message)?.into();
         self.peer_mgr_reqs_tx
             .send_to_many(recipients, protocol, mdata)?;
         Ok(())
     }
 
-    /// Send a protobuf rpc request to a single recipient while handling
-    /// serialization and deserialization of the request and response respectively.
-    /// Assumes that the request and response both have the same message type.
+    /// 发送 RPC 请求并把响应反序列化为同一个应用消息类型。
     pub async fn send_rpc(
         &self,
         recipient: PeerId,
@@ -439,19 +422,16 @@ impl<TMessage: Message + Send + 'static> NetworkSender<TMessage> {
         req_msg: TMessage,
         timeout: Duration,
     ) -> Result<TMessage, RpcError> {
-        // Serialize the request using a blocking task
+        // 序列化可能较重，放到 blocking pool 中避免阻塞 async executor。
         let req_data = tokio::task::spawn_blocking(move || protocol.to_bytes(&req_msg))
             .await??
             .into();
-
-        // Send the request and wait for the response
+        // 发送请求并等待 raw 响应。
         self.send_rpc_raw(recipient, protocol, req_data, timeout)
             .await
     }
 
-    /// Send a protobuf rpc request to a single recipient while handling
-    /// serialization and deserialization of the request and response respectively.
-    /// Assumes that the request and response both have the same message type.
+    /// 发送已经序列化好的 RPC 请求，并将 raw 响应反序列化为应用消息类型。
     pub async fn send_rpc_raw(
         &self,
         recipient: PeerId,
@@ -459,25 +439,23 @@ impl<TMessage: Message + Send + 'static> NetworkSender<TMessage> {
         req_msg: Bytes,
         timeout: Duration,
     ) -> Result<TMessage, RpcError> {
-        // Send the request and wait for the response
+        // 通过 PeerManager 发送请求并等待对应 RpcResponse。
         let res_data = self
             .peer_mgr_reqs_tx
             .send_rpc(recipient, protocol, req_msg, timeout)
             .await?;
-
-        // Deserialize the response using a blocking task
+        // 反序列化可能较重，放到 blocking pool 中执行。
         let res_msg = tokio::task::spawn_blocking(move || protocol.from_bytes(&res_data)).await??;
         Ok(res_msg)
     }
 }
 
-/// Generalized functionality for any request across `DirectSend` and `Rpc`.
+/// DirectSend 和 RPC 请求共用的序列化请求接口。
 pub trait SerializedRequest {
     fn protocol_id(&self) -> ProtocolId;
     fn data(&self) -> &Bytes;
 
-    /// Converts the `SerializedMessage` into its deserialized version of `TMessage` based on the
-    /// `ProtocolId`.  See: [`ProtocolId::from_bytes`]
+    /// 根据 ProtocolId 把请求字节反序列化为应用消息类型。
     fn to_message<TMessage: DeserializeOwned>(&self) -> anyhow::Result<TMessage> {
         self.protocol_id().from_bytes(self.data())
     }

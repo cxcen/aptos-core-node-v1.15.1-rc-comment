@@ -21,8 +21,11 @@ mod aptosdb_test;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod test_helper;
 
-/// This holds a handle to the underlying DB responsible for physical storage and provides APIs for
-/// access to the core Aptos data structures.
+/// Aptos 物理存储的顶层句柄。
+///
+/// `AptosDB` 聚合 ledger DB、state KV、state merkle、event、transaction store 和 pruner。
+/// 读接口从这些底层列族组合出 Aptos 的核心数据结构；写接口必须按版本连续推进，并通过 writer
+/// 锁防止多个 pre-commit 或多个 commit 同时交错写入同一条存储时间线。
 pub struct AptosDB {
     pub(crate) ledger_db: Arc<LedgerDb>,
     pub(crate) hot_state_kv_db: Option<Arc<StateKvDb>>,
@@ -32,20 +35,26 @@ pub struct AptosDB {
     pub(crate) transaction_store: Arc<TransactionStore>,
     ledger_pruner: LedgerPrunerManager,
     _rocksdb_property_reporter: RocksdbPropertyReporter,
-    /// This is just to detect concurrent calls to `pre_commit_ledger()`
+    /// 检测并拒绝并发 `pre_commit_ledger()`。
+    ///
+    /// 该锁不是为了保护所有 RocksDB 写入的互斥，而是作为提交协议防线：同一时刻只能有一个
+    /// pre-commit 序列推进 buffered state 和各列族版本。
     pre_commit_lock: std::sync::Mutex<()>,
-    /// This is just to detect concurrent calls to `commit_ledger()`
+    /// 检测并拒绝并发 `commit_ledger()`。
+    ///
+    /// commit 可与 pre-commit 并行，但两个 commit 不能同时推进 metadata、ledger info 和 pruner
+    /// 目标，否则 synced/committed 版本可能乱序。
     commit_lock: std::sync::Mutex<()>,
     update_subscriber: Option<Sender<(Instant, Version)>>,
 }
 
-// DbReader implementations and private functions used by them.
+// `DbReader` 的实现以及它依赖的私有读辅助函数。
 mod aptosdb_reader;
-// DbWriter implementations and private functions used by them.
+// `DbWriter` 的实现以及它依赖的私有写辅助函数。
 mod aptosdb_writer;
-// Other private methods.
+// 读写接口之外的内部构造、恢复和维护方法。
 mod aptosdb_internal;
-// Testonly methods.
+// 仅测试、fuzzing 或 consensus-only 性能测试使用的辅助方法。
 #[cfg(any(test, feature = "fuzzing", feature = "consensus-only-perf-test"))]
 mod aptosdb_testonly;
 
@@ -185,12 +194,19 @@ impl AptosDB {
         Ok(())
     }
 
-    /// Gets an instance of `BackupHandler` for data backup purpose.
+    /// 创建备份读取句柄。
+    ///
+    /// 返回的 `BackupHandler` 持有 state store 和 ledger DB 的 `Arc`，可在调用方生命周期内独立读取
+    /// 快照和账本数据；它不拥有写入权限，也不改变 pruner 进度。
     pub fn get_backup_handler(&self) -> BackupHandler {
         BackupHandler::new(Arc::clone(&self.state_store), Arc::clone(&self.ledger_db))
     }
 
-    /// Creates new physical DB checkpoint in directory specified by `path`.
+    /// 在指定目录创建物理 DB checkpoint。
+    ///
+    /// checkpoint 会分别覆盖 ledger、state KV、hot state KV、state merkle 和 hot state merkle。
+    /// 调用方必须确保源 DB 路径稳定且目标目录可写；该函数只创建 RocksDB checkpoint，不推进任何
+    /// ledger version。
     pub fn create_checkpoint(db_path: impl AsRef<Path>, cp_path: impl AsRef<Path>) -> Result<()> {
         let start = Instant::now();
 

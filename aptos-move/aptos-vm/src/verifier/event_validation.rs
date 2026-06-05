@@ -32,9 +32,10 @@ fn metadata_validation_error(msg: &str) -> VMError {
         .finish(Location::Undefined)
 }
 
-/// Validate event metadata on modules one by one:
-/// * Extract the event metadata
-/// * Verify all changes are compatible upgrades (existing event attributes cannot be removed)
+/// 逐个模块校验 event metadata。
+///
+/// 校验会提取新模块的 event metadata，检查 `emit` 调用和 `#[event]` 标记是否匹配，并确认升级兼容：
+/// 已存在的 event attribute 不能被移除。该 verifier 只拒绝非法模块发布，不提交模块。
 pub(crate) fn validate_module_events(
     features: &Features,
     module_storage: &impl ModuleStorage,
@@ -47,13 +48,11 @@ pub(crate) fn validate_module_events(
             |metadata| extract_event_metadata(&metadata),
         )?;
 
-        // Check all the emit calls have the correct struct with event attribute.
+        // 检查所有 `emit` 调用的结构体都带有正确 event attribute。
         validate_emit_calls(&new_event_structs, new_module)?;
 
-        // INVARIANT:
-        //   No need to charge gas for module access: this function fetches the old version of the
-        //   module which has been already charged when publish request was processed first (if
-        //   such old version exists).
+        // 不变量：这里无需为模块访问额外计 gas。本函数读取的是旧版本模块；若旧版本存在，
+        // 在首次处理 publish request 时已经完成相关计费。
         if features.is_lazy_loading_enabled() {
             traversal_context
                 .check_is_special_or_visited(new_module.address(), new_module.name())
@@ -63,13 +62,13 @@ pub(crate) fn validate_module_events(
         let old_module_metadata_if_exists = module_storage
             .unmetered_get_deserialized_module(new_module.address(), new_module.name())?
             .and_then(|module| {
-                // TODO(loader_v2): We can optimize this to fetch metadata directly.
+                // TODO(loader_v2)：可优化为直接读取 metadata。
                 get_metadata_from_compiled_code(module.as_ref())
             });
         if let Some(metadata) = old_module_metadata_if_exists {
             let original_event_structs = extract_event_metadata(&metadata)?;
             for member in original_event_structs {
-                // Fail if we see a removal of an event attribute.
+                // event attribute 被移除时拒绝升级。
                 if !new_event_structs.remove(&member) {
                     metadata_validation_err("Invalid change in event attributes")?;
                 }
@@ -79,21 +78,22 @@ pub(crate) fn validate_module_events(
     Ok(())
 }
 
-/// Validate all the `0x1::event::emit` calls have the struct defined in the same module with event
-/// attribute. Note that this function checks regular calls, e.g.
+/// 校验所有 `0x1::event::emit` 调用都使用同一模块内定义且带 event attribute 的结构体。
+///
+/// 该函数会检查普通调用，例如：
 ///
 /// ```move
-/// // Here, `Event` must be defined in the same module.
+/// // 这里 `Event` 必须定义在同一模块中。
 /// 0x1::event::emit<Event>();
 /// ```
 ///
-/// as well as calls via closures:
+/// 也会检查闭包中的调用：
 ///
 /// ```move
-/// // Both are allowed only if `Event` is defined in the same module.
+/// // 只有 `Event` 定义在同一模块中时，下面两个调用才允许。
 /// let f = || 0x1::event::emit<Event>();
 /// let g = {
-///    // ... some Move code ...
+///    // ... 其他 Move 代码 ...
 ///    0x1::event::emit<Event>();
 /// }
 /// ```
@@ -140,11 +140,10 @@ pub(crate) fn validate_emit_calls(
                             ),
                         }?;
                     },
-                    // Note: If a closure is packed, it cannot be 0x1::event::emit, but the lifted
-                    // lambda body may contain the emit function, and so will match the case above.
-                    // For all other instructions, no validation. We specifically do a full match
-                    // here to ensure that when a new bytecode gets added, compiler complains and
-                    // the validation pass is revisited.
+                    // 注意：被 pack 的 closure 本身不可能是 `0x1::event::emit`，但提升后的
+                    // lambda body 可能包含 emit 函数，因此会匹配上面的分支。
+                    // 其他指令无需校验。这里显式完整匹配，是为了新增 bytecode 时让编译器提醒
+                    // 重新审视该校验 pass。
                     PackClosure(_, _)
                     | VecPack(_, _)
                     | VecLen(_)
@@ -254,7 +253,7 @@ pub(crate) fn validate_emit_calls(
     Ok(())
 }
 
-/// Given a module id extract all event metadata
+/// 从模块 metadata 中提取所有 event metadata。
 pub(crate) fn extract_event_metadata(
     metadata: &RuntimeModuleMetadataV1,
 ) -> VMResult<HashSet<String>> {
@@ -269,25 +268,26 @@ pub(crate) fn extract_event_metadata(
     Ok(event_structs)
 }
 
-/// Returns an error if the script uses 0x1::event::emit function (whether as a direct call, or as
-/// a closure). Note that this is not overly restrictive: even a callback to emit an event cannot
-/// be passed, i.e. the following script should fail:
+/// 如果 script 使用 `0x1::event::emit`，则返回错误。
+///
+/// 直接调用和闭包调用都会被拒绝。该限制并不过度：即使只是传入一个会发出 event 的 callback
+/// 也不允许，例如下面脚本应失败：
 ///
 /// ```move
 /// script {
 ///   fun main() {
 ///     let f = |e| {
-///       // ... do something here ...
+///       // ... 执行其他逻辑 ...
 ///       0x1::event::emit(e);
 ///     }
 ///
-///     // This call creates an event and calls `f` on it.
+///     // 该调用创建 event 并对它调用 `f`。
 ///     0x123::some_module::some_function(f);
 ///   }
 /// }
 /// ```
 ///
-/// This is ok to fail here, as event emission should be done by the module where event is defined.
+/// event emission 应由定义 event 的模块完成，因此在这里拒绝 script 直接或间接 emit 是合理的。
 pub(crate) fn verify_no_event_emission_in_compiled_script(script: &CompiledScript) -> VMResult<()> {
     for func_handle in &script.function_handles {
         if is_event_emit_call(BinaryIndexedView::Script(script), func_handle) {
@@ -299,7 +299,7 @@ pub(crate) fn verify_no_event_emission_in_compiled_script(script: &CompiledScrip
     Ok(())
 }
 
-/// Returns true if the handle corresponds to `0x1::event::emit` function call.
+/// 若函数句柄对应 `0x1::event::emit` 调用，则返回 true。
 fn is_event_emit_call(view: BinaryIndexedView, func_handle: &FunctionHandle) -> bool {
     let module_handle = view.module_handle_at(func_handle.module);
     let module_addr = view.address_identifier_at(module_handle.address);

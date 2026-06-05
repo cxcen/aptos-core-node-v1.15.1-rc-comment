@@ -47,7 +47,7 @@ pub enum LogEvent {
     Timeout,
     Vote,
     VoteNIL,
-    // log events related to randomness generation
+    // randomness generation 相关日志事件。
     BroadcastRandShare,
     ReceiveProactiveRandShare,
     ReceiveReactiveRandShare,
@@ -55,12 +55,12 @@ pub enum LogEvent {
     ReceiveAugData,
     BroadcastCertifiedAugData,
     ReceiveCertifiedAugData,
-    // optimistic proposal
+    // optimistic proposal 相关日志事件。
     OptPropose,
     NetworkReceiveOptProposal,
     ReceiveOptProposal,
     ProcessOptProposal,
-    // secret sharing events
+    // secret sharing 相关日志事件。
     ReceiveSecretShare,
     BroadcastSecretShare,
     ReceiveReactiveSecretShare,

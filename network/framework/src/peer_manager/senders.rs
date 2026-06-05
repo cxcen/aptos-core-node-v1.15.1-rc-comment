@@ -1,6 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! PeerManager sender 是应用和内部 actor 访问 PeerManager 的轻量封装。clone sender 只复制
+//! channel 发送端，适合多个协议组件共享；请求只有进入 PeerManager 队列后才算被本地网络栈
+//! 接收，DirectSend 不承诺远端送达，RPC 还必须等待响应 oneshot 或超时。
+
 use crate::{
     peer::DisconnectReason,
     peer_manager::{types::PeerManagerRequest, ConnectionRequest, PeerManagerError},
@@ -16,31 +20,27 @@ use bytes::Bytes;
 use futures::channel::oneshot;
 use std::time::Duration;
 
-/// Convenience wrapper which makes it easy to issue communication requests and await the responses
-/// from PeerManager.
+/// PeerManager 请求发送端的便捷封装，便于应用发起通信并等待响应。
 #[derive(Clone, Debug)]
 pub struct PeerManagerRequestSender {
     inner: aptos_channel::Sender<(PeerId, ProtocolId), PeerManagerRequest>,
 }
 
-/// Convenience wrapper which makes it easy to issue connection requests and await the responses
-/// from PeerManager.
+/// PeerManager 连接请求发送端的便捷封装，便于应用发起拨号/断连并等待响应。
 #[derive(Clone, Debug)]
 pub struct ConnectionRequestSender {
     inner: aptos_channel::Sender<PeerId, ConnectionRequest>,
 }
 
 impl PeerManagerRequestSender {
-    /// Construct a new PeerManagerRequestSender with a raw channel::Sender
+    /// 用原始 aptos_channel sender 构造 PeerManagerRequestSender。
     pub fn new(inner: aptos_channel::Sender<(PeerId, ProtocolId), PeerManagerRequest>) -> Self {
         Self { inner }
     }
 
-    /// Send a fire-and-forget direct-send message to remote peer.
+    /// 向远端 peer 发送 fire-and-forget direct-send 消息。
     ///
-    /// The function returns when the message has been enqueued on the network actor's event queue.
-    /// It therefore makes no reliable delivery guarantees. An error is returned if the event queue
-    /// is unexpectedly shutdown.
+    /// 方法在消息进入本地网络 actor 队列后返回，不提供远端可靠送达保证；队列关闭时返回错误。
     pub fn send_to(
         &self,
         peer_id: PeerId,
@@ -54,17 +54,10 @@ impl PeerManagerRequestSender {
         Ok(())
     }
 
-    /// Send the _same_ message to many recipients using the direct-send protocol.
+    /// 使用 direct-send 协议把同一份消息发送给多个接收方。
     ///
-    /// This method is an optimization so that we can avoid serializing and
-    /// copying the same message many times when we want to sent a single message
-    /// to many peers. Note that the `Bytes` the messages is serialized into is a
-    /// ref-counted byte buffer, so we can avoid excess copies as all direct-sends
-    /// will share the same underlying byte buffer.
-    ///
-    /// The function returns when all send requests have been enqueued on the network
-    /// actor's event queue. It therefore makes no reliable delivery guarantees.
-    /// An error is returned if the event queue is unexpectedly shutdown.
+    /// `Bytes` 是引用计数字节缓冲区，fan out 时可避免为每个 peer 重复拷贝 payload。
+    /// 方法在所有发送请求进入本地队列后返回，不提供远端可靠送达保证。
     pub fn send_to_many(
         &self,
         recipients: impl Iterator<Item = PeerId>,
@@ -73,10 +66,7 @@ impl PeerManagerRequestSender {
     ) -> Result<(), PeerManagerError> {
         let msg = Message { protocol_id, mdata };
         for recipient in recipients {
-            // We return `Err` early here if the send fails. Since sending will
-            // only fail if the queue is unexpectedly shutdown (i.e., receiver
-            // dropped early), we know that we can't make further progress if
-            // this send fails.
+            // 发送失败通常意味着 PeerManager 队列已关闭，此时继续 fan out 没有意义，直接返回错误。
             self.inner.push(
                 (recipient, protocol_id),
                 PeerManagerRequest::SendDirectSend(recipient, msg.clone()),
@@ -85,7 +75,7 @@ impl PeerManagerRequestSender {
         Ok(())
     }
 
-    /// Sends a unary RPC to a remote peer and waits to either receive a response or times out.
+    /// 向远端 peer 发送 unary RPC，并等待响应或超时。
     pub async fn send_rpc(
         &self,
         peer_id: PeerId,
@@ -93,6 +83,8 @@ impl PeerManagerRequestSender {
         req: Bytes,
         timeout: Duration,
     ) -> Result<Bytes, RpcError> {
+        // 调用方等待的是这个 oneshot，而不是 PeerManager 队列本身。请求进入队列后仍可能因为
+        // 连接关闭、RPC 超时或调用方取消而失败；这些结果都通过 `res_rx.await` 汇合。
         let (res_tx, res_rx) = oneshot::channel();
         let request = OutboundRpcRequest {
             protocol_id,
@@ -109,7 +101,7 @@ impl PeerManagerRequestSender {
 }
 
 impl ConnectionRequestSender {
-    /// Construct a new ConnectionRequestSender with a raw aptos_channel::Sender
+    /// 用原始 aptos_channel sender 构造 ConnectionRequestSender。
     pub fn new(inner: aptos_channel::Sender<PeerId, ConnectionRequest>) -> Self {
         Self { inner }
     }
@@ -119,6 +111,8 @@ impl ConnectionRequestSender {
         peer: PeerId,
         addr: NetworkAddress,
     ) -> Result<(), PeerManagerError> {
+        // dial 请求由 transport handler 异步完成；oneshot sender 随请求穿过 PeerManager，
+        // 在拨号成功、失败或 PeerManager 已关闭时把结果交回调用方。
         let (oneshot_tx, oneshot_rx) = oneshot::channel();
         self.inner
             .push(peer, ConnectionRequest::DialPeer(peer, addr, oneshot_tx))?;

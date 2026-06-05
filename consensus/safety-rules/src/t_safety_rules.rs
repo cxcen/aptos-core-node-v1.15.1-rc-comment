@@ -16,44 +16,46 @@ use aptos_types::{
     ledger_info::{LedgerInfo, LedgerInfoWithSignatures},
 };
 
-/// Interface for SafetyRules
+/// SafetyRules 对外暴露的签名与状态查询接口。
+///
+/// 实现方持有 consensus 私钥，调用方只能通过这些方法请求签名；每个签名入口都应先完成对应的
+/// epoch、round、QC/TC 和本地持久化状态检查。
 pub trait TSafetyRules {
-    /// Provides the internal state of SafetyRules for monitoring / debugging purposes. This does
-    /// not include sensitive data like private keys.
+    /// 返回 SafetyRules 内部状态的公开视图，供监控和调试使用。
+    /// 该视图不包含私钥等敏感数据。
     fn consensus_state(&mut self) -> Result<ConsensusState, Error>;
 
-    /// Initialize SafetyRules using an Epoch ending LedgerInfo, this should map to what was
-    /// provided in consensus_state. It will be used to initialize the ValidatorSet.
-    /// This uses a EpochChangeProof because there's a possibility that consensus migrated to a
-    /// new epoch but SafetyRules did not.
+    /// 使用 epoch 结束处的 LedgerInfo 初始化 SafetyRules。
+    /// EpochChangeProof 允许 SafetyRules 在落后于 consensus 时验证并追上新的 epoch，同时刷新
+    /// ValidatorSet 和本地签名密钥。
     fn initialize(&mut self, proof: &EpochChangeProof) -> Result<(), Error>;
 
-    /// As the holder of the private key, SafetyRules also signs proposals or blocks.
-    /// A Block is a signed BlockData along with some additional metadata.
+    /// 为提案的 BlockData 签名。
+    /// 该入口要求 author 与本地 validator signer 匹配，并且 proposal round 高于 last_voted_round。
     fn sign_proposal(&mut self, block_data: &BlockData) -> Result<bls12381::Signature, Error>;
 
-    /// Sign the timeout together with highest qc for 2-chain protocol.
+    /// 为 2-chain timeout 签名，签名内容包含 timeout 及其最高 QC 信息。
     fn sign_timeout_with_qc(
         &mut self,
         timeout: &TwoChainTimeout,
         timeout_cert: Option<&TwoChainTimeoutCertificate>,
     ) -> Result<bls12381::Signature, Error>;
 
-    /// Attempts to vote for a given proposal following the 2-chain protocol.
+    /// 按 2-chain 协议规则尝试为给定提案构造并签名 vote。
     fn construct_and_sign_vote_two_chain(
         &mut self,
         vote_proposal: &VoteProposal,
         timeout_cert: Option<&TwoChainTimeoutCertificate>,
     ) -> Result<Vote, Error>;
 
-    /// Attempts to create an order vote for a block given the quroum certificate for the block.
+    /// 基于区块的一链 QC 尝试创建 order vote。
     fn construct_and_sign_order_vote(
         &mut self,
         order_vote_proposal: &OrderVoteProposal,
     ) -> Result<OrderVote, Error>;
 
-    /// As the holder of the private key, SafetyRules also signs a commit vote.
-    /// This returns the signature for the commit vote.
+    /// 为 commit vote 签名并返回签名结果。
+    /// 该入口仍只返回签名，不向调用方暴露私钥。
     fn sign_commit_vote(
         &mut self,
         ledger_info: LedgerInfoWithSignatures,

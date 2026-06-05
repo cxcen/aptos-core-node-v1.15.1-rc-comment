@@ -3,6 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+//! 共识 block 执行器。
+//!
+//! 本模块维护一棵以内存 block tree 表示的推测执行状态。共识 pipeline 先调用
+//! `execute_and_update_state()` 扩展某个父 block 的状态，再调用 `ledger_update()` 计算 ledger
+//! 输出，最终通过 `pre_commit_block()` 和 `commit_ledger()` 把已确认分支推进到底层存储。
+//!
+//! 安全不变量：
+//! - `execution_lock` 保证同一时刻只有一个 block 更新 executor tree，避免父子状态交错写入。
+//! - `inner` 可被 `finish()` 置空；所有公开入口必须先初始化或显式返回未 reset 错误。
+//! - block tree 中的未提交分支只代表推测状态，只有带签名的 ledger info 才能让数据库
+//!   committed 版本前进。
+
 use crate::{
     logging::{LogEntry, LogSchema},
     metrics::{
@@ -47,8 +59,14 @@ use std::sync::Arc;
 pub mod block_tree;
 
 pub struct BlockExecutor<V> {
+    /// 读写数据库的共享句柄；执行阶段只读状态，预提交/提交阶段才调用 writer。
     pub db: DbReaderWriter,
+    /// 惰性初始化的内部执行器。`finish()` 会把它置为 `None` 以释放缓存。
     inner: RwLock<Option<BlockExecutorInner<V>>>,
+    /// 串行化 block tree 更新的互斥锁。
+    ///
+    /// VM 可以在块内并行执行交易，但外层 executor tree 必须按 block 维度原子扩展，否则
+    /// 两个 sibling/descendant 同时写入会破坏父状态和缓存视图的一致性。
     execution_lock: Mutex<()>,
 }
 
@@ -103,7 +121,8 @@ where
         let _guard = CONCURRENCY_GAUGE.concurrency_with(&["block", "execute_and_state_checkpoint"]);
 
         self.maybe_initialize()?;
-        // guarantee only one block being executed at a time
+        // 只允许一个 block 进入执行树更新区间。这个锁不限制 VM 内部 Block-STM 并行度，只保护
+        // executor 的 block tree、缓存状态和 reconfiguration suffix 处理顺序。
         let _guard = self.execution_lock.lock();
         self.inner
             .read()
@@ -167,8 +186,11 @@ where
 }
 
 struct BlockExecutorInner<V> {
+    /// 底层存储句柄。读取用于构造 `CachedStateView`，写入只发生在 pre-commit/commit。
     db: DbReaderWriter,
+    /// 保存从 committed root 到各推测分支的执行输出。
     block_tree: BlockTree,
+    /// VM block executor 实例；块内并发和交易语义由它及其下层 Block-STM 管理。
     block_executor: V,
 }
 
@@ -221,8 +243,8 @@ where
         );
         let committed_block_id = self.committed_block_id();
 
-        // Record ExecutionStart for traced transactions.
-        // block_txns is populated at proposal time (round_manager::process_proposal).
+        // 为启用 tracing 的交易记录 `ExecutionStart`。`block_txns` 在提案处理阶段
+        // `round_manager::process_proposal` 填充，这里只补执行阶段的时间点，不参与共识逻辑。
         {
             let store = aptos_transaction_tracing::store::TransactionTraceStore::global();
             if store.is_enabled() {
@@ -235,7 +257,9 @@ where
 
         let execution_output =
             if parent_block_id != committed_block_id && parent_output.has_reconfiguration() {
-                // ignore reconfiguration suffix, even if the block is non-empty
+                // 父 block 已经触发 reconfiguration，后代 block 即使携带交易也必须被折叠成
+                // reconfiguration suffix。这样可以保证 epoch 结束后不会继续执行旧 epoch 的用户
+                // 交易，同时让共识树上后续节点拥有可比较的占位输出。
                 info!(
                     LogSchema::new(LogEntry::BlockExecutor).block_id(block_id),
                     "reconfig_descendant_block_received"
@@ -269,7 +293,8 @@ where
                 )?
             };
 
-        // Record Executed(Keep/Retry/Discard) for traced txns in this block.
+        // 为 tracing 记录本 block 中交易的最终执行分类。这里只把 retry/discard hash 发给
+        // trace store，不改变 executor 输出或共识投票内容。
         {
             let store = aptos_transaction_tracing::store::TransactionTraceStore::global();
             if store.is_enabled() {
@@ -314,10 +339,12 @@ where
             .pop()
             .expect("Must exist.")
             .ok_or(ExecutorError::BlockNotFound(parent_block_id))?;
-        // At this point of time two things must happen
-        // 1. The block tree must also have the current block id with or without the ledger update output.
-        // 2. We must have the ledger update output of the parent block.
-        // Above is not ture if the block is on a forked branch.
+        // 走到这里时必须满足两个条件：
+        // 1. block tree 中存在当前 block，哪怕它尚未附带 ledger update 输出。
+        // 2. 父 block 已经具备 ledger update 输出，当前 block 才能在父 accumulator 上继续 append。
+        //
+        // 如果当前 block 位于已经分叉淘汰的分支，上述条件可能不成立，必须返回
+        // `BlockNotFound` 或父子关系错误，而不是重新计算一条孤立分支。
         let block = block_vec
             .pop()
             .expect("Must exist")
@@ -326,7 +353,8 @@ where
         let output = &block.output;
         let parent_out = &parent_block.output;
 
-        // TODO(aldenhu): remove, assuming no retries.
+        // TODO：如果上层确认不再重复调用该阶段，可以移除这个缓存返回分支。当前保留它是为了
+        // 让重入调用直接复用已经完整计算出的结果，而不重新写同一份中间输出。
         if let Some(complete_result) = block.output.get_complete_result() {
             info!(block_id = block_id, "ledger_update already done.");
             return Ok(complete_result);
@@ -335,8 +363,8 @@ where
         if parent_block_id != committed_block_id && parent_out.has_reconfiguration() {
             info!(block_id = block_id, "ledger_update for reconfig suffix.");
 
-            // Parent must have done all state checkpoint and ledger update since this method
-            // is being called.
+            // 父 block 在调用本方法前必须已经完成 state checkpoint 和 ledger update。后代处于
+            // reconfiguration suffix 时只继承父输出的 suffix，不重新执行旧 epoch 交易。
             output.set_state_checkpoint_output(
                 parent_out
                     .ensure_state_checkpoint_output()?
@@ -347,7 +375,8 @@ where
             );
         } else {
             THREAD_MANAGER.get_non_exe_cpu_pool().install(|| {
-                // TODO(aldenhu): remove? no known strategy to recover from this failure
+                // TODO：这里的 failpoint 模拟状态 checkpoint 阶段失败。生产路径目前没有安全的
+                // 局部恢复策略，因为 ledger update 依赖确定的 checkpoint root。
                 fail_point!("executor::block_state_checkpoint", |_| {
                     Err(anyhow::anyhow!("Injected error in block state checkpoint."))
                 });
@@ -407,8 +436,9 @@ where
             "commit_ledger"
         );
 
-        // Check for any potential retries
-        // TODO: do we still have such retries?
+        // 检查目标版本是否已经被持久化。这个分支主要覆盖潜在重试路径；若存储中根节点的
+        // persisted 交易数已经到达 ledger info 版本，重复提交应直接返回。
+        // TODO：确认当前共识路径是否仍会触发这种 retry。
         let committed_block = self.block_tree.root_block();
         if committed_block.num_persisted_transactions()?
             == ledger_info_with_sigs.ledger_info().version() + 1
@@ -416,7 +446,8 @@ where
             return Ok(());
         }
 
-        // Confirm the block to be committed is tracked in the tree.
+        // 先确认待提交 block 仍在当前执行树中。若它已被 reset/prune 淘汰，不能仅凭 ledger
+        // info 推进数据库，否则 executor 内存状态和存储提交边界会脱节。
         self.block_tree.get_block(block_id)?;
 
         fail_point!("executor::commit_blocks", |_| {

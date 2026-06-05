@@ -19,9 +19,10 @@ use move_core_types::{language_storage::StructTag, value::MoveTypeLayout, vm_sta
 use move_vm_types::delayed_values::delayed_field_id::DelayedFieldID;
 use std::collections::{BTreeMap, HashMap};
 
-/// Allows requesting an immediate interrupt to ongoing transaction execution. For example, this
-/// allows an early return from a useless speculative execution when block execution has already
-/// halted (e.g. due to gas limit, committing only a block prefix).
+/// 允许对正在进行的交易执行发出即时中断请求。
+///
+/// 典型用途是 BlockExecutor 已经因为 gas limit 或只提交 block prefix 等原因停止继续执行时，
+/// 让无意义的 speculative execution 尽早返回，避免继续产生不会被提交的 VM output。
 pub trait BlockSynchronizationKillSwitch {
     fn interrupt_requested(&self) -> bool;
 }
@@ -34,15 +35,19 @@ impl BlockSynchronizationKillSwitch for NoopBlockSynchronizationKillSwitch {
     }
 }
 
-/// Allows to query resources from the state.
+/// 从状态视图中查询资源的抽象接口。
+///
+/// 该 trait 位于 VM/executor 层：调用方知道自己读取的是资源，并可选择传入 layout 以支持
+/// delayed field 处理。storage 后端只提供通用 key-value 读取，错误会在适配层映射为 VM storage error。
 pub trait TResourceView {
     type Key;
     type Layout;
 
-    /// Returns
-    ///   -  Ok(None)         if the resource is not in storage,
-    ///   -  Ok(Some(...))    if the resource exists in storage,
-    ///   -  Err(...)         otherwise (e.g. storage error).
+    /// 返回资源状态值。
+    ///
+    /// - `Ok(None)`：资源不存在于 storage；
+    /// - `Ok(Some(...))`：资源存在；
+    /// - `Err(...)`：storage 读取或 VM 适配错误。
     fn get_resource_state_value(
         &self,
         state_key: &Self::Key,
@@ -58,8 +63,8 @@ pub trait TResourceView {
         Ok(maybe_state_value.map(|state_value| state_value.bytes().clone()))
     }
 
-    // These methods should not be auto-implemented via get_resource_state_value, as they do not
-    // provide maybe_layout (and do not need know whether the resource contains delayed fields).
+    // 这些方法不应通过 `get_resource_state_value` 自动实现：它们不传入 `maybe_layout`，
+    // 也不需要知道资源是否包含 delayed fields。
     fn get_resource_state_value_metadata(
         &self,
         state_key: &Self::Key,
@@ -70,33 +75,32 @@ pub trait TResourceView {
     fn resource_exists(&self, state_key: &Self::Key) -> PartialVMResult<bool>;
 }
 
-/// Metadata and exists queries for the resource group, determined by a key, must be resolved
-/// via TResourceView's corresponding interfaces w. key (get_resource_state_value_metadata &
-/// resource_exists). This simplifies interfaces for now, TODO: revisit later.
+/// resource group 成员级读取接口。
+///
+/// group 自身的 metadata 和 exists 查询仍通过 `TResourceView` 对 group key 的对应接口解析
+///（`get_resource_state_value_metadata` 和 `resource_exists`）。这样可以暂时保持接口简单，
+/// 同时让成员资源读取、size 和存在性检查支持更细粒度的并行执行验证。
 pub trait TResourceGroupView {
     type GroupKey;
     type ResourceTag;
     type Layout;
 
-    /// Some resolvers might not be capable of the optimization, and should return false.
-    /// Others might return based on the config or the run parameters.
+    /// 返回 resolver 是否具备把 resource group 拆分进 `VMChangeSet` 的能力。
+    ///
+    /// 不具备能力的 resolver 必须返回 false；具备能力的 resolver 可以基于链上 config 或运行参数决定。
     fn is_resource_groups_split_in_change_set_capable(&self) -> bool {
         false
     }
 
-    /// The size of the resource group, based on the sizes of the latest entries at observed
-    /// tags. During parallel execution, this is an estimated value that will get validated,
-    /// but as long as it is assumed correct, the transaction can deterministically derive
-    /// its behavior, e.g. charge the first access or write-related gas accordingly. The
-    /// implementation ensures that resource_group_size, resource_exists, and .._metadata
-    /// methods return somewhat consistent values (e.g. size != 0 if exists is true), and
-    /// otherwise return an error as the validation is guaranteed to fail.
+    /// 返回 resource group 在已观察 tag 上的最新 size。
     ///
-    /// The collected size is only guaranteed to correspond to the correct size when executed
-    /// from a quiescent, correct state. The result can be viewed as a branch prediction in
-    /// the parallel execution setting, as a wrong value will be (later) caught by validation.
-    /// Thus, R/W conflicts are avoided, as long as the estimates are correct (e.g. updating
-    /// struct members of a fixed size).
+    /// 并行执行期间该值可能是 speculative estimate，随后会被验证。只要 executor 暂时认为估计正确，
+    /// 交易就可以确定性地推导行为，例如首读计费或 write-related gas。实现需要让
+    /// `resource_group_size`、`resource_exists` 和 metadata 查询大体一致（例如 exists 为 true 时
+    /// size 不能为 0）；若不一致，应返回错误，因为后续验证必然失败。
+    ///
+    /// 只有在静止且正确的状态上执行时，收集到的 size 才保证是真实值。并行场景下它类似分支预测：
+    /// 错误预测会在验证阶段被捕获；预测正确时，可以避免不必要的 R/W 冲突，例如固定大小成员更新。
     fn resource_group_size(&self, group_key: &Self::GroupKey)
         -> PartialVMResult<ResourceGroupSize>;
 
@@ -107,27 +111,23 @@ pub trait TResourceGroupView {
         maybe_layout: Option<&Self::Layout>,
     ) -> PartialVMResult<Option<Bytes>>;
 
-    /// Needed for charging storage fees for a resource group write, as that requires knowing
-    /// the size of the resource group AFTER the changeset of the transaction is applied (while
-    /// the resource_group_size method provides the total group size BEFORE). To compute the
-    /// AFTER size, for each modified resources within the group, the prior size can be
-    /// determined by the following method (returns 0 for non-existent / deleted resources).
+    /// 返回 group 内单个成员资源在本交易修改前的大小。
+    ///
+    /// resource group 写入的 storage fee 需要知道交易 change set 应用后的 group size，而
+    /// `resource_group_size` 提供的是应用前总大小。调用方会用该方法得到每个被修改成员的旧大小，
+    /// 再结合新写入大小推导应用后 size；不存在或已删除的成员返回 0。
     fn resource_size_in_group(
         &self,
         group_key: &Self::GroupKey,
         resource_tag: &Self::ResourceTag,
     ) -> PartialVMResult<usize>;
 
-    /// Needed for backwards compatibility with the additional safety mechanism for resource
-    /// groups, where the violation of the following invariant causes transaction failure:
-    /// - if a resource is modified or deleted it must already exist within a group,
-    /// and if it is created, it must not previously exist.
+    /// 返回 group 内成员资源是否存在，用于维持 resource group 的兼容性安全机制。
     ///
-    /// For normal resources, this is asserted, but for resource groups the behavior (that
-    /// we maintain) is for the transaction to fail with INVARIANT_VIOLATION_ERROR.
-    /// Thus, the state does not change and blockchain does not halt while the underlying
-    /// issue is addressed. In order to maintain the behavior we check for resource existence,
-    /// which in the context of parallel execution does not cause a full R/W conflict.
+    /// 兼容性规则是：修改或删除成员时该成员必须已经存在；创建成员时该成员此前不能存在。
+    /// 普通资源路径会 assert 这类不变量；resource group 历史行为是让用户交易以
+    /// `INVARIANT_VIOLATION_ERROR` 失败，状态不变且链不中止。这里显式检查存在性以保留该行为，
+    /// 同时在并行执行中避免完整 group 级 R/W 冲突。
     fn resource_exists_in_group(
         &self,
         group_key: &Self::GroupKey,
@@ -139,35 +139,28 @@ pub trait TResourceGroupView {
     ) -> Option<HashMap<Self::GroupKey, BTreeMap<Self::ResourceTag, Bytes>>>;
 }
 
-/// Allows to query state information, e.g. its usage.
+/// 查询状态存储信息的接口，例如 state usage。
 pub trait StateStorageView {
     type Key;
 
     fn id(&self) -> StateViewId;
 
-    /// Reads the state value from the DB. Used to enforce read-before-write for module writes.
+    /// 从 DB 读取 state value，用于 module writes 的 read-before-write 约束。
     fn read_state_value(&self, state_key: &Self::Key) -> Result<(), StateViewError>;
 
     fn get_usage(&self) -> Result<StateStorageUsage, StateViewError>;
 }
 
-/// A fine-grained view of the state during execution.
+/// 执行阶段使用的细粒度状态视图。
 ///
-/// - The `StateView` trait should be used by the storage backend, e.g. a DB.
-///   It only allows a generic key-value access and always returns bytes or
-///   state values.
-/// - The `ExecutorView` trait is used at executor level, e.g. BlockSTM. When
-///   a block is executed, the types of accesses are always known (for example,
-///   whether a resource is accessed). Fine-grained structure of `ExecutorView`
-///   allows to:
-///     1. Specialize on access type,
-///     2. Separate execution and storage abstractions.
+/// - `StateView` 面向 storage 后端（例如 DB），只提供通用 key-value 访问，返回 bytes 或 state values。
+/// - `ExecutorView` 面向 executor（例如 BlockSTM）。执行 block 时，调用方知道访问类型，
+///   例如这次读取的是 resource、aggregator 还是 delayed field。细粒度接口允许按访问类型优化，
+///   并保持 VM 执行抽象和 storage 抽象分离。
 ///
-/// StateView currently has a basic implementation of the ExecutorView trait,
-/// which is used across tests and basic applications in the system.
-/// TODO: audit and reconsider the default implementation (e.g. should not
-/// resolve AggregatorV2 via the state-view based default implementation, as it
-/// doesn't provide a value exchange functionality).
+/// 当前 `StateView` 有一个基础 `ExecutorView` 实现，供测试和简单调用场景使用。
+/// TODO: 审计并重新评估默认实现，例如不应通过基于 state view 的默认实现解析 AggregatorV2，
+/// 因为它不提供 value exchange 能力。
 pub trait TExecutorView<K, T, L, V>:
     TResourceView<Key = K, Layout = L>
     + TAggregatorV1View<Identifier = K>
@@ -198,7 +191,7 @@ impl<T> ResourceGroupView for T where
 {
 }
 
-/// Direct implementations for StateView.
+/// `StateView` 的直接适配实现。
 impl<S> TResourceView for S
 where
     S: StateView,
@@ -281,14 +274,12 @@ where
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceGroupSize {
     Concrete(u64),
-    /// Combined represents what would the size be if we know individual
-    /// parts that contribute to it. This is useful when individual parts
-    /// are changing, and we want to know what the size of the group would be.
+    /// `Combined` 表示通过成员级组成部分推导出的 group size。
     ///
-    /// Formula is based on how bcs serializes the BTreeMap:
-    ///   varint encoding len(num_tagged_resources) + all_tagged_resources_size
-    /// Also, if num_tagged_resources is 0, then the size is 0, because we will not store
-    /// empty resource group in storage.
+    /// 当 group 内单个成员正在变化时，executor 可以用它计算变更后的 group size。公式基于
+    /// BCS 对 `BTreeMap` 的序列化方式：
+    /// `varint encoding len(num_tagged_resources) + all_tagged_resources_size`。
+    /// 若 `num_tagged_resources` 为 0，size 为 0，因为 storage 不保存空 resource group。
     Combined {
         num_tagged_resources: usize,
         all_tagged_resources_size: u64,

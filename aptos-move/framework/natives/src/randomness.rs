@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! randomness native 的交易内计数器上下文。
+//!
+//! 随机性 API 依赖入口函数的 `#[randomness]`/unbiasable 标记。native 不直接生成随机数，
+//! 只返回并递增交易本地 8 字节 counter；调用方再把 counter 纳入随机字节派生。若当前
+//! 交易未标记为 unbiasable，返回 `E_API_USE_SUSCEPTIBLE_TO_TEST_AND_ABORT` Move abort，
+//! 防止 test-and-abort 偏置。
+
 use aptos_gas_schedule::{
     gas_feature_versions::RELEASE_V1_23,
     gas_params::natives::aptos_framework::RANDOMNESS_FETCH_AND_INC_COUNTER,
@@ -21,11 +28,9 @@ const E_API_USE_SUSCEPTIBLE_TO_TEST_AND_ABORT: u64 = 1;
 
 #[derive(Tid, Default)]
 pub struct RandomnessContext {
-    // A txn-local 8-byte counter that increments each time a random 32-byte
-    // blob is requested.
+    // 交易本地 8 字节 counter；每请求一次 32 字节随机 blob 就递增。
     txn_local_state: Vec<u8>,
-    // True if the current transaction's payload was a public(friend) or
-    // private entry function, which also has `#[randomness]` annotation.
+    // 当前交易 payload 是带 `#[randomness]` 注解的 public(friend)/private entry 时为 true。
     unbiasable: bool,
 }
 
@@ -36,16 +41,16 @@ impl SessionListener for RandomnessContext {
     }
 
     fn finish(&mut self) {
-        // No state changes to save.
+        // 随机性上下文不写 storage。
     }
 
     fn abort(&mut self) {
-        // No state changes to abort. Context will be reset on new session's start.
+        // abort 不需要回滚 storage；下一次 session start 会重置本地 counter。
     }
 }
 
 impl NativeRuntimeRefCheckModelsCompleted for RandomnessContext {
-    // No native functions in this context return references, so no models to add.
+    // 这些 native 不返回引用，不需要 ref-check model。
 }
 
 impl RandomnessContext {
@@ -87,6 +92,7 @@ pub fn fetch_and_increment_txn_counter(
 
     let ctx = context.extensions_mut().get_mut::<RandomnessContext>();
     if !ctx.is_unbiasable() {
+        // 这是 Move 级 abort，用于禁止可通过 abort 偏置结果的调用上下文。
         return Err(SafeNativeError::abort(
             E_API_USE_SUSCEPTIBLE_TO_TEST_AND_ABORT,
         ));
@@ -94,6 +100,7 @@ pub fn fetch_and_increment_txn_counter(
 
     let ret = ctx.txn_local_state.to_vec();
     ctx.increment();
+    // 返回旧 counter，并把上下文递增到下一次调用；`SmallVec` 中只含一个 vector<u8>。
     Ok(smallvec![Value::vector_u8(ret)])
 }
 
@@ -102,15 +109,14 @@ pub fn is_unbiasable(
     _ty_args: &[Type],
     _args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
-    // Because we need to run a special transaction prologue to pre-charge maximum
-    // amount of gas, we require all callers to have an annotation that the entry
-    // function call is unbiasable. This property is only checked at runtime here.
+    // 随机性交易需要特殊 prologue 预扣最大 gas，因此要求入口函数显式标记为
+    // unbiasable；这里在运行时读取该标记。
     let is_unbiasable = context
         .extensions()
         .get::<RandomnessContext>()
         .is_unbiasable();
 
-    // TODO: charge gas?
+    // TODO: 评估是否补充 gas charge。
     Ok(smallvec![Value::bool(is_unbiasable)])
 }
 

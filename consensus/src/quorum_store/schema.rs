@@ -15,6 +15,8 @@ pub(crate) const BATCH_CF_NAME: ColumnFamilyName = "batch";
 pub(crate) const BATCH_ID_CF_NAME: ColumnFamilyName = "batch_ID";
 pub(crate) const BATCH_V2_CF_NAME: ColumnFamilyName = "batch_v2";
 
+/// V1 batch payload 的列族 schema，key 为 batch digest。
+/// digest 来自 batch 内容，读取方必须再用 `BatchInfo`/ProofOfStore 校验语义边界。
 #[derive(Debug)]
 pub(crate) struct BatchSchema;
 
@@ -45,6 +47,8 @@ impl ValueCodec<BatchSchema> for PersistedValue<BatchInfo> {
     }
 }
 
+/// V2 batch payload 的列族 schema。
+/// V1/V2 分列族保存，重启恢复时可以分别反序列化并按各自的 batch info 类型重建索引。
 #[derive(Debug)]
 pub(crate) struct BatchV2Schema;
 
@@ -75,6 +79,8 @@ impl ValueCodec<BatchV2Schema> for PersistedValue<BatchInfoExt> {
     }
 }
 
+/// 当前 epoch 本地 batch id 的恢复点。
+/// 该值只用于继续生成本地 batch id，不代表任何 batch 已被执行或提交。
 #[derive(Debug)]
 pub(crate) struct BatchIdSchema;
 

@@ -5,7 +5,7 @@ use crate::{application, peer_manager::PeerManagerError};
 use std::io;
 use thiserror::Error;
 
-/// Errors propagated from the network module.
+/// network 模块向外传播的统一错误类型。
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct NetworkError(anyhow::Error);

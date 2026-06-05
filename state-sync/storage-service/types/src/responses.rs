@@ -42,7 +42,7 @@ use std::{
 };
 use thiserror::Error;
 
-// Useful file constants
+// 文件内使用的常量。
 pub const NUM_MICROSECONDS_IN_SECOND: u64 = 1_000_000;
 
 #[derive(Clone, Debug, Deserialize, Error, PartialEq, Eq, Serialize)]
@@ -61,19 +61,19 @@ impl From<aptos_compression::Error> for Error {
     }
 }
 
-/// A storage service response.
+/// storage service 响应。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum StorageServiceResponse {
-    CompressedResponse(String, CompressedData), // Store the label and the data (e.g., for logging/metrics)
+    CompressedResponse(String, CompressedData), // 保存标签和数据，供日志/指标使用。
     RawResponse(DataResponse),
 }
 
 impl StorageServiceResponse {
-    /// Creates a new response and performs compression if required
+    /// 创建新响应，并在需要时执行压缩。
     pub fn new(data_response: DataResponse, perform_compression: bool) -> Result<Self, Error> {
         if perform_compression {
-            // Serialize and compress the raw data
+            // 序列化并压缩原始数据。
             let raw_data = bcs::to_bytes(&data_response)
                 .map_err(|error| Error::UnexpectedErrorEncountered(error.to_string()))?;
             let compressed_data = aptos_compression::compress(
@@ -82,7 +82,7 @@ impl StorageServiceResponse {
                 MAX_APPLICATION_MESSAGE_SIZE,
             )?;
 
-            // Create the compressed response
+            // 使用带压缩后缀的标签创建压缩响应。
             let label = data_response.get_label().to_string() + COMPRESSION_SUFFIX_LABEL;
             Ok(StorageServiceResponse::CompressedResponse(
                 label,
@@ -93,7 +93,7 @@ impl StorageServiceResponse {
         }
     }
 
-    /// Returns the data response regardless of the inner format
+    /// 无论内部格式是否压缩，都返回解包后的 data response。
     pub fn get_data_response(&self) -> Result<DataResponse, Error> {
         match self {
             StorageServiceResponse::CompressedResponse(_, compressed_data) => {
@@ -110,7 +110,7 @@ impl StorageServiceResponse {
         }
     }
 
-    /// Returns a summary label for the response
+    /// 返回响应的摘要标签。
     pub fn get_label(&self) -> String {
         match self {
             StorageServiceResponse::CompressedResponse(label, _) => label.clone(),
@@ -120,25 +120,25 @@ impl StorageServiceResponse {
         }
     }
 
-    /// Returns true iff the data response is compressed
+    /// 返回 data response 是否已压缩。
     pub fn is_compressed(&self) -> bool {
         matches!(self, Self::CompressedResponse(_, _))
     }
 }
 
-/// A useful type to hold optional transaction data
+/// 保存可选 transaction data 的辅助类型。
 pub type TransactionOrOutputListWithProof = (
     Option<TransactionListWithProof>,
     Option<TransactionOutputListWithProof>,
 );
 
-/// A useful type to hold optional transaction data v2
+/// 保存可选 transaction data v2 的辅助类型。
 pub type TransactionOrOutputListWithProofV2 = (
     Option<TransactionListWithProofV2>,
     Option<TransactionOutputListWithProofV2>,
 );
 
-/// A single data response.
+/// 单个数据响应。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum DataResponse {
@@ -154,8 +154,8 @@ pub enum DataResponse {
     NewTransactionsOrOutputsWithProof((TransactionOrOutputListWithProof, LedgerInfoWithSignatures)),
     TransactionsOrOutputsWithProof(TransactionOrOutputListWithProof),
 
-    // All the responses listed below are for transaction data v2 (i.e., transactions with auxiliary information).
-    // TODO: eventually we should deprecate all the old response types.
+    // 以下响应用于 transaction data v2，即带 auxiliary information 的交易数据。
+    // TODO: 后续逐步废弃旧 response 类型。
     TransactionDataWithProof(TransactionDataWithProofResponse),
     NewTransactionDataWithProof(NewTransactionDataWithProofResponse),
 }
@@ -182,7 +182,7 @@ pub enum TransactionDataResponseType {
 }
 
 impl DataResponse {
-    /// Returns a summary label for the response
+    /// 返回响应的指标/日志摘要标签。
     pub fn get_label(&self) -> &'static str {
         match self {
             Self::EpochEndingLedgerInfos(_) => Self::get_epoch_ending_ledger_info_label(),
@@ -205,7 +205,7 @@ impl DataResponse {
                 Self::get_transactions_or_outputs_with_proof_label()
             },
 
-            // Transaction data v2 responses (transactions with auxiliary data)
+            // transaction data v2 响应包含 auxiliary data。
             Self::TransactionDataWithProof(response) => {
                 match response.transaction_data_response_type {
                     TransactionDataResponseType::TransactionData => {
@@ -229,77 +229,77 @@ impl DataResponse {
         }
     }
 
-    /// Returns a label for the epoch ending ledger info response
+    /// 返回 epoch ending ledger info 响应标签。
     pub fn get_epoch_ending_ledger_info_label() -> &'static str {
         "epoch_ending_ledger_infos"
     }
 
-    /// Returns a label for the new transaction outputs with proof response
+    /// 返回带 proof 的新 transaction outputs 响应标签。
     pub fn get_new_transaction_outputs_with_proof_label() -> &'static str {
         "new_transaction_outputs_with_proof"
     }
 
-    /// Returns a label for the new transactions with proof response
+    /// 返回带 proof 的新 transactions 响应标签。
     pub fn get_new_transactions_with_proof_label() -> &'static str {
         "new_transactions_with_proof"
     }
 
-    /// Returns a label for the number of states at version response
+    /// 返回指定 version 上 state 数量响应标签。
     pub fn get_number_of_states_at_version_label() -> &'static str {
         "number_of_states_at_version"
     }
 
-    /// Returns a label for the server protocol version response
+    /// 返回 server protocol version 响应标签。
     pub fn get_server_protocol_version_label() -> &'static str {
         "server_protocol_version"
     }
 
-    /// Returns a label for the state value chunk with proof response
+    /// 返回带 proof 的 state value chunk 响应标签。
     pub fn get_state_value_chunk_with_proof_label() -> &'static str {
         "state_value_chunk_with_proof"
     }
 
-    /// Returns a label for the storage server summary response
+    /// 返回 storage server summary 响应标签。
     pub fn get_storage_server_summary_label() -> &'static str {
         "storage_server_summary"
     }
 
-    /// Returns a label for the transaction outputs with proof response
+    /// 返回带 proof 的 transaction outputs 响应标签。
     pub fn get_transaction_outputs_with_proof_label() -> &'static str {
         "transaction_outputs_with_proof"
     }
 
-    /// Returns a label for the transactions with proof response
+    /// 返回带 proof 的 transactions 响应标签。
     pub fn get_transactions_with_proof_label() -> &'static str {
         "transactions_with_proof"
     }
 
-    /// Returns a label for the new transactions or outputs with proof response
+    /// 返回带 proof 的新 transactions 或 outputs 响应标签。
     pub fn get_new_transactions_or_outputs_with_proof_label() -> &'static str {
         "new_transactions_or_outputs_with_proof"
     }
 
-    /// Returns a label for the transactions or outputs with proof response
+    /// 返回带 proof 的 transactions 或 outputs 响应标签。
     pub fn get_transactions_or_outputs_with_proof_label() -> &'static str {
         "transactions_or_outputs_with_proof"
     }
 
-    /// Returns a label for the transactions with proof v2 response
+    /// 返回带 proof 的 transactions v2 响应标签。
     pub fn get_transactions_with_proof_v2_label() -> &'static str {
         "transactions_with_proof_v2"
     }
 
-    /// Returns a label for the transaction outputs with proof v2 response
+    /// 返回带 proof 的 transaction outputs v2 响应标签。
     pub fn get_transaction_outputs_with_proof_v2_label() -> &'static str {
         "transaction_outputs_with_proof_v2"
     }
 
-    /// Returns a label for the new transactions with proof v2 response
+    /// 返回带 proof 的新 transactions v2 响应标签。
     pub fn new_transactions_with_proof_v2_label() -> &'static str {
         "new_transactions_with_proof_v2"
     }
 
-    /// Returns a label for the new transaction outputs with proof v2 response
+    /// 返回带 proof 的新 transaction outputs v2 响应标签。
     pub fn new_transaction_outputs_with_proof_v2_label() -> &'static str {
         "new_transaction_outputs_with_proof_v2"
     }
@@ -307,7 +307,7 @@ impl DataResponse {
 
 impl Display for DataResponse {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        // To prevent log spamming, we only display storage response data for summaries
+        // 为避免日志刷屏，只在 summary 响应中展示 storage response 数据。
         let data = match self {
             DataResponse::StorageServerSummary(storage_summary) => {
                 format!("{:?}", storage_summary)
@@ -599,24 +599,22 @@ impl TryFrom<StorageServiceResponse> for TransactionOrOutputListWithProofV2 {
     }
 }
 
-/// The protocol version run by this server. Clients request this first to
-/// identify what API calls and data requests the server supports.
+/// 当前 server 运行的 protocol version。
+/// client 会先请求它，用来识别 server 支持的 API 调用和数据请求。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ServerProtocolVersion {
-    pub protocol_version: u64, // The storage server version run by this instance.
+    pub protocol_version: u64, // 当前实例运行的 storage server version。
 }
 
-/// A storage server summary, containing a summary of the information held
-/// by the corresponding server instance. This is useful for identifying the
-/// data that a server instance can provide, as well as relevant metadata.
+/// storage server summary，汇总对应 server 实例持有的信息。
+/// 该 summary 用于识别实例可提供的数据以及相关 metadata。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StorageServerSummary {
     pub protocol_metadata: ProtocolMetadata,
     pub data_summary: DataSummary,
 }
 
-// TODO: it probably makes sense to move this logic to the data client,
-// instead of having it attached to the storage server summary.
+// TODO: 这段逻辑更适合移动到 data client，而不是挂在 storage server summary 上。
 impl StorageServerSummary {
     pub fn can_service(
         &self,
@@ -631,22 +629,20 @@ impl StorageServerSummary {
     }
 }
 
-/// A summary of the protocol metadata for the storage service instance, such as
-/// the maximum chunk sizes supported for different requests.
+/// storage service 实例的 protocol metadata 摘要，例如不同请求支持的最大 chunk size。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProtocolMetadata {
-    pub max_epoch_chunk_size: u64, // The max number of epochs the server can return in a single chunk
-    pub max_state_chunk_size: u64, // The max number of states the server can return in a single chunk
-    pub max_transaction_chunk_size: u64, // The max number of transactions the server can return in a single chunk
-    pub max_transaction_output_chunk_size: u64, // The max number of transaction outputs the server can return in a single chunk
+    pub max_epoch_chunk_size: u64, // server 单个 chunk 可返回的最大 epoch 数。
+    pub max_state_chunk_size: u64, // server 单个 chunk 可返回的最大 state 数。
+    pub max_transaction_chunk_size: u64, // server 单个 chunk 可返回的最大 transaction 数。
+    pub max_transaction_output_chunk_size: u64, // server 单个 chunk 可返回的最大 transaction output 数。
 }
 
 impl ProtocolMetadata {
-    /// We deem all requests serviceable, even if the requested chunk
-    /// sizes are larger than the maximum sizes that can be served (the
-    /// response will simply be truncated on the server side).
+    /// 所有请求都视为可服务，即使请求的 chunk size 超过可服务上限；
+    /// server 会在响应侧截断数据。
     pub fn can_service(&self, _request: &StorageServiceRequest) -> bool {
-        true // TODO: figure out if should eventually remove this
+        true // TODO: 确认最终是否应移除这段逻辑。
     }
 }
 
@@ -662,31 +658,28 @@ impl Default for ProtocolMetadata {
     }
 }
 
-/// A summary of the data actually held by the storage service instance.
+/// storage service 实例实际持有的数据摘要。
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DataSummary {
-    /// The ledger info corresponding to the highest synced version in storage.
-    /// This indicates the highest version and epoch that storage can prove.
+    /// storage 中最高已同步 version 对应的 ledger info。
+    /// 它表示 storage 能证明的最高 version 和 epoch。
     pub synced_ledger_info: Option<LedgerInfoWithSignatures>,
-    /// The range of epoch ending ledger infos in storage, e.g., if the range
-    /// is [(X,Y)], it means all epoch ending ledger infos for epochs X->Y
-    /// (inclusive) are held.
+    /// storage 中 epoch ending ledger info 的范围。
+    /// 例如范围为 [(X,Y)] 时，表示持有 epoch X 到 Y 的全部 epoch ending ledger info，包含边界。
     pub epoch_ending_ledger_infos: Option<CompleteDataRange<Epoch>>,
-    /// The range of states held in storage, e.g., if the range is
-    /// [(X,Y)], it means all states are held for every version X->Y
-    /// (inclusive).
+    /// storage 中 state 的范围。
+    /// 例如范围为 [(X,Y)] 时，表示持有 version X 到 Y 每个 version 的全部 state，包含边界。
     pub states: Option<CompleteDataRange<Version>>,
-    /// The range of transactions held in storage, e.g., if the range is
-    /// [(X,Y)], it means all transactions for versions X->Y (inclusive) are held.
+    /// storage 中 transaction 的范围。
+    /// 例如范围为 [(X,Y)] 时，表示持有 version X 到 Y 的全部 transaction，包含边界。
     pub transactions: Option<CompleteDataRange<Version>>,
-    /// The range of transaction outputs held in storage, e.g., if the range
-    /// is [(X,Y)], it means all transaction outputs for versions X->Y
-    /// (inclusive) are held.
+    /// storage 中 transaction output 的范围。
+    /// 例如范围为 [(X,Y)] 时，表示持有 version X 到 Y 的全部 transaction output，包含边界。
     pub transaction_outputs: Option<CompleteDataRange<Version>>,
 }
 
 impl DataSummary {
-    /// Returns true iff the request can be serviced
+    /// 返回当前 data summary 是否能服务该请求。
     pub fn can_service(
         &self,
         aptos_data_client_config: &AptosDataClientConfig,
@@ -773,7 +766,7 @@ impl DataSummary {
                 self.synced_ledger_info.as_ref(),
             ),
 
-            // Transaction data v2 requests (transactions with auxiliary data)
+            // transaction data v2 请求包含 auxiliary data。
             GetTransactionDataWithProof(request) => match request.transaction_data_request_type {
                 TransactionDataRequestType::TransactionData(_) => self
                     .can_service_transactions_with_proof(
@@ -807,7 +800,7 @@ impl DataSummary {
         }
     }
 
-    /// Returns true iff the peer can create a proof for the given version
+    /// 返回 peer 是否能为给定 version 创建 proof。
     fn can_create_proof(&self, proof_version: u64) -> bool {
         self.synced_ledger_info
             .as_ref()
@@ -815,21 +808,21 @@ impl DataSummary {
             .unwrap_or(false)
     }
 
-    /// Returns true iff the peer can service the transaction outputs in the given range
+    /// 返回 peer 是否能服务给定范围内的 transaction outputs。
     fn can_service_transaction_outputs(&self, desired_range: &CompleteDataRange<u64>) -> bool {
         self.transaction_outputs
             .map(|range| range.superset_of(desired_range))
             .unwrap_or(false)
     }
 
-    /// Returns true iff the peer can service the transactions in the given range
+    /// 返回 peer 是否能服务给定范围内的 transactions。
     fn can_service_transactions(&self, desired_range: &CompleteDataRange<u64>) -> bool {
         self.transactions
             .map(|range| range.superset_of(desired_range))
             .unwrap_or(false)
     }
 
-    /// Returns true iff the peer can service the transaction outputs and proof
+    /// 返回 peer 是否能同时服务 transaction outputs 和 proof。
     fn can_service_transaction_outputs_with_proof(
         &self,
         start_version: u64,
@@ -846,7 +839,7 @@ impl DataSummary {
         can_service_outputs && can_create_proof
     }
 
-    /// Returns true iff the peer can service the transactions or outputs and proof
+    /// 返回 peer 是否能同时服务 transactions、outputs 和 proof。
     fn can_service_transactions_or_outputs_with_proof(
         &self,
         start_version: u64,
@@ -864,7 +857,7 @@ impl DataSummary {
         can_service_transactions && can_service_outputs && can_create_proof
     }
 
-    /// Returns true iff the peer can service the transactions and proof
+    /// 返回 peer 是否能同时服务 transactions 和 proof。
     fn can_service_transactions_with_proof(
         &self,
         start_version: u64,
@@ -881,7 +874,7 @@ impl DataSummary {
         can_service_transactions && can_create_proof
     }
 
-    /// Returns the version of the synced ledger info (if one exists)
+    /// 返回 synced ledger info 的 version，如果存在。
     pub fn get_synced_ledger_info_version(&self) -> Option<u64> {
         self.synced_ledger_info
             .as_ref()
@@ -889,8 +882,7 @@ impl DataSummary {
     }
 }
 
-/// Returns true iff an optimistic data request can be serviced
-/// by the peer with the given synced ledger info.
+/// 返回给定 synced ledger info 的 peer 是否能服务 optimistic data request。
 fn can_service_optimistic_request(
     aptos_data_client_config: &AptosDataClientConfig,
     time_service: TimeService,
@@ -900,8 +892,7 @@ fn can_service_optimistic_request(
     check_synced_ledger_lag(synced_ledger_info, time_service, max_lag_secs)
 }
 
-/// Returns true iff a subscription data request can be serviced
-/// by the peer with the given synced ledger info.
+/// 返回给定 synced ledger info 的 peer 是否能服务 subscription data request。
 fn can_service_subscription_request(
     aptos_data_client_config: &AptosDataClientConfig,
     time_service: TimeService,
@@ -911,37 +902,34 @@ fn can_service_subscription_request(
     check_synced_ledger_lag(synced_ledger_info, time_service, max_lag_secs)
 }
 
-/// Returns true iff the synced ledger info timestamp
-/// is within the given lag (in seconds).
+/// 返回 synced ledger info timestamp 是否落在给定 lag 秒数内。
 fn check_synced_ledger_lag(
     synced_ledger_info: Option<&LedgerInfoWithSignatures>,
     time_service: TimeService,
     max_lag_secs: u64,
 ) -> bool {
     if let Some(synced_ledger_info) = synced_ledger_info {
-        // Get the ledger info timestamp (in microseconds)
+        // 读取 ledger info timestamp，单位为微秒。
         let ledger_info_timestamp_usecs = synced_ledger_info.ledger_info().timestamp_usecs();
 
-        // Get the current timestamp and max version lag (in microseconds)
+        // 读取当前 timestamp 和最大 version lag，单位为微秒。
         let current_timestamp_usecs = time_service.now_unix_time().as_micros() as u64;
         let max_version_lag_usecs = max_lag_secs * NUM_MICROSECONDS_IN_SECOND;
 
-        // Return true iff the synced ledger info timestamp is within the max version lag
+        // synced ledger info timestamp 落在最大 version lag 内时返回 true。
         ledger_info_timestamp_usecs + max_version_lag_usecs > current_timestamp_usecs
     } else {
-        false // No synced ledger info was found!
+        false // 未找到 synced ledger info。
     }
 }
 
-/// A struct representing a contiguous, non-empty data range (lowest to highest,
-/// inclusive) where data is complete (i.e. there are no missing pieces of data).
+/// 表示连续、非空且完整的数据范围，范围从 lowest 到 highest，包含边界。
 ///
-/// This is used to provide a summary of the data currently held in storage, e.g.
-/// a `CompleteDataRange<Version>` of (A,B) means all versions A->B (inclusive).
+/// 它用于汇总 storage 当前持有的数据。例如 `CompleteDataRange<Version>` 为 (A,B)
+/// 时，表示持有 version A 到 B 的全部数据，包含边界。
 ///
-/// Note: `CompleteDataRanges` are never degenerate (lowest > highest) and the
-/// range length is always expressible without overflowing. Constructing a
-/// degenerate range via `new` will return an `Err`.
+/// 注意：`CompleteDataRange` 不允许退化范围（lowest > highest），且范围长度必须能在
+/// 对应整数类型中表示而不溢出。通过 `new` 构造退化范围会返回 `Err`。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CompleteDataRange<T> {
     lowest: T,
@@ -949,9 +937,8 @@ pub struct CompleteDataRange<T> {
 }
 
 fn range_length_checked<T: PrimInt>(lowest: T, highest: T) -> crate::Result<T, Error> {
-    // len = highest - lowest + 1
-    // Note: the order of operations here is important; we need to subtract first
-    // before we (+1) to ensure we don't underflow when highest == lowest.
+    // len = highest - lowest + 1。
+    // 这里的运算顺序很重要：必须先做减法再加 1，避免 highest == lowest 时下溢。
     highest
         .checked_sub(&lowest)
         .and_then(|value| value.checked_add(&T::one()))
@@ -967,10 +954,10 @@ impl<T: PrimInt> CompleteDataRange<T> {
         }
     }
 
-    /// Create a data range given the lower bound and the length of the range.
+    /// 根据下界和范围长度创建 data range。
     pub fn from_len(lowest: T, len: T) -> crate::Result<Self, Error> {
-        // highest = lowest + len - 1
-        // Note: the order of operations here is important
+        // highest = lowest + len - 1。
+        // 这里的运算顺序很重要。
         let highest = len
             .checked_sub(&T::one())
             .and_then(|addend| lowest.checked_add(&addend))
@@ -988,7 +975,7 @@ impl<T: PrimInt> CompleteDataRange<T> {
         self.highest
     }
 
-    /// Returns the length of the data range.
+    /// 返回 data range 的长度。
     #[inline]
     pub fn len(&self) -> crate::Result<T, Error> {
         self.highest
@@ -997,12 +984,12 @@ impl<T: PrimInt> CompleteDataRange<T> {
             .ok_or(DegenerateRangeError)
     }
 
-    /// Returns true iff the given item is within this range
+    /// 返回给定 item 是否落在该范围内。
     pub fn contains(&self, item: T) -> bool {
         self.lowest <= item && item <= self.highest
     }
 
-    /// Returns true iff this range is a superset of the other data range.
+    /// 返回该范围是否覆盖另一个 data range。
     pub fn superset_of(&self, other: &Self) -> bool {
         self.lowest <= other.lowest && other.highest <= self.highest
     }

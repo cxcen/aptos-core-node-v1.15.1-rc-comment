@@ -30,8 +30,10 @@ use move_vm_types::{
     views::{TypeView, ValueView},
 };
 
-/// A special gas meter adapter that records all gas-related events, along with the associated costs
-/// assessed by the underlying gas meter.
+/// 一个 gas meter 适配器，用来记录所有 gas 相关观测事件及底层 meter 实际扣到的成本。
+///
+/// `GasProfiler` 不改变 gas 策略；它把每次扣费委托给 `base`，再用余额差记录成本，
+/// 以便之后生成日志、聚合结果和 flamegraph。
 pub struct GasProfiler<G> {
     base: G,
 
@@ -47,7 +49,7 @@ pub struct GasProfiler<G> {
     storage_fees: Option<StorageFees>,
 }
 
-// TODO: consider switching to a library like https://docs.rs/delegate/latest/delegate/.
+// TODO: 考虑切换到类似 https://docs.rs/delegate/latest/delegate/ 的库。
 macro_rules! delegate {
     ($(
         fn $fn: ident $(<$($lt: lifetime),*>)? (&self $(, $arg: ident : $ty: ty)* $(,)?) -> $ret_ty: ty;
@@ -150,7 +152,7 @@ where
         self.record_gas_event(ExecutionGasEvent::Loc(offset))
     }
 
-    /// Delegate the charging call to the base gas meter and measure variation in balance.
+    /// 将扣费调用委托给 base gas meter，并用余额变化观测实际成本。
     fn delegate_charge<F, R>(&mut self, charge: F) -> (InternalGas, R)
     where
         F: FnOnce(&mut G) -> R,
@@ -211,8 +213,8 @@ where
     }
 
     fn charge_native_execution(&mut self, amount: InternalGas) -> PartialVMResult<()> {
-        // Delegate first so we can record the actual amount charged -- this matters
-        // when the base meter only partially charges (e.g. hitting OUT_OF_GAS).
+        // 先委托给 base，这样可以记录实际扣到的金额；当 base meter 只部分扣费时
+        // 这一点尤其重要，例如触发 OUT_OF_GAS。
         let (cost, res) = self.delegate_charge(|base| base.charge_native_execution(amount));
 
         self.frames
@@ -229,18 +231,18 @@ where
     G: AptosGasMeter,
 {
     delegate_mut! {
-        // Note: we only use this callback for memory tracking, not for charging gas.
+        // 注意：这个回调只用于内存跟踪，不用于 gas 扣费。
         fn charge_ld_const_after_deserialization(&mut self, val: impl ValueView)
             -> PartialVMResult<()>;
 
-        // Note: we don't use this to charge gas so no need to record anything.
+        // 注意：这里不发生 gas 扣费，因此无需记录 profile 事件。
         fn charge_native_function_before_execution(
             &mut self,
             ty_args: impl ExactSizeIterator<Item = impl TypeView> + Clone,
             args: impl ExactSizeIterator<Item = impl ValueView> + Clone,
         ) -> PartialVMResult<()>;
 
-        // Note: we don't use this to charge gas so no need to record anything.
+        // 注意：这里不发生 gas 扣费，因此无需记录 profile 事件。
         fn charge_drop_frame(
             &mut self,
             locals: impl Iterator<Item = impl ValueView> + Clone,
@@ -391,17 +393,15 @@ where
         amount: InternalGas,
         ret_vals: Option<impl ExactSizeIterator<Item = impl ValueView> + Clone>,
     ) -> PartialVMResult<()> {
-        // Whenever a function gets called, the VM will notify the gas profiler
-        // via `charge_call/charge_call_generic`.
+        // 每次函数调用时，VM 会通过 `charge_call/charge_call_generic` 通知 profiler。
         //
-        // At this point of time, the gas profiler does not yet have an efficient way to determine
-        // whether the function is a native or not, so it will blindly create a new frame.
+        // 在这个时刻，profiler 还没有高效方式判断目标是否 native，因此会先保守地创建
+        // 一个普通调用帧。
         //
-        // Later when it realizes the function is native, it will transform the original frame
-        // into a native-specific event that does not contain recursive structures.
+        // 等确认这是 native 函数后，再把原始帧转换成不含递归结构的 native 事件。
         let frame = self.frames.pop().expect("frame must exist");
 
-        // Add native gas accumulated per frame.
+        // 加上该 native 帧中通过 charge_native_execution 累计的 gas。
         let (mut cost, res) =
             self.delegate_charge(|base| base.charge_native_function(amount, ret_vals));
         cost += frame.native_gas;
@@ -415,10 +415,9 @@ where
             FrameName::Script | FrameName::TransactionBatch => unreachable!(),
         };
 
-        // The following line of code is needed for correctness.
+        // 下面这行对正确性很重要。
         //
-        // This is because additional gas events may be produced after the frame has been
-        // created and these events need to be preserved.
+        // 创建帧之后仍可能产生额外 gas 事件；这些事件必须提升到父帧中保留。
         self.active_event_stream().extend(frame.events);
 
         self.record_gas_event(ExecutionGasEvent::CallNative {
@@ -467,11 +466,9 @@ where
 
         self.record_bytecode(instr.to_opcode(), cost);
 
-        // TODO: Right now we keep the last frame on the stack even after hitting the ret instruction,
-        //       so that it can be picked up by finishing procedure.
-        //       This is a bit hacky and can lead to weird behaviors if the profiler is used
-        //       over multiple transactions, but again, guarding against that case is a broader
-        //       problem we can deal with in the future.
+        // TODO: 目前遇到 ret 指令后仍会把最后一个 frame 留在栈上，交给 finish 流程收尾。
+        //       这有些取巧；如果同一个 profiler 被跨多笔交易复用，可能出现异常观测结果。
+        //       防御该复用场景是更大的问题，后续再统一处理。
         if matches!(instr, SimpleInstruction::Ret) && self.frames.len() > 1 {
             let cur_frame = self.frames.pop().expect("frame must exist");
             let last_frame = self.frames.last_mut().expect("frame must exist");
@@ -628,14 +625,13 @@ where
         executor_view: &dyn ExecutorView,
         module_storage: &impl AptosModuleStorage,
     ) -> VMResult<Fee> {
-        // The new storage fee are only active since version 7.
+        // 新 storage fee 逻辑从 feature version 7 开始生效。
         if self.feature_version() < 7 {
             return Ok(0.into());
         }
 
-        // TODO(Gas): right now, some of our tests use a unit price of 0 and this is a hack
-        // to avoid causing them issues. We should revisit the problem and figure out a
-        // better way to handle this.
+        // TODO(Gas): 目前部分测试使用 0 unit price，这里先用临时绕行避免影响这些测试。
+        // 后续应重新审视并提供更合适的处理方式。
         if gas_unit_price.is_zero() {
             return Ok(0.into());
         }
@@ -643,7 +639,7 @@ where
         let pricing = self.disk_space_pricing();
         let params = &self.vm_gas_params().txn;
 
-        // Write set
+        // 写集的 storage fee 与 refund。
         let mut write_fee = Fee::new(0);
         let mut write_set_storage = vec![];
         let mut total_refund = Fee::new(0);
@@ -669,7 +665,7 @@ where
             });
         }
 
-        // Events (no event fee in v2)
+        // 事件的 storage fee。v2 中不收 event fee。
         let mut event_fee = Fee::new(0);
         let mut event_fees = vec![];
         for event in change_set.events_iter() {
@@ -685,7 +681,7 @@ where
             .checked_sub(event_discount)
             .expect("discount should always be less than or equal to total amount");
 
-        // Txn (no txn fee in v2)
+        // 交易本身的 storage fee。v2 中不收 txn fee。
         let txn_fee = pricing.legacy_storage_fee_for_transaction_storage(params, txn_size);
 
         self.storage_fees = Some(StorageFees {
@@ -751,9 +747,9 @@ impl<G> GasProfiler<G>
 where
     G: AptosGasMeter + PeakMemoryUsage,
 {
-    /// Finalizes the profiler and produces a [`TransactionGasLog`]. Runs the
-    /// consistency checks and panics on failure. Used by tests and internal
-    /// tools that want strict behavior.
+    /// 结束 profiler 并生成 [`TransactionGasLog`]。
+    ///
+    /// 该路径会运行一致性检查，失败时 panic；适合测试和需要严格行为的内部工具。
     pub fn finish(self) -> TransactionGasLog {
         let log = self.finish_without_consistency_check();
         log.exec_io.assert_consistency();
@@ -761,23 +757,20 @@ where
         log
     }
 
-    /// Finalizes the profiler and produces a [`TransactionGasLog`] *without*
-    /// running the consistency checks. Intended for callers that want to
-    /// render a custom error for consistency failures and/or offer their own
-    /// way to bypass the check; such callers should invoke
-    /// [`TransactionGasLog::exec_io`]'s `check_consistency` and
-    /// [`TransactionGasLog::storage`]'s `check_consistency` themselves.
+    /// 结束 profiler 并生成 [`TransactionGasLog`]，但不运行一致性检查。
+    ///
+    /// 该路径适合需要自定义一致性错误展示、或提供自己绕过机制的调用者；这类调用者应自行
+    /// 调用 [`TransactionGasLog::exec_io`] 和 [`TransactionGasLog::storage`] 上的
+    /// `check_consistency`。
     pub fn finish_without_consistency_check(mut self) -> TransactionGasLog {
         while self.frames.len() > 1 {
             let cur = self.frames.pop().expect("frame must exist");
             let last = self.frames.last_mut().expect("frame must exist");
-            // A frame with non-zero native_gas belongs to a native function
-            // that accumulated costs via charge_native_execution but never
-            // reached charge_native_function (e.g. native returned Err after
-            // direct-meter charging hit a limit). Emit as CallNative so the
-            // cost is counted, and hoist any child events into the parent
-            // first -- matching the normal charge_native_function path, which
-            // preserves events recorded while the native frame was live.
+            // non-zero native_gas 表示这是一个 native 函数帧：它已经通过
+            // charge_native_execution 累计了成本，但没有走到 charge_native_function
+            // 收尾，例如 direct-meter 扣费触顶后 native 返回 Err。这里把它输出为
+            // CallNative 以保证成本被计入；同时先把子事件提升到父帧，和正常的
+            // charge_native_function 路径保持一致，保留 native 帧存活期间记录的事件。
             match cur.name {
                 FrameName::Function {
                     module_id,

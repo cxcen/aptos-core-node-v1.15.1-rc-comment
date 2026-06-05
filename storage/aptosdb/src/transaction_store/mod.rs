@@ -1,7 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file defines transaction store APIs that are related to committed signed transactions.
+//! 本文件定义与已提交签名交易相关的 transaction store API。
+//!
+//! 这里维护账户维度的交易索引和摘要索引，reader 用它按 account/sequence/version 查询交易；
+//! pruner 也通过同一索引删除历史版本，保证 ledger 可读窗口与账户索引一致。
 
 use crate::{
     ledger_db::LedgerDb,
@@ -33,7 +36,7 @@ impl TransactionStore {
         Self { ledger_db }
     }
 
-    /// Gets the version of a transaction by the sender `address` and `sequence_number`.
+    /// 按发送方 `address` 和 `sequence_number` 查询交易版本，并受 `ledger_version` 上界约束。
     #[cfg(test)]
     pub fn get_account_ordered_transaction_version(
         &self,
@@ -53,12 +56,11 @@ impl TransactionStore {
         Ok(None)
     }
 
-    /// Gets an iterator that yields `(sequence_number, version)` for each
-    /// transaction sent by an account, with minimum sequence number greater
-    /// `min_seq_num`, and returning at most `num_versions` results with
-    /// `version <= ledger_version`.
-    /// Guarantees that the returned sequence numbers are sequential, i.e.,
-    /// `seq_num_{i} + 1 = seq_num_{i+1}`.
+    /// 返回账户交易迭代器，产出 `(sequence_number, version)`。
+    ///
+    /// 结果从不小于 `min_seq_num` 的 sequence number 开始，最多返回 `num_versions` 条，且交易版本
+    /// 不超过 `ledger_version`。返回的 sequence number 保证连续，即
+    /// `seq_num_{i} + 1 = seq_num_{i+1}`。
     #[cfg(test)]
     pub fn get_account_ordered_transactions_iter(
         &self,
@@ -82,7 +84,7 @@ impl TransactionStore {
         ))
     }
 
-    // TODO[Orderless]: Update this so that the user can specify even the range of chain timestamps
+    // TODO[Orderless]: 扩展接口，让调用方也可以指定 chain timestamp 范围。
     pub fn get_account_transaction_summaries_iter(
         &self,
         address: AccountAddress,
@@ -91,9 +93,8 @@ impl TransactionStore {
         limit: u64,
         ledger_version: Version,
     ) -> Result<AccountTransactionSummariesIter<'_>> {
-        // Question[Orderless]: When start version is specified, we are current scanning forward from start version.
-        // When start version is not specified we are scanning backward, so as to return the most recent transactions.
-        // This doesn't seem to be a good design. Should we instead let the API take scan direction as input?
+        // Question[Orderless]: 指定 start version 时当前从 start version 向前扫；未指定 start
+        // version 时则反向扫描以返回最近交易。这个接口形状不理想，后续可考虑让 API 显式传入扫描方向。
         if let Some(sv) = start_version {
             let mut iter = self
                 .ledger_db
@@ -142,7 +143,7 @@ impl TransactionStore {
         }
     }
 
-    /// Prune the transaction by account store given a list of transaction
+    /// 根据交易列表裁剪 account -> sequence number -> version 索引。
     pub fn prune_transaction_by_account(
         &self,
         transactions: &[(Version, Transaction)],

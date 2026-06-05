@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 共识随机数的链上配置。
+//!
+//! 随机数配置由 DKG 与 consensus 在 epoch 边界读取。`secrecy_threshold` 与
+//! `reconstruction_threshold` 控制加权分享的安全/活性边界，必须和目标 validator
+//! set 的投票权一起解释；配置缺失时默认关闭，以避免未治理启用的随机数路径参与共识。
+
 use crate::{
     move_any::{Any as MoveAny, AsMoveAny},
     move_fixed_point::FixedPoint64MoveStruct,
@@ -12,6 +18,7 @@ use fixed::types::U64F64;
 use move_core_types::value::{MoveStruct, MoveValue};
 use serde::{Deserialize, Serialize};
 
+/// 随机数关闭时的 Move variant。
 #[derive(Deserialize, Serialize)]
 pub struct ConfigOff {}
 
@@ -19,9 +26,12 @@ impl AsMoveAny for ConfigOff {
     const MOVE_TYPE_NAME: &'static str = "0x1::randomness_config::ConfigOff";
 }
 
+/// 随机数 V1 阈值配置。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ConfigV1 {
+    /// 低于该 stake 比例时不应泄露随机数。
     pub secrecy_threshold: FixedPoint64MoveStruct,
+    /// 达到该 stake 比例时应能重构随机数。
     pub reconstruction_threshold: FixedPoint64MoveStruct,
 }
 
@@ -42,10 +52,10 @@ impl AsMoveAny for ConfigV1 {
     const MOVE_TYPE_NAME: &'static str = "0x1::randomness_config::ConfigV1";
 }
 
-/// ConfigV2 was used for randomness fast path. The fast path has been removed,
-/// but we keep ConfigV2 for backward compatibility (replay of historical DKG
-/// transactions that used V2). It is treated as equivalent to V1 (the
-/// `fast_path_secrecy_threshold` field is ignored).
+/// `ConfigV2` 曾用于 randomness fast path。
+///
+/// fast path 已移除，但保留 `ConfigV2` 以兼容使用过 V2 的历史 DKG 交易 replay。
+/// 当前它等价于 V1，`fast_path_secrecy_threshold` 字段会被忽略。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ConfigV2 {
     pub secrecy_threshold: FixedPoint64MoveStruct,
@@ -57,6 +67,9 @@ impl AsMoveAny for ConfigV2 {
     const MOVE_TYPE_NAME: &'static str = "0x1::randomness_config::ConfigV2";
 }
 
+/// 随机数配置的链上序号。
+///
+/// DKG 与共识用它判断本地配置是否已被链上确认，避免同一 epoch 内阈值视图不一致。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct RandomnessConfigSeqNum {
     pub seq_num: u64,
@@ -73,16 +86,18 @@ impl OnChainConfig for RandomnessConfigSeqNum {
     const TYPE_IDENTIFIER: &'static str = "RandomnessConfigSeqNum";
 }
 
+/// Move `Any` 包装后的随机数配置资源。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct RandomnessConfigMoveStruct {
     variant: MoveAny,
 }
 
+/// 随机数链上配置状态。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum OnChainRandomnessConfig {
     Off,
     V1(ConfigV1),
-    /// Kept for backward compatibility. Treated as V1 (fast path threshold is ignored).
+    /// 为历史兼容保留；当前按 V1 处理，忽略 fast path 阈值。
     V2(ConfigV2),
 }
 
@@ -124,7 +139,10 @@ impl OnChainRandomnessConfig {
         })
     }
 
-    /// Used by DKG and Consensus on a new epoch to determine the actual `OnChainRandomnessConfig` to be used.
+    /// 新 epoch 上 DKG 与共识实际采用的随机数配置。
+    ///
+    /// 若本地 seq num 大于链上 seq num，说明本地配置尚未在链上确认，此时关闭
+    /// 随机数，避免 validator 对同一 epoch 使用不同阈值。
     pub fn from_configs(
         local_seqnum: u64,
         onchain_seqnum: u64,

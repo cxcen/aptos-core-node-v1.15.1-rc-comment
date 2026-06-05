@@ -4,18 +4,19 @@
 use crate::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
 
-// This struct includes TypeInfo (account_address, module_name, and struct_name)
-// and RotationProofChallenge-specific information (sequence_number, originator, current_auth_key, and new_public_key)
-// Since the struct RotationProofChallenge is defined in "0x1::account::RotationProofChallenge",
-// we will be passing in "0x1" to `account_address`, "account" to `module_name`, and "RotationProofChallenge" to `struct_name`
-// Originator refers to the user's address
+// 该结构包含 TypeInfo（account_address、module_name、struct_name）以及
+// 以及 RotationProofChallenge 专属信息（sequence_number、originator、current_auth_key、new_public_key）。
+// 因为 RotationProofChallenge 定义在 "0x1::account::RotationProofChallenge"，
+// 所以 `account_address` 传 "0x1"，`module_name` 传 "account"，
+// `struct_name` 传 "RotationProofChallenge"。Originator 表示用户地址。
 #[derive(Serialize, Deserialize)]
+/// 账户密钥轮换 proof challenge 的 Rust 表示。
 pub struct RotationProofChallenge {
-    // Should be `CORE_CODE_ADDRESS`
+    // 应为 `CORE_CODE_ADDRESS`。
     pub account_address: AccountAddress,
-    // Should be `account`
+    // 应为 `account`。
     pub module_name: String,
-    // Should be `RotationProofChallenge`
+    // 应为 `RotationProofChallenge`。
     pub struct_name: String,
     pub sequence_number: u64,
     pub originator: AccountAddress,

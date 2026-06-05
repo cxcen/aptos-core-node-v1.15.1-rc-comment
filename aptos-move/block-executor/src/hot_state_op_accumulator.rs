@@ -8,15 +8,14 @@ use aptos_metrics_core::IntCounterVecHelper;
 use std::{collections::BTreeSet, fmt::Debug, hash::Hash};
 
 pub struct BlockHotStateOpAccumulator<Key> {
-    /// Keys read but never written to across the entire block are to be made hot (or refreshed
-    /// `hot_since_version` one is already hot but last refresh is far in the history) as the side
-    /// effect of the block epilogue (subject to per block limit)
+    /// 在整个 block 中只读不写的 key 会在 block epilogue 中被提升为 hot state；如果它已经
+    /// 是 hot state 但 `hot_since_version` 太旧，也会借这个副作用刷新。提升数量受每个
+    /// block 的上限约束，避免 epilogue 因读集过大而拖慢提交路径。
     to_make_hot: BTreeSet<Key>,
-    /// Keep track of all the keys that are written to across the whole block, these keys are made
-    /// hot (or have a refreshed `hot_since_version`) immediately at the version they got changed,
-    /// so no need to issue separate HotStateOps to promote them to the hot state.
+    /// 记录整个 block 中被写过的 key。写入发生的版本会立即让这些 key 变热或刷新
+    /// `hot_since_version`，因此不需要在 epilogue 里再为它们生成额外的 HotStateOp。
     writes: hashbrown::HashSet<Key>,
-    /// To prevent the block epilogue from being too heavy.
+    /// 限制 epilogue 一次最多补发多少 hot promotion，防止读集主导提交成本。
     max_promotions_per_block: usize,
 }
 
@@ -24,7 +23,7 @@ impl<Key> BlockHotStateOpAccumulator<Key>
 where
     Key: PartialOrd + Ord + Send + Sync + Clone + Hash + Eq + Debug,
 {
-    /// TODO(HotState): make on-chain config
+    /// TODO(HotState): 改为链上配置。
     const MAX_PROMOTIONS_PER_BLOCK: usize = 1024 * 10;
 
     pub fn new() -> Self {

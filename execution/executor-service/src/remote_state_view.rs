@@ -26,6 +26,11 @@ use rayon::ThreadPool;
 
 pub static REMOTE_STATE_KEY_BATCH_SIZE: usize = 200;
 
+/// 执行 shard 本地的远程 state view 缓存。
+///
+/// map 中的每个 key 对应一个 `RemoteStateValue`，值可能已经就绪，也可能处于等待
+/// coordinator 返回的状态。该结构只缓存当前 block 的状态访问结果，生命周期由
+/// `RemoteStateViewClient::init_for_block` 重置。
 pub struct RemoteStateView {
     state_values: DashMap<StateKey, RemoteStateValue>,
 }
@@ -57,9 +62,8 @@ impl RemoteStateView {
     pub fn get_state_value(&self, state_key: &StateKey) -> StateViewResult<Option<StateValue>> {
         if let Some(value) = self.state_values.get(state_key) {
             let value_clone = value.clone();
-            // It is possible that the value is not ready yet and the get_value call blocks. In that
-            // case we explicitly drop the value to relinquish the read lock on the value. Cloning the
-            // value should be in expensive as this is just cloning the underlying Arc.
+            // 值可能还没准备好，`get_value()` 会阻塞等待 coordinator 响应。
+            // 这里先 clone 再显式 drop map guard，避免等待期间持有 DashMap 读锁。
             drop(value);
             return Ok(value_clone.get_value());
         }
@@ -67,6 +71,11 @@ impl RemoteStateView {
     }
 }
 
+/// 执行 shard 使用的远程 state view 客户端。
+///
+/// 它把本地 `TStateView` 读取转换成发往 coordinator 的 KV RPC。
+/// 预取路径先建立 waiting 占位，执行路径读取时会在占位上阻塞直到响应到达；
+/// 网络接收线程随 controller 通道关闭而退出。
 pub struct RemoteStateViewClient {
     shard_id: ShardId,
     kv_tx: Arc<Sender<Message>>,
@@ -116,6 +125,7 @@ impl RemoteStateViewClient {
     }
 
     pub fn init_for_block(&self, state_keys: Vec<StateKey>) {
+        // 每个 block 使用全新的缓存，避免跨 block 复用旧 state value。
         *self.state_view.write().unwrap() = RemoteStateView::new();
         REMOTE_EXECUTOR_REMOTE_KV_COUNT
             .with_label_values(&[&self.shard_id.to_string(), "prefetch_kv"])
@@ -130,6 +140,7 @@ impl RemoteStateViewClient {
         shard_id: ShardId,
         state_keys: Vec<StateKey>,
     ) {
+        // 先插入 waiting 占位，再异步批量请求。这样执行线程可以在同一个 key 上等待值就绪。
         state_keys.clone().into_iter().for_each(|state_key| {
             state_view_clone.read().unwrap().insert_state_key(state_key);
         });
@@ -160,9 +171,8 @@ impl RemoteStateViewClient {
             );
         };
         if sync_insert_keys {
-            // we want to insert keys synchronously here because when called from get_state_value()
-            // it expects the key to be in the table while waiting for the value to be fetched from
-            // remote state view.
+            // 从 `get_state_value()` 缺页路径进入时必须同步插入占位，
+            // 调用方随后会立即在表中等待远程值返回。
             insert_and_fetch();
         } else {
             self.thread_pool.spawn(insert_and_fetch);
@@ -174,6 +184,7 @@ impl RemoteStateViewClient {
         sender: Arc<Sender<Message>>,
         state_keys: Vec<StateKey>,
     ) {
+        // KV 请求只携带请求方 shard_id 和 key 列表，响应路由由 coordinator 侧服务完成。
         let request = RemoteKVRequest::new(shard_id, state_keys);
         let request_message = bcs::to_bytes(&request).unwrap();
         sender.send(Message::new(request_message)).unwrap();
@@ -186,13 +197,13 @@ impl TStateView for RemoteStateViewClient {
     fn get_state_value(&self, state_key: &StateKey) -> StateViewResult<Option<StateValue>> {
         let state_view_reader = self.state_view.read().unwrap();
         if state_view_reader.has_state_key(state_key) {
-            // If the key is already in the cache then we return it.
+            // key 已在缓存中，可能是预取命中，也可能正在等待预取响应。
             let _timer = REMOTE_EXECUTOR_TIMER
                 .with_label_values(&[&self.shard_id.to_string(), "prefetch_wait"])
                 .start_timer();
             return state_view_reader.get_state_value(state_key);
         }
-        // If the value is not already in the cache then we pre-fetch it and wait for it to arrive.
+        // key 不在缓存中，说明 hint 未覆盖该访问；同步插入占位并等待远程返回。
         let _timer = REMOTE_EXECUTOR_TIMER
             .with_label_values(&[&self.shard_id.to_string(), "non_prefetch_wait"])
             .start_timer();
@@ -208,6 +219,10 @@ impl TStateView for RemoteStateViewClient {
     }
 }
 
+/// 接收 coordinator KV 响应并填充本地缓存的后台组件。
+///
+/// 该组件只拥有接收端和缓存引用，不决定 block 生命周期；缓存由
+/// `RemoteStateViewClient::init_for_block` 在每个 block 开始时替换。
 struct RemoteStateValueReceiver {
     shard_id: ShardId,
     state_view: Arc<RwLock<RemoteStateView>>,
@@ -231,6 +246,7 @@ impl RemoteStateValueReceiver {
     }
 
     fn start(&self) {
+        // 网络通道关闭时 recv 返回 Err，接收线程退出。
         while let Ok(message) = self.kv_rx.recv() {
             let state_view = self.state_view.clone();
             let shard_id = self.shard_id;
@@ -267,6 +283,7 @@ impl RemoteStateValueReceiver {
             .inner
             .into_iter()
             .for_each(|(state_key, state_value)| {
+                // 唤醒等待该 key 的执行线程；key 必须已由预取或缺页路径插入。
                 state_view_lock.set_state_value(&state_key, state_value);
             });
     }

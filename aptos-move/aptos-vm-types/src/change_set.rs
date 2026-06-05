@@ -45,7 +45,10 @@ use std::{
 };
 use triomphe::Arc as TriompheArc;
 
-/// Sporadically checks if the given two input type layouts match.
+/// 对两个输入 type layout 做抽样一致性检查。
+///
+/// layout 比较是递归操作，成本较高；该函数只在调用方已经确信 layout 应该一致时使用，
+/// 用低频抽样捕捉 VM 内部不变量被破坏的情况。
 pub fn randomly_check_layout_matches(
     layout_1: Option<&MoveTypeLayout>,
     layout_2: Option<&MoveTypeLayout>,
@@ -57,10 +60,8 @@ pub fn randomly_check_layout_matches(
         )));
     }
     if layout_1.is_some() {
-        // Checking if 2 layouts are equal is a recursive operation and is expensive.
-        // We generally call this `randomly_check_layout_matches` function when we know
-        // that the layouts are supposed to match. As an optimization, we only randomly
-        // check if the layouts are matching.
+        // 两个 layout 是否相等需要递归比较，代价较高。这里的调用点已经知道它们应该匹配，
+        // 因此只抽样校验，用于发现不应该发生的 VM invariant 破坏。
         let mut rng = rand::thread_rng();
         let random_number: u32 = rng.gen_range(0, 100);
         if random_number == 1 && layout_1 != layout_2 {
@@ -73,28 +74,29 @@ pub fn randomly_check_layout_matches(
     Ok(())
 }
 
-/// A change set produced by the VM.
+/// VM 产生的内部 change set。
 ///
-/// **WARNING**: Just like VMOutput, this type should only be used inside the
-/// VM. For storage backends, use `ChangeSet`.
+/// **WARNING**: 与 `VMOutput` 一样，该类型只用于 VM/executor 内部。它按资源写入、events、
+/// delayed field changes 和 Aggregator V1 changes 分开保存，以便并行执行、冲突检测和延迟物化。
+/// storage 后端应使用 `aptos_types::transaction::ChangeSet`，因为那一层要求所有写入已经是
+/// concrete 且顺序冻结的 `WriteSet`。
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct VMChangeSet {
     resource_write_set: BTreeMap<StateKey, AbstractResourceWriteOp>,
     events: Vec<(ContractEvent, Option<MoveTypeLayout>)>,
 
-    // Changes separated out from the writes, for better concurrency,
-    // materialized back into resources when transaction output is computed.
+    // delayed field changes 与普通 writes 分离保存，以降低并行执行冲突；构造最终
+    // transaction output 时再物化回资源或 events。
     delayed_field_change_set: BTreeMap<DelayedFieldID, DelayedChange<DelayedFieldID>>,
 
-    // TODO[agg_v1](cleanup) deprecate aggregator_v1 fields.
+    // TODO[agg_v1](cleanup) 废弃 aggregator_v1 相关字段。
     aggregator_v1_write_set: BTreeMap<StateKey, WriteOp>,
     aggregator_v1_delta_set: BTreeMap<StateKey, DeltaOp>,
 }
 
 macro_rules! squash_writes_pair {
     ($write_entry:ident, $additional_write:ident) => {
-        // Squashing creation and deletion is a no-op. In that case, we
-        // have to remove the old write op from the write set.
+        // creation 后接 deletion 会被 squash 成 no-op，此时需要把旧 write op 从 write set 中移除。
         let noop = !WriteOp::squash($write_entry.get_mut(), $additional_write).map_err(|e| {
             PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
                 .with_message(format!("Error while squashing two write ops: {}.", e))
@@ -132,7 +134,7 @@ impl VMChangeSet {
         }
     }
 
-    // TODO[agg_v2](cleanup) see if we can remove in favor of `new`.
+    // TODO[agg_v2](cleanup) 评估是否能删除该构造器，统一使用 `new`。
     pub fn new_expanded(
         resource_write_set: BTreeMap<StateKey, (WriteOp, Option<TriompheArc<MoveTypeLayout>>)>,
         resource_group_write_set: BTreeMap<StateKey, GroupWrite>,
@@ -210,21 +212,22 @@ impl VMChangeSet {
         ))
     }
 
-    /// Converts VM-native change set into its storage representation with fully
-    /// serialized changes. The conversion fails if:
-    /// - deltas are not materialized.
-    /// - resource group writes are not (combined &) converted to resource writes.
-    /// In addition, the caller can include changes to published modules.
+    /// 将 VM 内部 change set 转换成 fully serialized 的 storage 表示。
+    ///
+    /// 转换会在以下情况下失败：
+    /// - Aggregator V1 deltas 尚未物化；
+    /// - delayed field changes 尚未 patch 回资源/events；
+    /// - resource group 写入仍保持拆分或抽象形式，尚未组合成 concrete resource write。
+    ///
+    /// 调用方可以额外传入本交易发布的 module writes；它们会与资源写入和 aggregator writes 一起
+    /// 冻结为 storage 层的 `WriteSet`。
     pub fn try_combine_into_storage_change_set(
         self,
         module_write_set: ModuleWriteSet,
     ) -> Result<StorageChangeSet, PanicError> {
-        // Converting VMChangeSet into TransactionOutput (i.e. storage change set), can
-        // be done here only if dynamic_change_set_optimizations have not been used/produced
-        // data into the output.
-        // If they (DelayedField or ResourceGroup) have added data into the write set, translation
-        // into output is more complicated, and needs to be done within BlockExecutor context
-        // that knows how to deal with it.
+        // 只有当 dynamic_change_set_optimizations 没有留下待处理输出时，才能在这里直接转换为
+        // `TransactionOutput` 使用的 storage change set。若 delayed field 或 resource group 已经
+        // 产出抽象写入，则必须在知道并行执行上下文和验证结果的 BlockExecutor 中完成组合/物化。
         let Self {
             resource_write_set,
             aggregator_v1_write_set,
@@ -285,7 +288,8 @@ impl VMChangeSet {
         &self.resource_write_set
     }
 
-    // Called by `into_transaction_output_with_materialized_writes` only.
+    // 仅供 `into_transaction_output_with_materialized_writes` 使用：executor 已经完成 delta 物化，
+    // 这里把结果并入 aggregator write set。
     pub(crate) fn extend_aggregator_v1_write_set(
         &mut self,
         additional_aggregator_writes: impl Iterator<Item = (StateKey, WriteOp)>,
@@ -294,7 +298,8 @@ impl VMChangeSet {
             .extend(additional_aggregator_writes)
     }
 
-    // Called by `into_transaction_output_with_materialized_writes` only.
+    // 仅供 `into_transaction_output_with_materialized_writes` 使用：executor 提供 delayed field
+    // 物化后的 concrete resource writes，且大小必须与 VM 先前记录的 materialized size 一致。
     pub(crate) fn extend_resource_write_set(
         &mut self,
         materialized_resource_writes: impl Iterator<Item = (StateKey, WriteOp)>,
@@ -327,7 +332,10 @@ impl VMChangeSet {
         Ok(())
     }
 
-    /// The events are set to the input events.
+    /// 用物化后的 events 替换原 events。
+    ///
+    /// 输入顺序由 caller 保证与 Move session 产生的事件顺序一致；这里会丢弃 layout，因为 storage
+    /// 事件只需要 concrete `ContractEvent`。
     pub(crate) fn set_events(&mut self, materialized_events: impl Iterator<Item = ContractEvent>) {
         self.events = materialized_events
             .map(|event| (event, None))
@@ -362,22 +370,21 @@ impl VMChangeSet {
         &self.events
     }
 
-    /// Materializes this change set: all aggregator v1 deltas are converted into writes and
-    /// are combined with existing aggregator writes. The aggregator v2 changeset is not touched.
+    /// 物化当前 change set 中的 Aggregator V1 deltas。
+    ///
+    /// 所有 delta 会通过 resolver 读取当前精确值并转换成 writes，然后并入现有 aggregator writes。
+    /// Aggregator V2/delayed field change set 不在这里处理。
     pub fn try_materialize_aggregator_v1_delta_set(
         &mut self,
         resolver: &impl AggregatorV1Resolver,
     ) -> VMResult<()> {
         let into_write =
             |(state_key, delta): (StateKey, DeltaOp)| -> VMResult<(StateKey, WriteOp)> {
-                // Materialization is needed when committing a transaction, so
-                // we need precise mode to compute the true value of an
-                // aggregator.
+                // 交易提交前必须得到 aggregator 的真实值，因此 materialization 使用 resolver 的精确读取路径。
                 let write = resolver
                     .try_convert_aggregator_v1_delta_into_write_op(&state_key, &delta)
                     .map_err(|e| {
-                        // We need to set abort location for Aggregator V1 to ensure correct VMStatus can
-                        // be constructed.
+                        // Aggregator V1 错误需要设置 abort location，才能构造出兼容 Move 层语义的 `VMStatus`。
                         const AGGREGATOR_V1_ADDRESS: AccountAddress = CORE_CODE_ADDRESS;
                         const AGGREGATOR_V1_MODULE_NAME: &IdentStr = ident_str!("aggregator");
                         e.finish(Location::Module(ModuleId::new(
@@ -404,15 +411,15 @@ impl VMChangeSet {
         additional_aggregator_v1_write_set: BTreeMap<StateKey, WriteOp>,
         additional_aggregator_v1_delta_set: BTreeMap<StateKey, DeltaOp>,
     ) -> PartialVMResult<()> {
-        // First, squash deltas.
+        // 先合并 deltas。delta 的顺序有语义，必须按已有 change set 后追加 incoming change set 的顺序合并。
         for (state_key, additional_delta_op) in additional_aggregator_v1_delta_set {
             if let Some(write_op) = aggregator_v1_write_set.get_mut(&state_key) {
-                // In this case, delta follows a write op.
+                // delta 跟在已有 write op 之后：直接把 delta 应用到该 write 的字节值上。
                 match write_op.bytes() {
                     Some(bytes) => {
-                        // Apply delta on top of creation or modification.
-                        // TODO[agg_v1](cleanup): This will not be needed anymore once aggregator
-                        // change sets carry non-serialized information.
+                        // 在 creation 或 modification 的基础值上应用 delta。
+                        // TODO[agg_v1](cleanup): aggregator change sets 携带非序列化信息后，
+                        // 这里将不再需要反序列化基础值。
                         let base: u128 = bcs::from_bytes(bytes)
                             .expect("Deserializing into an aggregator value always succeeds");
                         let value = additional_delta_op
@@ -421,9 +428,7 @@ impl VMChangeSet {
                         write_op.set_bytes(serialize(&value).into())
                     },
                     None => {
-                        // This case (applying a delta to deleted item) should
-                        // never happen. Let's still return an error instead of
-                        // panicking.
+                        // 对已删除条目应用 delta 不应发生；返回 VM invariant error，避免在执行路径中 panic。
                         return Err(PartialVMError::new(
                             StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
                         )
@@ -433,39 +438,34 @@ impl VMChangeSet {
                     },
                 }
             } else {
-                // Otherwise, this is a either a new delta or an additional delta
-                // for the same state key.
+                // 否则这是该 state key 的新 delta，或者是已有 delta 的后续 delta。
                 match aggregator_v1_delta_set.entry(state_key) {
                     Occupied(entry) => {
-                        // In this case, we need to merge the new incoming delta
-                        // to the existing delta, ensuring the strict ordering.
+                        // 将新 delta 合并到已有 delta 后面，保留严格顺序。
                         entry
                             .into_mut()
                             .merge_with_next_delta(additional_delta_op)
                             .map_err(PartialVMError::from)?;
                     },
                     Vacant(entry) => {
-                        // We see this delta for the first time, so simply add it
-                        // to the set.
+                        // 首次看到该 state key 的 delta，直接记录。
                         entry.insert(additional_delta_op);
                     },
                 }
             }
         }
 
-        // Next, squash write ops.
+        // 再合并 write ops。新的 write 可以覆盖同 key 上尚未物化的 delta。
         for (state_key, additional_write_op) in additional_aggregator_v1_write_set {
             match aggregator_v1_write_set.entry(state_key) {
                 Occupied(mut entry) => {
                     squash_writes_pair!(entry, additional_write_op);
                 },
                 Vacant(entry) => {
-                    // This is a new write op. It can overwrite a delta so we
-                    // have to make sure we remove such a delta from the set in
-                    // this case.
+                    // 这是新的 write op；它会覆盖同 key 上累积的 delta，因此需要先移除该 delta。
                     let removed_delta = aggregator_v1_delta_set.remove(entry.key());
 
-                    // We cannot create after modification with a delta!
+                    // delta 表示已有值上的修改，因此不能在其后再出现 creation。
                     if removed_delta.is_some() && additional_write_op.is_creation() {
                         return Err(PartialVMError::new(
                             StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR,
@@ -528,7 +528,7 @@ impl VMChangeSet {
         for (key, additional_entry) in additional_write_set.into_iter() {
             match write_set.entry(key.clone()) {
                 Occupied(mut entry) => {
-                    // Squash entry and additional entries if type layouts match.
+                    // layout 匹配时，把已有 entry 和追加 entry squash 到同一个 write op。
                     let (additional_write_op, additional_type_layout) = additional_entry;
                     let (write_op, type_layout) = entry.get_mut();
                     randomly_check_layout_matches(
@@ -550,7 +550,7 @@ impl VMChangeSet {
         Ok(())
     }
 
-    // pub(crate) only for testing
+    // 仅因测试需要暴露为 pub(crate)。
     pub(crate) fn squash_additional_resource_writes(
         write_set: &mut BTreeMap<StateKey, AbstractResourceWriteOp>,
         additional_write_set: BTreeMap<StateKey, AbstractResourceWriteOp>,
@@ -602,11 +602,11 @@ impl VMChangeSet {
                                 metadata_op: additional_metadata_op,
                                 inner_ops: additional_inner_ops,
                                 maybe_group_op_size: additional_maybe_group_op_size,
-                                prev_group_size: _, // n.b. group.prev_group_size deliberately kept as is
+                                prev_group_size: _, // 故意保留已有 group.prev_group_size。
                             }),
                         ) => {
-                            // Squashing creation and deletion is a no-op. In that case, we have to
-                            // remove the old GroupWrite from the group write set.
+                            // group metadata 的 creation 后接 deletion 会被 squash 成 no-op，此时移除旧
+                            // `GroupWrite`，并丢弃成员级更新。
                             let to_delete = !WriteOp::squash(
                                 &mut group.metadata_op,
                                 additional_metadata_op.clone(),
@@ -628,7 +628,7 @@ impl VMChangeSet {
                                 group.maybe_group_op_size = *additional_maybe_group_op_size;
 
                                 //
-                                // n.b. group.prev_group_size deliberately kept as is
+                                // `prev_group_size` 必须保留第一次读取到的值，用于 storage pricing 和并行验证。
                                 //
 
                                 (false, false)
@@ -644,7 +644,7 @@ impl VMChangeSet {
                                 ..
                             }),
                         ) => {
-                            // Read cannot change the size (i.e. delayed fields don't modify size)
+                            // 只读 delayed field 不会改变资源大小；若大小不同，说明 patch/读集不变量已破坏。
                             if materialized_size != &Some(*additional_materialized_size) {
                                 return Err(code_invariant_error(format!(
                                     "Trying to squash writes where read has different size: {:?}: {:?}",
@@ -652,7 +652,7 @@ impl VMChangeSet {
                                     additional_materialized_size
                                 )));
                             }
-                            // any newer read should've read the original write and contain all info from it
+                            // 更新后的 read 应已经读到原 write，并包含继续物化所需的全部信息。
                             (false, false)
                         },
                         (
@@ -667,7 +667,7 @@ impl VMChangeSet {
                                 },
                             ),
                         ) => {
-                            // Read cannot change the size (i.e. delayed fields don't modify size)
+                            // group 内 delayed field read 不改变 group 大小；大小变化属于 VM/executor invariant 破坏。
                             if materialized_size.map(|v| v.get())
                                 != Some(*additional_materialized_size)
                             {
@@ -677,10 +677,10 @@ impl VMChangeSet {
                                     additional_materialized_size
                                 )));
                             }
-                            // any newer read should've read the original write and contain all info from it
+                            // 更新后的 read 应已经读到原 group write，并包含继续物化所需的全部信息。
                             (false, false)
                         },
-                        // If previous value is a read, newer value overwrites it
+                        // 如果旧值只是 delayed field read，后续真实 write 覆盖该 read 记录。
                         (
                             InPlaceDelayedFieldChange(_),
                             WriteWithDelayedFields(_) | InPlaceDelayedFieldChange(_),
@@ -772,27 +772,27 @@ impl VMChangeSet {
     }
 }
 
-/// Builds a new change set from the storage representation.
+/// 从 storage 表示构造 VM 内部 change set。
 ///
-/// **WARNING**: this creates a write set that assumes dynamic change set optimizations to be disabled.
-/// this needs to be applied directly to storage, you cannot get appropriate reads from this in a
-/// dynamic change set optimization enabled context.
-/// We have two dynamic change set optimizations, both there to reduce conflicts between transactions:
-///  - exchanging delayed fields and leaving their materialization to happen at the end
-///  - unpacking resource groups and treating each resource inside it separately
+/// **WARNING**: 该函数假定 dynamic change set optimizations 已关闭。生成的 write set 应直接应用到
+/// storage；在 delayed field/resource group 优化开启的上下文中，无法从这种 storage 输入恢复出正确的
+/// 细粒度 reads。
 ///
-/// **WARNING**: Has complexity O(#write_ops) because we need to iterate
-/// over blobs and split them into resources or modules. Only used to
-/// support transactions with write-set payload.
+/// 这里提到的两个优化都用于降低交易间冲突：
+/// - 交换 delayed fields，把物化推迟到执行末端；
+/// - 拆开 resource groups，把 group 内每个资源单独处理。
 ///
-/// Note: does not separate out individual resource group updates.
+/// **WARNING**: 复杂度为 O(#write_ops)，因为需要遍历 blobs 并拆分成 resources 或 modules。
+/// 该路径只用于支持带 write-set payload 的交易。
+///
+/// 注意：该函数不会拆分 resource group 内的逐项更新。
 pub fn create_vm_change_set_with_module_write_set_when_delayed_field_optimization_disabled(
     change_set: StorageChangeSet,
 ) -> (VMChangeSet, ModuleWriteSet) {
     let (write_set, events) = change_set.into_inner();
 
-    // There should be no aggregator writes if we have a change set from
-    // storage.
+    // storage 表示回灌时不应包含单独的 aggregator writes；这里把写入按 StateKey 类型重新分到
+    // resource write set 和 module write set。
     let mut resource_write_set = BTreeMap::new();
     let mut module_write_ops = BTreeMap::new();
 
@@ -804,15 +804,14 @@ pub fn create_vm_change_set_with_module_write_set_when_delayed_field_optimizatio
             }
         }
 
-        // TODO[agg_v1](fix) While everything else must be a resource, first
-        // version of aggregators is implemented as a table item. Revisit when
-        // we split MVHashMap into data and aggregators.
+        // TODO[agg_v1](fix) 其他写入在这里都应是 resource，但第一版 aggregator 以 table item 实现。
+        // 将 MVHashMap 拆成 data 和 aggregators 后应重新审视这个分类。
 
-        // We can set layout to None, as we are not in the is_delayed_field_optimization_capable context
+        // 当前不在 `is_delayed_field_optimization_capable` 上下文，layout 可以设为 `None`。
         resource_write_set.insert(state_key, AbstractResourceWriteOp::Write(write_op));
     }
 
-    // We can set layout to None, as we are not in the is_delayed_field_optimization_capable context
+    // 当前不在 `is_delayed_field_optimization_capable` 上下文，event layout 可以设为 `None`。
     let events = events.into_iter().map(|event| (event, None)).collect();
     let change_set = VMChangeSet::new(
         resource_write_set,
@@ -833,10 +832,10 @@ pub struct WriteOpInfo<'a> {
     pub metadata_mut: &'a mut StateValueMetadata,
 }
 
-/// Represents the main functionality of any change set representation:
-///   1. It must contain write ops, and allow iterating over their sizes,
-///      as well as other information.
-///   2. it must also contain events.
+/// change set 表示需要提供的核心能力。
+///
+/// storage pricing 和执行输出校验只依赖这些能力：统计 write op 数量、按顺序遍历 write size，
+/// 遍历 events，并在计费阶段拿到每个 write 的历史大小和可变 metadata。
 pub trait ChangeSetInterface {
     fn num_write_ops(&self) -> usize;
 
@@ -854,8 +853,7 @@ pub trait ChangeSetInterface {
 
 impl ChangeSetInterface for VMChangeSet {
     fn num_write_ops(&self) -> usize {
-        // Note: we only use resources and aggregators because they use write ops directly,
-        // and deltas & events are not part of these.
+        // 这里只统计已经是 write op 的 resources 和 aggregators；deltas 还没有物化，events 也不是 write op。
         self.resource_write_set().len() + self.aggregator_v1_write_set().len()
     }
 
@@ -907,4 +905,4 @@ impl ChangeSetInterface for VMChangeSet {
     }
 }
 
-// Tests are in test_change_set.rs.
+// 测试位于 test_change_set.rs。

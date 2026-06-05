@@ -179,7 +179,7 @@ macro_rules! unwrap_or_discard {
         match $res {
             Ok(s) => s,
             Err(e) => {
-                // covers both VMStatus itself and VMError which can convert to VMStatus
+                // 同时覆盖 `VMStatus` 本身以及可转换成 `VMStatus` 的 `VMError`。
                 let s: VMStatus = e.into();
 
                 let o = discarded_output(s.status_code());
@@ -282,33 +282,41 @@ pub(crate) fn get_or_vm_startup_failure<'a, T>(
     })
 }
 
-/// Checks if a given transaction is a governance proposal by checking if it has one of the
-/// approved execution hashes.
-
+/// Aptos VM 的执行入口与链上配置快照。
+///
+/// `AptosVM` 持有 `AptosEnvironment`，其中包含 feature、gas schedule、timed feature 和 Move
+/// runtime environment。单个实例不会直接拥有数据库状态；每次执行都通过调用方传入的 resolver
+/// 或 executor view 读取状态。Block-STM worker 可以共享同一环境配置，但各自创建独立 VM 实例
+/// 来避免 session 状态跨交易泄漏。
 pub struct AptosVM {
     is_simulation: bool,
     env: AptosEnvironment,
-    /// If true, user payloads are allowed not to run extra checks and instead trace execution. If
-    /// so, Block-STM replays the trace and performs these checks at post-commit time once. Note
-    /// that checks might still be performed in-place based on a heuristic such as payload type.
+    /// 是否允许用户 payload 把部分运行时检查延迟到 Block-STM post-commit 阶段。
+    ///
+    /// 为 true 时，执行阶段会记录 trace；Block-STM 在交易确定提交后只回放一次 trace 并执行额外
+    /// 检查。具体交易是否延迟仍由 payload 类型和地址启发式决定，避免可信 framework 调用为
+    /// 了 trace/replay 支付额外开销。
     async_runtime_checks_enabled: bool,
 }
 
 impl AptosVM {
-    /// Creates a new VM instance based on the runtime environment. The VM can then be used by
-    /// block executor to create multiple tasks sharing the same execution configurations extracted
-    /// from the environment.
+    /// 基于运行时环境创建新的 VM 实例。
+    ///
+    /// 新实例复制 `AptosEnvironment`，之后可由 block executor 为多个任务提供一致的 feature、
+    /// gas 和 VM config。实例本身不携带 session，因此创建后仍需要为每笔交易构造独立 session。
     pub fn new(env: &AptosEnvironment) -> Self {
         Self {
             is_simulation: false,
             env: env.clone(),
-            // There is no tracing by default because it can only be done if there is access to
-            // Block-STM.
+            // 默认不启用 trace；只有 Block-STM 能在 post-commit 阶段回放并完成延迟检查。
             async_runtime_checks_enabled: false,
         }
     }
 
-    /// Creates the VM for Block-STM worker's to use.
+    /// 为 Block-STM worker 创建 VM。
+    ///
+    /// worker VM 允许按配置启用异步运行时检查。该标志只影响用户 payload 的检查调度，不改变
+    /// prologue/epilogue、系统交易或存储提交语义。
     pub fn new_for_block_executor(
         env: &AptosEnvironment,
         async_runtime_checks_enabled: bool,
@@ -385,35 +393,26 @@ impl AptosVM {
         self.env.clone()
     }
 
-    /// Returns true if runtime checks for this transaction should be performed asynchronously,
-    /// that is:
-    ///   1. a trace is collected first, during execution,
-    ///   2. runtime checks are done during post-commit hook in Block-STM.
+    /// 判断该交易的额外运行时检查是否适合延迟到 Block-STM post-commit hook。
     ///
-    /// The returned value is based on a heuristic that determines if the optimization will have
-    /// performance benefits for this specific transaction. Currently, checks are delayed to post-
-    /// commit time if
-    ///   - Runtime checks are allowed to be performed done during post-commit hook, and
-    ///   - transaction is a script, or its payload is an entry function defined at non-special
-    ///     (i.e., untrusted) address.
+    /// 延迟路径包含两个阶段：
+    /// 1. 执行时只记录 trace。
+    /// 2. 交易确定提交后，Block-STM 在 post-commit hook 中回放 trace 并执行检查。
+    ///
+    /// 这是性能启发式：只有全局允许异步检查，且 payload 是脚本或非 special 地址上的 entry
+    /// function 时才延迟。special 地址通常是可信 framework；在 trusted code 优化下类型检查可能
+    /// 已被关闭，异步回放只会增加记录和回放开销。
     fn should_perform_async_runtime_checks_for_txn(&self, txn: &SignedTransaction) -> bool {
         self.async_runtime_checks_enabled
             && match txn.payload().executable_ref() {
                 Ok(TransactionExecutableRef::Script(_)) => {
-                    // For now, always delay checks for scripts.
+                    // 脚本 payload 默认延迟检查，因为脚本通常来自不可信用户输入。
                     true
                 },
                 Ok(TransactionExecutableRef::EntryFunction(f)) => {
-                    // Perform in-place checks for entry functions at special addresses (e.g.,
-                    // framework code at 0x1) and not asynchronously.
-                    //
-                    // Rationale:
-                    // Special addresses contain trusted code. With the trusted code optimization,
-                    // type checks are disabled entirely, so async replay would only add overhead
-                    // (recording and replaying) without providing validation benefits. This is a
-                    // heuristic: if the entrypoint is trusted, most called functions are likely
-                    // trusted. While closures may call untrusted code, being conservative here
-                    // avoids unnecessary overhead in the common case.
+                    // special 地址上的 entry function（例如 0x1 framework）就地检查，不走异步。
+                    // 启发式理由：可信入口大概率调用可信代码；即使 closure 可能转入不可信代码，
+                    // 对常见 framework 交易保守地避免 trace/replay 更划算。
                     !f.module().address().is_special()
                 },
                 Ok(TransactionExecutableRef::Empty)
@@ -422,8 +421,10 @@ impl AptosVM {
             }
     }
 
-    /// Rejects authenticator/signature variants whose feature flag is not yet
-    /// enabled. Called from both mempool validation and the execution paths.
+    /// 拒绝尚未由 feature gate 开启的 authenticator/signature 变体。
+    ///
+    /// 该检查同时用于 mempool validation 和执行路径，保证交易不会绕过 admission 控制后在 VM
+    /// 执行阶段才使用未启用的认证格式。
     fn check_authenticator_features(
         &self,
         authenticator: &TransactionAuthenticator,
@@ -460,24 +461,26 @@ impl AptosVM {
         Ok(())
     }
 
-    /// Sets execution concurrency level when invoked the first time.
+    /// 首次调用时设置执行并发度。
+    ///
+    /// 值会被限制到本机 CPU 数量；后续调用被 `OnceCell` 忽略，避免运行中组件看到不同并发配置。
     pub fn set_concurrency_level_once(mut concurrency_level: usize) {
         concurrency_level = min(concurrency_level, num_cpus::get());
-        // Only the first call succeeds, due to OnceCell semantics.
+        // `OnceCell` 只接受第一次设置，后续调用不会改变全局执行并发度。
         EXECUTION_CONCURRENCY_LEVEL.set(concurrency_level).ok();
     }
 
-    /// Initialize the dedicated rayon pool used by Move natives that spawn
-    /// rayon work (e.g. multi-scalar-mul, pairings). Only the first call
-    /// succeeds; subsequent calls are ignored.
+    /// 初始化 Move native 内部 rayon 工作使用的专用线程池。
+    ///
+    /// 例如 multi-scalar-mul 和 pairings native 会派生 rayon work。底层初始化只成功一次，后续
+    /// 调用被忽略，保证全局线程池配置不会在执行中途改变。
     pub fn init_native_rayon_pool_once(num_threads: usize) {
         aptos_native_interface::init_native_rayon_pool(num_threads).ok();
     }
 
-    /// Get the concurrency level if already set, otherwise return default 1
-    /// (sequential execution).
+    /// 读取执行并发度；未设置时返回 1，即顺序执行。
     ///
-    /// The concurrency level is fixed to 1 if gas profiling is enabled.
+    /// gas profiling 场景会把并发固定为 1，避免并行调度影响 profile 可重复性。
     pub fn get_concurrency_level() -> usize {
         match EXECUTION_CONCURRENCY_LEVEL.get() {
             Some(concurrency_level) => *concurrency_level,
@@ -485,13 +488,13 @@ impl AptosVM {
         }
     }
 
-    /// Sets blockstm v2 enabled flag when invoked the first time.
+    /// 首次调用时设置是否启用 BlockSTMv2。
     pub fn set_blockstm_v2_enabled_once(blockstm_v2_enabled: bool) {
-        // Only the first call succeeds, due to OnceCell semantics.
+        // `OnceCell` 只接受第一次设置，保证整个进程使用一致的调度器版本。
         BLOCKSTM_V2_ENABLED.set(blockstm_v2_enabled).ok();
     }
 
-    /// Get the blockstm v2 enabled flag if already set, otherwise return default (false)
+    /// 读取 BlockSTMv2 开关；未设置时默认为 false。
     pub fn get_blockstm_v2_enabled() -> bool {
         match BLOCKSTM_V2_ENABLED.get() {
             Some(blockstm_v2_enabled) => *blockstm_v2_enabled,
@@ -499,13 +502,13 @@ impl AptosVM {
         }
     }
 
-    /// Sets enable_pre_write flag when invoked the first time.
+    /// 首次调用时设置是否启用 pre-write 优化。
     pub fn set_enable_pre_write_once(enable_pre_write: bool) {
-        // Only the first call succeeds, due to OnceCell semantics.
+        // `OnceCell` 只接受第一次设置，避免不同 executor task 看到不同 pre-write 行为。
         ENABLE_PRE_WRITE.set(enable_pre_write).ok();
     }
 
-    /// Get the enable_pre_write flag if already set, otherwise return default (true)
+    /// 读取 pre-write 开关；未设置时默认为 true。
     pub fn get_enable_pre_write() -> bool {
         match ENABLE_PRE_WRITE.get() {
             Some(enable_pre_write) => *enable_pre_write,
@@ -515,7 +518,7 @@ impl AptosVM {
 
     pub fn set_num_shards_once(mut num_shards: usize) {
         num_shards = max(num_shards, 1);
-        // Only the first call succeeds, due to OnceCell semantics.
+        // `OnceCell` 只接受第一次设置，保证 sharded executor 的分片数量在进程内稳定。
         NUM_EXECUTION_SHARD.set(num_shards).ok();
     }
 
@@ -526,13 +529,13 @@ impl AptosVM {
         }
     }
 
-    /// Sets runtime config when invoked the first time.
+    /// 首次调用时设置是否丢弃执行失败的 block。
     pub fn set_discard_failed_blocks(enable: bool) {
-        // Only the first call succeeds, due to OnceCell semantics.
+        // `OnceCell` 只接受第一次设置，避免运行时策略切换导致同一 epoch 内行为不一致。
         DISCARD_FAILED_BLOCKS.set(enable).ok();
     }
 
-    /// Get the discard failed blocks flag if already set, otherwise return default (false)
+    /// 读取失败 block 丢弃策略；未设置时默认为 false。
     pub fn get_discard_failed_blocks() -> bool {
         match DISCARD_FAILED_BLOCKS.get() {
             Some(enable) => *enable,
@@ -540,16 +543,15 @@ impl AptosVM {
         }
     }
 
-    /// Sets the # of async proof reading threads.
+    /// 设置异步 proof 读取线程数。
     pub fn set_num_proof_reading_threads_once(mut num_threads: usize) {
-        // TODO(grao): Do more analysis to tune this magic number.
+        // TODO：需要基于实际 proof 读取负载继续调参；当前上限避免配置失误创建过多线程。
         num_threads = min(num_threads, 256);
-        // Only the first call succeeds, due to OnceCell semantics.
+        // `OnceCell` 只接受第一次设置，保证 proof 读取线程池大小稳定。
         NUM_PROOF_READING_THREADS.set(num_threads).ok();
     }
 
-    /// Returns the # of async proof reading threads if already set, otherwise return default value
-    /// (32).
+    /// 读取异步 proof 读取线程数；未设置时默认 32。
     pub fn get_num_proof_reading_threads() -> usize {
         match NUM_PROOF_READING_THREADS.get() {
             Some(num_threads) => *num_threads,
@@ -557,13 +559,13 @@ impl AptosVM {
         }
     }
 
-    /// Sets additional details in counters when invoked the first time.
+    /// 首次调用时启用更细粒度的交易处理指标。
     pub fn set_processed_transactions_detailed_counters() {
-        // Only the first call succeeds, due to OnceCell semantics.
+        // `OnceCell` 只接受第一次设置，避免指标维度在进程运行中改变。
         PROCESSED_TRANSACTIONS_DETAILED_COUNTERS.set(true).ok();
     }
 
-    /// Get whether we should capture additional details in counters
+    /// 返回是否采集更细粒度的交易处理指标。
     pub fn get_processed_transactions_detailed_counters() -> bool {
         match PROCESSED_TRANSACTIONS_DETAILED_COUNTERS.get() {
             Some(value) => *value,
@@ -571,7 +573,7 @@ impl AptosVM {
         }
     }
 
-    /// Returns the internal gas schedule if it has been loaded, or an error if it hasn't.
+    /// 返回测试环境中的内部 gas schedule；若 VM 环境尚未加载则返回错误。
     #[cfg(any(test, feature = "testing"))]
     pub fn gas_params_for_test(&self) -> Result<&AptosGasParameters, VMStatus> {
         let log_context = AdapterLogSchema::new(StateViewId::Miscellaneous, 0);
@@ -631,18 +633,11 @@ impl AptosVM {
         traversal_context: &mut TraversalContext,
     ) -> (VMStatus, VMOutput) {
         if self.gas_feature_version() >= 12 {
-            // Check if the gas meter's internal counters are consistent.
+            // 检查 gas meter 内部计数是否一致。
             //
-            // Since we are already in the failure epilogue, there is not much we can do
-            // other than logging the inconsistency.
-            //
-            // This is a tradeoff. We have to either
-            //   1. Continue to calculate the gas cost based on the numbers we have.
-            //   2. Discard the transaction.
-            //
-            // Option (2) does not work, since it would enable DoS attacks.
-            // Option (1) is not ideal, but optimistically, it should allow the network
-            // to continue functioning, less the transactions that run into this problem.
+            // 这里已经位于 failure epilogue，除了记录不一致外没有更好的局部修复方式。直接丢弃
+            // 交易会让攻击者通过触发计费异常制造 DoS；继续按已有计数结算并记录错误虽然不理想，
+            // 但能让网络继续处理其它交易。
             if let Err(err) = gas_meter.algebra().check_consistency() {
                 println!(
                     "[aptos-vm][gas-meter][failure-epilogue] {}",
@@ -660,12 +655,10 @@ impl AptosVM {
 
         match txn_status {
             TransactionStatus::Keep(status) => {
-                // The transaction should be kept. Run the appropriate post transaction workflows
-                // including epilogue. This runs a new session that ignores any side effects that
-                // might abort the execution (e.g., spending additional funds needed to pay for
-                // gas). Even if the previous failure occurred while running the epilogue, it
-                // should not fail now. If it somehow fails here, there is no choice but to
-                // discard the transaction.
+                // 该失败仍应以 keep 形式提交，因此需要运行包含 epilogue 在内的收尾流程。这里会
+                // 创建新 session，并丢弃导致执行 abort 的用户副作用，例如额外花费 gas 所需的
+                // 状态改动。即使先前失败发生在 epilogue 中，这次 failure epilogue 也应成功；
+                // 若仍失败，只能退化为 discard 输出。
                 let output = self
                     .finish_aborted_transaction(
                         prologue_session_change_set,
@@ -703,10 +696,9 @@ impl AptosVM {
             info: current_info,
         } = status
         {
-            // Note: in general, this module should have been charged for (because the location is
-            // set). This cannot be enforced though, so the best option is to perform unmetered
-            // access in any case to get a consistent error message. In case it was not metered,
-            // log an error.
+            // 理论上 abort location 指向的模块应当已经被计费加载；但这里无法强制证明这一点。
+            // 为了给用户返回稳定错误信息，只能执行 unmetered metadata 读取；若 lazy loading 发现
+            // 模块未被访问过，则记录告警。
             if self.features().is_lazy_loading_enabled()
                 && traversal_context
                     .check_is_special_or_visited(module_id.address(), module_id.name())
@@ -736,7 +728,7 @@ impl AptosVM {
                     }
                 });
 
-            // If the abort had a message, override the description with the message.
+            // 如果 abort 已经携带用户定义消息，则保留该消息并只用 metadata 补充 reason name。
             if let Some(mut current_info) = current_info {
                 if let Some(info) = info {
                     current_info.reason_name = info.reason_name;
@@ -767,7 +759,7 @@ impl AptosVM {
         change_set_configs: &ChangeSetConfigs,
         traversal_context: &mut TraversalContext,
     ) -> Result<VMOutput, VMStatus> {
-        // Storage refund is zero since no slots are deleted in aborted transactions.
+        // abort 交易不会提交用户主体删除的 slot，因此 storage refund 固定为 0。
         const ZERO_STORAGE_REFUND: u64 = 0;
 
         let should_create_account_resource =
@@ -785,8 +777,8 @@ impl AptosVM {
                     txn_data.sender(),
                     traversal_context,
                 )
-                // If this fails, it is likely due to out of gas, so we try again without metering
-                // and then validate below that we charged sufficiently.
+                // 如果带计费创建失败，通常是 gas 不足。这里用 unmetered 方式重试创建账户，然后在
+                // 下方验证实际收取费用是否覆盖账户创建最低成本。
                 .or_else(|_err| {
                     create_account_if_does_not_exist(
                         session,
@@ -824,7 +816,7 @@ impl AptosVM {
             let fee_statement =
                 AptosVM::fee_statement_from_gas_meter(txn_data, gas_meter, ZERO_STORAGE_REFUND);
 
-            // Verify we charged sufficiently for creating an account slot
+            // 验证自动创建账户 slot 时收取的费用不少于存储成本下界。
             let gas_params = self.gas_params(log_context)?;
             let gas_unit_price = u64::from(txn_data.gas_unit_price());
             if gas_unit_price != 0 || !self.features().is_default_account_resource_enabled() {
@@ -865,7 +857,7 @@ impl AptosVM {
             previous_session_change_set,
         );
 
-        // Abort information is injected using the user defined error in the Move contract.
+        // 用 Move 合约中的用户定义错误信息补充 abort status，便于 REST/API 返回更可读的原因。
         let status = self.inject_abort_info_if_available(
             module_storage,
             traversal_context,
@@ -901,10 +893,8 @@ impl AptosVM {
         traversal_context: &mut TraversalContext,
     ) -> Result<(VMStatus, VMOutput), VMStatus> {
         if self.gas_feature_version() >= 12 {
-            // Check if the gas meter's internal counters are consistent.
-            //
-            // It's better to fail the transaction due to invariant violation than to allow
-            // potentially bogus states to be committed.
+            // 成功路径提交前必须检查 gas meter 计数一致性。若计数损坏，宁可让交易以不变量违例
+            // 失败，也不能提交可能基于错误费用计算的状态。
             if let Err(err) = gas_meter.algebra().check_consistency() {
                 println!(
                     "[aptos-vm][gas-meter][success-epilogue] {}",
@@ -949,8 +939,7 @@ impl AptosVM {
         session: &mut SessionExt<impl AptosMoveResolver>,
         serialized_signers: &SerializedSigners,
         code_storage: &impl AptosCodeStorage,
-        // Note: cannot use AptosGasMeter because it is not implemented for
-        //       UnmeteredGasMeter.
+        // 这里不能使用 `AptosGasMeter` trait，因为 `UnmeteredGasMeter` 未实现该 trait。
         gas_meter: &mut impl GasMeter,
         traversal_context: &mut TraversalContext,
         serialized_script: &Script,
@@ -982,7 +971,7 @@ impl AptosVM {
                 serialized_script.ty_args(),
             )?;
 
-            // Check that unstable bytecode cannot be executed on mainnet and verify events.
+            // 禁止 mainnet 执行带 unstable metadata 的脚本，并验证 compiled script 不直接发事件。
             let script = func.owner_as_script()?;
             self.reject_unstable_bytecode_for_script(script)?;
             event_validation::verify_no_event_emission_in_compiled_script(script)?;
@@ -1034,7 +1023,7 @@ impl AptosVM {
                 entry_fn.ty_args(),
             )?;
 
-            // Native entry function is forbidden.
+            // 用户定义 native entry function 不允许执行；native 入口只能由 framework 控制。
             if function.is_native() {
                 return Err(
                     PartialVMError::new(StatusCode::USER_DEFINED_NATIVE_NOT_ALLOWED)
@@ -1047,7 +1036,7 @@ impl AptosVM {
                 );
             }
 
-            // The check below should have been feature-gated in 1.11...
+            // 该检查原本应在 1.11 feature gate 中引入；保留在这里以兼容历史行为。
             if function.is_friend_or_private() {
                 let maybe_randomness_annotation = get_randomness_annotation_for_entry_function(
                     entry_fn,
@@ -1069,7 +1058,7 @@ impl AptosVM {
                 self.features().is_enabled(FeatureFlag::STRUCT_CONSTRUCTORS),
             )?;
 
-            // Execute the function. The function also must be an entry function!
+            // 执行前再次确认目标确实是 entry function，避免私有/普通函数被交易入口直接调用。
             function.is_entry_or_err()?;
             session.execute_loaded_function(
                 function,
@@ -1083,8 +1072,10 @@ impl AptosVM {
         })
     }
 
-    /// Charge intrinsic gas and any authentication/encryption surcharges for the transaction.
-    /// Called at the start of each execution path (regular and multisig).
+    /// 收取交易 intrinsic gas 以及认证/加密相关附加费用。
+    ///
+    /// regular 和 multisig 执行路径都会在开始时调用它，确保即使后续 payload 解析或解密失败，
+    /// 也已经为交易大小和认证方案消耗计费。
     fn charge_intrinsic_and_surcharges(
         gas_meter: &mut impl AptosGasMeter,
         txn_data: &TransactionMetadata,
@@ -1154,9 +1145,8 @@ impl AptosVM {
                 })?;
             },
             TransactionExecutableRef::Encrypted => {
-                // If the executable is still `Encrypted` here, it means that decryption
-                // failed. Return an error so the caller runs the failure epilogue, which
-                // increments the sequence number and charges gas.
+                // 如果执行到这里 payload 仍是 `Encrypted`，说明解密阶段未能提供明文 payload。
+                // 返回错误让调用方进入 failure epilogue，从而递增 sequence number 并收取 gas。
                 return Err(VMStatus::error(
                     StatusCode::FAILED_TO_DESERIALIZE_ARGUMENT,
                     Some(
@@ -1165,8 +1155,7 @@ impl AptosVM {
                     ),
                 ));
             },
-            // Not reachable as this function should only be invoked for entry or script
-            // transaction payload.
+            // 本函数只应接收 script 或 entry function payload；其它类型由上层分支处理。
             _ => unreachable!("Only scripts or entry functions are executed"),
         };
 
@@ -1187,7 +1176,7 @@ impl AptosVM {
             txn_data,
         )?;
 
-        // ============= Gas fee cannot change after this line =============
+        // ============= 从这里开始 gas fee 不允许再改变 =============
 
         self.success_transaction_cleanup(
             epilogue_session,
@@ -1247,7 +1236,7 @@ impl AptosVM {
             module_storage,
         )?;
 
-        // TODO[agg_v1](fix): Charge for aggregator writes
+        // TODO[agg_v1]：为 aggregator 写入补充费用计算。
         Ok(EpilogueSession::on_user_session_success(
             self,
             txn_data,
@@ -1257,13 +1246,11 @@ impl AptosVM {
         ))
     }
 
-    // Execute a multisig transaction:
-    // 1. Obtain the payload of the transaction to execute. This could have been stored on chain
-    // when the multisig transaction was created.
-    // 2. Execute the target payload. If this fails, discard the session and keep the gas meter and
-    // failure object. In case of success, keep the session and also do any necessary module publish
-    // cleanup.
-    // 3. Call post transaction cleanup function in multisig account module with the result from (2)
+    // multisig 交易执行分三步：
+    // 1. 取出待执行 payload；payload 可能在创建 multisig 交易时已存到链上。
+    // 2. 执行目标 payload。失败时丢弃用户 session，但保留 gas meter 和失败对象；成功时保留
+    //    session，并处理必要的模块发布收尾。
+    // 3. 调用 multisig account 模块中的 post transaction cleanup，把第 2 步结果写回。
     fn execute_multisig_transaction<'r>(
         &self,
         resolver: &'r impl AptosMoveResolver,
@@ -1289,7 +1276,7 @@ impl AptosVM {
 
         Self::charge_intrinsic_and_surcharges(gas_meter, txn_data)?;
 
-        // Step 1: Obtain the payload. If any errors happen here, the entire transaction should fail
+        // 第 1 步：获取 payload。这里任何错误都会导致整笔 multisig 交易失败。
         let invariant_violation_error = || {
             PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
                 .with_message("MultiSig transaction error".to_string())
@@ -1297,15 +1284,16 @@ impl AptosVM {
         };
         let provided_payload = match executable {
             TransactionExecutableRef::EntryFunction(entry_func) => {
-                // TODO[Orderless]: For backward compatibility reasons, still using `MultisigTransactionPayload` here.
-                // Find a way to deprecate this.
+                // TODO[Orderless]：为了向后兼容仍使用 `MultisigTransactionPayload` 编码；后续需要
+                // 设计迁移路径并废弃旧格式。
                 bcs::to_bytes(&MultisigTransactionPayload::EntryFunction(
                     entry_func.clone(),
                 ))
                 .map_err(|_| invariant_violation_error())?
             },
             TransactionExecutableRef::Empty => {
-                // Default to empty bytes if payload is not provided.
+                // 未随交易提供 payload 时默认传空字节；feature 开启后由链上逻辑显式判断是否
+                // abort payload 不匹配。
                 if self
                     .features()
                     .is_abort_if_multisig_payload_mismatch_enabled()
@@ -1327,8 +1315,8 @@ impl AptosVM {
                     .map_err(|_| invariant_violation_error())?
             },
             TransactionExecutableRef::Encrypted => {
-                // Decryption failed. Return an error so the caller runs the failure epilogue,
-                // which increments the sequence number and charges gas.
+                // 解密失败时返回错误，让调用方运行 failure epilogue，递增 sequence number 并收取
+                // gas。
                 return Err(VMStatus::error(
                     StatusCode::FAILED_TO_DESERIALIZE_ARGUMENT,
                     Some(
@@ -1338,7 +1326,7 @@ impl AptosVM {
                 ));
             },
         };
-        // Failures here will be propagated back.
+        // 这里失败会直接向上传播；payload 获取失败意味着 multisig 账户模块无法给出可执行目标。
         let payload_bytes: Vec<Vec<u8>> = session
             .execute(|session| {
                 session.execute_function_bypass_visibility(
@@ -1360,18 +1348,15 @@ impl AptosVM {
             .collect::<Vec<_>>();
         let payload_bytes = payload_bytes
             .first()
-            // We expect the payload to either exists on chain or be passed along with the
-            // transaction.
+            // payload 要么已经存链上，要么随交易一并传入；两者都没有时属于不变量错误。
             .ok_or_else(|| {
                 PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
                     .with_message("Multisig payload bytes return error".to_string())
                     .finish(Location::Undefined)
             })?;
-        // We have to deserialize twice as the first time returns the actual return type of the
-        // function, which is vec<u8>. The second time deserializes it into the correct
-        // EntryFunction payload type.
-        // If either deserialization fails for some reason, that means the user provided incorrect
-        // payload data either during transaction creation or execution.
+        // 需要反序列化两次：第一次把 Move 返回值解析成 `vec<u8>`，第二次把内部字节解析成
+        // `MultisigTransactionPayload`。任一阶段失败都表示用户在创建或执行 multisig 交易时提供
+        // 了错误 payload 数据。
         let deserialization_error = || {
             PartialVMError::new(StatusCode::FAILED_TO_DESERIALIZE_ARGUMENT)
                 .finish(Location::Undefined)
@@ -1381,10 +1366,9 @@ impl AptosVM {
         let payload = bcs::from_bytes::<MultisigTransactionPayload>(&payload_bytes)
             .map_err(|_| deserialization_error())?;
 
-        // Step 2: Execute the target payload. Transaction failure here is tolerated. In case of any
-        // failures, we'll discard the session and start a new one. This ensures that any data
-        // changes are not persisted.
-        // The multisig transaction would still be considered executed even if execution fails.
+        // 第 2 步：执行目标 payload。这里允许目标 payload 执行失败；失败时丢弃当前 session 并
+        // 新建 cleanup session，确保内部调用产生的数据改动不会持久化。即使目标 payload 失败，
+        // multisig 交易本身仍会被视为已经执行。
         let execution_result = self.execute_multisig_payload(
             resolver,
             code_storage,
@@ -1397,10 +1381,8 @@ impl AptosVM {
             trace_recorder,
         );
 
-        // Step 3: Call post transaction cleanup function in multisig account module with the result
-        // from Step 2.
-        // Note that we don't charge execution or writeset gas for cleanup routines. This is
-        // consistent with the high-level success/failure cleanup routines for user transactions.
+        // 第 3 步：把第 2 步结果传给 multisig account 模块的 cleanup 函数。cleanup 与普通用户
+        // 交易的 success/failure 收尾一致，不额外收取执行 gas 或写集 gas。
         let cleanup_args = serialize_values(&vec![
             MoveValue::Address(txn_data.sender),
             MoveValue::Address(multisig_address),
@@ -1418,9 +1400,8 @@ impl AptosVM {
                 traversal_context,
             )?,
             Ok(user_session_change_set) => {
-                // Charge gas for write set before we do cleanup. This ensures we don't charge gas for
-                // cleanup write set changes, which is consistent with outer-level success cleanup
-                // flow. We also wouldn't need to worry that we run out of gas when doing cleanup.
+                // 在 cleanup 前先为目标 payload 的写集计费。这样 cleanup 自身写入不再收费，和外层
+                // success cleanup 规则一致，也避免 cleanup 阶段因 gas 用尽而无法记录执行结果。
                 let mut epilogue_session = self.charge_change_set_and_respawn_session(
                     user_session_change_set,
                     resolver,
@@ -1445,7 +1426,7 @@ impl AptosVM {
             },
         };
 
-        // TODO(Gas): Charge for aggregator writes
+        // TODO(Gas)：为 aggregator 写入补充费用计算。
         self.success_transaction_cleanup(
             epilogue_session,
             code_storage,
@@ -1473,8 +1454,8 @@ impl AptosVM {
         let serialized_signers =
             SerializedSigners::new(vec![serialized_signer(&multisig_address)], None);
 
-        // If txn args are not valid, we'd still consider the transaction as executed but
-        // failed. This is primarily because it's unrecoverable at this point.
+        // 如果目标 payload 参数无效，multisig 交易仍被视为“已执行但失败”。走到这里时 payload
+        // 已经被 multisig 账户消费，不能安全回到未执行状态。
         session.execute(|session| match payload {
             MultisigTransactionPayload::EntryFunction(entry_function) => self
                 .validate_and_execute_entry_function(
@@ -1497,8 +1478,7 @@ impl AptosVM {
             ),
         })?;
 
-        // Resolve any pending module publishes in case the multisig transaction is deploying
-        // modules.
+        // 如果 multisig payload 发布模块，需要解析 pending publish request 并完成用户 session。
         self.resolve_pending_code_publish_and_finish_user_session(
             session,
             resolver,
@@ -1519,8 +1499,7 @@ impl AptosVM {
         mut cleanup_args: Vec<Vec<u8>>,
         traversal_context: &mut TraversalContext,
     ) -> Result<EpilogueSession<'r>, VMStatus> {
-        // Start a fresh session for running cleanup that does not contain any changes from
-        // the inner function call earlier (since it failed).
+        // 为 cleanup 创建干净 session，不包含前面失败的内部函数调用产生的任何 change set。
         let mut epilogue_session = EpilogueSession::on_user_session_failure(
             self,
             txn_data,
@@ -1529,7 +1508,7 @@ impl AptosVM {
         );
         let execution_error = ExecutionError::try_from(execution_error)
             .map_err(|_| VMStatus::error(StatusCode::UNREACHABLE, None))?;
-        // Serialization is not expected to fail so we're using invariant_violation error here.
+        // `ExecutionError` 序列化理论上不会失败；若失败则表示内部不变量被破坏。
         cleanup_args.push(bcs::to_bytes(&execution_error).map_err(|_| {
             PartialVMError::new(StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR)
                 .with_message("MultiSig payload cleanup error.".to_string())
@@ -1551,7 +1530,10 @@ impl AptosVM {
         Ok(epilogue_session)
     }
 
-    /// Deserialize a module bundle.
+    /// 反序列化 module bundle。
+    ///
+    /// 该函数只把字节解析成 `CompiledModule`，不执行兼容性、依赖、metadata 或 gas 检查；这些
+    /// 约束由 publish request 后续阶段处理。
     fn deserialize_module_bundle(&self, modules: &ModuleBundle) -> VMResult<Vec<CompiledModule>> {
         let mut result = vec![];
         for module_blob in modules.iter() {
@@ -1571,7 +1553,10 @@ impl AptosVM {
         Ok(result)
     }
 
-    /// Resolve a pending code publish request registered via the NativeCodeContext.
+    /// 解析通过 `NativeCodeContext` 注册的 pending code publish request，并结束用户 session。
+    ///
+    /// 没有发布请求时直接 finish 用户 session 并返回空 module write set；有发布请求时需要先
+    /// 反序列化模块、计费旧版本/新模块/依赖、验证 metadata 与资源组，再运行模块初始化。
     fn resolve_pending_code_publish_and_finish_user_session(
         &self,
         mut session: UserSession,
@@ -1603,11 +1588,11 @@ impl AptosVM {
         let modules: &Vec<CompiledModule> =
             traversal_context.referenced_module_bundles.alloc(modules);
 
-        // Whether loading modules lazily, or as a full transitive closure, we always need to meter
-        // 1) old versions of modules because they are used for compatibility checks, and 2) new
-        // modules.
+        // 无论 lazy loading 是否启用，都必须计费两类模块：
+        // 1. 旧版本模块，因为兼容性检查会读取它们。
+        // 2. 将要发布的新模块。
         if self.gas_feature_version() >= RELEASE_V1_10 {
-            // Charge old versions of existing modules, in case of upgrades.
+            // 对已存在模块的旧版本计费，覆盖升级场景的兼容性读取。
             for module in modules.iter() {
                 let addr = module.self_addr();
                 let name = module.self_name();
@@ -1633,7 +1618,7 @@ impl AptosVM {
                 }
             }
 
-            // Charge all modules in the bundle that is about to be published.
+            // 对即将发布的 bundle 中所有模块计费。
             for (module, blob) in modules.iter().zip(bundle.iter()) {
                 let addr = module.self_addr();
                 let name = module.self_name();
@@ -1646,14 +1631,13 @@ impl AptosVM {
                     )
                     .map_err(|err| err.finish(Location::Undefined))?;
 
-                // In case of lazy loading: add all modules in a bundle as visited to avoid double
-                // charging during module initialization.
+                // lazy loading 下，把 bundle 内模块标为已访问，避免模块初始化时重复计费。
                 if self.features().is_lazy_loading_enabled() {
                     traversal_context.visit_if_not_special_address(addr, name);
                 }
             }
 
-            // Charge all immediate dependencies of a published package.
+            // 对发布包的直接依赖计费。
             self.charge_package_dependencies(
                 module_storage,
                 gas_meter,
@@ -1663,7 +1647,7 @@ impl AptosVM {
         }
 
         for (module, blob) in modules.iter().zip(bundle.iter()) {
-            // TODO(Gas): Make budget configurable.
+            // TODO(Gas)：复杂度预算应改为可配置参数。
             let budget = 2048 + blob.code().len() as u64 * 20;
             move_binary_format::check_complexity::check_module_complexity(module, budget)
                 .map_err(|err| err.finish(Location::Undefined))?;
@@ -1682,7 +1666,7 @@ impl AptosVM {
         let check_friend_linking = !self
             .features()
             .is_enabled(FeatureFlag::TREAT_FRIEND_AS_PRIVATE);
-        // TODO(#17171): remove this once 1.34 is in production.
+        // TODO(#17171)：1.34 全量上线后移除该兼容性 bug 开关。
         let function_compat_bug = self.gas_feature_version() < gas_feature_versions::RELEASE_V1_34;
         let compatibility_checks = Compatibility::new(
             check_struct_layout,
@@ -1714,16 +1698,14 @@ impl AptosVM {
         traversal_context: &mut TraversalContext<'a>,
         modules: &'a [CompiledModule],
     ) -> Result<(), VMStatus> {
-        // Compute all IDs used in the bundle. Later, exclude these from the set of immediate
-        // dependencies and friends of the bundle for charging / checks.
+        // 先计算 bundle 内所有 module id。后续依赖和 friend 计费/检查要排除这些模块，避免把同一
+        // bundle 内部引用当作外部依赖。
         let module_ids_in_bundle = modules
             .iter()
             .map(|module| (module.self_addr(), module.self_name()))
             .collect::<BTreeSet<_>>();
 
-        // Not lazy loading: traverse all transitive dependencies and charge gas. This will
-        // recursively traverse all dependencies of the immediate dependencies and friends of the
-        // published bundle.
+        // 非 lazy loading 路径会遍历完整传递依赖并计费，包括直接依赖和 friend 的递归依赖。
         if !self.features().is_lazy_loading_enabled() {
             check_dependencies_and_charge_gas(
                 module_storage,
@@ -1741,10 +1723,9 @@ impl AptosVM {
             return Ok(());
         }
 
-        // Lazy loading otherwise.
+        // 以下是 lazy loading 路径。
 
-        // With lazy loading, we will check only immediate dependencies for linking checks,
-        // not the whole dependencies closure, so charge gas here for them.
+        // lazy loading 下链接检查只访问直接依赖，不遍历完整闭包，因此这里显式为直接依赖计费。
         for (dep_addr, dep_name) in modules
             .iter()
             .flat_map(|module| module.immediate_dependencies_iter())
@@ -1765,8 +1746,7 @@ impl AptosVM {
             }
         }
 
-        // Also, we need to make sure friends, when published, are limited to the same
-        // package (bundle).
+        // 发布时 friend 必须限制在同一个 package/bundle 内，避免新模块声明外部 friend 破坏封装。
         for (friend_addr, friend_name) in modules
             .iter()
             .flat_map(|module| module.immediate_friends_iter())
@@ -1787,7 +1767,10 @@ impl AptosVM {
         Ok(())
     }
 
-    /// Validate a publish request.
+    /// 验证模块发布请求。
+    ///
+    /// 验证内容包括 unstable bytecode、native 声明、注册模块集合、允许依赖、metadata、资源组
+    /// 和事件定义。该函数只做校验和必要计费，不把模块写入最终 change set。
     fn validate_publish_request(
         &self,
         module_storage: &impl AptosModuleStorage,
@@ -1849,7 +1832,10 @@ impl AptosVM {
         Ok(())
     }
 
-    /// Check whether the bytecode can be published to mainnet based on the unstable tag in the metadata
+    /// 根据 metadata 中的 unstable 标记判断 bytecode 是否可发布到 mainnet。
+    ///
+    /// 非 mainnet 不拒绝 unstable 标记；mainnet 上任何模块带 unstable metadata 都会被拒绝，避免
+    /// 实验字节码进入生产链。
     fn reject_unstable_bytecode(&self, modules: &[CompiledModule]) -> VMResult<()> {
         if self.chain_id().is_mainnet() {
             for module in modules {
@@ -1867,7 +1853,7 @@ impl AptosVM {
         Ok(())
     }
 
-    /// Check whether the script can be run on mainnet based on the unstable tag in the metadata
+    /// 根据 metadata 中的 unstable 标记判断脚本是否可在 mainnet 运行。
     pub fn reject_unstable_bytecode_for_script(&self, script: &CompiledScript) -> VMResult<()> {
         if self.chain_id().is_mainnet() {
             if let Some(metadata) = get_compilation_metadata(script) {
@@ -1897,7 +1883,7 @@ impl AptosVM {
         traversal_context: &mut TraversalContext,
         gas_meter: &mut impl AptosGasMeter,
     ) -> Result<SerializedSigners, VMStatus> {
-        // Check transaction format.
+        // 先检查交易格式，避免后续 prologue 在无效 signer 集合上读取链上状态。
         if transaction.contains_duplicate_signers() {
             return Err(VMStatus::error(
                 StatusCode::SIGNERS_CONTAIN_DUPLICATES,
@@ -1908,7 +1894,7 @@ impl AptosVM {
         let keyless_authenticators = aptos_types::keyless::get_authenticators(transaction)
             .map_err(|_| VMStatus::error(StatusCode::INVALID_SIGNATURE, None))?;
 
-        // If there are keyless TXN authenticators, validate them all.
+        // 存在 keyless 交易 authenticator 时逐一验证；simulation 路径跳过外部证明校验。
         if !keyless_authenticators.is_empty() && !self.is_simulation {
             keyless_validation::validate_authenticators(
                 self.environment().keyless_pvk(),
@@ -1920,11 +1906,11 @@ impl AptosVM {
             )?;
         }
 
-        // Account Abstraction dispatchable authentication.
+        // Account Abstraction 的 dispatchable authentication 会在 Move 中执行认证函数。
         let senders = transaction_data.senders();
         let proofs = transaction_data.authentication_proofs();
 
-        // Validate that the number of senders matches the number of authentication proofs
+        // sender 数量必须与 authentication proof 数量一致，否则无法为每个 signer 建立认证上下文。
         if senders.len() != proofs.len() {
             return Err(VMStatus::error(
                 StatusCode::INVALID_NUMBER_OF_AUTHENTICATION_PROOFS,
@@ -1936,7 +1922,7 @@ impl AptosVM {
             ));
         }
 
-        // Add fee payer.
+        // 处理 fee payer signer。抽象认证会执行对应函数，普通认证直接序列化 signer。
         let fee_payer_signer = if let Some(fee_payer) = transaction_data.fee_payer {
             Some(match &transaction_data.fee_payer_authentication_proof {
                 Some(AuthenticationProof::Abstract {
@@ -2048,9 +2034,8 @@ impl AptosVM {
             ));
         }
 
-        // The prologue MUST be run AFTER any validation. Otherwise you may run prologue and hit
-        // SEQUENCE_NUMBER_TOO_NEW if there is more than one transaction from the same sender and
-        // end up skipping validation.
+        // prologue 必须在所有格式和认证 feature 检查之后运行。若提前运行，同一 sender 多笔交易
+        // 可能先撞到 `SEQUENCE_NUMBER_TOO_NEW`，从而跳过本应执行的 payload/认证格式校验。
         let executable = transaction
             .executable_ref()
             .map_err(|_| deprecated_module_bundle!())?;
@@ -2068,8 +2053,7 @@ impl AptosVM {
         Ok(serialized_signers)
     }
 
-    // Called when the execution of the user transaction fails, in order to discard the
-    // transaction, or clean up the failed state.
+    // 用户交易执行失败时调用，用于决定 discard 交易还是运行 failure cleanup 并保留收费结果。
     fn on_user_transaction_execution_failure(
         &self,
         prologue_session_change_set: SystemSessionChangeSet,
@@ -2112,7 +2096,8 @@ impl AptosVM {
         let traversal_storage = TraversalStorage::new();
         let mut traversal_context = TraversalContext::new(&traversal_storage);
 
-        // Revalidate the transaction.
+        // 执行前重新校验交易。mempool 校验和执行之间状态可能变化，因此 VM 必须在当前 resolver
+        // 上再次运行 prologue/认证检查。
         let mut prologue_session = PrologueSession::new(self, &txn_data, resolver);
         let initial_gas = gas_meter.balance();
         let serialized_signers = unwrap_or_discard!(prologue_session.execute(|session| {
@@ -2135,7 +2120,8 @@ impl AptosVM {
                 .txn
                 .max_aa_gas;
             if max_aa_gas < txn_data.max_gas_amount() {
-                // Reset initial gas after validation with max_aa_gas.
+                // Account Abstraction 认证阶段最多只能使用 `max_aa_gas`。认证完成后把余额恢复到
+                // 用户声明的 max gas，后续 payload 执行按完整预算计费。
                 unwrap_or_discard!(gas_meter
                     .inject_balance(txn_data.max_gas_amount().checked_sub(max_aa_gas).unwrap()));
             }
@@ -2172,17 +2158,16 @@ impl AptosVM {
         let payload_timer =
             VM_TIMER.timer_with_label("AptosVM::execute_user_transaction_impl [payload]");
 
-        // `validate_signed_transaction` function already discards the transactions with `TransactionPayloadInner` type payload if the
-        // corresponding feature flag (`TransactionPayloadV2`) is disabled. Therefore, we don't need to check the feature flag here again.
+        // `validate_signed_transaction` 已经在 `TransactionPayloadV2` feature 未开启时丢弃
+        // `TransactionPayloadInner` payload，因此这里无需重复检查 feature gate。
         let executable = match txn.executable_ref() {
             Ok(executable) => executable,
             Err(_) => return unwrap_or_discard!(Err(deprecated_module_bundle!())),
         };
 
-        // Re-queue without charging gas or bumping the sequence number when the
-        // decryption pipeline marked this txn for retry: either the per-block
-        // batch limit was reached, or the block carried an epoch-ending vtxn so
-        // decryption was skipped to avoid leaking sender intent.
+        // 当解密管线明确要求 retry 时，不收费也不递增 sequence number，直接把交易重新入队。典型
+        // 原因是每块解密批量上限已达，或区块中包含 epoch-ending vtxn，为避免泄露 sender 意图而
+        // 跳过了解密。
         if let Some(reason) = txn.payload().decryption_failure_reason() {
             let message = match reason {
                 DecryptionFailureReason::BatchLimitReached => {
@@ -2194,13 +2179,11 @@ impl AptosVM {
                 DecryptionFailureReason::EpochEndRetry => {
                     Some("Block contained an epoch-ending vtxn; retrying encrypted txn next epoch")
                 },
-                // TODO(ibalajiarun): TrustedSetupExhausted is an operational
-                // condition (the epoch outlived the trusted setup's num_rounds);
-                // falling through here charges the user gas + bumps their seq#
-                // for a system issue. Alert on the
+                // TODO：`TrustedSetupExhausted` 是运维条件（epoch 存活时间超过 trusted setup 的
+                // `num_rounds`）。当前继续走 failure epilogue 会因为系统问题向用户收费并递增
+                // sequence number；应监控
                 // `aptos_consensus_decryption_pipeline_txns_count{category="trusted_setup_exhausted"}`
-                // counter so ops can extend the setup before users are affected.
-                // Revisit to use a Discard path that does not charge.
+                // 并在用户受影响前扩展 setup，后续考虑改成不收费的 discard 路径。
                 DecryptionFailureReason::CryptoFailure
                 | DecryptionFailureReason::ConfigUnavailable
                 | DecryptionFailureReason::DecryptionKeyUnavailable
@@ -2276,7 +2259,7 @@ impl AptosVM {
             )
         });
         if txn.is_encrypted_txn() {
-            // Log the VM execution result for encrypted transactions.
+            // 记录加密交易的 VM 执行结果，便于关联解密管线和最终 VM status。
             info!(
                 "Encrypted user transaction executed. txn_hash={}, sender={}, status={:?}, gas_used={}, output_status={:?}, vm_status={:?}",
                 txn.committed_hash(),
@@ -2288,9 +2271,8 @@ impl AptosVM {
             );
         }
 
-        // Only if user transaction succeeded, record the trace of all executed instructions.
-        // If transaction did not succeed, its side effects are discarded and so there is no
-        // need to replay the trace for extra runtime checks.
+        // 只有用户交易成功时才保存完整执行 trace。失败交易的副作用会被丢弃，无需在 post-commit
+        // 阶段回放 trace 做额外运行时检查。
         if output
             .status()
             .as_kept_status()
@@ -2302,8 +2284,11 @@ impl AptosVM {
         (vm_status, output)
     }
 
-    /// Main entrypoint for executing a user transaction that also allows the customization of the
-    /// gas meter to be used.
+    /// 执行用户交易的主入口，并允许调用方定制 gas meter。
+    ///
+    /// 该函数会创建交易 metadata、初始化 gas meter、按需启用 trace recorder，然后进入
+    /// `execute_user_transaction_impl()`。返回的 gas meter 仍归调用方所有，便于测试或离线工具检查
+    /// 计费细节。
     pub fn execute_user_transaction_with_custom_gas_meter<'a, C, G, F>(
         &self,
         resolver: &'a impl AptosMoveResolver,
@@ -2372,11 +2357,10 @@ impl AptosVM {
         Ok((status, output, gas_meter))
     }
 
-    /// Alternative entrypoint for user transaction execution that allows customization based on
-    /// the production gas meter.
+    /// 基于生产 gas meter 的替代用户交易执行入口。
     ///
-    /// This can be useful for off-chain applications that wants to perform additional
-    /// measurements or analysis while preserving the production gas behavior.
+    /// 离线分析工具可以在保持生产计费行为的同时包裹或扩展 gas meter，用于额外度量、profile 或
+    /// 调试。
     pub fn execute_user_transaction_with_modified_gas_meter<'a, G, M, F>(
         &self,
         resolver: &'a impl AptosMoveResolver,
@@ -2420,7 +2404,10 @@ impl AptosVM {
         )
     }
 
-    /// Executes a user transaction using the production gas meter.
+    /// 使用生产 gas meter 执行用户交易。
+    ///
+    /// 初始化失败时直接返回 discard output；成功进入执行后，具体 keep/discard/retry 由 VM 输出
+    /// 和 cleanup 流程决定。
     pub fn execute_user_transaction(
         &self,
         resolver: &impl AptosMoveResolver,
@@ -2455,21 +2442,18 @@ impl AptosVM {
     ) -> Result<(VMChangeSet, ModuleWriteSet), VMStatus> {
         match write_set_payload {
             WriteSetPayload::Direct(change_set) => {
-                // this transaction is never delayed field capable.
-                // it requires restarting execution afterwards,
-                // which allows it to be used as last transaction in delayed_field_enabled context.
+                // `Direct` writeset 永远不具备 delayed field 能力。执行后必须重启后续交易执行，
+                // 因此它只能作为 delayed-field-enabled 上下文中的最后一笔交易。
                 let (change_set, module_write_set) =
                     create_vm_change_set_with_module_write_set_when_delayed_field_optimization_disabled(
                         change_set.clone(),
                     );
 
-                // validate_waypoint_change_set checks that this is true, so we only log here.
+                // `validate_waypoint_change_set` 会检查该条件，因此这里只记录错误。
                 if !Self::should_restart_execution(change_set.events()) {
-                    // This invariant needs to hold irrespectively, so we log error always.
-                    // but if we are in delayed_field_optimization_capable context, we cannot execute any transaction after this.
-                    // as transaction afterwards would be executed assuming delayed fields are exchanged and
-                    // resource groups are split, but WriteSetPayload::Direct has materialized writes,
-                    // and so after executing this transaction versioned state is inconsistent.
+                    // 该不变量必须始终成立。尤其在 delayed-field-optimization-capable 上下文中，
+                    // `Direct` writeset 已经包含物化写入；后续交易会假定 delayed fields 已交换且
+                    // resource groups 已拆分，若继续执行会让版本化状态不一致。
                     error!(
                         "[aptos_vm] direct write set finished without requiring should_restart_execution");
                 }
@@ -2500,8 +2484,8 @@ impl AptosVM {
                     ChangeSetConfigs::unlimited_at_gas_feature_version(self.gas_feature_version());
                 let change_set = tmp_session.finish(&change_set_configs, code_storage)?;
 
-                // While scripts should be able to publish modules, this should be done through
-                // native context, and so the module write set must always be empty.
+                // 脚本理论上可以发布模块，但应通过 native context 产生 publish request；直接执行
+                // writeset script 时 module write set 必须保持为空。
                 Ok((change_set, ModuleWriteSet::empty()))
             },
         }
@@ -2519,9 +2503,8 @@ impl AptosVM {
             "Waypoint change set should not have any aggregator writes."
         );
 
-        // All Move executions satisfy the read-before-write property. Thus, we need to read each
-        // access path that the write set is going to update (because the write set comes directly
-        // form the transaction payload).
+        // Move 执行满足 read-before-write 属性。这里的 write set 直接来自交易 payload，因此需要
+        // 预先读取每个即将被更新的 access path，让存储层和 Block-STM 依赖跟踪看到相同读集。
         for state_key in module_write_set.writes().keys() {
             executor_view.read_state_value(state_key).map_err(|err| {
                 PartialVMError::new(StatusCode::STORAGE_ERROR)
@@ -2570,7 +2553,7 @@ impl AptosVM {
         write_set_payload: WriteSetPayload,
         log_context: &AdapterLogSchema,
     ) -> Result<(VMStatus, VMOutput), VMStatus> {
-        // TODO: user specified genesis id to distinguish different genesis write sets
+        // TODO：允许用户指定 genesis id，以区分不同 genesis writeset。
         let genesis_id = HashValue::zero();
         let (change_set, module_write_set) = self.execute_write_set(
             resolver,
@@ -2669,12 +2652,12 @@ impl AptosVM {
             None,
         );
 
-        // Extract common fields and determine which function to call
+        // 提取不同 `BlockMetadataExt` 版本共有字段，并选择对应的 prologue 函数。
         let (function_name, args) = match block_metadata_ext {
             BlockMetadataExt::V0(_) => unreachable!(),
             BlockMetadataExt::V1(v1) => {
                 let args = vec![
-                    MoveValue::Signer(AccountAddress::ZERO), // Run as 0x0
+                    MoveValue::Signer(AccountAddress::ZERO), // 以 0x0 身份运行系统 prologue。
                     MoveValue::Address(AccountAddress::from_bytes(v1.id.to_vec()).unwrap()),
                     MoveValue::U64(v1.epoch),
                     MoveValue::U64(v1.round),
@@ -2695,7 +2678,7 @@ impl AptosVM {
             },
             BlockMetadataExt::V2(v2) => {
                 let args = vec![
-                    MoveValue::Signer(AccountAddress::ZERO), // Run as 0x0
+                    MoveValue::Signer(AccountAddress::ZERO), // 以 0x0 身份运行系统 prologue。
                     MoveValue::Address(AccountAddress::from_bytes(v2.id.to_vec()).unwrap()),
                     MoveValue::U64(v2.epoch),
                     MoveValue::U64(v2.round),
@@ -2780,7 +2763,7 @@ impl AptosVM {
         };
 
         let args = vec![
-            MoveValue::Signer(AccountAddress::ZERO), // Run as 0x0
+            MoveValue::Signer(AccountAddress::ZERO), // 以 0x0 身份运行系统 epilogue。
             MoveValue::Vector(validator_indices),
             MoveValue::Vector(amounts),
         ];
@@ -2817,9 +2800,8 @@ impl AptosVM {
 
         SYSTEM_TRANSACTIONS_EXECUTED.inc();
 
-        // TODO(HotState): generate an output according to the block end info in the
-        //   transaction. (maybe resort to the move resolver, but for simplicity I would
-        //   just include the full slot in both the transaction and the output).
+        // TODO(HotState)：根据交易中的 block end info 生成对应输出。可能需要借助 move resolver；
+        // 简化方案是在交易和输出中都包含完整 slot。
         Ok((VMStatus::Executed, output))
     }
 
@@ -2852,12 +2834,11 @@ impl AptosVM {
         output
     }
 
-    /// Alternative entrypoint for view function execution that allows customization
-    /// based on the production gas meter.
+    /// 基于生产 gas meter 的 view function 替代执行入口。
     ///
-    /// This can be useful for gas profiling while preserving the production gas behavior.
-    /// Returns the view function output along with the modified gas meter (or `None` if
-    /// gas parameter loading failed before the meter could be created).
+    /// gas profiling 可通过该入口包裹生产 gas meter，在保持生产计费行为的同时采集额外数据。
+    /// 返回 view function 输出以及修改后的 gas meter；若 gas 参数加载在创建 meter 前失败，则
+    /// 第二个返回值为 `None`。
     pub fn execute_view_function_with_modified_gas_meter<G, M, F>(
         state_view: &impl StateView,
         module_id: ModuleId,
@@ -2898,12 +2879,11 @@ impl AptosVM {
         )
     }
 
-    /// Common execution logic for view functions: loads gas parameters, creates the gas
-    /// meter via the provided closure, runs the function, and processes the result into
-    /// a [`ViewFunctionOutput`].
+    /// view function 的公共执行逻辑。
     ///
-    /// Returns the output along with the gas meter (or `None` if gas parameter loading
-    /// failed before the meter could be created).
+    /// 函数负责加载 gas 参数、通过闭包创建 gas meter、执行目标函数并把结果转换为
+    /// `ViewFunctionOutput`。返回值同时携带 gas meter；若参数加载失败导致 meter 未创建，则返回
+    /// `None`。
     fn run_view_function<G: AptosGasMeter>(
         state_view: &impl StateView,
         module_id: ModuleId,
@@ -3062,7 +3042,7 @@ impl AptosVM {
                 gas_meter,
                 traversal_context,
                 &loader,
-                // No need to record any traces for view functions.
+                // view function 不提交状态，也不需要 post-commit 检查，因此不记录 trace。
                 &mut NoOpTraceRecorder,
             )?;
 
@@ -3111,7 +3091,8 @@ impl AptosVM {
             ));
         }
 
-        // Runs script prologue for all transaction types including multisig
+        // 所有用户交易类型都运行 script prologue，multisig 也不例外；multisig 专属 prologue 在
+        // 下方额外执行。
         transaction_validation::run_script_prologue(
             session,
             module_storage,
@@ -3124,8 +3105,8 @@ impl AptosVM {
         )?;
 
         if let Some(multisig_address) = extra_config.multisig_address() {
-            // Once "simulation_enhancement" is enabled, the simulation path also validates the
-            // multisig transaction by running the multisig prologue.
+            // `simulation_enhancement` 开启后，simulation 路径也会运行 multisig prologue 来验证
+            // multisig 交易，而不是只做普通 script prologue。
             if !self.is_simulation
                 || self
                     .features()
@@ -3150,9 +3131,12 @@ impl AptosVM {
         events.iter().any(|(event, _)| event.is_new_epoch_event())
     }
 
-    /// Executes a single transaction (including user transactions, block
-    /// metadata and state checkpoint, etc.).
-    /// *Precondition:* VM has to be instantiated in execution mode.
+    /// 执行单笔交易，包括用户交易、block metadata、state checkpoint 等系统交易。
+    ///
+    /// # 前置条件
+    ///
+    /// VM 必须以执行模式创建，不能是 simulation VM。系统交易失败通常表示不变量或链上模块错误；
+    /// 用户交易失败则会被转换成 keep/discard/retry 输出，由上层 Block-STM 或 executor 继续处理。
     pub fn execute_single_transaction(
         &self,
         txn: &SignatureVerifiedTransaction,
@@ -3212,11 +3196,13 @@ impl AptosVM {
 
                 if let StatusType::InvariantViolation = vm_status.status_type() {
                     match vm_status.status_code() {
-                        // Type resolution failure can be triggered by user input when providing a bad type argument, skip this case.
+                        // 用户提供错误 type argument 时可能触发 type resolution failure；这种情况
+                        // 属于输入错误，不按 VM 不变量告警。
                         StatusCode::TYPE_RESOLUTION_FAILURE
                         if vm_status.sub_status()
                             == Some(move_core_types::vm_status::sub_status::type_resolution_failure::EUSER_TYPE_LOADING_FAILURE) => {},
-                        // The known Move function failure and type resolution failure could be a result of speculative execution. Use speculative logger.
+                        // 已知 Move 函数失败和 type resolution failure 可能来自推测执行冲突，使用
+                        // speculative logger 记录，避免普通错误通道误报。
                         StatusCode::UNEXPECTED_ERROR_FROM_KNOWN_MOVE_FUNCTION
                         | StatusCode::TYPE_RESOLUTION_FAILURE => {
                             speculative_error!(
@@ -3228,7 +3214,7 @@ impl AptosVM {
                                 ),
                             );
                         },
-                        // Paranoid mode failure. We need to be alerted about this ASAP.
+                        // paranoid mode 失败需要立即告警。
                         StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
                         if vm_status.sub_status()
                             == Some(unknown_invariant_violation::EPARANOID_FAILURE) =>
@@ -3240,7 +3226,7 @@ impl AptosVM {
                                 bcs::to_bytes::<SignedTransaction>(txn),
                             );
                             },
-                        // Paranoid mode failure but with reference counting
+                        // paranoid mode 的引用计数检查失败。
                         StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
                         if vm_status.sub_status()
                             == Some(unknown_invariant_violation::EREFERENCE_COUNTING_FAILURE) =>
@@ -3252,7 +3238,7 @@ impl AptosVM {
                                 bcs::to_bytes::<SignedTransaction>(txn),
                             );
                             },
-                        // Paranoid mode failure but with reference safety checks
+                        // paranoid mode 的引用安全检查失败。
                         StatusCode::UNKNOWN_INVARIANT_VIOLATION_ERROR
                         if matches!(
                             vm_status.sub_status(),
@@ -3269,11 +3255,11 @@ impl AptosVM {
                             vm_status,
                             );
                         }
-                        // Ignore DelayedFields speculative errors as it can be intentionally triggered by parallel execution.
+                        // delayed fields 的推测执行 abort 可由并行冲突有意触发，不作为真实不变量错误记录。
                         StatusCode::SPECULATIVE_EXECUTION_ABORT_ERROR => (),
-                        // We will log the rest of invariant violation directly with regular logger as they shouldn't happen.
+                        // 其余不变量违例不应发生，直接进入普通错误日志。
                         //
-                        // TODO: Add different counters for the error categories here.
+                        // TODO：为不同错误类别补充分项指标。
                         _ => {
                             error!(
                                 *log_context,
@@ -3285,7 +3271,7 @@ impl AptosVM {
                     }
                 }
 
-                // Increment the counter for user transactions executed.
+                // 根据最终输出状态更新用户交易执行指标；`Retry` 不计入成功或丢弃。
                 let counter_label = match output.status() {
                     TransactionStatus::Keep(_) => Some("success"),
                     TransactionStatus::Discard(_) => Some("discarded"),
@@ -3311,7 +3297,7 @@ impl AptosVM {
                 let (vm_status, output) = self.process_validator_transaction(
                     resolver,
                     code_storage,
-                    // TODO: Remove this clone operation
+                    // TODO：移除这里的 clone，改为转移所有权或延迟解析。
                     txn.clone(),
                     log_context,
                 )?;
@@ -3321,22 +3307,26 @@ impl AptosVM {
     }
 }
 
-// TODO - move out from this file?
+// TODO：后续可把 block executor 生产实现拆到独立文件，降低 `aptos_vm.rs` 体积。
 
-/// Production implementation of VMBlockExecutor.
+/// `VMBlockExecutor` 的生产实现。
 ///
-/// Transaction execution: AptosVM
-/// Executing conflicts: in the input order, via BlockSTM,
-/// State: BlockSTM-provided MVHashMap-based view with caching
+/// - 交易执行：`AptosVM`。
+/// - 冲突处理：按输入顺序通过 Block-STM 调度、验证和重执行。
+/// - 状态视图：Block-STM 提供的 MVHashMap 多版本缓存视图。
 pub struct AptosVMBlockExecutor {
-    /// Manages module cache and execution environment of this block executor. Users of executor
-    /// must use manager's API to ensure the correct state of caches.
+    /// 管理本 block executor 的 module cache 和执行环境。
+    ///
+    /// 调用方必须通过 manager API 访问 cache，保证不同 block/state view 下的模块缓存不会被错误
+    /// 复用。
     module_cache_manager: AptosModuleCacheManager,
 }
 
 impl AptosVMBlockExecutor {
-    /// Executes transactions with the specified [BlockExecutorConfig] and returns output for each
-    /// one of them.
+    /// 使用指定 `BlockExecutorConfig` 执行交易块，并为每笔交易返回输出。
+    ///
+    /// 配置决定 Block-STM 版本、并发度、fallback、module cache 和链上限制。函数只返回 VM 输出，
+    /// 不提交状态。
     pub fn execute_block_with_config(
         &self,
         txn_provider: &DefaultTxnProvider<SignatureVerifiedTransaction, AuxiliaryInfo>,
@@ -3371,7 +3361,7 @@ impl AptosVMBlockExecutor {
             None,
         );
         if result.is_ok() {
-            // Record the histogram count for transactions per block.
+            // 只在整块执行成功后记录每块交易数直方图。
             BLOCK_TRANSACTION_COUNT.observe(num_txns as f64);
         }
         result
@@ -3427,7 +3417,7 @@ impl VMBlockExecutor for AptosVMBlockExecutor {
             onchain_config,
         );
         if ret.is_ok() {
-            // Record the histogram count for transactions per block.
+            // 只在分片执行成功后记录每块交易数直方图。
             BLOCK_TRANSACTION_COUNT.observe(count as f64);
         }
         ret
@@ -3435,17 +3425,15 @@ impl VMBlockExecutor for AptosVMBlockExecutor {
 }
 
 impl VMValidator for AptosVM {
-    /// Determine if a transaction is valid. Will return `None` if the transaction is accepted,
-    /// `Some(Err)` if the VM rejects it, with `Err` as an error code. Verification performs the
-    /// following steps:
-    /// 1. The signature on the `SignedTransaction` matches the public key included in the
-    ///    transaction
-    /// 2. The script to be executed is under given specific configuration.
-    /// 3. Invokes `Account.prologue`, which checks properties such as the transaction has the
-    /// right sequence number and the sender has enough balance to pay for the gas.
-    /// TBD:
-    /// 1. Transaction arguments matches the main function's type signature.
-    ///    We don't check this item for now and would execute the check at execution time.
+    /// 判断交易在当前状态视图下是否可被接受。
+    ///
+    /// 接受时返回 `None`；VM 拒绝时返回错误码。校验步骤包括：
+    /// 1. `SignedTransaction` 签名与交易携带的公钥匹配。
+    /// 2. payload 类型和脚本参数受当前 feature/config 允许。
+    /// 3. 调用 `Account.prologue`，检查 sequence number、余额和 gas 等链上条件。
+    ///
+    /// 交易参数与 main function 类型签名的完整匹配仍在执行阶段完成，因此 validation 通过不代表
+    /// payload 一定能成功执行。
     fn validate_transaction(
         &self,
         transaction: SignedTransaction,
@@ -3530,7 +3518,8 @@ impl VMValidator for AptosVM {
         );
         let storage = TraversalStorage::new();
 
-        // Increment the counter for transactions verified.
+        // 根据校验结果更新交易验证指标。`SEQUENCE_NUMBER_TOO_NEW` 被视作 admission 可接受状态，
+        // 因为后续交易可能等待前序提交。
         let (counter_label, result) = match self.validate_signed_transaction(
             &mut session,
             module_storage,
@@ -3565,12 +3554,14 @@ impl VMValidator for AptosVM {
     }
 }
 
-// Ensure encapsulation of AptosVM APIs by using a wrapper.
+// 通过 wrapper 暴露 simulation API，避免直接开放 `AptosVM` 的内部执行入口。
 pub struct AptosSimulationVM;
 
 impl AptosSimulationVM {
-    /// Patch the randomness seed for simulation because the seed is not being generated
-    /// when the block doesn't need it
+    /// 为 simulation 补入 randomness seed。
+    ///
+    /// 当 block 不需要 randomness 时，生产路径不会生成 seed；simulation 仍可能执行读取
+    /// `PerBlockRandomness` 的交易，因此这里用临时 change set 提供随机种子。
     fn patch_randomness_seed<'a, S: ExecutorView>(
         base_view: &'a StorageAdapter<'a, S>,
     ) -> ExecutorViewWithChangeSet<'a> {
@@ -3602,9 +3593,11 @@ impl AptosSimulationVM {
         ExecutorViewWithChangeSet::new(executor_view, group_view, patch_change_set)
     }
 
-    /// Simulates a signed transaction (i.e., executes it without performing
-    /// signature verification) on a newly created VM instance.
-    /// *Precondition:* the transaction must **not** have a valid signature.
+    /// 在新 VM 实例上模拟已签名交易，但不执行签名验证。
+    ///
+    /// # 前置条件
+    ///
+    /// 传入交易必须没有有效签名；该约束防止调用方把 simulation 入口误用为生产执行入口。
     pub fn create_vm_and_simulate_signed_transaction(
         transaction: &SignedTransaction,
         state_view: &impl StateView,
@@ -3698,16 +3691,16 @@ fn dispatchable_authenticate(
         })
 }
 
-/// Determines if an account should be automatically created as part of a sponsored transaction.
-/// This function checks several conditions that must all be met:
+/// 判断交易是否应自动创建 sender 的 account resource。
 ///
-/// 1. Feature flag check: Either DEFAULT_ACCOUNT_RESOURCE or SPONSORED_AUTOMATIC_ACCOUNT_V1_CREATION is enabled
-/// 2. For SPONSORED_AUTOMATIC_ACCOUNT_V1_CREATION: Transaction has a fee payer (for sponsored transactions)
-/// 3. Transaction sequence number is 0 (indicating a new account)
-/// 4. Account resource does not already exist for the sender address
+/// 必须同时满足：
+/// 1. 启用 `DEFAULT_ACCOUNT_RESOURCE`，或启用
+///    `SPONSORED_AUTOMATIC_ACCOUNT_V1_CREATION` 且交易有 fee payer。
+/// 2. replay protector 是 sequence number 0，表示新账户首笔交易。
+/// 3. sender 地址当前还没有 `AccountResource`。
 ///
-/// This is used to support automatic account creation for sponsored transactions or after enabling default account
-/// resource feature, allowing new accounts to be created without requiring an explicit account creation transaction.
+/// 该逻辑用于 sponsor 交易或默认 account resource feature 开启后的自动开户，让新账户无需先发
+/// 显式创建账户交易。
 pub(crate) fn should_create_account_resource(
     txn_data: &TransactionMetadata,
     features: &Features,
@@ -3721,9 +3714,9 @@ pub(crate) fn should_create_account_resource(
     {
         let account_tag = AccountResource::struct_tag();
 
-        // INVARIANT:
-        //   Account lives at a special address, so we should not be charging for it and unmetered
-        //   access is safe. There are tests that ensure that address is always special.
+        // 不变量：
+        // `Account` 资源定义位于 special address，读取其模块 metadata 不应收费；测试会保证该
+        // 地址始终属于 special address，因此这里的 unmetered 访问是安全的。
         assert!(account_tag.address.is_special());
         let module = module_storage.unmetered_get_existing_deserialized_module(
             &account_tag.address,

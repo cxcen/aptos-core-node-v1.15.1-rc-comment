@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! light client 的可信账本状态。
+//!
+//! `TrustedState` 用 waypoint 或 epoch state 记录客户端当前可信任的 ledger view。
+//! 新状态只能通过 epoch change proof、ledger info 签名和 accumulator consistency
+//! proof 推进；过期或跨 epoch 不一致的响应必须拒绝。
+
 #![allow(clippy::arc_with_non_send_sync)]
 
 use crate::{
@@ -18,65 +24,59 @@ use aptos_crypto_derive::{BCSCryptoHash, CryptoHasher};
 use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
 
-/// `TrustedState` keeps track of light clients' latest, trusted view of the
-/// ledger state. Light clients can use proofs from a state proof to "ratchet"
-/// their view forward to a newer state.
+/// light client 当前最新可信 ledger state。
+///
+/// light client 可使用 state proof 中的证明把该状态单调推进到更新版本。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, CryptoHasher, BCSCryptoHash)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub enum TrustedState {
-    /// The current trusted state is an epoch waypoint, which is a commitment to
-    /// an epoch change ledger info. Most light clients will start here when
-    /// syncing for the first time.
+    /// 当前可信状态是 epoch waypoint，即对 epoch change ledger info 的承诺。
+    /// 大多数 light client 初次同步会从这里开始。
     EpochWaypoint(Waypoint),
-    /// The current trusted state is inside a verified epoch (which includes the
-    /// validator set inside that epoch).
+    /// 当前可信状态位于已验证 epoch 内，并携带该 epoch 的 validator set。
     EpochState {
-        /// The current trusted version and a commitment to a ledger info inside
-        /// the current trusted epoch.
+        /// 当前可信版本，以及对当前可信 epoch 内某个 ledger info 的承诺。
         waypoint: Waypoint,
-        /// The current epoch and validator set inside that epoch.
+        /// 当前 epoch 及该 epoch 内的 validator set。
         epoch_state: EpochState,
     },
 }
 
-/// `TrustedStateChange` is the result of attempting to ratchet to a new trusted
-/// state. In order to reduce redundant error checking, `TrustedStateChange` also
-/// contains references to relevant items used to ratchet us.
+/// 尝试推进到新可信状态后的结果。
+///
+/// 为减少重复错误检查，该 enum 同时保留推进过程中用到的相关引用。
 #[derive(Clone, Debug)]
 pub enum TrustedStateChange<'a> {
-    /// We have a newer `TrustedState` but it's still in the same epoch, so only
-    /// the latest trusted version changed.
+    /// 已得到更新的 `TrustedState`，但仍在同一 epoch，因此只更新可信版本。
     Version { new_state: TrustedState },
-    /// We have a newer `TrustedState` and there was at least one epoch change,
-    /// so we have a newer trusted version and a newer trusted validator set.
+    /// 已得到更新的 `TrustedState`，且至少发生一次 epoch change，因此同时更新
+    /// 可信版本和可信 validator set。
     Epoch {
         new_state: TrustedState,
         latest_epoch_change_li: &'a LedgerInfoWithSignatures,
     },
-    /// The latest ledger info is at the same version as the trusted state and matches the hash.
+    /// 最新 ledger info 与当前可信状态版本相同，且 hash 匹配。
     NoChange,
 }
 
 impl TrustedState {
-    /// Create an initial trusted state from a trusted epoch waypoint constructed
-    /// from an epoch-change ledger info.
+    /// 从可信 epoch waypoint 创建初始可信状态。
     ///
-    /// Note: we can't actually guarantee this waypoint is actually an epoch
-    /// waypoint, but the sync will always fail to verify it's not.
+    /// 注意：类型本身无法保证该 waypoint 一定来自 epoch boundary；如果不是，
+    /// 后续同步验证会失败。
     pub fn from_epoch_waypoint(epoch_waypoint: Waypoint) -> Self {
         Self::EpochWaypoint(epoch_waypoint)
     }
 
-    /// Try to create a trusted state from an epoch-change ledger info and an
-    /// accumulator summary at the same version.
+    /// 尝试从 epoch-change ledger info 和同版本 accumulator summary 创建可信状态。
     ///
-    /// Fails if the ledger info is not actually an epoch-change ledger info or
-    /// if the accumulator summary is not consistent with the ledger info.
+    /// 如果 ledger info 并非 epoch-change ledger info，或 accumulator summary 与
+    /// ledger info 不一致，则失败。
     pub fn try_from_epoch_change_li(
         epoch_change_li: &LedgerInfo,
         accumulator: TransactionAccumulatorSummary,
     ) -> Result<Self> {
-        // Ensure the accumulator and ledger info are at the same version/root hash.
+        // 确认 accumulator 与 ledger info 位于同一版本/root hash。
         accumulator.verify_consistency(epoch_change_li)?;
 
         let epoch_state = epoch_change_li.next_epoch_state().cloned().ok_or_else(|| {
@@ -104,36 +104,24 @@ impl TrustedState {
         }
     }
 
-    /// Verify and ratchet forward our trusted state using an [`EpochChangeProof`]
-    /// (that moves us into the latest epoch), a [`LedgerInfoWithSignatures`]
-    /// inside that epoch, and an [`crate::proof::AccumulatorConsistencyProof`] from our current
-    /// version to that last verifiable ledger info.
+    /// 使用 state proof 验证并推进可信状态。
     ///
-    /// If our current trusted state doesn't have an accumulator summary yet
-    /// (for example, a client may be starting with an epoch waypoint), then an
-    /// initial accumulator summary must be provided.
+    /// 该过程使用 [`EpochChangeProof`] 把客户端推进到最新 epoch，使用该 epoch 内的
+    /// [`LedgerInfoWithSignatures`] 验证最新 ledger info，并使用从当前版本到目标
+    /// ledger info 的 accumulator consistency proof 保证版本连续。
     ///
-    /// For example, a client sends a `GetStateProof` request to an upstream
-    /// FullNode and receives some epoch change proof along with a latest
-    /// ledger info inside the `StateProof` response. This function
-    /// verifies the change proof and ratchets the trusted state version forward
-    /// if the response successfully moves us into a new epoch or a new latest
-    /// ledger info within our current epoch.
+    /// 如果当前可信状态还没有 accumulator summary（例如客户端从 epoch waypoint
+    /// 开始），调用方需要在 state proof 中提供可验证的初始摘要。
     ///
-    /// + If there was a validation error, e.g., the epoch change proof was
-    /// invalid, we return an `Err`.
+    /// 典型场景：客户端向上游 FullNode 发送 `GetStateProof`，收到 epoch change
+    /// proof 和最新 ledger info。若证明把客户端推进到新 epoch，或在当前 epoch 内
+    /// 推进到更新 ledger info，本函数会更新可信状态。
     ///
-    /// + If the message was well formed but stale (i.e., the returned latest
-    /// ledger is behind our trusted version), we also return an `Err` since
-    /// stale responses should always be rejected.
+    /// - proof 无效等验证错误返回 `Err`；
+    /// - 响应格式正确但 stale（目标版本落后于当前可信版本）也返回 `Err`；
+    /// - 响应新鲜且没有 epoch change 时，仅推进可信版本；
+    /// - 存在新 epoch 且证明正确时，同时推进可信版本并更新 validator set。
     ///
-    /// + If the response is fresh and there is no epoch change, we just ratchet
-    /// our trusted version to the latest ledger info and return
-    /// `Ok(TrustedStateChange::Version { .. })`.
-    ///
-    /// + If there is a new epoch and the server provides a correct proof, we
-    /// ratchet our trusted version forward, update our verifier to contain
-    /// the new validator set, and return `Ok(TrustedStateChange::Epoch { .. })`.
     pub fn verify_and_ratchet<'a>(
         &self,
         state_proof: &'a StateProof,
@@ -149,7 +137,7 @@ impl TrustedState {
         latest_li: &'a LedgerInfoWithSignatures,
         epoch_change_proof: &'a EpochChangeProof,
     ) -> Result<TrustedStateChange<'a>> {
-        // Abort early if the response is stale.
+        // 如果响应 stale，尽早拒绝。
         let curr_version = self.version();
         let target_version = latest_li.ledger_info().version();
         ensure!(
@@ -159,7 +147,7 @@ impl TrustedState {
         );
 
         if self.epoch_change_verification_required(latest_li.ledger_info().next_block_epoch()) {
-            // Verify the EpochChangeProof to move us into the latest epoch.
+            // 验证 EpochChangeProof，把可信状态推进到最新 epoch。
             let epoch_change_li = epoch_change_proof.verify(self)?;
             let new_epoch_state = epoch_change_li
                 .ledger_info()
@@ -171,8 +159,8 @@ impl TrustedState {
                     )
                 })?;
 
-            // If the latest ledger info is in the same epoch as the new verifier, verify it and
-            // use it as latest state, otherwise fallback to the epoch change ledger info.
+            // 如果 latest ledger info 与新 verifier 位于同一 epoch，则验证并使用它；
+            // 否则回退使用 epoch change ledger info。
             let new_epoch = new_epoch_state.epoch;
 
             let verified_ledger_info = if epoch_change_li == latest_li {
@@ -208,9 +196,8 @@ impl TrustedState {
                 } => (waypoint, epoch_state),
             };
 
-            // The EpochChangeProof is empty, stale, or only gets us into our
-            // current epoch. We then try to verify that the latest ledger info
-            // is inside this epoch.
+            // EpochChangeProof 为空、stale，或最多推进到当前 epoch；接着验证
+            // latest ledger info 是否位于当前 epoch 内。
             let new_waypoint = Waypoint::new_any(latest_li.ledger_info());
             if new_waypoint.version() == curr_waypoint.version() {
                 ensure!(
@@ -219,7 +206,7 @@ impl TrustedState {
                 );
                 Ok(TrustedStateChange::NoChange)
             } else {
-                // Verify the target ledger info, which should be inside the current epoch.
+                // 验证目标 ledger info，它应位于当前 epoch 内。
                 curr_epoch_state.verify(latest_li)?;
 
                 let new_state = Self::EpochState {

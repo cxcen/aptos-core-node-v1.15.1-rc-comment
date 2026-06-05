@@ -1,7 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Processes that are directly spawned by shared mempool runtime initialization
+//! shared mempool runtime 初始化时直接启动的长期协调任务。
+//!
+//! coordinator 负责把 API 请求、Quorum Store 请求、网络广播、reconfiguration、peer
+//! 更新和 state sync commit 通知汇聚到同一个控制面。实际交易校验和插入通常交给
+//! `tasks` 中的短生命周期任务执行，避免主循环在 VM 校验或存储读取上阻塞。
 use super::types::MempoolClientRequest;
 use crate::{
     core_mempool::{CoreMempool, TimelineState},
@@ -52,7 +56,12 @@ use std::{
 use tokio::{runtime::Handle, time::interval};
 use tokio_stream::wrappers::IntervalStream;
 
-/// Coordinator that handles inbound network events and outbound txn broadcasts.
+/// shared mempool 主协调循环。
+///
+/// 该循环同时监听本地客户端请求、Quorum Store 拉取、链上配置变化、已调度广播、
+/// 网络消息和 peer metadata 更新。入站交易处理通过 `BoundedExecutor` 限制并发数，
+/// 防止远端广播或本地提交峰值耗尽 runtime。`scheduled_broadcasts` 只负责到点唤醒；
+/// 是否真正广播还要在执行时重新检查 peer 状态和 mempool 内容。
 pub(crate) async fn coordinator<NetworkClient, TransactionValidator, ConfigProvider>(
     mut smp: SharedMempool<NetworkClient, TransactionValidator>,
     executor: Handle,
@@ -73,7 +82,8 @@ pub(crate) async fn coordinator<NetworkClient, TransactionValidator, ConfigProvi
         LogEvent::Start
     ));
 
-    // Transform events to also include the network id
+    // 网络层按 `NetworkId` 暴露多条 event stream。这里把 network id 合入事件，后续处理
+    // ACK、广播和异常消息时才能把状态记到正确的 peer/network 上。
     let network_events: Vec<_> = network_service_events
         .into_network_and_events()
         .into_iter()
@@ -84,11 +94,12 @@ pub(crate) async fn coordinator<NetworkClient, TransactionValidator, ConfigProvi
     let mut update_peers_interval =
         tokio::time::interval(Duration::from_millis(peer_update_interval_ms));
 
-    // Spawn a dedicated task to handle commit notifications from state sync
+    // commit 通知由独立任务处理，避免主 select 循环在 state sync 提交通知密集时阻塞
+    // 网络事件或客户端请求。
     spawn_commit_notification_handler(&smp, mempool_listener);
 
-    // Use a BoundedExecutor to restrict only `workers_available` concurrent
-    // worker tasks that can process incoming transactions.
+    // 入站交易处理会读取存储并执行 VM 校验，使用有界 executor 控制并发，避免 mempool
+    // 被远端广播放大拖垮。
     let workers_available = smp.config.shared_mempool_max_concurrent_inbound_syncs;
     let bounded_executor = BoundedExecutor::new(workers_available, executor.clone());
 
@@ -133,7 +144,10 @@ pub(crate) async fn coordinator<NetworkClient, TransactionValidator, ConfigProvi
     ));
 }
 
-/// Spawn a task to handle commit notifications from state sync
+/// 启动处理 state sync commit 通知的后台任务。
+///
+/// 该任务持有核心池、validator 和 use case history 的共享引用。收到提交后会立即从
+/// mempool 删除已提交交易，减少后续广播重复发送；随后通知 validator 更新内部缓存。
 fn spawn_commit_notification_handler<NetworkClient, TransactionValidator>(
     smp: &SharedMempool<NetworkClient, TransactionValidator>,
     mut mempool_listener: MempoolNotificationListener,
@@ -162,7 +176,11 @@ fn spawn_commit_notification_handler<NetworkClient, TransactionValidator>(
     });
 }
 
-/// Spawn a task for processing `MempoolClientRequest`s from a client such as API service
+/// 处理 API 等本地客户端发来的 `MempoolClientRequest`。
+///
+/// 提交交易和按 hash 查询都交给 `BoundedExecutor`，这样主 coordinator 可以继续响应
+/// 网络和 reconfig。callback 的所有权随任务移动，任务结束前如果接收端关闭，只记录
+/// 指标，不回滚 mempool 状态。
 async fn handle_client_request<NetworkClient, TransactionValidator>(
     smp: &mut SharedMempool<NetworkClient, TransactionValidator>,
     bounded_executor: &BoundedExecutor,
@@ -173,13 +191,12 @@ async fn handle_client_request<NetworkClient, TransactionValidator>(
 {
     match request {
         MempoolClientRequest::SubmitTransaction(txn, callback) => {
-            // This timer measures how long it took for the bounded executor to *schedule* the
-            // task.
+            // 该计时器衡量请求进入有界 executor 并排到任务槽位前的调度等待时间。
             let _timer = counters::task_spawn_latency_timer(
                 counters::CLIENT_EVENT_LABEL,
                 counters::SPAWN_LABEL,
             );
-            // This timer measures how long it took for the task to go from scheduled to started.
+            // 该计时器会随任务移动，衡量从成功调度到任务真正开始执行的延迟。
             let task_start_timer = counters::task_spawn_latency_timer(
                 counters::CLIENT_EVENT_LABEL,
                 counters::START_LABEL,
@@ -196,13 +213,12 @@ async fn handle_client_request<NetworkClient, TransactionValidator>(
                 .await;
         },
         MempoolClientRequest::GetTransactionByHash(hash, callback) => {
-            // This timer measures how long it took for the bounded executor to *schedule* the
-            // task.
+            // 查询请求也经过有界 executor，避免大量查询和提交请求绕过同一背压入口。
             let _timer = counters::task_spawn_latency_timer(
                 counters::CLIENT_EVENT_GET_TXN_LABEL,
                 counters::SPAWN_LABEL,
             );
-            // This timer measures how long it took for the task to go from scheduled to started.
+            // 该计时器在实际查询任务开始时停止，用于观测排队延迟。
             let task_start_timer = counters::task_spawn_latency_timer(
                 counters::CLIENT_EVENT_GET_TXN_LABEL,
                 counters::START_LABEL,
@@ -224,8 +240,11 @@ async fn handle_client_request<NetworkClient, TransactionValidator>(
     }
 }
 
-/// Handle removing committed transactions from local mempool immediately.  This should be done
-/// immediately to ensure broadcasts of committed transactions stop as soon as possible.
+/// 处理 state sync 传来的已提交交易通知。
+///
+/// 本函数会先从本地 mempool 删除已提交交易并更新 use case history，再通知 validator。
+/// 删除必须尽早发生，否则 shared mempool 可能继续向 peer 广播已经上链的交易。
+/// `Relaxed` 计数只用于 peer prioritization 的观测输入，不作为交易池状态同步手段。
 fn handle_commit_notification<TransactionValidator>(
     mempool: &Arc<Mutex<CoreMempool>>,
     mempool_validator: &Arc<RwLock<TransactionValidator>>,
@@ -241,7 +260,8 @@ fn handle_commit_notification<TransactionValidator>(
         LogSchema::event_log(LogEntry::StateSyncCommit, LogEvent::Received),
     );
 
-    // Process and time committed user transactions.
+    // 删除已提交交易并记录延迟。核心池锁只覆盖 mempool 状态变更；trace finalize 会在
+    // `tasks::process_committed_transactions` 中释放锁后执行。
     let start_time = Instant::now();
     counters::mempool_service_transactions(
         counters::COMMIT_STATE_SYNC_LABEL,
@@ -264,7 +284,11 @@ fn handle_commit_notification<TransactionValidator>(
     );
 }
 
-/// Spawn a task to restart the transaction validator with the new reconfig data.
+/// 处理 mempool reconfiguration，并异步重启交易校验器。
+///
+/// reconfiguration 会刷新 VM validator 使用的链上配置，并可能切换
+/// `broadcast_within_validator_network`。该任务通过有界 executor 运行，避免配置读取和
+/// validator restart 阻塞主循环。
 async fn handle_mempool_reconfig_event<NetworkClient, TransactionValidator, ConfigProvider>(
     smp: &mut SharedMempool<NetworkClient, TransactionValidator>,
     bounded_executor: &BoundedExecutor,
@@ -317,14 +341,12 @@ async fn process_received_txns<NetworkClient, TransactionValidator>(
     } else {
         TimelineState::NotReady
     };
-    // This timer measures how long it took for the bounded executor to
-    // *schedule* the task.
+    // 入站广播处理同样进入有界 executor。这里记录从网络事件到成功调度的等待时间。
     let _timer = counters::task_spawn_latency_timer(
         counters::PEER_BROADCAST_EVENT_LABEL,
         counters::SPAWN_LABEL,
     );
-    // This timer measures how long it took for the task to go from scheduled
-    // to started.
+    // 任务开始计时器随处理任务移动，便于区分 executor 排队和实际交易处理耗时。
     let task_start_timer = counters::task_spawn_latency_timer(
         counters::PEER_BROADCAST_EVENT_LABEL,
         counters::START_LABEL,
@@ -341,9 +363,12 @@ async fn process_received_txns<NetworkClient, TransactionValidator>(
         .await;
 }
 
-/// Handles all network messages.
-/// - Network messages follow a simple Request/Response framework to accept new transactions
-/// TODO: Move to RPC off of DirectSend
+/// 处理 mempool 网络消息。
+///
+/// 当前交易广播通过 DirectSend 承载，并用 request/response 形态模拟 ACK。收到广播请求
+/// 时会把交易送入入站处理任务；收到 ACK 时只更新本地发送状态和 backoff/retry 标记。
+///
+/// TODO：后续可迁移到 RPC，减少在 DirectSend 上手写请求/响应语义。
 async fn handle_network_event<NetworkClient, TransactionValidator>(
     bounded_executor: &BoundedExecutor,
     smp: &mut SharedMempool<NetworkClient, TransactionValidator>,
@@ -442,7 +467,10 @@ async fn handle_update_peers<NetworkClient, TransactionValidator>(
     }
 }
 
-/// Garbage collect all expired transactions by SystemTTL.
+/// 周期性按 system TTL 清理 core mempool。
+///
+/// system TTL 不依赖 consensus 是否推进，用于保证长时间没有 commit callback 时旧交易
+/// 也不会永久占用容量。该任务持有核心池锁期间只执行索引清理。
 pub(crate) async fn gc_coordinator(mempool: Arc<Mutex<CoreMempool>>, gc_interval_ms: u64) {
     debug!(LogSchema::event_log(LogEntry::GCRuntime, LogEvent::Start));
     let mut interval = IntervalStream::new(interval(Duration::from_millis(gc_interval_ms)));
@@ -460,9 +488,10 @@ pub(crate) async fn gc_coordinator(mempool: Arc<Mutex<CoreMempool>>, gc_interval
     ));
 }
 
-/// Periodically logs a snapshot of transactions in core mempool.
-/// In the future we may want an interactive way to directly query mempool's internal state.
-/// For now, we will rely on this periodic snapshot to observe the internal state.
+/// 周期性记录 core mempool 快照。
+///
+/// 目前没有交互式查询核心池内部状态的入口，因此该任务通过 trace 日志提供低侵入的
+/// 观测能力。生成快照时短暂持有 mempool 锁，不改变交易状态。
 pub(crate) async fn snapshot_job(mempool: Arc<Mutex<CoreMempool>>, snapshot_interval_secs: u64) {
     let mut interval = IntervalStream::new(interval(Duration::from_secs(snapshot_interval_secs)));
     while let Some(_interval) = interval.next().await {

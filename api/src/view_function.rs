@@ -25,7 +25,11 @@ use move_core_types::language_storage::TypeTag;
 use poem_openapi::{param::Query, payload::Json, ApiRequest, OpenApi};
 use std::sync::Arc;
 
-/// API for executing Move view function.
+/// 执行 Move view function 的 API。
+///
+/// view function 使用指定 ledger version 的 `StateView` 在本节点本地只读执行。
+/// API 层负责解析 JSON/BCS 请求、校验过滤器和 gas 上限、转换 VM 错误与返回值；
+/// 它不会提交写集，也不代表任何交易会进入 mempool 或最终上链。
 #[derive(Clone)]
 pub struct ViewFunctionApi {
     pub context: Arc<Context>,
@@ -60,12 +64,12 @@ pub enum ViewFunctionRequest {
 
 #[OpenApi]
 impl ViewFunctionApi {
-    /// Execute view function of a module
+    /// 执行模块中的 view function。
     ///
-    /// Execute the Move function with the given parameters and return its execution result.
+    /// 使用给定类型参数和位置参数执行 Move view function，并返回只读执行结果。
     ///
-    /// The Aptos nodes prune account state history, via a configurable time window.
-    /// If the requested ledger version has been pruned, the server responds with a 410.
+    /// Aptos 节点会按配置裁剪历史账户状态。如果请求的 ledger version 已被裁剪，
+    /// 服务端返回 410。
     #[oai(
         path = "/view",
         method = "post",
@@ -75,11 +79,11 @@ impl ViewFunctionApi {
     async fn view_function(
         &self,
         accept_type: AcceptType,
-        /// View function request with type and position arguments
+        /// 携带函数、类型参数和位置参数的 view function 请求。
         request: ViewFunctionRequest,
-        /// Ledger version to get state of account
+        /// 用于构造只读 state view 的 ledger version。
         ///
-        /// If not provided, it will be the latest version
+        /// 未提供时使用 latest version。
         ledger_version: Query<Option<U64>>,
     ) -> BasicResultWith404<Vec<MoveValue>> {
         fail_point_poem("endpoint_view_function")?;
@@ -98,7 +102,7 @@ fn view_request(
     request: ViewFunctionRequest,
     ledger_version: Query<Option<U64>>,
 ) -> BasicResultWith404<Vec<MoveValue>> {
-    // Retrieve the current state of the chain
+    // 读取 latest ledger info 并校验请求的 lookup version 是否仍可由本节点提供。
     let (ledger_info, requested_version) = context
         .get_latest_ledger_info_and_verify_lookup_version(ledger_version.map(|inner| inner.0))?;
 
@@ -136,7 +140,7 @@ fn view_request(
         },
     };
 
-    // Reject the request if it's not allowed by the filter.
+    // view filter 是 API 接入层白名单；未通过时不会调用 VM。
     if !context.node_config.api.view_filter.allows(
         view_function.module.address(),
         view_function.module.name().as_str(),
@@ -172,11 +176,11 @@ fn view_request(
     })?;
     let result = match accept_type {
         AcceptType::Bcs => {
-            // The return values are already BCS encoded, but we still need to encode the outside
-            // vector without re-encoding the inside values
+            // VM 返回值本身已经是 BCS 编码；这里仅按 BCS vector 格式补外层长度，
+            // 不重新编码内部每个返回值。
             let num_vals = values.len();
 
-            // Push the length of the return values
+            // 写入返回值数量的 ULEB128 长度前缀。
             let mut length = vec![];
             serialize_uleb128(&mut length, num_vals as u64).map_err(|err| {
                 BasicErrorWith404::internal_with_code(
@@ -186,7 +190,7 @@ fn view_request(
                 )
             })?;
 
-            // Combine all of the return values
+            // 拼接所有已编码返回值，形成外层 vector payload。
             let values = values.into_iter().concat();
             let ret = [length, values].concat();
 

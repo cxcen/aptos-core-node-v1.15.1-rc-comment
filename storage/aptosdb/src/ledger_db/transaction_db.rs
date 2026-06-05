@@ -52,14 +52,20 @@ impl TransactionDb {
         self.db.write_schemas(batch)
     }
 
-    /// Returns signed transaction given its `version`.
+    /// 返回指定版本的已提交交易。
+    ///
+    /// 版本是账本提交后的全局连续序号；如果该版本已经被裁剪或尚未提交，会返回 `NotFound`。
+    /// 返回值为反序列化后的 `Transaction`，不借用底层 RocksDB 数据。
     pub(crate) fn get_transaction(&self, version: Version) -> Result<Transaction> {
         self.db
             .get::<TransactionSchema>(&version)?
             .ok_or_else(|| AptosDbError::NotFound(format!("Txn {version}")))
     }
 
-    /// Returns an iterator that yields at most `num_transactions` transactions starting from `start_version`.
+    /// 返回从 `start_version` 开始、最多 `num_transactions` 笔连续交易的迭代器。
+    ///
+    /// 迭代器会检查版本连续性；如果中途缺少某个版本，会在迭代时返回错误。该方法适合状态同步
+    /// 和 REST 范围读取，调用方需要保证请求范围没有跨过裁剪边界。
     pub(crate) fn get_transaction_iter(
         &self,
         start_version: Version,
@@ -68,7 +74,10 @@ impl TransactionDb {
         self.get_transaction_iter_with_opts(start_version, num_transactions, ReadOptions::default())
     }
 
-    /// Same as `get_transaction_iter`, but with custom `ReadOptions`.
+    /// 与 `get_transaction_iter()` 相同，但使用调用方提供的 `ReadOptions`。
+    ///
+    /// `ReadOptions` 被移动进 RocksDB iterator；常见用途是后台批量扫描时关闭 cache fill，
+    /// 让裁剪或同步读取不干扰前台查询缓存。
     pub(crate) fn get_transaction_iter_with_opts(
         &self,
         start_version: Version,
@@ -80,7 +89,10 @@ impl TransactionDb {
         iter.expect_continuous_versions(start_version, num_transactions)
     }
 
-    /// Returns the version of a transaction given its hash.
+    /// 按交易哈希查找版本，并用 `ledger_version` 限制可见上界。
+    ///
+    /// 哈希索引可能已经包含更高版本的预写入数据；只有索引版本不超过调用方声明的账本版本时
+    /// 才返回，避免读请求越过已证明的 ledger info 边界。
     pub(crate) fn get_transaction_version_by_hash(
         &self,
         hash: &HashValue,
@@ -123,9 +135,8 @@ impl TransactionDb {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        // Commit batches one by one for now because committing them in parallel will cause gaps. Although
-        // it might be acceptable because we are writing the progress, we want to play on the safer
-        // side unless this really becomes the bottleneck on production.
+        // 目前按顺序提交各个 batch。并行提交可能短暂制造版本空洞；即使进度元数据最终能兜底，
+        // 交易表属于账本可见面，除非这里成为明确的生产瓶颈，否则优先保持物理写入顺序简单。
         {
             let _timer = OTHER_TIMERS_SECONDS.timer_with(&["commit_transactions___commit"]);
             for batch in batches {
@@ -135,9 +146,12 @@ impl TransactionDb {
         }
     }
 
-    /// Saves signed transaction at `version`.
+    /// 把指定版本的交易及其查询索引写入 batch。
+    ///
+    /// `skip_index` 用于恢复或迁移路径；正常提交时会维护按账户序号、按账户摘要和按哈希查询的
+    /// 索引。函数不提交 batch，调用方必须把交易、交易信息、写集和 metadata 放在同一提交流程中。
     pub(crate) fn put_transaction(
-        // TODO(grao): Consider remove &self.
+        // TODO(grao): 评估是否移除 `&self`；当前实现只使用 schema 编码能力，不读取实例状态。
         &self,
         version: Version,
         transaction: &Transaction,
@@ -175,7 +189,10 @@ impl TransactionDb {
         Ok(())
     }
 
-    /// Deletes transaction data given version range [begin, end).
+    /// 删除 `[begin, end)` 范围内的交易主表数据。
+    ///
+    /// 该函数只删除 `TransactionSchema`，哈希等二级索引由独立裁剪函数处理，便于裁剪器分批控制
+    /// 读交易、删索引和删主表的顺序。
     pub(crate) fn prune_transactions(
         &self,
         begin: Version,
@@ -188,7 +205,10 @@ impl TransactionDb {
         Ok(())
     }
 
-    /// Deletes TransactionByHash indices given a list of transactions.
+    /// 根据交易哈希列表删除 `TransactionByHashSchema` 索引。
+    ///
+    /// 调用方通常先从待裁剪版本读取交易得到哈希，再调用本函数删除索引；这里不重新读取主表，
+    /// 避免主表和索引裁剪之间产生额外 RocksDB 扫描。
     pub(crate) fn prune_transaction_by_hash_indices(
         &self,
         transaction_hashes: impl Iterator<Item = HashValue>,

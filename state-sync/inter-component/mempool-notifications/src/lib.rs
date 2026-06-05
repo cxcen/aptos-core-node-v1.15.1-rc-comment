@@ -30,11 +30,13 @@ pub enum Error {
     UnexpectedErrorEncountered(String),
 }
 
-/// The interface between state sync and mempool, allowing state sync to notify
-/// mempool of events (e.g., newly committed transactions).
+/// state sync 通知 mempool 的接口。
+///
+/// 该通道只把已提交交易摘要交给 mempool，用于清理本地池、更新账户序列号和 use case
+/// 状态；它不决定交易是否已经提交，提交事实来自 state sync/executor/storage 的上游结果。
 #[async_trait]
 pub trait MempoolNotificationSender: Send + Clone + Sync + 'static {
-    /// Notify mempool of the newly committed transactions at the specified block timestamp.
+    /// 通知 mempool 指定区块时间戳下的新提交交易。
     async fn notify_new_commit(
         &self,
         committed_transactions: Vec<Transaction>,
@@ -42,10 +44,10 @@ pub trait MempoolNotificationSender: Send + Clone + Sync + 'static {
     ) -> Result<(), Error>;
 }
 
-/// This method returns a (MempoolNotifier, MempoolNotificationListener) pair that can be used
-/// to allow state sync and mempool to communicate.
+/// 创建 state sync 和 mempool 之间的通知端点对。
 ///
-/// Note: state sync should take the notifier and mempool should take the listener.
+/// state sync 持有 notifier，mempool 持有 listener。通道是有界 mpsc；如果 mempool listener
+/// 被 drop，后续发送会返回通知错误。
 pub fn new_mempool_notifier_listener_pair(
     max_pending_mempool_notifications: u64,
 ) -> (MempoolNotifier, MempoolNotificationListener) {
@@ -58,7 +60,7 @@ pub fn new_mempool_notifier_listener_pair(
     (mempool_notifier, mempool_listener)
 }
 
-/// The state sync component responsible for notifying mempool.
+/// state sync 侧负责通知 mempool 的句柄。
 #[derive(Clone, Debug)]
 pub struct MempoolNotifier {
     notification_sender: mpsc::Sender<MempoolCommitNotification>,
@@ -79,7 +81,7 @@ impl MempoolNotificationSender for MempoolNotifier {
         transactions: Vec<Transaction>,
         block_timestamp_usecs: u64,
     ) -> Result<(), Error> {
-        // Get only user transactions from committed transactions
+        // mempool 只需要用户交易摘要来清理本地池；系统交易和 block metadata 不进入池。
         let user_transactions: Vec<CommittedTransaction> = transactions
             .iter()
             .filter_map(|transaction| match transaction {
@@ -92,14 +94,14 @@ impl MempoolNotificationSender for MempoolNotifier {
             })
             .collect();
 
-        // Mempool needs to be notified about all transactions (user and non-user transactions).
-        // See https://github.com/aptos-labs/aptos-core/issues/1882 for more details.
+        // 通知按 commit 边界发送，即使最终摘要里只保留用户交易，区块时间戳仍来自完整
+        // committed transaction 列表。
         let commit_notification = MempoolCommitNotification {
             transactions: user_transactions,
             block_timestamp_usecs,
         };
 
-        // Send the notification to mempool
+        // 发送失败表示 mempool 消费端已关闭，state sync 需要把它作为跨组件通知失败处理。
         if let Err(error) = self
             .notification_sender
             .clone()
@@ -116,7 +118,10 @@ impl MempoolNotificationSender for MempoolNotifier {
     }
 }
 
-/// The mempool component responsible for responding to state sync notifications.
+/// mempool 侧消费 state sync commit 通知的 listener。
+///
+/// listener 实现 `Stream`，mempool 事件循环通过 `poll_next` 拉取通知；所有 notifier drop
+/// 后底层 mpsc 终止，`FusedStream` 暴露关闭状态。
 #[derive(Debug)]
 pub struct MempoolNotificationListener {
     notification_receiver: mpsc::Receiver<MempoolCommitNotification>,
@@ -134,6 +139,7 @@ impl Stream for MempoolNotificationListener {
     type Item = MempoolCommitNotification;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // mpsc receiver 负责 wake 注册和关闭检测；listener 本身不缓存通知，也不改变 commit 顺序。
         Pin::new(&mut self.get_mut().notification_receiver).poll_next(cx)
     }
 }
@@ -144,11 +150,11 @@ impl FusedStream for MempoolNotificationListener {
     }
 }
 
-/// A notification for newly committed transactions sent by state sync to mempool.
+/// state sync 发送给 mempool 的新提交交易通知。
 #[derive(Debug)]
 pub struct MempoolCommitNotification {
     pub transactions: Vec<CommittedTransaction>,
-    pub block_timestamp_usecs: u64, // The timestamp of the committed block.
+    pub block_timestamp_usecs: u64, // 已提交区块的时间戳。
 }
 
 impl fmt::Display for MempoolCommitNotification {
@@ -161,7 +167,7 @@ impl fmt::Display for MempoolCommitNotification {
     }
 }
 
-/// A successfully executed and committed user transaction.
+/// 已成功执行并提交的用户交易摘要。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommittedTransaction {
     pub sender: AccountAddress,

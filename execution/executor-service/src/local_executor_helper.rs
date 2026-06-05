@@ -14,6 +14,8 @@ use std::sync::Arc;
 pub static SHARDED_BLOCK_EXECUTOR: Lazy<
     Arc<Mutex<ShardedBlockExecutor<CachedStateView, LocalExecutorClient<CachedStateView>>>>,
 > = Lazy::new(|| {
+    // 本地执行模式把 sharded executor 放在进程级 Lazy 中复用。
+    // `Arc<Mutex<_>>` 既负责跨调用保活，也确保同一时间只有一个调用修改 executor 内部状态。
     info!("LOCAL_SHARDED_BLOCK_EXECUTOR created");
     Arc::new(Mutex::new(
         LocalExecutorClient::create_local_sharded_block_executor(AptosVM::get_num_shards(), None),

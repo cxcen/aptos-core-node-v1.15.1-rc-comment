@@ -40,9 +40,8 @@ impl<S: StateView + Sync + Send> TStateView for AggregatorOverriddenStateView<'_
 
     fn get_state_value(&self, state_key: &StateKey) -> Result<Option<StateValue>> {
         if *state_key == *TOTAL_SUPPLY_STATE_KEY {
-            // TODO: Remove this when we have aggregated total supply implementation for remote
-            //       sharding. For now we need this because after all the txns are executed, the
-            //       proof checker expects the total_supply to read/written to the tree.
+            // TODO：远程 sharding 拥有聚合 total supply 实现后移除该覆盖。
+            // 当前需要让执行后的 proof checker 仍能看到 total_supply 被读写到树上。
             self.base_view.get_state_value(state_key)?;
             return self.total_supply_base_view_override();
         }

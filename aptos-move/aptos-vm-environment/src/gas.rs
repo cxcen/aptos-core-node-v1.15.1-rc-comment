@@ -10,16 +10,19 @@ use aptos_vm_types::storage::{io_pricing::IoPricing, StorageGasParameters};
 use move_core_types::gas_algebra::NumArgs;
 use sha3::{digest::Update, Sha3_256};
 
-/// Returns the gas feature version stored in [GasScheduleV2]. If the gas schedule does not exist,
-/// returns 0 gas feature version.
+/// 返回 [GasScheduleV2] 中保存的 gas feature version。
+///
+/// 如果链上没有 gas schedule v2，则返回 0，表示使用 legacy schedule 视图。
 pub fn get_gas_feature_version(state_view: &impl StateView) -> u64 {
     GasScheduleV2::fetch_config(state_view)
         .map(|gas_schedule| gas_schedule.feature_version)
         .unwrap_or(0)
 }
 
-/// Returns the gas parameters and the gas feature version from the state. If no gas parameters are
-/// found, returns an error. Also updates the provided sha3 with config bytes.
+/// 从 state 中读取 VM/native gas 参数和 gas feature version。
+///
+/// 成功读取的原始 config bytes 会写入 `sha3_256`，使 environment hash 能反映 gas schedule 变化。
+/// 如果 v2 和 v1 schedule 都不存在，则返回错误和 feature version 0。
 fn get_gas_config_from_storage(
     sha3_256: &mut Sha3_256,
     state_view: &impl StateView,
@@ -45,8 +48,10 @@ fn get_gas_config_from_storage(
     }
 }
 
-/// Returns gas and storage gas parameters, as well as the gas feature version, from the state. In
-/// case parameters are not found on-chain, errors are returned.
+/// 从 state 读取 Aptos gas 参数、storage gas 参数和 gas feature version。
+///
+/// storage gas 参数依赖主 gas 参数和 feature flags。若主 gas 参数缺失，storage gas 也返回错误；
+/// 这只是环境初始化错误，不表示某笔 transaction 的 storage commit 失败。
 pub(crate) fn get_gas_parameters(
     sha3_256: &mut Sha3_256,
     features: &Features,
@@ -63,8 +68,8 @@ pub(crate) fn get_gas_parameters(
             let storage_gas_params =
                 StorageGasParameters::new(gas_feature_version, features, gas_params, state_view);
 
-            // TODO(gas): Table extension utilizes IoPricing directly.
-            // Overwrite table io gas parameters with global io pricing.
+            // TODO(gas): 目前 table extension 直接使用 IoPricing，因此这里用全局 IO pricing 覆盖 table
+            // common load 参数，保证 table read 与普通 state read 的 IO gas 语义一致。
             let g = &mut gas_params.natives.table;
             match gas_feature_version {
                 0..=1 => (),

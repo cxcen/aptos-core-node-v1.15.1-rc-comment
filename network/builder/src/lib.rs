@@ -4,10 +4,9 @@
 pub use aptos_network::protocols::rpc::error::RpcError;
 pub mod builder;
 
-// TODO:  This module should be test-only, e.g., #[cfg(any(feature = "testing", test))]
-// At present it cannot be because network_builder must be a separate crate and the current
-// factoring of DummyNetwork requires use of network_builder.  A holistic review of the
-// network directory is needed to break internal circular dependencies.
+// TODO: 该模块理论上应只用于测试，例如 #[cfg(any(feature = "testing", test))]。
+// 目前还不能这样做，因为 network_builder 必须作为独立 crate 存在，而 DummyNetwork
+// 当前拆分方式又依赖 network_builder。需要整体梳理 network 目录以打破内部循环依赖。
 pub mod dummy;
 #[cfg(test)]
 mod test;

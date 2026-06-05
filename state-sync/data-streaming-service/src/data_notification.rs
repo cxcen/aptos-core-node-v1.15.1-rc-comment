@@ -13,10 +13,13 @@ use std::{
     time::Instant,
 };
 
-/// A unique ID used to identify each notification.
+/// 标识每个 data notification 的唯一 id。
 pub type NotificationId = u64;
 
-/// A single data notification with an ID and data payload.
+/// 单个发送给 stream listener 的 data notification。
+///
+/// `creation_time` 用于计算从 data client 响应完成到通知被发送/处理的延迟；
+/// `notification_id` 用于后续反馈将错误映射回原始 response context。
 #[derive(Clone, Debug)]
 pub struct DataNotification {
     pub creation_time: Instant,
@@ -34,7 +37,10 @@ impl DataNotification {
     }
 }
 
-/// A single payload (e.g. chunk) of data delivered to a data listener.
+/// 发送给 data listener 的单个数据 payload。
+///
+/// 每个变体表示 stream engine 已经完成顺序检查后的一个 chunk。`EndOfStream` 不携带数据，
+/// 只通知 listener 该 stream 已经自然完成或提前结束。
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataPayload {
@@ -50,7 +56,10 @@ pub enum DataPayload {
     TransactionsWithProof(TransactionListWithProofV2),
 }
 
-/// A request that has been sent to the Aptos data client.
+/// 已发送给 Aptos data client 的请求。
+///
+/// streaming service 使用该枚举在 pending queue 中追踪“请求什么”和“返回后如何解释 payload”。
+/// 请求顺序与 queue 顺序共同保证通知按版本单调发送。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataClientRequest {
     EpochEndingLedgerInfos(EpochEndingLedgerInfosRequest),
@@ -68,7 +77,7 @@ pub enum DataClientRequest {
 }
 
 impl DataClientRequest {
-    /// Returns a summary label for the request
+    /// 返回请求类型的日志和指标 label。
     pub fn get_label(&self) -> &'static str {
         match self {
             Self::EpochEndingLedgerInfos(_) => "epoch_ending_ledger_infos",
@@ -90,12 +99,14 @@ impl DataClientRequest {
         }
     }
 
-    /// Returns true iff the request is a new data request
+    /// 判断该请求是否用于获取链头之后的新数据。
+    ///
+    /// optimistic fetch 和 subscription 都依赖网络最新广告推进，失败时会通知 stream engine 重新规划。
     pub fn is_new_data_request(&self) -> bool {
         self.is_optimistic_fetch_request() || self.is_subscription_request()
     }
 
-    /// Returns true iff the request is an optimistic fetch request
+    /// 判断该请求是否为 optimistic fetch。
     pub fn is_optimistic_fetch_request(&self) -> bool {
         matches!(self, DataClientRequest::NewTransactionsWithProof(_))
             || matches!(self, DataClientRequest::NewTransactionOutputsWithProof(_))
@@ -105,7 +116,7 @@ impl DataClientRequest {
             )
     }
 
-    /// Returns true iff the request is a subscription request
+    /// 判断该请求是否为 subscription 请求。
     pub fn is_subscription_request(&self) -> bool {
         matches!(self, DataClientRequest::SubscribeTransactionsWithProof(_))
             || matches!(
@@ -119,7 +130,7 @@ impl DataClientRequest {
     }
 }
 
-/// A request for fetching states values.
+/// 获取指定版本 state values 的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StateValuesWithProofRequest {
     pub version: Version,
@@ -127,14 +138,14 @@ pub struct StateValuesWithProofRequest {
     pub end_index: u64,
 }
 
-/// A client request for fetching epoch ending ledger infos.
+/// 获取 epoch ending ledger infos 的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EpochEndingLedgerInfosRequest {
     pub start_epoch: Epoch,
     pub end_epoch: Epoch,
 }
 
-/// A client request for fetching new transactions with proofs.
+/// 获取最新 transactions 及证明的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewTransactionsWithProofRequest {
     pub known_version: Version,
@@ -142,7 +153,7 @@ pub struct NewTransactionsWithProofRequest {
     pub include_events: bool,
 }
 
-/// A client request for fetching new transactions or outputs with proofs.
+/// 获取最新 transactions 或 outputs 及证明的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewTransactionsOrOutputsWithProofRequest {
     pub known_version: Version,
@@ -150,20 +161,20 @@ pub struct NewTransactionsOrOutputsWithProofRequest {
     pub include_events: bool,
 }
 
-/// A client request for fetching new transaction outputs with proofs.
+/// 获取最新 transaction outputs 及证明的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewTransactionOutputsWithProofRequest {
     pub known_version: Version,
     pub known_epoch: Epoch,
 }
 
-/// A client request for fetching the number of states at a version.
+/// 获取指定版本 state value 总数的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NumberOfStatesRequest {
     pub version: Version,
 }
 
-/// A client request for subscribing to transactions with proofs.
+/// 订阅 transactions 及证明的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscribeTransactionsWithProofRequest {
     pub known_version: Version,
@@ -173,7 +184,7 @@ pub struct SubscribeTransactionsWithProofRequest {
     pub subscription_stream_index: u64,
 }
 
-/// A client request for subscribing to transaction outputs with proofs.
+/// 订阅 transaction outputs 及证明的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscribeTransactionOutputsWithProofRequest {
     pub known_version: Version,
@@ -182,7 +193,7 @@ pub struct SubscribeTransactionOutputsWithProofRequest {
     pub subscription_stream_index: u64,
 }
 
-/// A client request for subscribing to transactions or outputs with proofs.
+/// 订阅 transactions 或 outputs 及证明的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscribeTransactionsOrOutputsWithProofRequest {
     pub known_version: Version,
@@ -192,7 +203,7 @@ pub struct SubscribeTransactionsOrOutputsWithProofRequest {
     pub subscription_stream_index: u64,
 }
 
-/// A client request for fetching transactions with proofs.
+/// 获取指定版本区间 transactions 及证明的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransactionsWithProofRequest {
     pub start_version: Version,
@@ -201,7 +212,7 @@ pub struct TransactionsWithProofRequest {
     pub include_events: bool,
 }
 
-/// A client request for fetching transaction outputs with proofs.
+/// 获取指定版本区间 transaction outputs 及证明的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransactionOutputsWithProofRequest {
     pub start_version: Version,
@@ -209,7 +220,7 @@ pub struct TransactionOutputsWithProofRequest {
     pub proof_version: Version,
 }
 
-/// A client request for fetching transaction or outputs with proofs.
+/// 获取指定版本区间 transactions 或 outputs 及证明的请求。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransactionsOrOutputsWithProofRequest {
     pub start_version: Version,
@@ -218,8 +229,10 @@ pub struct TransactionsOrOutputsWithProofRequest {
     pub include_events: bool,
 }
 
-/// A pending client response where data has been requested from the
-/// network and will be available in `client_response` when received.
+/// 一个已发出但可能尚未返回的 data client 响应槽位。
+///
+/// `client_request` 保留原始请求，便于响应到达后做类型检查、缺口计算和重试；
+/// `client_response` 由后台请求 task 填充，queue 头部槽位完成后才能向 listener 发通知。
 pub struct PendingClientResponse {
     pub client_request: DataClientRequest,
     pub client_response: Option<Result<Response<ResponsePayload>, aptos_data_client::error::Error>>,
@@ -234,7 +247,7 @@ impl PendingClientResponse {
     }
 
     #[cfg(test)]
-    /// Creates a new pending client response with a response already available
+    /// 测试用：创建一个已经带有响应的 pending client response。
     pub fn new_with_response(
         client_request: DataClientRequest,
         client_response: Result<Response<ResponsePayload>, aptos_data_client::error::Error>,

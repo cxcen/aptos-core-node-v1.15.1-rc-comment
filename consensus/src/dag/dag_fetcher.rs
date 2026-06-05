@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! DAG 缺失节点 fetch 服务。
+//!
+//! 当本地收到 node/certified node 但父节点缺失时，fetcher 根据 bitmask 向可能持有节点的 peers
+//! 请求窗口内数据。fetch 只补齐本地 DAG 依赖，返回节点仍需通过常规验证和入库检查。
+
 use super::{dag_store::DagStore, errors::DagFetchError, DAGRpcResult};
 use crate::dag::{
     dag_network::{RpcResultWithResponder, TDAGNetworkSender},
@@ -33,6 +38,7 @@ use tokio::{
     },
 };
 
+/// 把多个 oneshot fetch 响应合并成单个 stream，供网络 handler 统一处理。
 pub struct FetchWaiter<T> {
     rx: Receiver<oneshot::Receiver<T>>,
     futures: Pin<Box<FuturesUnordered<oneshot::Receiver<T>>>>,
@@ -59,6 +65,9 @@ impl<T> Stream for FetchWaiter<T> {
     }
 }
 
+/// 本地模块发起缺失 node fetch 的接口。
+///
+/// 请求成功入队不代表节点已验证或已入库；结果会异步回到 `FetchWaiter`。
 pub trait TFetchRequester: Send + Sync {
     fn request_for_node(&self, node: Node) -> anyhow::Result<()>;
     fn request_for_certified_node(&self, node: CertifiedNode) -> anyhow::Result<()>;
@@ -190,7 +199,7 @@ impl DagFetcherService {
                         Err(err) => error!("unable to complete fetch successfully: {}", err),
                     }
                 },
-                // TODO: Configure concurrency
+                // TODO: 配置并发度。
                 Some(local_request) = self.request_rx.recv(), if self.futures.len() < self.max_concurrent_fetches => {
                     match self.fetch(local_request.node(), local_request.responders(&self.ordered_authors)) {
                         Ok(fut) => {
@@ -332,7 +341,7 @@ impl TDagFetcher for DagFetcher {
                     }) {
                         Ok(fetch_response) => {
                             let certified_nodes = fetch_response.certified_nodes();
-                            // TODO: support chunk response or fallback to state sync
+                            // TODO: 支持分块响应，或回退到 state sync。
                             {
                                 for node in certified_nodes.into_iter().rev() {
                                     if let Err(e) = dag.add_node(node) {
@@ -384,11 +393,9 @@ impl RpcHandler for FetchRequestHandler {
     async fn process(&self, message: Self::Request) -> anyhow::Result<Self::Response> {
         let dag_reader = self.dag.read();
 
-        // `Certified Node`: In the good case, there should exist at least one honest validator that
-        // signed the Certified Node that has the all the parents to fulfil this
-        // request.
-        // `Node`: In the good case, the sender of the Node should have the parents in its local DAG
-        // to satisfy this request.
+        // `Certified Node`：正常情况下，至少应有一个诚实 validator 签过该 Certified Node，
+        // 且它拥有满足本请求所需的全部父节点。
+        // `Node`：正常情况下，该 Node 的发送方应在本地 DAG 中拥有父节点，足以满足本请求。
         debug!(
             LogSchema::new(LogEvent::ReceiveFetchNodes).round(dag_reader.highest_round()),
             start_round = message.start_round(),
@@ -431,7 +438,7 @@ impl RpcHandler for FetchRequestHandler {
             })
             .collect();
 
-        // TODO: decide if the response is too big and act accordingly.
+        // TODO: 判断响应是否过大，并据此采取处理措施。
 
         Ok(FetchResponse::new(message.epoch(), certified_nodes))
     }

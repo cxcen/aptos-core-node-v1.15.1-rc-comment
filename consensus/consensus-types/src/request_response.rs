@@ -11,28 +11,28 @@ use futures::channel::oneshot;
 use std::{fmt, fmt::Formatter, time::Duration};
 
 pub struct GetPayloadRequest {
-    // max number of transactions in the block
+    // 区块内允许的最大交易数量/大小。
     pub max_txns: PayloadTxnsSize,
-    // max number of transactions after filtering in the block
+    // 过滤已有 payload 后允许返回的最大交易数。
     pub max_txns_after_filtering: u64,
-    // soft max number of transactions after filtering in the block (i.e. include one that crosses it)
+    // 过滤后的软上限；可包含第一个使数量越过该值的 batch。
     pub soft_max_txns_after_filtering: u64,
-    // opt payload pull params
+    // optimistic Quorum Store payload 拉取参数。
     pub maybe_optqs_payload_pull_params: Option<OptQSPayloadPullParams>,
-    // max number of inline transactions (transactions without a proof of store)
+    // 最大内联交易数，即没有 ProofOfStore 的交易。
     pub max_inline_txns: PayloadTxnsSize,
-    // return non full
+    // 是否允许返回未填满上限的 payload。
     pub return_non_full: bool,
-    // block payloads to exclude from the requested block
+    // 需要从新 payload 中排除的既有区块 payload。
     pub filter: PayloadFilter,
-    // callback to respond to
+    // 用于异步返回 payload 拉取结果的回调。
     pub callback: oneshot::Sender<Result<GetPayloadResponse>>,
-    // block timestamp
+    // 待生成区块的时间戳。
     pub block_timestamp: Duration,
 }
 
 pub enum GetPayloadCommand {
-    /// Request to pull block to submit to consensus.
+    /// 请求拉取将提交给共识 proposal 的 block payload。
     GetPayloadRequest(GetPayloadRequest),
 }
 

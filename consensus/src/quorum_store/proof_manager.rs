@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Quorum Store proof 队列和提案 payload 拉取管理。
+//!
+//! `ProofManager` 接收 batch metadata、ProofOfStore、commit notification 和 proposal payload 请求。
+//! 它维护可用于提案的 proof/batch 队列，并把剩余交易数和 proof 数转换为 batch generator 的背压信号。
+//! 形成 proof 只代表交易可用性达到 quorum，不代表交易已经执行或提交。
+
 use super::batch_store::BatchStore;
 use crate::{
     monitor,
@@ -68,8 +74,8 @@ impl ProofManager {
 
     pub(crate) fn receive_proofs(&mut self, proofs: Vec<ProofOfStore<BatchInfoExt>>) {
         for proof in proofs.into_iter() {
-            // Batch tracing (Prometheus histogram) — works on every node,
-            // not just the batch author. Measures batch_creation → proof_received.
+            // batch tracing 使用 Prometheus histogram，在每个节点都生效，不只记录 batch 作者。
+            // 这里观测从 batch 创建到 proof 被本地接收的耗时。
             let approx_created_ts_usecs = proof
                 .info()
                 .expiration()
@@ -82,8 +88,7 @@ impl ProofManager {
                 BatchStage::PROOF_RECEIVED,
                 proof.info(),
             );
-            // Log on every node when a proof is slow to arrive (> 500ms from
-            // batch creation). Catches outliers that Prometheus histograms miss.
+            // proof 从创建到接收超过 500ms 时在每个节点打日志，用于捕获 histogram 聚合中不明显的长尾。
             if let Some(age) = age {
                 if age.as_millis() > 500 {
                     warn!(
@@ -148,7 +153,7 @@ impl ProofManager {
             .map(|p| p.per_kind_txn_limits.clone())
             .unwrap_or_default();
 
-        // Create PullSession once — accumulates state across all 3 pulls
+        // `PullSession` 在一次提案请求中只创建一次，累计 proof、opt batch 和 inline batch 三类拉取的去重状态。
         let mut session = self
             .batch_proof_queue
             .create_pull_session(&excluded_batches);
@@ -175,7 +180,7 @@ impl ProofManager {
             .observe(if proof_queue_fully_utilized { 1.0 } else { 0.0 });
 
         let (opt_batches, opt_batch_txns_size, _opt_batch_txns_per_kind) =
-            // TODO(ibalajiarun): Support unique txn calculation
+            // TODO(ibalajiarun): 支持 opt batch 的 unique txn 计算，减少重复交易对提案大小的影响。
             if let Some(ref params) = request.maybe_optqs_payload_pull_params {
                 let max_opt_batch_txns_size = request.max_txns - txns_with_proof_size;
                 let max_opt_batch_txns_after_filtering = request.max_txns_after_filtering - cur_unique_txns;
@@ -234,7 +239,7 @@ impl ProofManager {
             .is_some_and(|p| p.enable_opt_qs_v2_payload);
 
         let response = if enable_optqs_v2 {
-            // V2: keep BatchInfoExt as-is
+            // V2 路径保留 `BatchInfoExt`，让 encrypted/normal 等 batch kind 信息进入 payload。
             Payload::OptQuorumStore(OptQuorumStorePayload::new_v2(
                 inline_block.into(),
                 opt_batches.into(),
@@ -248,7 +253,7 @@ impl ProofManager {
                 proof_block.len(),
                 inline_block.len()
             );
-            // V1: downgrade to BatchInfo, filtering out V2 batches
+            // V1 路径需要降级为 `BatchInfo`，并过滤掉只在 V2 中合法的 batch。
             let inline_block_v1: Vec<_> = inline_block
                 .into_iter()
                 .filter(|(info, _)| !info.is_v2())
@@ -285,7 +290,10 @@ impl ProofManager {
         }
     }
 
-    /// return true when quorum store is back pressured
+    /// 返回当前 Quorum Store 是否处于背压状态。
+    ///
+    /// 背压来自两个维度：队列中剩余交易数和剩余 proof 数。该信号只调节后续 batch 拉取速率，
+    /// 不改变已经进入提案或执行路径的 batch 义务。
     pub(crate) fn qs_back_pressure(&self) -> BackPressure {
         if self.remaining_total_txn_num > self.back_pressure_total_txn_limit
             || self.remaining_total_proof_num > self.back_pressure_total_proof_limit

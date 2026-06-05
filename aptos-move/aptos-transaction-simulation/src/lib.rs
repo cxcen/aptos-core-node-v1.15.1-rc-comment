@@ -1,28 +1,28 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This is a crate providing unified infrastructure for transaction simulation.
+//! 交易模拟的统一基础设施。
 //!
-//! ## Overview
-//! As of today, this crate defines [`SimulationStateStore`], a standardized trait
-//! for state store operations, along with modular implementations for different
-//! simulation needs.
+//! ## 概览
+//! 当前 crate 定义了 [`SimulationStateStore`] 这一组状态读写接口，并提供面向不同模拟场景的
+//! 轻量实现。它复用 Aptos 的 `StateKey`、`StateValue`、`WriteSet` 和链上配置类型，
+//! 但不会把结果提交到生产节点的 AptosDB。
 //!
-//! In the future, we plan to extend this crate with additional abstractions and
-//! implementations around the executor.
+//! 后续如果需要接入 executor，可以在这个边界继续扩展；调用方仍应把这里的状态修改理解为本地
+//! overlay，而不是共识确认的 ledger 结果。
 //!
-//! ## Available Implementations
-//! - State Views (read-only)
+//! ## 可用实现
+//! - 只读 State View
 //!   - [`EmptyStateView`]
 //!   - [`EitherStateView`]
-//! - State Stores (read & write)
+//! - 可读写 State Store
 //!   - [`InMemoryStateStore`]
 //!   - [`DeltaStateStore`]
 //!
-//! ## Usage
-//! To perform transaction-based simulations, it is recommended to use [`SimulationStateStore`] to:
-//! - Ensure portability across different implementations.
-//! - Leverage built-in utility functions for streamlined resource/config access.
+//! ## 用法
+//! 基于交易的模拟建议依赖 [`SimulationStateStore`]：
+//! - 调用方可以在本地状态、远端 fork 状态和叠加 delta 之间切换。
+//! - 内建的 resource、module 和 on-chain config helper 保持与 VM 使用的状态编码一致。
 
 mod account;
 mod genesis;

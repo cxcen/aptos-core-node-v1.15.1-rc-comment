@@ -32,6 +32,10 @@ use move_vm_types::{
 };
 use std::{cell::RefCell, collections::HashMap, hash::Hash, sync::Arc};
 
+/// 基于 `StateView` 的轻量模块查看器，供 resource viewer 反序列化和注解类型使用。
+///
+/// 这里的缓存只保存已从状态读取并反序列化的 `CompiledModule`，避免同一次静态查看中
+/// 反复读取模块字节。它不持有 VM runtime 状态，也不提供执行期的模块发布/校验语义。
 pub struct ModuleView<'a, S> {
     module_cache: RefCell<HashMap<ModuleId, Arc<CompiledModule>>>,
     deserializer_config: DeserializerConfig,
@@ -88,24 +92,27 @@ impl<S: StateView> CompiledModuleView for ModuleView<'_, S> {
     }
 }
 
-/// Represents the state used for validation. Stores raw data, module cache and the execution
-/// runtime environment. Note that the state can get out-of-date, and it is the responsibility of
-/// the owner of the struct to ensure it is up-to-date.
+/// 表示用于校验或查看的状态快照，包含原始状态、模块缓存和执行环境配置。
+///
+/// 这个结构会复用 VM 的 `ModuleStorage`/`ModuleCache` 接口，以便按需构建已反序列化
+/// 或已验证的模块；但状态快照是否仍然新鲜由持有者负责。调用者在切换快照后需要选择
+/// 只重置 `state_view`，还是同时重建环境和清空缓存。
 pub struct CachedModuleView<S> {
-    /// The raw snapshot of the state used for validation.
+    /// 用于校验或查看的原始状态快照。
     pub state_view: S,
-    /// Stores configs needed for execution.
+    /// 保存执行配置和 runtime environment；配置来自当前状态快照。
     pub environment: AptosEnvironment,
-    /// Versioned cache for deserialized and verified Move modules. The versioning allows to detect
-    /// when the version of the code is no longer up-to-date (a newer version has been committed to
-    /// the state view) and update the cache accordingly.
+    /// 带版本号的 Move 模块缓存，保存已反序列化和已验证的模块。
+    ///
+    /// 版本号来自状态槽版本。读取缓存命中后仍会对照当前 `StateView` 的版本；如果链上
+    /// 已提交更新的模块字节，则重新反序列化并写回缓存。这个检测只覆盖模块字节变化，
+    /// 不自动代表 Aptos environment 本身也已重新构建。
     pub module_cache:
         UnsyncModuleCache<ModuleId, CompiledModule, Module, AptosModuleExtension, usize>,
 }
 
 impl<S: StateView> CachedModuleView<S> {
-    /// Creates a new state based on the state view snapshot, with empty module cache and VM
-    /// initialized based on configs from the state.
+    /// 基于状态快照创建新的查看状态，同时初始化空模块缓存和来自该状态的 VM 配置。
     pub fn new(state_view: S) -> Self {
         info!(
             AdapterLogSchema::new(state_view.id(), 0),
@@ -119,19 +126,20 @@ impl<S: StateView> CachedModuleView<S> {
         }
     }
 
-    /// Resets the state view snapshot to the new one. Does not invalidate the module cache, nor
-    /// the VM.
+    /// 将状态快照替换为新的 `state_view`，但不清空模块缓存，也不重建 VM 环境。
+    ///
+    /// 后续模块读取会用状态槽版本检测已缓存模块是否过期；如果新快照还需要新的链上配置，
+    /// 调用者应使用 [`Self::reset_all`]。
     pub fn reset_state_view(&mut self, state_view: S) {
         self.state_view = state_view;
     }
 
-    ///  Returns the current state view ID for the caller to decide whether it's compatible with other state views.
+    /// 返回当前 state view ID，供调用者判断它是否能和其他 state view 一起使用。
     pub fn state_view_id(&self) -> StateViewId {
         self.state_view.id()
     }
 
-    /// Resets the state to the new one, empties module cache, and resets the VM based on the new
-    /// state view snapshot.
+    /// 将状态整体切换到新快照，同时清空模块缓存并用新状态重建 VM 环境。
     pub fn reset_all(&mut self, state_view: S) {
         self.state_view = state_view;
         self.environment = AptosEnvironment::new(&self.state_view);
@@ -144,7 +152,7 @@ impl<S: StateView> CachedModuleView<S> {
         address: &AccountAddress,
         name: &IdentStr,
     ) -> VMResult<(CompiledModule, Arc<AptosModuleExtension>)> {
-        // TODO: remove this once framework on mainnet is using the new option module
+        // TODO: 等 mainnet framework 使用新的 option module 后移除这个覆盖逻辑。
         if let Some(bytes) = self
             .runtime_environment()
             .get_module_bytes_override(address, name)
@@ -223,7 +231,7 @@ impl<S: StateView> ModuleCache for CachedModuleView<S> {
             Some(module_and_version) => module_and_version,
         };
 
-        // Get the state value that exists in the actual state and compute the hash.
+        // 从当前状态读取真实存在的状态槽版本和值，用它判断缓存中的模块是否过期。
         let key: Self::Key = Self::Key::from(key);
         let state_slot = self
             .state_view
@@ -243,9 +251,8 @@ impl<S: StateView> ModuleCache for CachedModuleView<S> {
                 )
             },
         };
-        // deserialize only relies on local config, so only need to detect changes on module bytes
-        // if we want to support verified modules, we need
-        // to detect changes on aptos environment too.
+        // 反序列化只依赖本地配置，因此这里仅检测模块字节是否变化。若要让已验证模块也
+        // 对链上配置变化完全敏感，还需要额外检测 Aptos environment 是否过期。
         Ok(if version == value_version {
             Some((module, version))
         } else {
@@ -324,7 +331,7 @@ mod tests {
 
     #[test]
     fn test_module_cache_consistency() {
-        // Have 3 modules in the state.
+        // 状态中先放入 3 个模块。
         let a =
             empty_module_with_dependencies_and_friends("a", vec![], vec![]).set_default_version();
         let b =
@@ -375,7 +382,7 @@ mod tests {
         assert_eq!(state.module_cache.get_module_version(&b.self_id()), None);
         assert_eq!(state.module_cache.get_module_version(&c.self_id()), Some(0));
 
-        // Change module "a" by adding dependencies and also add a new module "d".
+        // 修改模块 "a" 的依赖，并新增模块 "d"。
         let d =
             empty_module_with_dependencies_and_friends("d", vec![], vec![]).set_default_version();
         let a_new = empty_module_with_dependencies_and_friends("a", vec!["b", "c"], vec![])
@@ -387,7 +394,7 @@ mod tests {
         let key_b = StateKey::module_id(&b.self_id());
         let key_c = StateKey::module_id(&c.self_id());
         let new_state_view = MockStateView::new_with_state_slot(HashMap::from([
-            // New code:
+            // 新代码：
             (
                 key_a.clone(),
                 StateSlot::from_db_get(key_a, Some((1, module_state_value(a_new.clone())))),
@@ -396,7 +403,7 @@ mod tests {
                 key_d.clone(),
                 StateSlot::from_db_get(key_d, Some((0, module_state_value(d.clone())))),
             ),
-            // Old code:
+            // 旧代码：
             (
                 key_b.clone(),
                 StateSlot::from_db_get(key_b, Some((0, module_state_value(b.clone())))),
@@ -408,7 +415,7 @@ mod tests {
         ]));
         state.reset_state_view(new_state_view);
 
-        // New code version should be returned no
+        // 模块 "a" 应返回新代码版本。
         assert_eq!(
             &a_new,
             state
@@ -431,7 +438,7 @@ mod tests {
         assert_eq!(state.module_cache.get_module_version(&c.self_id()), Some(0));
         assert_eq!(state.module_cache.get_module_version(&d.self_id()), Some(0));
 
-        // Get verified module, to load the transitive closure (modules "b" and "c") as well.
+        // 获取已验证模块，同时加载传递闭包中的模块 "b" 和 "c"。
         assert!(state
             .unmetered_get_eagerly_verified_module(a_new.self_addr(), a_new.self_name())
             .unwrap()

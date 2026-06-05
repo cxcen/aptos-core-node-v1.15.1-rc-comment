@@ -16,10 +16,11 @@ use aptos_crypto_derive::{BCSCryptoHash, CryptoHasher};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// 热状态 LRU 链表中的相邻指针。
 pub struct LRUEntry<K> {
-    /// The key that is slightly newer than the current entry. `None` for the newest entry.
+    /// 比当前条目略新的 key；最新条目为 `None`。
     pub prev: Option<K>,
-    /// The key that is slightly older than the current entry. `None` for the oldest entry.
+    /// 比当前条目略旧的 key；最旧条目为 `None`。
     pub next: Option<K>,
 }
 
@@ -35,19 +36,21 @@ impl<K> LRUEntry<K> {
 pub trait THotStateSlot {
     type Key;
 
-    /// Returns the key that is slightly newer in the hot state.
+    /// 返回热状态中比当前条目略新的 key。
     fn prev(&self) -> Option<&Self::Key>;
-    /// Returns the key that is slightly older in the hot state.
+    /// 返回热状态中比当前条目略旧的 key。
     fn next(&self) -> Option<&Self::Key>;
 
     fn set_prev(&mut self, prev: Option<Self::Key>);
     fn set_next(&mut self, next: Option<Self::Key>);
 }
 
-/// `HotStateValue` is what gets hashed into the hot state Merkle tree.
+/// 会被哈希进热状态 Merkle tree 的值。
+///
+/// `hot_since_version` 决定热状态淘汰顺序；`value` 为 `None` 表示热状态中缓存的是空槽。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, BCSCryptoHash, CryptoHasher)]
 pub struct HotStateValue {
-    /// `Some` means occupied and `None` means vacant.
+    /// `Some` 表示已占用，`None` 表示空槽。
     value: Option<StateValue>,
     hot_since_version: Version,
 }
@@ -83,8 +86,10 @@ impl HotStateValue {
     }
 }
 
-/// A reference-based version of `HotStateValue` that avoids cloning `StateValue`.
-/// When hashed, it produces the same hash as the equivalent `HotStateValue`.
+/// 基于引用的 `HotStateValue` 版本，用于避免 clone `StateValue`。
+///
+/// 其哈希结果与等价的 `HotStateValue` 完全一致，确保 owned/borrowed 两条路径不会改变热状态
+/// Merkle tree 的哈希边界。
 #[derive(Serialize)]
 pub struct HotStateValueRef<'a> {
     value: Option<&'a StateValue>,

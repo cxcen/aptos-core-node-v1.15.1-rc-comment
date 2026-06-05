@@ -1,7 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
-//! This module defines the physical storage schema for db wide miscellaneous metadata entries.
-//! For example, the progress of a db pruner.
+//! 本模块定义 DB 级别杂项元数据的物理存储 schema。
+//!
+//! 这些条目记录 pruner 进度、ledger commit 进度、state KV commit 进度以及 sharded state
+//! 的辅助标记。它们不是 ledger 数据本身，但会决定重启后恢复、裁剪和 bootstrap 的边界。
 //!
 //! ```text
 //! |<------key---->|<---- value --->|

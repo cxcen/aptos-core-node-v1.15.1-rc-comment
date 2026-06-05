@@ -20,7 +20,12 @@ use std::{
 };
 
 pub(in crate::pruner) struct StateMerkleMetadataPruner<S> {
+    /// metadata DB，保存未分片状态树节点、stale index 和 pruner progress。
     metadata_db: Arc<DB>,
+    /// 下一批要处理的 stale index 版本。
+    ///
+    /// `maybe_prune_single_version()` 会在 worker 线程内更新该值；使用 `SeqCst` 让测试和潜在并发
+    /// 观察保持统一顺序。该原子值只是扫描游标，持久化 progress 才是重启后的可信边界。
     next_version: AtomicVersion,
     _phantom: PhantomData<S>,
 }
@@ -43,13 +48,14 @@ where
         target_version: Version,
     ) -> Result<Option<Version>> {
         let next_version = self.next_version.load(Ordering::SeqCst);
-        // This max here is only to handle the case when next version is not initialized.
+        // `next_version` 初始为 0；用 max 兜住未初始化游标，使第一轮从当前 progress 开始。
         let target_version_for_this_round = max(next_version, current_progress);
         if target_version_for_this_round > target_version {
             return Ok(None);
         }
 
-        // When next_version is not initialized, this call is used to initialize it.
+        // 读取本轮 metadata DB 中需要删除的 stale index；如果游标还未初始化，该调用同时发现下一
+        // 个待处理版本。
         let (indices, next_version) = StateMerklePruner::get_stale_node_indices(
             &self.metadata_db,
             current_progress,
@@ -71,8 +77,8 @@ where
         self.metadata_db.write_schemas(batch)?;
 
         self.next_version
-            // If next_version is None, meaning we've already reached the end of stale index.
-            // Updating it to the target_version to make sure it's still making progress.
+            // `next_version = None` 表示已经扫描到 stale index 末尾；把游标推进到目标版本，确保
+            // worker 不会因为没有新 index 而停在旧 progress。
             .store(next_version.unwrap_or(target_version), Ordering::SeqCst);
 
         Ok(Some(target_version_for_this_round))

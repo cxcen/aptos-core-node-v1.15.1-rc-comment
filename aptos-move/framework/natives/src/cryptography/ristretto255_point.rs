@@ -1,8 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! A crate which extends Move with a RistrettoPoint struct that points to a Rust-native
-//! curve25519_dalek::ristretto::RistrettoPoint.
+//! 为 Move 扩展 `RistrettoPoint` 结构体；Move 值只保存 u64 handle，
+//! 实际点对象保存在 Rust native 的 session-local `PointStore` 中。
 
 use crate::cryptography::{
     helpers::log2_floor,
@@ -36,11 +36,12 @@ use std::{
     ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 //
-// Public Data Structures and Constants
+// 公开数据结构与常量
 //
 
-/// The representation of a RistrettoPoint handle.
-/// The handle is just an incrementing counter whenever a new point is added to the PointStore.
+/// `RistrettoPoint` handle 的 Rust 表示。
+///
+/// 每次向 `PointStore` 新增点时递增生成 handle；handle 只在当前 VM session 内有效。
 #[derive(Copy, Clone, Debug, PartialOrd, Ord, PartialEq, Eq)]
 pub struct RistrettoPointHandle(pub u64);
 
@@ -50,47 +51,50 @@ impl Display for RistrettoPointHandle {
     }
 }
 
-/// The native RistrettoPoint context extension. This needs to be attached to the NativeContextExtensions
-/// value which is passed into session functions, so its accessible from natives of this extension.
+/// RistrettoPoint native 上下文扩展。
+///
+/// 该扩展必须挂到传入 VM session 的 `NativeContextExtensions` 中，相关 native 才能访问
+/// session-local 的点表。
 #[derive(Default, Tid)]
 pub struct NativeRistrettoPointContext {
     pub point_data: RefCell<PointStore>,
 }
 
 //
-// Private Data Structures and Constants
+// 私有数据结构与常量
 //
 
-/// This limit ensures that no more than 1.6MB will be allocated for Ristretto points (160 bytes for each) per VM session.
+/// 限制每个 VM session 最多分配约 1.6MB Ristretto 点内存（每个点约 160 字节）。
 const NUM_POINTS_LIMIT: usize = 10000;
 
-/// Equivalent to `std::error::resource_exhausted(4)` in Move.
+/// 等价于 Move 中的 `std::error::resource_exhausted(4)`。
 const E_TOO_MANY_POINTS_CREATED: u64 = 0x09_0004;
 
-/// Equivalent to `std::errors::internal(1)` in Move.
+/// 等价于 Move 中的 `std::errors::internal(1)`。
 const E_INVALID_POINT_HANDLE: u64 = 0x0A_0001;
 
-/// Equivalent to `std::errors::internal(2)` in Move.
+/// 等价于 Move 中的 `std::errors::internal(2)`。
 const E_MSM_LOG2_FAILED: u64 = 0x0A_0002;
 
-/// Equivalent to `std::errors::internal(3)` in Move.
+/// 等价于 Move 中的 `std::errors::internal(3)`。
 const E_RISTRETTO255_POINT_DUPLICATE_HANDLE: u64 = 0x0A_0003;
 
-/// Equivalent to `std::errors::internal(4)` in Move. Invalid Ristretto scalar bytes length.
+/// 等价于 Move 中的 `std::errors::internal(4)`；表示 Ristretto 标量字节长度非法。
 pub(crate) const E_RISTRETTO255_SCALAR_INVALID_BYTES_LENGTH: u64 = 0x0A_0004;
 
-/// A structure representing mutable data of the NativeRistrettoPointContext. This is in a RefCell
-/// of the overall context so we can mutate while still accessing the overall context.
+/// `NativeRistrettoPointContext` 的可变数据。
+///
+/// 它被包在外层 context 的 `RefCell` 中，使 native 在持有 context 引用时仍能更新点表。
 #[derive(Default)]
 pub struct PointStore {
     points: Vec<RistrettoPoint>,
 }
 
-/// The field index of the `handle` field in the `RistrettoPoint` Move struct.
+/// Move `RistrettoPoint` 结构体中 `handle` 字段的索引。
 const HANDLE_FIELD_INDEX: usize = 0;
 
 //
-// Implementation of Native RistrettoPoint Context
+// 原生 RistrettoPoint 上下文的实现
 //
 
 impl SessionListener for NativeRistrettoPointContext {
@@ -99,21 +103,22 @@ impl SessionListener for NativeRistrettoPointContext {
     }
 
     fn finish(&mut self) {
-        // No state changes to save.
+        // 没有需要写回 storage 的状态。
     }
 
     fn abort(&mut self) {
-        // No state changes to abort. Context will be reset on new session's start.
+        // abort 时无需回滚 storage；下一次 session start 会重置 context。
     }
 }
 
 impl NativeRuntimeRefCheckModelsCompleted for NativeRistrettoPointContext {
-    // No native functions in this context return references, so no models to add.
+    // 这些 native 不返回 Move 引用，不需要补充 ref-check model。
 }
 
 impl NativeRistrettoPointContext {
-    /// Create a new instance of a native RistrettoPoint context. This must be passed in via an
-    /// extension into VM session functions.
+    /// 创建 RistrettoPoint native context。
+    ///
+    /// 调用方必须通过 extension 把它传入 VM session。
     pub fn new() -> Self {
         Self {
             point_data: Default::default(),
@@ -122,19 +127,19 @@ impl NativeRistrettoPointContext {
 }
 
 impl PointStore {
-    /// Re-sets a RistrettoPoint that was previously allocated.
+    /// 覆盖一个先前已分配的 Ristretto 点。
     pub fn set_point(&mut self, handle: &RistrettoPointHandle, point: RistrettoPoint) {
         self.points[handle.0 as usize] = point
     }
 
-    /// Gets a RistrettoPoint that was previously allocated, or `Err` if the handle is invalid.
+    /// 获取先前已分配的 Ristretto 点；handle 无效时返回 Move internal abort。
     pub fn get_point(&self, handle: &RistrettoPointHandle) -> SafeNativeResult<&RistrettoPoint> {
         self.points.get(handle.0 as usize).ok_or_else(|| {
             SafeNativeError::abort_with_message(E_INVALID_POINT_HANDLE, "Invalid point handle")
         })
     }
 
-    /// Gets a mutable RistrettoPoint that was previously allocated, or `Err` if the handle is invalid.
+    /// 获取先前已分配的可变 Ristretto 点；handle 无效时返回 Move internal abort。
     pub fn get_point_mut(
         &mut self,
         handle: &RistrettoPointHandle,
@@ -144,9 +149,10 @@ impl PointStore {
         })
     }
 
-    /// Returns mutable references to two different Ristretto points in the vector using split_at_mut.
-    /// Note that Rust's linear types prevent us from simply returning `(&mut points[i], &mut points[j])`.
-    /// Returns `Err` if the same handle is passed twice.
+    /// 使用 `split_at_mut` 从向量中返回两个不同 Ristretto 点的可变引用。
+    ///
+    /// Rust 的线性类型禁止直接返回 `(&mut points[i], &mut points[j])`；如果传入同一个
+    /// handle 两次，返回 Move internal abort，防止 in-place native 产生别名写入。
     pub fn get_two_muts(
         &mut self,
         a: &RistrettoPointHandle,
@@ -191,8 +197,9 @@ impl PointStore {
         }
     }
 
-    /// Adds the point to the store and returns its RistrettoPointHandle ID.
-    /// Aborts if the number of points has exceeded a limit.
+    /// 把点加入 store 并返回 `RistrettoPointHandle` ID。
+    ///
+    /// 超过每个 session 的点数量上限时返回 Move `resource_exhausted` abort。
     fn safe_add_point(&mut self, point: RistrettoPoint) -> SafeNativeResult<u64> {
         let id = self.points.len();
         if id >= NUM_POINTS_LIMIT {
@@ -211,10 +218,14 @@ impl PointStore {
 }
 
 //
-// Partial implementation of GasParameters for point operations
+// point 操作的部分 gas 参数实现
 //
 
-/// If 'bytes' canonically-encode a valid RistrettoPoint, returns the point.  Otherwise, returns None.
+/// 如果 `bytes` 是合法 Ristretto 点的规范压缩编码，则返回该点；否则返回 `None`。
+///
+/// 此函数始终先收取解压 gas。长度错误、非规范编码、小子群/非法点等都通过
+/// curve25519-dalek 的 Ristretto 解压检查折叠成 `None`，由上层 native 决定返回
+/// `false` 还是 `(u64::MAX, false)`，而不是抛出 invariant violation。
 fn decompress_maybe_non_canonical_point_bytes(
     context: &mut SafeNativeContext,
     bytes: Vec<u8>,
@@ -230,7 +241,7 @@ fn decompress_maybe_non_canonical_point_bytes(
 }
 
 //
-// Native function implementations for point operations
+// point 操作的 native 实现
 //
 
 pub(crate) fn native_point_identity(
@@ -241,6 +252,7 @@ pub(crate) fn native_point_identity(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 0);
 
+    // 无参数 native：按固定成本计费后创建 identity 点并返回新 handle。
     context.charge(RISTRETTO255_POINT_IDENTITY * NumArgs::one())?;
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
     let mut point_data = point_context.point_data.borrow_mut();
@@ -258,6 +270,7 @@ pub(crate) fn native_point_is_canonical(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 1);
 
+    // 参数顺序：只弹出压缩点字节。无效编码不是 abort，而是返回 false。
     let bytes = safely_pop_arg!(args, Vec<u8>);
 
     let opt_point = decompress_maybe_non_canonical_point_bytes(context, bytes)?;
@@ -273,12 +286,13 @@ pub(crate) fn native_point_decompress(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 1);
 
+    // 参数顺序：只弹出压缩点字节。解压失败返回哨兵 handle 和 false。
     let bytes = safely_pop_arg!(args, Vec<u8>);
 
     let point = match decompress_maybe_non_canonical_point_bytes(context, bytes)? {
         Some(point) => point,
         None => {
-            // NOTE: We return (u64::MAX, false) in this case.
+            // 注意：这种情况下返回 (u64::MAX, false)，让 Move 层避免使用无效 handle。
             return Ok(smallvec![Value::u64(u64::MAX), Value::bool(false)]);
         },
     };
@@ -286,9 +300,8 @@ pub(crate) fn native_point_decompress(
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
     let mut point_data = point_context.point_data.borrow_mut();
 
-    // Take the # of points produced so far, which creates a unique and deterministic global ID
-    // within the temporary scope of this current transaction. Then, store the RistrettoPoint in
-    // a vector using this global ID as an index.
+    // 用当前已生成点数量作为本交易临时范围内唯一且确定的 ID，
+    // 再把 Ristretto 点存入向量并用该 ID 作为索引。
     let id = point_data.safe_add_point(point)?;
 
     Ok(smallvec![Value::u64(id), Value::bool(true)])
@@ -302,6 +315,7 @@ pub(crate) fn native_point_clone(
     assert_eq!(ty_args.len(), 0);
     assert_eq!(args.len(), 1);
 
+    // 参数顺序：弹出裸 u64 handle。handle 无效返回 Move internal abort。
     context.charge(RISTRETTO255_POINT_CLONE * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -322,6 +336,7 @@ pub(crate) fn native_point_compress(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 1);
 
+    // 参数顺序：弹出 `&RistrettoPoint` 结构引用，读取其中 handle 后压缩对应 native 点。
     context.charge(RISTRETTO255_POINT_COMPRESS * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -339,6 +354,8 @@ pub(crate) fn native_point_mul(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 3);
 
+    // Move 实参顺序为 (point, scalar, in_place)；弹栈顺序相反。
+    // 标量解析失败表示 Move 层未满足规范编码前置条件。
     context.charge(RISTRETTO255_POINT_MUL * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -348,7 +365,7 @@ pub(crate) fn native_point_mul(
     let scalar = pop_scalar_from_bytes(&mut args)?;
     let point_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
 
-    // Compute result = a * point (or a = a * point) and return a RistrettoPointHandle
+    // 计算 result = scalar * point；in_place 为 true 时覆盖原点，否则分配新点。
     let result_handle = match in_place {
         false => {
             let point = point_data.get_point(&point_handle)?.mul(scalar);
@@ -371,6 +388,7 @@ pub(crate) fn native_point_equals(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 2);
 
+    // Move 实参顺序为 (a, b)；弹栈顺序相反，先取 b 的 handle 再取 a。
     context.charge(RISTRETTO255_POINT_EQUALS * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -380,7 +398,7 @@ pub(crate) fn native_point_equals(
     let a_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
     let a = point_data.get_point(&a_handle)?;
     let b = point_data.get_point(&b_handle)?;
-    // Checks if a == b
+    // 检查 a == b；无效 handle 返回 Move internal abort。
     Ok(smallvec![Value::bool(a.eq(b))])
 }
 
@@ -392,6 +410,7 @@ pub(crate) fn native_point_neg(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 2);
 
+    // Move 实参顺序为 (point, in_place)；弹栈顺序相反。
     context.charge(RISTRETTO255_POINT_NEG * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -400,7 +419,7 @@ pub(crate) fn native_point_neg(
     let in_place = safely_pop_arg!(args, bool);
     let point_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
 
-    // Compute result = - point (or point = -point) and return a RistrettoPointHandle
+    // 计算 result = -point；in_place 为 true 时覆盖原点，否则分配新点。
     let result_handle = match in_place {
         false => {
             let point = point_data.get_point(&point_handle)?.neg();
@@ -424,6 +443,7 @@ pub(crate) fn native_point_add(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 3);
 
+    // Move 实参顺序为 (a, b, in_place)；弹栈顺序相反，先取 in_place、b、a。
     context.charge(RISTRETTO255_POINT_ADD * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -433,7 +453,7 @@ pub(crate) fn native_point_add(
     let b_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
     let a_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
 
-    // Compute result = a + b (or a = a + b) and return a RistrettoPointHandle
+    // 计算 result = a + b；in_place 为 true 时把结果写回 a。
     let result_handle = match in_place {
         false => {
             let a = point_data.get_point(&a_handle)?;
@@ -442,10 +462,9 @@ pub(crate) fn native_point_add(
             point_data.safe_add_point(point)?
         },
         true => {
-            // NOTE: When calling Move's add_assign, Move's linear types ensure that we will never
-            // get references `&mut a` and `&a = &b`, while our own invariants ensure
-            // we never have two different Move `RistrettoPoint` structs constructed with the same
-            // handles.
+            // 注意：调用 Move 的 add_assign 时，Move 线性类型保证不会同时拿到
+            // `&mut a` 和 `&a = &b`；native 自身的不变式保证不会构造两个不同
+            // Move `RistrettoPoint` 却指向同一个 handle。
             debug_assert!(a_handle != b_handle);
             let (a, b) = point_data.get_two_muts(&a_handle, &b_handle)?;
 
@@ -465,6 +484,7 @@ pub(crate) fn native_point_sub(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 3);
 
+    // Move 实参顺序为 (a, b, in_place)；弹栈顺序相反，先取 in_place、b、a。
     context.charge(RISTRETTO255_POINT_SUB * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -474,7 +494,7 @@ pub(crate) fn native_point_sub(
     let b_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
     let a_handle = get_point_handle(&safely_pop_arg!(args, StructRef))?;
 
-    // Compute result = a - b (or a = a - b) and return a RistrettoPointHandle
+    // 计算 result = a - b；in_place 为 true 时把结果写回 a。
     let result_handle = match in_place {
         false => {
             let a = point_data.get_point(&a_handle)?;
@@ -483,9 +503,8 @@ pub(crate) fn native_point_sub(
             point_data.safe_add_point(point)?
         },
         true => {
-            // NOTE: When calling Move's sub_assign, Move's linear types ensure that we will never
-            // get references to the same a and b RistrettoPoint, while our own invariants ensure
-            // we never have two different Move RistrettoPoint constructed with the same handles.
+            // 注意：调用 Move 的 sub_assign 时，Move 线性类型保证 a 和 b 不是同一个
+            // RistrettoPoint 引用；native 自身的不变式保证不同 Move 点不会共享 handle。
             debug_assert!(a_handle != b_handle);
             let (a, b) = point_data.get_two_muts(&a_handle, &b_handle)?;
 
@@ -505,6 +524,7 @@ pub(crate) fn native_basepoint_mul(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 1);
 
+    // 参数顺序：弹出一个规范标量字节串，返回 scalar * BASEPOINT 的新点 handle。
     context.charge(RISTRETTO255_BASEPOINT_MUL * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -528,6 +548,7 @@ pub(crate) fn native_basepoint_double_mul(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 3);
 
+    // Move 实参顺序为 (a, A_handle, b)；弹栈顺序相反，计算 a * A + b * BASEPOINT。
     context.charge(RISTRETTO255_BASEPOINT_DOUBLE_MUL * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -537,7 +558,7 @@ pub(crate) fn native_basepoint_double_mul(
     let A_handle = pop_ristretto_handle(&mut args)?;
     let a = pop_scalar_from_bytes(&mut args)?;
 
-    // Compute result = a * A + b * BASEPOINT and return a RistrettoPointHandle
+    // 计算 result = a * A + b * BASEPOINT，并返回新分配的 `RistrettoPointHandle`。
     let A_ref = point_data.get_point(&A_handle)?;
     let result = RistrettoPoint::vartime_double_scalar_mul_basepoint(&a, A_ref, &b);
     let result_handle = point_data.safe_add_point(result)?;
@@ -545,7 +566,7 @@ pub(crate) fn native_basepoint_double_mul(
     Ok(smallvec![Value::u64(result_handle)])
 }
 
-// NOTE: This was supposed to be more clearly named with *_sha2_512_*
+// 注意：这个 native 名称本应更明确地带上 *_sha2_512_*。
 pub(crate) fn native_new_point_from_sha512(
     context: &mut SafeNativeContext,
     ty_args: &[Type],
@@ -556,6 +577,7 @@ pub(crate) fn native_new_point_from_sha512(
 
     let bytes = safely_pop_arg!(args, Vec<u8>);
 
+    // 先按输入消息长度收取 SHA-512 per-byte gas，再 hash-to-Ristretto 并分配新点。
     context.charge(
         RISTRETTO255_POINT_FROM_64_UNIFORM_BYTES * NumArgs::one()
             + RISTRETTO255_SHA512_PER_HASH * NumArgs::one()
@@ -578,6 +600,7 @@ pub(crate) fn native_new_point_from_64_uniform_bytes(
     safely_assert_eq!(ty_args.len(), 0);
     safely_assert_eq!(args.len(), 1);
 
+    // 参数必须是 64 字节均匀字节串；长度错误表示 Move 包装层违反 native 前置条件。
     context.charge(RISTRETTO255_POINT_FROM_64_UNIFORM_BYTES * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -598,6 +621,7 @@ pub(crate) fn native_double_scalar_mul(
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(args.len(), 4);
 
+    // Move 实参顺序为 (handle1, handle2, scalar1, scalar2)；弹栈顺序相反。
     context.charge(RISTRETTO255_POINT_DOUBLE_MUL * NumArgs::one())?;
 
     let point_context = context.extensions().get::<NativeRistrettoPointContext>();
@@ -622,12 +646,12 @@ pub(crate) fn native_double_scalar_mul(
     Ok(smallvec![Value::u64(result_handle)])
 }
 
-/// This upgrades 'native_multi_scalar_mul' in two ways:
-/// 1. It is a "safe" native that uses `SafeNativeContext::charge` to prevent DoS attacks.
-/// 2. It no longer uses floating-point arithmetic to compute the gas costs.
+/// 这个实现对旧版 `native_multi_scalar_mul` 做了两点升级：
+/// 1. 使用 `SafeNativeContext::charge` 的 safe native，避免 DoS 风险。
+/// 2. gas 计算不再使用浮点数。
 ///
-/// Pre-conditions: The # of scalars & points are both > 0. This is ensured by the Move calling
-/// function.
+/// 前置条件：标量和点的数量都大于 0，且二者长度相同；这些由 Move 包装函数保证。
+/// 违反这些前置条件属于 Move/native 边界不变式问题，长度相关 gas 模型不能在这里静默修正。
 pub(crate) fn safe_native_multi_scalar_mul_no_floating_point(
     context: &mut SafeNativeContext,
     _ty_args: &[Type],
@@ -635,15 +659,15 @@ pub(crate) fn safe_native_multi_scalar_mul_no_floating_point(
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     safely_assert_eq!(args.len(), 2);
 
+    // Move 实参顺序为 (points, scalars)；弹栈顺序相反，先取 scalars 再取 points。
     let scalars_ref = safely_pop_arg!(args, VectorRef);
     let points_ref = safely_pop_arg!(args, VectorRef);
 
-    // Invariant (enforced by caller): num > 0 and # of scalars = # of points
+    // 调用方保证的不变式：num > 0 且标量数量等于点数量。
     let num = scalars_ref.len()?.value_as::<u64>()? as usize;
 
-    // Invariant: log2_floor(num + 1) > 0. This is because num >= 1, thanks to the invariant we enforce on
-    // the caller of this native. Therefore, num + 1 >= 2, which implies log2_floor(num + 1) >= 1.
-    // So we never divide by zero.
+    // 不变式：log2_floor(num + 1) > 0。因为调用方保证 num >= 1，所以 num + 1 >= 2，
+    // 推出 log2_floor(num + 1) >= 1，后续不会除以零。
     let log2_val = log2_floor(num + 1).ok_or_else(|| {
         SafeNativeError::abort_with_message(E_MSM_LOG2_FAILED, "MSM log2 computation failed")
     })?;
@@ -653,7 +677,7 @@ pub(crate) fn safe_native_multi_scalar_mul_no_floating_point(
             + RISTRETTO255_POINT_MUL * NumArgs::new((num / log2_val) as u64),
     )?;
 
-    // parse scalars
+    // 解析标量：每个 Move `Scalar` 都必须是规范 32 字节编码。
     let mut scalars = Vec::with_capacity(num);
     for i in 0..num {
         let move_scalar = scalars_ref.borrow_elem(i)?;
@@ -669,7 +693,7 @@ pub(crate) fn safe_native_multi_scalar_mul_no_floating_point(
             .point_data
             .borrow();
 
-        // parse points
+        // 解析点 handle：无效 handle 返回 Move internal abort。
         let mut points = Vec::with_capacity(num);
         for i in 0..num {
             let move_point = points_ref.borrow_elem(i)?;
@@ -678,10 +702,10 @@ pub(crate) fn safe_native_multi_scalar_mul_no_floating_point(
             points.push(point_data.get_point(&point_handle)?);
         }
 
-        // NOTE: The variable-time multiscalar multiplication (MSM) algorithm for a size-n MSM employed in curve25519 is:
-        //  1. Strauss, when n <= 190, see https://www.jstor.org/stable/2310929
-        //  2. Pippinger, when n > 190, which roughly requires O(n / log_2 n) scalar multiplications
-        // For simplicity, we estimate the complexity as O(n / log_2 n)
+        // 注意：curve25519 中 size-n MSM 使用的变时算法大致为：
+        //  1. n <= 190 时使用 Strauss，见 https://www.jstor.org/stable/2310929
+        //  2. n > 190 时使用 Pippenger，大致需要 O(n / log_2 n) 次标量乘
+        // 为了简单，gas 模型按 O(n / log_2 n) 估算复杂度。
         RistrettoPoint::vartime_multiscalar_mul(scalars.iter(), points)
     };
 
@@ -697,7 +721,7 @@ pub(crate) fn safe_native_multi_scalar_mul_no_floating_point(
 }
 
 // =========================================================================================
-// Helpers
+// 辅助函数
 
 pub fn get_point_handle(move_point: &StructRef) -> SafeNativeResult<RistrettoPointHandle> {
     let field_ref = move_point
@@ -709,28 +733,33 @@ pub fn get_point_handle(move_point: &StructRef) -> SafeNativeResult<RistrettoPoi
     Ok(RistrettoPointHandle(handle))
 }
 
-/// Get a RistrettoPointHandle struct from a Move RistrettoPoint struct.
+/// 从 Move `RistrettoPoint` 结构体取出 `RistrettoPointHandle`。
 pub fn get_point_handle_from_struct(move_point: Value) -> SafeNativeResult<RistrettoPointHandle> {
     let move_struct = move_point.value_as::<StructRef>()?;
 
     get_point_handle(&move_struct)
 }
 
-/// Pops a RistrettoPointHandle off the argument stack (when the argument is a &RistrettoPoint struct
-/// that wraps the u64 handle)
+/// 从 native 参数栈弹出 `RistrettoPointHandle`。
+///
+/// 用于 Move 实参是包装 u64 handle 的 `&RistrettoPoint` 结构体引用的场景。
 fn pop_ristretto_handle(args: &mut VecDeque<Value>) -> SafeNativeResult<RistrettoPointHandle> {
     get_point_handle(&safely_pop_arg!(args, StructRef))
 }
 
-/// Pops a RistrettoPointHandle off the argument stack (when the argument is the u64 handle itself)
-/// TODO: rename this and the above function to be more clear
+/// 从 native 参数栈弹出 `RistrettoPointHandle`。
+///
+/// 用于 Move 实参已经是裸 u64 handle 的场景。
+/// TODO：重命名此函数和上面的函数，让二者差异更清楚。
 fn pop_as_ristretto_handle(args: &mut VecDeque<Value>) -> SafeNativeResult<RistrettoPointHandle> {
     let handle = safely_pop_arg!(args, u64);
 
     Ok(RistrettoPointHandle(handle))
 }
 
-/// Checks if `COMPRESSED_POINT_NUM_BYTES` bytes were given as input and, if so, returns Some(CompressedRistretto).
+/// 检查输入是否恰好为 `COMPRESSED_POINT_NUM_BYTES` 字节；是则返回 `Some(CompressedRistretto)`。
+///
+/// 此处只检查长度，不做 Ristretto 合法性/小子群检查；真正的点合法性由 `decompress()` 完成。
 fn compressed_point_from_bytes(bytes: Vec<u8>) -> Option<CompressedRistretto> {
     match <[u8; COMPRESSED_POINT_NUM_BYTES]>::try_from(bytes) {
         Ok(slice) => Some(CompressedRistretto(slice)),

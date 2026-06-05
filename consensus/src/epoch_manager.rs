@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! consensus epoch 生命周期管理器。
+//!
+//! `EpochManager` 维护跨 epoch 共享的网络、存储、mempool、Quorum Store、随机数和执行客户端，
+//! 并在每个新 epoch 中创建专属的 `RoundManager`、DAG bootstrapper、payload provider、rand manager 和
+//! secret share manager。epoch 切换时必须先关闭旧处理器，再通过 state sync 对齐存储，最后用新的链上配置启动
+//! 下一组任务，避免旧 epoch 消息、SafetyRules client 或执行 pipeline 泄漏到新 epoch。
+
 use crate::{
     block_storage::{
         pending_blocks::PendingBlocks,
@@ -130,11 +137,9 @@ use std::{
     time::Duration,
 };
 
-/// Range of rounds (window) that we might be calling proposer election
-/// functions with at any given time, in addition to the proposer history length.
+/// proposer election 可能被额外查询的 round 窗口，叠加在 proposer 历史长度之外。
 const PROPOSER_ELECTION_CACHING_WINDOW_ADDITION: usize = 3;
-/// Number of rounds we expect storage to be behind the proposer round,
-/// used for fetching data from DB.
+/// 读取 DB 历史时预期存储可能落后 proposer round 的 round 数缓冲。
 const PROPOSER_ROUND_BEHIND_STORAGE_BUFFER: usize = 30;
 
 #[allow(clippy::large_enum_variant)]
@@ -143,8 +148,10 @@ pub enum LivenessStorageData {
     PartialRecoveryData(LedgerRecoveryData),
 }
 
-// Manager the components that shared across epoch and spawn per-epoch RoundManager with
-// epoch-specific input.
+/// 管理跨 epoch 共享组件，并为每个 epoch 启动带专属输入的 `RoundManager`。
+///
+/// 该结构持有各子任务的 sender/close handle。字段为 `Option` 的 channel 表示当前 epoch 是否已经启动对应任务；
+/// epoch 结束时通过 drop sender 或发送 shutdown command 关闭后台任务。
 pub struct EpochManager<P: OnChainConfigProvider> {
     author: Author,
     config: ConsensusConfig,
@@ -162,12 +169,12 @@ pub struct EpochManager<P: OnChainConfigProvider> {
     safety_rules_manager: SafetyRulesManager,
     vtxn_pool: VTxnPoolState,
     reconfig_events: ReconfigNotificationListener<P>,
-    // channels to rand manager
+    // 指向当前 epoch rand manager 的网络消息 channel。
     rand_manager_msg_tx: Option<aptos_channel::Sender<AccountAddress, IncomingRandGenRequest>>,
-    // channels to secret share manager
+    // 指向当前 epoch secret share manager 的网络消息 channel。
     secret_share_manager_tx:
         Option<aptos_channel::Sender<AccountAddress, IncomingSecretShareRequest>>,
-    // channels to round manager
+    // 指向当前 epoch round manager 的已验证事件 channel。
     round_manager_tx: Option<
         aptos_channel::Sender<(Author, Discriminant<VerifiedEvent>), (Author, VerifiedEvent)>,
     >,
@@ -182,7 +189,7 @@ pub struct EpochManager<P: OnChainConfigProvider> {
     batch_retrieval_tx:
         Option<aptos_channel::Sender<AccountAddress, IncomingBatchRetrievalRequest>>,
     bounded_executor: BoundedExecutor,
-    // recovery_mode is set to true when the recovery manager is spawned
+    // recovery manager 启动期间置为 true，用于过滤暂不可处理的 Quorum Store 消息。
     recovery_mode: bool,
 
     aptos_time_service: aptos_time_service::TimeService,
@@ -238,9 +245,9 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             self_sender,
             network_sender,
             timeout_sender,
-            // This default value is updated at epoch start
+            // 默认值会在 epoch start 时根据链上配置刷新。
             quorum_store_enabled: false,
-            // This default value is updated at epoch start
+            // 默认值会在 epoch start 时根据链上 feature/config 刷新。
             encrypted_enabled: false,
             quorum_store_to_mempool_sender,
             execution_client,
@@ -303,7 +310,10 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         RoundState::new(time_interval, time_service, timeout_sender)
     }
 
-    /// Create a proposer election handler based on proposers
+    /// 根据链上 proposer 配置创建 proposer election 实现。
+    ///
+    /// 返回值会被 round manager 持有，并在本 epoch 内反复查询。LeaderReputation 路径会包装 cache，
+    /// 因为声誉计算需要读取历史窗口和 DB，成本明显高于简单轮转。
     fn create_proposer_election(
         &self,
         epoch_state: &EpochState,
@@ -317,7 +327,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             ProposerElectionType::RotatingProposer(contiguous_rounds) => {
                 Arc::new(RotatingProposer::new(proposers, *contiguous_rounds))
             },
-            // We don't really have a fixed proposer!
+            // 协议里没有真正的“固定 proposer”；这里退化为只包含一个 leader 的 rotating proposer。
             ProposerElectionType::FixedProposer(contiguous_rounds) => {
                 let proposer = choose_leader(proposers);
                 Arc::new(RotatingProposer::new(vec![proposer], *contiguous_rounds))
@@ -405,7 +415,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     leader_reputation_type.use_root_hash_for_seed(),
                     self.config.window_for_chain_health,
                 ));
-                // LeaderReputation is not cheap, so we can cache the amount of rounds round_manager needs.
+                // LeaderReputation 计算不便宜，因此缓存 round manager 需要的有限 round 窗口。
                 Arc::new(CachedProposerElection::new(
                     epoch_state.epoch,
                     proposer_election,
@@ -414,7 +424,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 ))
             },
             ProposerElectionType::RoundProposer(round_proposers) => {
-                // Hardcoded to the first proposer
+                // 没命中显式 round proposer 时，默认回退到 validator 列表中的第一个 proposer。
                 let default_proposer = proposers
                     .first()
                     .expect("INVARIANT VIOLATION: proposers is empty");
@@ -433,17 +443,15 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         proposers: Vec<AccountAddress>,
         needed_rounds: u64,
     ) -> HashMap<u64, Vec<AccountAddress>> {
-        // Genesis is epoch=0
-        // First block (after genesis) is epoch=1, and is the only block in that epoch.
-        // It has no votes, so we skip it unless we are in epoch 1, as otherwise it will
-        // skew leader elections for exclude_round number of rounds.
+        // genesis 是 epoch 0。genesis 后第一个 block 属于 epoch 1，且该 epoch 只有这一个 block。
+        // 它没有投票数据；除非当前就在 epoch 1，否则跳过它，避免 leader election 在 exclude_round 窗口内被偏斜。
         let first_epoch_to_consider = std::cmp::max(
             if epoch_state.epoch == 1 { 1 } else { 2 },
             epoch_state
                 .epoch
                 .saturating_sub(use_history_from_previous_epoch_max_count as u64),
         );
-        // If we are considering beyond the current epoch, we need to fetch validators for those epochs
+        // 如果历史窗口跨越当前 epoch 之前的 epoch，需要读取这些 epoch 的 validator 集合。
         if epoch_state.epoch > first_epoch_to_consider {
             self.storage
                 .aptos_db()
@@ -514,16 +522,14 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     .get_voting_power(&self.author)
                     .is_some()
                 {
-                    // Ignore message from lower epoch if we're part of the validator set, the node would eventually see messages from
-                    // higher epoch and request a proof
+                    // 本节点仍在 validator set 中时，低 epoch 消息可直接忽略；节点最终会看到更高 epoch 消息并请求证明。
                     sample!(
                         SampleRate::Duration(Duration::from_secs(1)),
                         debug!("Discard message from lower epoch {} from {}", different_epoch, peer_id);
                     );
                     Ok(())
                 } else {
-                    // reply back the epoch change proof if we're not part of the validator set since we won't broadcast
-                    // timeout in this epoch
+                    // 如果本节点不在当前 validator set 中，不会在该 epoch 广播 timeout；此时直接回传 epoch change proof。
                     monitor!(
                         "process_epoch_retrieval",
                         self.process_epoch_retrieval(
@@ -536,7 +542,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     )
                 }
             },
-            // We request proof to join higher epoch
+            // 对方处于更高 epoch，本节点请求 proof 以加入更高 epoch。
             Ordering::Greater => {
                 let request = EpochRetrievalRequest {
                     start_epoch: self.epoch(),
@@ -570,11 +576,10 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             "Received verified epoch change",
         );
 
-        // shutdown existing processor first to avoid race condition with state sync.
+        // 先关闭旧处理器，避免旧 pipeline/round manager 与 state sync 并发推进存储。
         self.shutdown_current_processor().await;
         *self.pending_blocks.lock() = PendingBlocks::new();
-        // make sure storage is on this ledger_info too, it should be no-op if it's already committed
-        // panic if this doesn't succeed since the current processors are already shutdown.
+        // 确保存储也同步到该 ledger info。如果已经提交，这应是 no-op；旧处理器已关闭，失败意味着无法安全进入新 epoch。
         self.execution_client
             .sync_to_target(ledger_info.clone())
             .await
@@ -603,7 +608,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             info!(epoch = epoch, "Block retrieval task starts");
             while let Some(request) = request_rx.next().await {
                 match request.req {
-                    // TODO @bchocho @hariria deprecate once BlockRetrievalRequest enum release is complete
+                    // TODO @bchocho @hariria: 所有节点升级到 `BlockRetrievalRequest` enum 后废弃 V1 兼容路径。
                     BlockRetrievalRequest::V1(v1) => {
                         if v1.num_blocks() > max_blocks_allowed {
                             warn!(
@@ -656,7 +661,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
 
     async fn shutdown_current_processor(&mut self) {
         if let Some(close_tx) = self.round_manager_close_tx.take() {
-            // Release the previous RoundManager, especially the SafetyRule client
+            // 释放旧 `RoundManager`，尤其是其持有的 SafetyRules client。
             let (ack_tx, ack_rx) = oneshot::channel();
             close_tx
                 .send(ack_tx)
@@ -668,7 +673,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         self.round_manager_tx = None;
 
         if let Some(close_tx) = self.dag_shutdown_tx.take() {
-            // Release the previous RoundManager, especially the SafetyRule client
+            // 释放旧 DAG bootstrapper，尤其是其持有的 SafetyRules client。
             let (ack_tx, ack_rx) = oneshot::channel();
             close_tx
                 .send(ack_tx)
@@ -679,16 +684,16 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         }
         self.dag_shutdown_tx = None;
 
-        // Shutdown the previous rand manager
+        // 通过 drop sender 关闭旧 rand manager。
         self.rand_manager_msg_tx = None;
 
-        // Shutdown the previous secret share manager
+        // 通过 drop sender 关闭旧 secret share manager。
         self.secret_share_manager_tx = None;
 
-        // Shutdown the previous buffer manager, to release the SafetyRule client
+        // 关闭旧 buffer manager，并释放执行 pipeline 持有的 SafetyRules client。
         self.execution_client.end_epoch().await;
 
-        // Shutdown the block retrieval task by dropping the sender
+        // drop sender 关闭 block/batch retrieval 任务。
         self.block_retrieval_tx = None;
         self.batch_retrieval_tx = None;
 
@@ -744,7 +749,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         QuorumStoreClient,
         QuorumStoreBuilder,
     ) {
-        // Start QuorumStore
+        // 启动当前 epoch 的 payload provider。开启 Quorum Store 时构造 batch/proof 子系统，否则回退 direct mempool。
         let (consensus_to_quorum_store_tx, consensus_to_quorum_store_rx) =
             mpsc::channel(self.config.intra_consensus_channel_buffer_size);
 
@@ -904,7 +909,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         let signer = Arc::new(ValidatorSigner::new(self.author, consensus_sk));
         let pipeline_builder = self.execution_client.pipeline_builder(signer);
         info!(epoch = epoch, "Create BlockStore");
-        // Read the last vote, before "moving" `recovery_data`
+        // 在移动 `recovery_data` 之前读取 last vote，供 round manager 初始化。
         let last_vote = recovery_data.last_vote();
         let block_store = Arc::new(BlockStore::new(
             Arc::clone(&self.storage),
@@ -943,8 +948,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         } else {
             self.config.max_sending_block_txns_after_filtering
         };
-        // txn manager is required both by proposal generator (to pull the proposers)
-        // and by event processor (to update their status).
+        // payload manager 同时供 proposal generator 拉取 payload，以及 event processor 更新状态。
         let proposal_generator = ProposalGenerator::new(
             self.author,
             block_store.clone(),
@@ -1086,9 +1090,10 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
 
         let vuf_pp = WvufPP::from(&dkg_pub_params.pvss_config.pp);
 
-        // No need to verify the transcript.
+        // transcript 已来自链上 DKG 状态，并由 epoch/reconfig 流程保证属于 `dealer_epoch + 1`；
+        // 这里不再重复 DKG 验证，只按当前 validator index 解密本节点 share 并恢复 WVUF 密钥。
 
-        // keys for randomness generation
+        // 解密本节点用于 randomness 生成的密钥份额。
         let (sk, pk) = DefaultDKG::decrypt_secret_share_from_transcript(
             &dkg_pub_params,
             &transcript,
@@ -1105,12 +1110,12 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             })
             .collect::<Vec<_>>();
 
-        // Get aggregate public keys from the transcript for batch verification
+        // 从 transcript 中取得聚合公钥，用于 batch 验证。
         let aggregate_pk_main = transcript.main.get_dealt_public_key();
 
-        // Recover existing augmented key pair or generate a new one.
-        // Key pairs are stored as (AugKeyPair, Option<AugKeyPair>) for backward compatibility
-        // with the old format that included an optional fast path key pair.
+        // 恢复已持久化的 augmented key pair，或为当前 epoch 生成新 key pair。augmented key 与
+        // epoch 绑定，旧 epoch 的缓存不能复用，否则 certified APK 会与本 epoch DKG transcript 不匹配。
+        // 存储格式为 `(AugKeyPair, Option<AugKeyPair>)`，用于兼容旧格式中可选 fast path key pair。
         type AugKeyPair = (
             <WVUF as WeightedVUF>::AugmentedSecretKeyShare,
             <WVUF as WeightedVUF>::AugmentedPubKeyShare,
@@ -1301,7 +1306,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         );
 
         let jwk_consensus_config = onchain_jwk_consensus_config.unwrap_or_else(|_| {
-            // `jwk_consensus_config` not yet initialized, falling back to the old configs.
+            // `jwk_consensus_config` 尚未初始化时，从旧资源 `Features` 和 `SupportedOIDCProviders` 转换。
             Self::equivalent_jwk_consensus_config_from_deprecated_resources(&payload)
         });
 
@@ -1398,7 +1403,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
 
         self.rand_manager_msg_tx = Some(rand_msg_tx);
 
-        // TODO(ibalajiarun): setup counters
+        // TODO(ibalajiarun): 为 secret share manager channel 增加专用 counters。
         let (secret_share_manager_tx, secret_share_manager_rx) =
             aptos_channel::new::<AccountAddress, IncomingSecretShareRequest>(
                 QueueStyle::KLAST,
@@ -1678,17 +1683,17 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 BlockStage::EPOCH_MANAGER_RECEIVED_OPT_PROPOSAL,
             );
         }
-        // we can't verify signatures from a different epoch
+        // 不同 epoch 的 validator set 不同，不能用当前 epoch verifier 验证其签名。
         let maybe_unverified_event = self.check_epoch(peer_id, consensus_msg).await?;
 
         if let Some(unverified_event) = maybe_unverified_event {
-            // filter out quorum store messages if quorum store has not been enabled
+            // 如果本地未启用 Quorum Store，先过滤对应消息，避免进入签名/格式验证路径。
             match self.filter_quorum_store_events(peer_id, &unverified_event) {
                 Ok(true) => {},
-                Ok(false) => return Ok(()), // This occurs when the quorum store is not enabled, but the recovery mode is enabled. We filter out the messages, but don't raise any error.
+                Ok(false) => return Ok(()), // recovery mode 下本地未启用 Quorum Store 时静默过滤消息，不上报错误。
                 Err(err) => return Err(err),
             }
-            // same epoch -> run well-formedness + signature check
+            // 同 epoch 消息进入格式检查和签名验证。
             let epoch_state = self
                 .epoch_state
                 .clone()
@@ -1832,9 +1837,9 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
             | UnverifiedEvent::SignedBatchInfo(_)
             | UnverifiedEvent::ProofOfStoreMsg(_) => {
                 if self.quorum_store_enabled {
-                    Ok(true) // This states that we shouldn't filter out the event
+                    Ok(true) // 不过滤该事件。
                 } else if self.recovery_mode {
-                    Ok(false) // This states that we should filter out the event, but without an error
+                    Ok(false) // 过滤该事件，但不视为错误。
                 } else {
                     Err(anyhow::anyhow!(
                         "Quorum store is not enabled locally, but received msg from sender: {}",
@@ -1860,7 +1865,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     ))
                 }
             },
-            _ => Ok(true), // This states that we shouldn't filter out the event
+            _ => Ok(true), // 非 Quorum Store 事件不需要过滤。
         }
     }
 
@@ -1951,7 +1956,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         }
     }
 
-    /// TODO: @bchocho @hariria can change after all nodes upgrade to release with enum BlockRetrievalRequest (not struct)
+    /// TODO: @bchocho @hariria: 所有节点升级到使用 enum `BlockRetrievalRequest` 的版本后可删除兼容逻辑。
     fn process_rpc_request(
         &mut self,
         peer_id: Author,
@@ -1970,7 +1975,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 return Ok(());
             },
             None => {
-                // TODO: @bchocho @hariria can change after all nodes upgrade to release with enum BlockRetrievalRequest (not struct)
+                // TODO: @bchocho @hariria: 所有节点升级到 enum `BlockRetrievalRequest` 后可收紧该分支。
                 ensure!(matches!(
                     request,
                     IncomingRpcRequest::DeprecatedBlockRetrieval(_)
@@ -1981,7 +1986,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         }
 
         match request {
-            // TODO @bchocho @hariria can remove after all nodes upgrade to release with enum BlockRetrievalRequest (not struct)
+            // TODO @bchocho @hariria: 所有节点升级后删除 deprecated block retrieval 兼容路径。
             IncomingRpcRequest::DeprecatedBlockRetrieval(
                 DeprecatedIncomingBlockRetrievalRequest {
                     req,
@@ -2073,7 +2078,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         mut round_timeout_sender_rx: aptos_channels::Receiver<Round>,
         mut network_receivers: NetworkReceivers,
     ) {
-        // initial start of the processor
+        // 首次启动时先等待 reconfiguration 通知，用链上配置初始化 epoch 组件。
         self.await_reconfig_notification().await;
         loop {
             tokio::select! {
@@ -2100,15 +2105,15 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                     self.process_local_timeout(round));
                 },
             }
-            // Continually capture the time of consensus process to ensure that clock skew between
-            // validators is reasonable and to find any unusual (possibly byzantine) clock behavior.
+            // 持续记录 consensus 进程本地时间，用于观察 validator 之间时钟偏移是否合理，
+            // 以及识别异常或可能拜占庭的时钟行为。
             counters::OP_COUNTERS
                 .gauge("time_since_epoch_ms")
                 .set(duration_since_epoch().as_millis() as i64);
         }
     }
 
-    /// Before `JWKConsensusConfig` is initialized, convert from `Features` and `SupportedOIDCProviders` instead.
+    /// 在 `JWKConsensusConfig` 初始化前，从 `Features` 和 `SupportedOIDCProviders` 转换出等价配置。
     fn equivalent_jwk_consensus_config_from_deprecated_resources(
         payload: &OnChainConfigPayload<P>,
     ) -> OnChainJWKConsensusConfig {

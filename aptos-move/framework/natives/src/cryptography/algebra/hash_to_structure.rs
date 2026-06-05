@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! hash-to-structure native。
+//!
+//! 当前支持 BLS12-381 G1/G2 的 XMD:SHA-256 SSWU random-oracle suite。native 从
+//! `VectorRef` 借用 message 和 DST，按 DST shortening、mapping 和消息长度扣 gas，
+//! 再把 arkworks hash-to-curve 结果存入 `AlgebraContext` 并返回 handle。mapper/hash
+//! 构造失败用 Move internal abort；不支持的结构或 suite 返回 not-implemented abort。
+
 use crate::{
     abort_unless_feature_flag_enabled,
     cryptography::algebra::{
@@ -26,8 +33,8 @@ use move_vm_types::{
 use smallvec::{smallvec, SmallVec};
 use std::{collections::VecDeque, rc::Rc};
 
-/// Equivalent to `std::error::internal(99)` in Move.
-/// Used when type to type tag conversion fails unexpectedly.
+/// 等价于 Move 中的 `std::error::internal(99)`。
+/// 用于 type 到 type tag 转换出现非预期失败。
 const E_TYPE_TO_TYPE_TAG_CONVERSION_FAILED: u64 = 0x0B_0063;
 
 fn feature_flag_of_hash_to_structure(
@@ -65,26 +72,27 @@ fn suite_from_ty_arg(
 
 macro_rules! hash_to_bls12381gx_cost {
     (
-        $dst_len: expr,
-        $msg_len: expr,
-        $dst_shortening_base: expr,
-        $dst_shortening_per_byte: expr,
-        $mapping_base: expr,
-        $mapping_per_byte: expr
-        $(,)?
+        $dst_len:expr,
+        $msg_len:expr,
+        $dst_shortening_base:expr,
+        $dst_shortening_per_byte:expr,
+        $mapping_base:expr,
+        $mapping_per_byte:expr $(,)?
     ) => {{
         let dst_len: usize = $dst_len;
 
-        // DST shortening as defined in https://www.ietf.org/archive/id/draft-irtf-cfrg-hash-to-curve-16.html#name-using-dsts-longer-than-255-.
+        // DST shortening 遵循 hash-to-curve 规范中 “DST 长度超过 255” 的处理。
         let dst_shortening_cost = if dst_len <= 255 {
             Either::Left(InternalGas::zero())
         } else {
-            Either::Right($dst_shortening_base + $dst_shortening_per_byte * NumBytes::from((17 + dst_len) as u64))
+            Either::Right(
+                $dst_shortening_base
+                    + $dst_shortening_per_byte * NumBytes::from((17 + dst_len) as u64),
+            )
         };
 
-        // Mapping cost. The gas formula is simplified by assuming the DST length is fixed at 256.
-        let mapping_cost =
-            $mapping_base + $mapping_per_byte * NumBytes::from($msg_len as u64);
+        // mapping 成本公式简化为假设 DST 长度固定为 256。
+        let mapping_cost = $mapping_base + $mapping_per_byte * NumBytes::from($msg_len as u64);
 
         mapping_cost + dst_shortening_cost
     }};

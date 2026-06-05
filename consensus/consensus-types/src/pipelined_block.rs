@@ -102,8 +102,7 @@ pub type PrepareResult = (
     Option<u64>,
     Option<Option<BlockTxnDecryptionKey>>,
 );
-// First Option is whether randomness is enabled
-// Second Option is whether randomness is skipped
+// 第一层 Option 表示 randomness 是否启用；第二层 Option 表示本区块是否跳过 randomness。
 pub type RandResult = (Option<Option<Randomness>>, bool);
 pub type ExecuteResult = Duration;
 pub type LedgerUpdateResult = (StateComputeResult, Duration, Option<u64>);
@@ -134,7 +133,7 @@ pub struct PipelineFutures {
 }
 
 impl PipelineFutures {
-    // Wait for futures involved executor/state sync to complete
+    // 等待 executor/state sync 相关阶段结束，用于 reset/drop 前回收流水线任务。
     pub async fn wait_until_finishes(self) {
         let _ = join5(
             self.execute_fut,
@@ -169,7 +168,7 @@ pub struct PipelineInputRx {
 
 #[derive(Clone)]
 pub struct OrderedBlocksForObserver {
-    /// `block_id` (HashValue) helps with logging if a block is dropped before observer publishing.
+    /// 存储 `block_id` 便于在 observer 发布前区块被释放时定位日志。
     blocks: Vec<(HashValue, Weak<PipelinedBlock>)>,
 }
 
@@ -239,11 +238,10 @@ mod tests {
     }
 }
 
-/// A window of blocks that are needed for execution with the execution pool, EXCLUDING the current block
+/// execution pool 执行当前区块前需要的有序区块窗口，不包含当前区块本身。
 #[derive(Clone)]
 pub struct OrderedBlockWindow {
-    /// `block_id` (HashValue) helps with logging in the unlikely case there are issues upgrading
-    /// the `Weak` pointer (we can use `block_id`)
+    /// 存储 `block_id` 便于在 `Weak` 升级失败时定位被释放的区块。
     blocks: Vec<(HashValue, Weak<PipelinedBlock>)>,
 }
 
@@ -261,11 +259,10 @@ impl OrderedBlockWindow {
         Self { blocks: vec![] }
     }
 
-    /// The blocks stored in `OrderedBlockWindow` use [`Weak`](Weak) pointers
+    /// `OrderedBlockWindow` 中保存的是 [`Weak`](Weak) 指针。
     ///
-    /// if the `PipelinedBlock` still exists
-    ///      `upgraded_block` will be `Some(PipelinedBlock)`, and included in `blocks`
-    /// else it will panic
+    /// 若 `PipelinedBlock` 仍然存活，升级后会加入返回的 `blocks`；
+    /// 若已经释放，说明执行窗口引用失效，直接 panic 暴露不变量破坏。
     pub fn blocks(&self) -> Vec<Block> {
         let mut blocks: Vec<Block> = vec![];
         for (block_id, block) in self.blocks.iter() {
@@ -298,29 +295,27 @@ impl OrderedBlockWindow {
     }
 }
 
-/// A representation of a block that has been added to the execution pipeline. It might either be in ordered
-/// or in executed state. In the ordered state, the block is waiting to be executed. In the executed state,
-/// the block has been executed and the output is available.
-/// This struct is not Cloneable, use Arc to share it.
+/// 已进入执行流水线的区块表示。
+/// 它可能处于 ordered 状态等待执行，也可能已执行并缓存本地输出。
+/// 该结构不可 `Clone`，跨阶段共享时必须使用 `Arc`，避免复制流水线 future/oneshot 状态。
 #[derive(Derivative)]
 pub struct PipelinedBlock {
-    /// Block data that cannot be regenerated.
+    /// 无法从执行结果重新生成的原始共识区块。
     block: Block,
-    /// A window of blocks that are needed for execution with the execution pool, EXCLUDING the current block
+    /// execution pool 执行当前区块前需要的有序区块窗口，不包含当前区块本身。
     block_window: OrderedBlockWindow,
-    /// Input transactions in the order of execution. DEPRECATED stay for serialization compatibility.
+    /// 按执行顺序排列的输入交易。已废弃，仅为序列化兼容保留。
     input_transactions: Vec<SignedTransaction>,
-    /// The state_compute_result is calculated for all the pending blocks prior to insertion to
-    /// the tree. The execution results are not persisted: they're recalculated again for the
-    /// pending blocks upon restart.
+    /// 本地区块执行结果。
+    /// pending block 插入树前会计算该结果，但结果本身不持久化；节点重启后会重新执行 pending block。
     state_compute_result: Mutex<StateComputeResult>,
     randomness: OnceCell<Randomness>,
     secret_shared_key: OnceCell<SecretSharedKey>,
     pipeline_insertion_time: OnceCell<Instant>,
     execution_summary: OnceCell<ExecutionSummary>,
-    /// Decrypted transactions that were originally encrypted, for observer publishing.
+    /// 原本加密、现已解密的交易，用于 observer 发布。
     decrypted_txns: OnceCell<Vec<SignedTransaction>>,
-    /// pipeline related fields
+    /// 流水线阶段 future、输入 channel 和 abort handle。
     pipeline_futs: Mutex<Option<PipelineFutures>>,
     pipeline_tx: Mutex<Option<PipelineInputTx>>,
     pipeline_abort_handle: Mutex<Option<Vec<AbortHandle>>>,
@@ -418,8 +413,8 @@ impl PipelinedBlock {
         };
         *self.state_compute_result.lock() = state_compute_result;
 
-        // We might be retrying execution, so it might have already been set.
-        // Because we use this for statistics, it's ok that we drop the newer value.
+        // 重试执行时统计摘要可能已设置。
+        // 该字段仅用于统计，因此保留旧值、丢弃新值不会影响共识正确性。
         if let Some(previous) = self.execution_summary.get() {
             if previous.root_hash == execution_summary.root_hash
                 || previous.root_hash == *ACCUMULATOR_PLACEHOLDER_HASH
@@ -441,11 +436,11 @@ impl PipelinedBlock {
         }
     }
 
-    /// Stores the randomness on the block and eagerly sends it via the pipeline channel
-    /// to unblock the execution phase as early as possible. Without this, later blocks
-    /// in the same ordering batch deadlock: their has_rand_txns_fut waits for earlier
-    /// blocks' execute_fut, which waits for rand_rx. The execution_schedule_phase also
-    /// sends via this channel as a fallback (using take(), so only one send actually occurs).
+    /// 在区块上缓存 randomness，并尽早通过 pipeline channel 发送给执行阶段。
+    /// 若不提前发送，同一 ordering batch 中的后续区块可能互相等待：
+    /// 后续区块的 `has_rand_txns_fut` 等待前序 `execute_fut`，
+    /// 而前序 `execute_fut` 又等待 `rand_rx`。
+    /// `execution_schedule_phase` 也会作为兜底发送一次；由于使用 `take()`，实际只会发送一次。
     pub fn set_randomness(&self, randomness: Randomness) {
         assert!(self.randomness.set(randomness).is_ok());
         if let Some(tx) = self.pipeline_tx().lock().as_mut() {
@@ -456,9 +451,8 @@ impl PipelinedBlock {
         }
     }
 
-    /// Stores the decryption key on the block and eagerly sends it via the pipeline channel
-    /// to unblock the decryption phase as early as possible. The execution_schedule_phase also
-    /// sends via this channel as a fallback (using take(), so only one send actually occurs).
+    /// 在区块上缓存解密密钥，并尽早通过 pipeline channel 发送给解密阶段。
+    /// `execution_schedule_phase` 也会作为兜底发送一次；由于使用 `take()`，实际只会发送一次。
     pub fn set_decryption_key(&self, key: SecretSharedKey) {
         assert!(self.secret_shared_key.set(key.clone()).is_ok());
         if let Some(tx) = self.pipeline_tx().lock().as_mut() {
@@ -494,7 +488,7 @@ impl Display for PipelinedBlock {
     }
 }
 
-/// Safeguard to ensure that the pipeline is aborted when the block is dropped.
+/// Drop 保护：区块被释放时中止仍挂起的流水线任务。
 impl Drop for PipelinedBlock {
     fn drop(&mut self) {
         let _ = self.abort_pipeline();
@@ -612,15 +606,14 @@ impl PipelinedBlock {
     }
 
     pub fn subscribable_events(&self) -> Vec<ContractEvent> {
-        // reconfiguration suffix don't count, the state compute result is carried over from parents
+        // reconfiguration 后缀不算作新的事件来源，其 state compute result 从父区块继承。
         if self.is_reconfiguration_suffix() {
             return vec![];
         }
         self.compute_result().subscribable_events().to_vec()
     }
 
-    /// The block is suffix of a reconfiguration block if the state result carries over the epoch state
-    /// from parent but has no transaction.
+    /// 若区块从父区块继承 epoch state 且没有输入交易，则它是 reconfiguration 后缀区块。
     pub fn is_reconfiguration_suffix(&self) -> bool {
         let state_compute_result = self.compute_result();
         state_compute_result.has_reconfiguration()
@@ -652,7 +645,7 @@ impl PipelinedBlock {
     }
 }
 
-/// Pipeline related functions
+/// 流水线相关操作。
 impl PipelinedBlock {
     pub fn pipeline_futs(&self) -> Option<PipelineFutures> {
         self.pipeline_futs.lock().clone()
@@ -709,9 +702,9 @@ impl PipelinedBlock {
     }
 
     pub async fn wait_for_commit_ledger(&self) {
-        // may be aborted (e.g. by reset)
+        // 流水线可能已被 reset 等路径中止。
         if let Some(fut) = self.pipeline_futs() {
-            // this may be cancelled
+            // commit ledger future 可能被取消，等待结果仅用于尽力收尾。
             let _ = fut.commit_ledger_fut.await;
         }
     }

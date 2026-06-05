@@ -10,13 +10,11 @@ use aptos_types::{
 };
 use std::sync::Arc;
 
-/// This represents two state sparse merkle trees at their versions in memory with the updates
-/// reflecting the difference of `current` on top of `base`.
+/// 表示内存中两个版本的状态，以及 `current` 相对 `base` 的差异。
 ///
-/// The `base` is the state SMT that current is based on.
-/// The `current` is the state SMT that results from applying updates_since_base on top of `base`.
-/// `updates_since_base` tracks all those key-value pairs that's changed since `base`, useful
-///  when the next checkpoint is calculated.
+/// `base` 是 `current` 的祖先状态；`current` 是在 `base` 上叠加更新后的状态。
+/// `shards` 只记录自 `base` 以来变化过的 key/value，用于后续 checkpoint root
+/// 计算和 state view 的 speculative 读取。它本身不是持久化边界，也不代表 commit 已完成。
 #[derive(Clone, Debug)]
 pub struct StateDelta {
     pub base: State,
@@ -47,8 +45,10 @@ impl StateDelta {
         self.base.version()
     }
 
-    /// Get the state update for a given state key.
-    /// `None` indicates the key is not updated in the delta.
+    /// 读取某个 key 在 delta 中的更新。
+    ///
+    /// 返回 `None` 表示该 key 自 `base` 以来未被更新，调用方应继续到 hot state 或
+    /// cold DB 按 `base_version` 读取。
     pub fn get_state_slot(&self, state_key: &StateKey) -> Option<StateSlot> {
         self.shards[state_key.get_shard_id()].get(state_key.crypto_hash_ref())
     }

@@ -1,6 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 校验本地 transaction info hash 是否等于 accumulator leaf hash。
+//!
+//! 这是本地 ledger 列间一致性检查；发现 mismatch 时返回错误，命令本身不修改 DB。
+
 use crate::{
     db_debugger::common::DbDir, schema::transaction_accumulator::TransactionAccumulatorSchema,
 };

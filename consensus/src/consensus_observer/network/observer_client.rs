@@ -20,7 +20,10 @@ use bytes::Bytes;
 use rand::Rng;
 use std::{sync::Arc, time::Duration};
 
-/// The interface for sending consensus publisher and observer messages
+/// consensus publisher/observer 网络发送接口。
+///
+/// publisher 使用它发送已序列化 direct send；observer 使用它发送订阅 RPC。客户端只
+/// 负责网络发送和响应类型检查，不负责证明网络 peer 的内容可信。
 #[derive(Clone, Debug)]
 pub struct ConsensusObserverClient<NetworkClient> {
     network_client: NetworkClient,
@@ -38,42 +41,42 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
         }
     }
 
-    /// Sends an already serialized (direct send) message to a specific peer
+    /// 向指定 peer 发送已经序列化好的 direct send 消息。
     pub fn send_serialized_message_to_peer(
         &self,
         peer_network_id: &PeerNetworkId,
         message: Bytes,
         message_label: &str,
     ) -> Result<(), Error> {
-        // Increment the message counter
+        // 先更新发送计数，便于失败路径也能被观测。
         metrics::increment_counter(
             &metrics::PUBLISHER_SENT_MESSAGES,
             message_label,
             peer_network_id,
         );
 
-        // Log the message being sent
+        // 记录发送事件。
         debug!(LogSchema::new(LogEntry::SendDirectSendMessage)
             .event(LogEvent::SendDirectSendMessage)
             .message_type(message_label)
             .peer(peer_network_id));
 
-        // Send the message
+        // 通过底层 network client 发送 raw bytes。
         let result = self
             .network_client
             .send_to_peer_raw(message, *peer_network_id)
             .map_err(|error| Error::NetworkError(error.to_string()));
 
-        // Process any error results
+        // 发送失败时记录日志并更新错误指标。
         if let Err(error) = result {
-            // Log the failed send
+            // 记录发送失败。
             warn!(LogSchema::new(LogEntry::SendDirectSendMessage)
                 .event(LogEvent::NetworkError)
                 .message_type(message_label)
                 .peer(peer_network_id)
                 .message(&format!("Failed to send message: {:?}", error)));
 
-            // Update the direct send error metrics
+            // 更新 direct send 发送错误指标。
             metrics::increment_counter(
                 &metrics::PUBLISHER_SENT_MESSAGE_ERRORS,
                 error.get_label(),
@@ -86,13 +89,13 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
         }
     }
 
-    /// Serializes the given message into bytes for the specified peer
+    /// 针对指定 peer 的协议协商结果序列化 direct send 消息。
     pub fn serialize_message_for_peer(
         &self,
         peer_network_id: &PeerNetworkId,
         message: ConsensusObserverDirectSend,
     ) -> Result<Bytes, Error> {
-        // Serialize the message into bytes
+        // 序列化为底层网络可发送的 bytes。
         let message_label = message.get_label();
         let message = ConsensusObserverMessage::DirectSend(message);
         let result = self
@@ -100,10 +103,10 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
             .to_bytes_by_protocol(vec![*peer_network_id], message)
             .map_err(|error| Error::NetworkError(error.to_string()));
 
-        // Process the serialization result
+        // 处理序列化结果。
         match result {
             Ok(peer_to_serialized_bytes) => {
-                // Get the serialized bytes for the peer
+                // 取出目标 peer 对应的序列化结果。
                 let serialized_bytes =
                     peer_to_serialized_bytes
                         .get(peer_network_id)
@@ -117,14 +120,14 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
                 Ok(serialized_bytes.clone())
             },
             Err(error) => {
-                // Log the serialization error
+                // 记录序列化失败。
                 warn!(LogSchema::new(LogEntry::SendDirectSendMessage)
                     .event(LogEvent::NetworkError)
                     .message_type(message_label)
                     .peer(peer_network_id)
                     .message(&format!("Failed to serialize message: {:?}", error)));
 
-                // Update the direct send error metrics
+                // 更新 direct send 序列化错误指标。
                 metrics::increment_counter(
                     &metrics::PUBLISHER_SENT_MESSAGE_ERRORS,
                     error.get_label(),
@@ -136,31 +139,31 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
         }
     }
 
-    /// Sends a RPC request to a specific peer and returns the response
+    /// 向指定 peer 发送 RPC 请求并返回响应。
     pub async fn send_rpc_request_to_peer(
         &self,
         peer_network_id: &PeerNetworkId,
         request: ConsensusObserverRequest,
         request_timeout_ms: u64,
     ) -> Result<ConsensusObserverResponse, Error> {
-        // Generate a random request ID
+        // 生成仅用于日志关联的随机 request id。
         let request_id = rand::thread_rng().r#gen();
 
-        // Increment the request counter
+        // 更新 RPC 请求计数。
         metrics::increment_counter(
             &metrics::OBSERVER_SENT_REQUESTS,
             request.get_label(),
             peer_network_id,
         );
 
-        // Log the request being sent
+        // 记录 RPC 发送事件。
         debug!(LogSchema::new(LogEntry::SendRpcRequest)
             .event(LogEvent::SendRpcRequest)
             .request_type(request.get_label())
             .request_id(request_id)
             .peer(peer_network_id));
 
-        // Send the request and wait for the response
+        // 发送请求并等待响应。
         let request_label = request.get_label();
         let result = self
             .send_rpc_request(
@@ -170,10 +173,10 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
             )
             .await;
 
-        // Process the response
+        // 按成功/失败结果更新指标。
         match result {
             Ok(consensus_observer_response) => {
-                // Update the RPC success metrics
+                // 更新 RPC 成功响应指标。
                 metrics::increment_counter(
                     &metrics::OBSERVER_RECEIVED_MESSAGE_RESPONSES,
                     request_label,
@@ -183,7 +186,7 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
                 Ok(consensus_observer_response)
             },
             Err(error) => {
-                // Log the failed RPC request
+                // 记录 RPC 失败。
                 warn!(LogSchema::new(LogEntry::SendRpcRequest)
                     .event(LogEvent::InvalidRpcResponse)
                     .request_type(request_label)
@@ -191,7 +194,7 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
                     .peer(peer_network_id)
                     .error(&error));
 
-                // Update the RPC error metrics
+                // 更新 RPC 错误指标。
                 metrics::increment_counter(
                     &metrics::OBSERVER_SENT_MESSAGE_ERRORS,
                     error.get_label(),
@@ -203,17 +206,17 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
         }
     }
 
-    /// Sends an RPC request to the specified peer with the given timeout
+    /// 使用指定超时时间发送 RPC 请求。
     async fn send_rpc_request(
         &self,
         peer_network_id: PeerNetworkId,
         request: ConsensusObserverRequest,
         timeout: Duration,
     ) -> Result<ConsensusObserverResponse, Error> {
-        // Start the request timer
+        // 启动请求耗时计时。
         let start_time = self.time_service.now();
 
-        // Send the request and wait for the response
+        // 通过底层 network client 发送 request 并等待 response。
         let request_label = request.get_label();
         let response = self
             .network_client
@@ -225,10 +228,10 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
             .await
             .map_err(|error| Error::NetworkError(error.to_string()))?;
 
-        // Stop the timer and calculate the duration
+        // 计算 RPC 往返耗时。
         let request_duration_secs = start_time.elapsed().as_secs_f64();
 
-        // Update the RPC request metrics
+        // 记录 RPC 请求耗时。
         metrics::observe_value_with_label(
             &metrics::OBSERVER_REQUEST_LATENCIES,
             request_label,
@@ -236,7 +239,7 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
             request_duration_secs,
         );
 
-        // Process the response
+        // 只接受 Response 变体；其他变体代表协议方向错误。
         match response {
             ConsensusObserverMessage::Response(response) => Ok(response),
             ConsensusObserverMessage::Request(request) => Err(Error::NetworkError(format!(
@@ -250,7 +253,7 @@ impl<NetworkClient: NetworkClientInterface<ConsensusObserverMessage>>
         }
     }
 
-    /// Returns the peers and metadata struct
+    /// 返回底层 peers and metadata 句柄，供订阅选择和健康检查使用。
     pub fn get_peers_and_metadata(&self) -> Arc<PeersAndMetadata> {
         self.network_client.get_peers_and_metadata()
     }

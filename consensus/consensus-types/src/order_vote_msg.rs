@@ -43,8 +43,8 @@ impl OrderVoteMsg {
         self.order_vote.epoch()
     }
 
-    /// This function verifies the order_vote component in the order_vote_msg.
-    /// The quorum cert is verified in the round manager when the quorum certificate is used.
+    /// 只校验 `OrderVoteMsg` 中的排序票部分。
+    /// 随消息携带的 QC 会在 RoundManager 真正使用该排序证明时再校验。
     pub fn verify_order_vote(
         &self,
         sender: Author,

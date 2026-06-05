@@ -1,11 +1,16 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 基于执行 pipeline pending latency 的 DAG 背压。
+//!
+//! 当 ordered block 在 pipeline 中积压过久时，本地可降低 payload 或暂停投票，避免继续扩大积压。
+
 use crate::{
     dag::adapter::OrderedNotifierAdapter, liveness::proposal_generator::PipelineBackpressureConfig,
 };
 use std::{sync::Arc, time::Duration};
 
+/// pipeline 健康度接口，向 DAG driver 和 vote handler 暴露背压决策。
 pub trait TPipelineHealth: Send + Sync {
     fn get_backoff(&self) -> Option<Duration>;
 

@@ -27,12 +27,11 @@ fn metadata_validation_error(msg: &str) -> VMError {
         .finish(Location::Undefined)
 }
 
-/// Perform validation and upgrade checks on resource groups
-/// * Acquire all relevant pieces of metadata
-/// * Verify that there are no duplicate attributes.
-/// * Ensure that each member has a membership and it does not change
-/// * Ensure that each group has a scope and that it does not become more restrictive
-/// * For any new members, verify that they are in a valid resource group
+/// 对 resource group 执行发布和升级校验。
+///
+/// 校验会收集相关 metadata，拒绝重复 attribute，确保已有 member 的 membership 不变，
+/// 确保已有 group 的 scope 不会变得更严格，并为新增 member 验证其目标 group 合法。
+/// 该 verifier 只决定模块发布是否可继续，不构造或提交资源组写集。
 pub(crate) fn validate_resource_groups(
     features: &Features,
     module_storage: &impl ModuleStorage,
@@ -58,8 +57,8 @@ pub(crate) fn validate_resource_groups(
         for group_tag in inner_members.values() {
             let group_module_id = group_tag.module_id();
             if !groups.contains_key(&group_module_id) {
-                // Note: module must exist for the group member to refer to it! Also, we need to
-                // charge gas because this module is not in a bundle.
+                // group member 引用的 group module 必须存在；若该 module 不在本次 bundle 中，
+                // lazy loading 路径需要为依赖访问计 gas。
                 if features.is_lazy_loading_enabled()
                     && traversal_context.visit_if_not_special_module_id(&group_module_id)
                 {
@@ -103,10 +102,10 @@ pub(crate) fn validate_resource_groups(
     Ok(())
 }
 
-/// Validate resource group metadata on a single module
-/// * Extract the resource group metadata
-/// * Verify all changes are compatible upgrades
-/// * Return any new members to validate correctness and all groups to assist in validation
+/// 校验单个模块上的 resource group metadata。
+///
+/// 返回新增 member 供跨模块合法性检查使用，同时返回 group 信息帮助后续 member scope 校验。
+/// 对旧 metadata 的不兼容变更会直接返回 verifier 错误。
 pub(crate) fn validate_module_and_extract_new_entries(
     module_storage: &impl ModuleStorage,
     new_module: &CompiledModule,
@@ -123,10 +122,8 @@ pub(crate) fn validate_module_and_extract_new_entries(
             (BTreeMap::new(), BTreeMap::new())
         };
 
-    // INVARIANT:
-    //   No need to charge gas for this module access: below we fetch old version of the module
-    //   (based on the new module's name). Old versions are all charged when processing the publish
-    //   request.
+    // 不变量：这里无需为模块访问额外计 gas。下面按新模块名称读取旧版本模块；
+    // 旧版本在处理 publish request 时已经完成计费。
     if features.is_lazy_loading_enabled() {
         traversal_context
             .check_is_special_or_visited(new_module.address(), new_module.name())
@@ -141,17 +138,17 @@ pub(crate) fn validate_module_and_extract_new_entries(
         )?;
 
     for (member, group) in original_members {
-        // We don't need to re-validate new_members above.
+        // 上面已经提取并基础校验过 `new_members`，这里只需检查旧 member 是否被非法移除或改组。
         if Some(group) != new_members.remove(&member) {
             metadata_validation_err("Invalid removal of resource_group_member attribute")?;
         }
 
-        // For this to fail is an invariant violation, it means we allow for arbitrary upgrades.
+        // 如果这里失败，说明升级规则允许了任意结构变更，是 verifier 不变量错误。
         structs.remove(&member);
     }
 
     for (group, scope) in original_groups {
-        // We need groups in case there's cross module dependencies
+        // 保留 group 信息用于后续跨模块 member 依赖校验。
         if let Some(new_scope) = new_groups.get(&group) {
             if scope.is_less_strict(new_scope) {
                 metadata_validation_err("Invalid removal of resource_group attribute")?;
@@ -160,7 +157,7 @@ pub(crate) fn validate_module_and_extract_new_entries(
             metadata_validation_err("Invalid change in resource_group")?;
         }
 
-        // For this to fail is an invariant violation, it means we allow for arbitrary upgrades.
+        // 如果这里失败，说明升级规则允许了任意结构变更，是 verifier 不变量错误。
         structs.remove(&group);
     }
 
@@ -168,10 +165,9 @@ pub(crate) fn validate_module_and_extract_new_entries(
         return Ok((new_groups, new_members));
     }
 
-    // At this point, only original structs that do not have resource group affiliation are left.
-    // Note, we do not validate for being both a member and a group, because there are other
-    // checks earlier on, such as, a resource group must have no abilities, while a resource group
-    // member must.
+    // 此时只剩下原本没有 resource group 关系的旧 struct。
+    // 这里不额外校验“同时是 member 和 group”的情况，因为前面的规则已经覆盖：
+    // resource group 不能有 abilities，而 resource group member 必须有。
 
     for group in new_groups.keys() {
         if structs.remove(group) {
@@ -188,7 +184,7 @@ pub(crate) fn validate_module_and_extract_new_entries(
     Ok((new_groups, new_members))
 }
 
-/// Given a module id extract all resource group metadata
+/// 从旧模块中提取所有 resource group metadata，并返回旧 struct 名集合。
 pub(crate) fn extract_resource_group_metadata_from_module(
     old_module: &CompiledModule,
 ) -> VMResult<(
@@ -212,7 +208,7 @@ pub(crate) fn extract_resource_group_metadata_from_module(
     }
 }
 
-/// Given a module id extract all resource group metadata
+/// 从 runtime module metadata 中提取所有 resource group metadata。
 pub(crate) fn extract_resource_group_metadata(
     metadata: &RuntimeModuleMetadataV1,
 ) -> VMResult<(

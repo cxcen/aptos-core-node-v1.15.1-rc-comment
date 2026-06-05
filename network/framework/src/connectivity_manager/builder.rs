@@ -18,12 +18,22 @@ use tokio_retry::strategy::ExponentialBackoff;
 
 pub type ConnectivityManagerService = ConnectivityManager<ExponentialBackoff>;
 
+/// ConnectivityManager 的装配器。
+///
+/// builder 创建请求通道并暂存 service 本体；`start()` 只能调用一次，会把 service 移入
+/// 传入的 Tokio executor。返回给外部的 `conn_mgr_reqs_tx` 是控制面入口，用于在运行中
+/// 请求检查连接、更新 seeds 或触发拨号。
 pub struct ConnectivityManagerBuilder {
     connectivity_manager: Option<ConnectivityManagerService>,
     conn_mgr_reqs_tx: aptos_channels::Sender<ConnectivityRequest>,
 }
 
 impl ConnectivityManagerBuilder {
+    /// 构造带指数退避策略的 connectivity manager。
+    ///
+    /// `peers_and_metadata` 是 PeerManager 与应用层共享的连接视图；`connection_reqs_tx`
+    /// 是向 PeerManager 发起 outbound dial 的唯一通道；`connection_notifs_rx` 则接收
+    /// 已连接/断开通知，用于更新本地目标 peer 集合。
     pub fn create(
         network_context: NetworkContext,
         time_service: TimeService,
@@ -70,6 +80,10 @@ impl ConnectivityManagerBuilder {
         self.conn_mgr_reqs_tx.clone()
     }
 
+    /// 启动 connectivity manager 的异步事件循环。
+    ///
+    /// `take()` 确保同一个 service 不会被重复 spawn；builder 保留的 sender clone 仍可在
+    /// service 启动后继续作为控制入口使用。
     pub fn start(&mut self, executor: &Handle) {
         let conn_mgr = self
             .connectivity_manager

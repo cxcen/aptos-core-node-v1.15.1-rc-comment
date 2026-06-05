@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use thiserror::Error;
 
+/// 执行器向上层返回的失败原因，覆盖投机执行结果缺失、批次数据缺失、
+/// 提交数量不匹配、序列化失败以及底层存储或 state view 错误。
 #[derive(Debug, Deserialize, Error, PartialEq, Eq, Serialize, Clone)]
-/// Different reasons for proposal rejection
 pub enum ExecutorError {
     #[error("Cannot find speculation result for block id {0}")]
     BlockNotFound(HashValue),

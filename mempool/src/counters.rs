@@ -12,7 +12,7 @@ use aptos_short_hex_str::AsShortHexStr;
 use once_cell::sync::Lazy;
 use std::time::Duration;
 
-// Core mempool index labels
+// core mempool 各派生索引的指标标签。
 pub const PRIORITY_INDEX_LABEL: &str = "priority";
 pub const EXPIRATION_TIME_INDEX_LABEL: &str = "expiration";
 pub const SYSTEM_TTL_INDEX_LABEL: &str = "system_ttl";
@@ -21,7 +21,7 @@ pub const PARKING_LOT_INDEX_LABEL: &str = "parking_lot";
 pub const TRANSACTION_HASH_INDEX_LABEL: &str = "transaction_hash";
 pub const SIZE_BYTES_LABEL: &str = "size_bytes";
 
-// Core mempool stages labels
+// core mempool 交易在 commit、consensus pull 和 broadcast 路径上的阶段标签。
 pub const BROADCAST_RECEIVED_LABEL: &str = "broadcast_received";
 pub const COMMIT_ACCEPTED_LABEL: &str = "commit_accepted";
 pub const COMMIT_ACCEPTED_BLOCK_LABEL: &str = "commit_accepted_block";
@@ -36,15 +36,15 @@ pub const BROADCAST_BATCHED_LABEL: &str = "broadcast_batched";
 pub const PARKED_TIME_LABEL: &str = "parked_time";
 pub const NON_PARKED_COMMIT_ACCEPTED_LABEL: &str = "non_park_commit_accepted";
 
-// Core mempool GC type labels
+// core mempool GC 来源标签：系统 TTL 或客户端过期时间。
 pub const GC_SYSTEM_TTL_LABEL: &str = "system_ttl";
 pub const GC_CLIENT_EXP_LABEL: &str = "client_expiration";
 
-// Core mempool GC txn status label
+// core mempool GC 时交易是否曾停留在 parking lot 的状态标签。
 pub const GC_ACTIVE_TXN_LABEL: &str = "active";
 pub const GC_PARKED_TXN_LABEL: &str = "parked";
 
-// Mempool service request type labels
+// mempool service 处理 consensus/state sync 请求时的阶段标签。
 pub const GET_BLOCK_LABEL: &str = "get_block";
 pub const GET_BLOCK_LOCK_LABEL: &str = "get_block_lock";
 pub const GET_BLOCK_GC_LABEL: &str = "get_block_gc";
@@ -52,61 +52,64 @@ pub const GET_BLOCK_GET_BATCH_LABEL: &str = "get_block_get_batch";
 pub const COMMIT_STATE_SYNC_LABEL: &str = "commit_accepted";
 pub const COMMIT_CONSENSUS_LABEL: &str = "commit_rejected";
 
-// Mempool service request result labels
+// mempool service 请求结果标签；`fail` 表示响应回调失败，不等同于交易执行失败。
 pub const REQUEST_FAIL_LABEL: &str = "fail";
 pub const REQUEST_SUCCESS_LABEL: &str = "success";
 
-// Process txn breakdown type labels
+// 处理入池交易时锁外阶段的耗时标签。
+// 读取账户序列号、交易过滤和 VM 校验都可能访问存储或执行较重逻辑，因此在获取
+// `Arc<Mutex<CoreMempool>>` 之前完成，避免阻塞广播、commit、GC 和 Quorum Store 拉取。
 pub const FETCH_SEQ_NUM_LABEL: &str = "storage_fetch";
 pub const FILTER_TRANSACTIONS_LABEL: &str = "filter_transactions";
 pub const VM_VALIDATION_LABEL: &str = "vm_validation";
 
-// Txn process result labels
+// 交易处理结果标签。
 pub const CLIENT_LABEL: &str = "client";
 pub const SUCCESS_LABEL: &str = "success";
 
-// Bounded executor task labels
+// bounded executor 任务来源标签，用于观察客户端、reconfig 和 peer broadcast 是否互相挤压。
 pub const CLIENT_EVENT_LABEL: &str = "client_event";
 pub const CLIENT_EVENT_GET_TXN_LABEL: &str = "client_event_get_txn";
 pub const CLIENT_EVENT_GET_PARKING_LOT_ADDRESSES: &str = "client_event_get_parking_lot_addresses";
 pub const RECONFIG_EVENT_LABEL: &str = "reconfig";
 pub const PEER_BROADCAST_EVENT_LABEL: &str = "peer_broadcast";
 
-// task spawn stage labels
+// 任务派生阶段标签。
 pub const SPAWN_LABEL: &str = "spawn";
 pub const START_LABEL: &str = "start";
 
-// Mempool network msg failure type labels:
+// mempool 网络消息失败类型标签。
 pub const BROADCAST_TXNS: &str = "broadcast_txns";
 pub const ACK_TXNS: &str = "ack_txns";
 
-// Broadcast/ACK type labels
+// broadcast/ACK 状态标签；retry/backpressure/expired 分别对应重试、背压和超时边界。
 pub const EXPIRED_BROADCAST_LABEL: &str = "expired";
 pub const RETRY_BROADCAST_LABEL: &str = "retry";
 pub const BACKPRESSURE_BROADCAST_LABEL: &str = "backpressure";
 
-// ACK direction labels
+// ACK 方向标签。
 pub const RECEIVED_LABEL: &str = "received";
 pub const SENT_LABEL: &str = "sent";
 
-// invalid ACK type labels
+// 无效 ACK 类型标签。
 pub const UNKNOWN_PEER: &str = "unknown_peer";
 
-// Event types for ranking_score
+// ranking_score 观测事件标签。
 pub const INSERT_LABEL: &str = "insert";
 pub const REMOVE_LABEL: &str = "remove";
 
-// The submission point where the transaction originated from
+// 交易最初进入本节点或网络的位置标签。
 pub const SUBMITTED_BY_CLIENT_LABEL: &str = "client";
 pub const SUBMITTED_BY_DOWNSTREAM_LABEL: &str = "downstream";
 pub const SUBMITTED_BY_PEER_VALIDATOR_LABEL: &str = "peer_validator";
 
-// Broadcast event labels
+// shared mempool 广播事件标签。
 pub const DROP_BROADCAST_LABEL: &str = "drop_broadcast";
 pub const RUNNING_LABEL: &str = "running";
 
-// Histogram buckets with a large range of 0-500s and some constant sized buckets between:
-// 0-1.5s (every 25ms), 1.5-2s (every 100ms), 2-5s (250ms), 5-10s (1s), and 10-25s (2.5s).
+// mempool 延迟直方图桶覆盖 0 到 500 秒；中间保留若干固定间隔：
+// 0-1.5 秒每 25ms 一个桶，1.5-2 秒每 100ms 一个桶，2-5 秒每 250ms 一个桶，
+// 5-10 秒每 1 秒一个桶，10-25 秒每 2.5 秒一个桶。
 const MEMPOOL_LATENCY_BUCKETS: &[f64] = &[
     0.025, 0.05, 0.075, 0.1, 0.125, 0.15, 0.175, 0.2, 0.225, 0.250, 0.275, 0.3, 0.325, 0.35, 0.375,
     0.4, 0.425, 0.45, 0.475, 0.5, 0.525, 0.55, 0.575, 0.6, 0.625, 0.65, 0.675, 0.7, 0.725, 0.75,
@@ -116,7 +119,7 @@ const MEMPOOL_LATENCY_BUCKETS: &[f64] = &[
     7.0, 8.0, 9.0, 10.0, 12.5, 15.0, 17.5, 20.0, 22.5, 25.0, 50.0, 100.0, 250.0, 500.0,
 ];
 
-// Histogram buckets for tracking ranking score (see below test for the formula)
+// ranking score 直方图桶；公式见本文件下方测试。
 const RANKING_SCORE_BUCKETS: &[f64] = &[
     100.0, 147.0, 215.0, 316.0, 464.0, 681.0, 1000.0, 1468.0, 2154.0, 3162.0, 4642.0, 6813.0,
     10000.0, 14678.0, 21544.0, 31623.0, 46416.0, 68129.0, 100000.0, 146780.0, 215443.0,
@@ -131,7 +134,8 @@ static TXN_COUNT_BUCKETS: Lazy<Vec<f64>> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter tracking size of various indices in core mempool
+/// 跟踪 core mempool 各索引大小的 gauge。
+/// 多个索引大小应随主存储增删同步变化，用来发现 timeline/parking lot/TTL 等派生索引漏删。
 pub static CORE_MEMPOOL_INDEX_SIZE: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "aptos_core_mempool_index_size",
@@ -156,7 +160,7 @@ pub static SENDER_BUCKET_FREQUENCIES: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter tracking size of each bucket in timeline index
+/// 跟踪多桶 timeline 每个 ranking bucket 大小的 gauge。
 static CORE_MEMPOOL_TIMELINE_INDEX_SIZE: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "aptos_core_mempool_timeline_index_size",
@@ -174,7 +178,8 @@ pub fn core_mempool_timeline_index_size(bucket_min_size_pairs: Vec<(String, usiz
     }
 }
 
-/// Counter tracking number of inbound transactions dropped due to the rate limit
+/// 记录因入站限流被丢弃的交易数量。
+/// 限流发生在进入 core mempool 锁之前，避免恶意或突发流量长时间占用索引一致性临界区。
 pub static INBOUND_TRANSACTIONS_RATE_LIMITED: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_mempool_inbound_transactions_rate_limited",
@@ -183,7 +188,7 @@ pub static INBOUND_TRANSACTIONS_RATE_LIMITED: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter tracking number of txns removed from core mempool
+/// 记录从 core mempool 主存储和所有索引中删除的交易数量。
 pub static CORE_MEMPOOL_REMOVED_TXNS: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_core_mempool_removed_txns_count",
@@ -192,7 +197,7 @@ pub static CORE_MEMPOOL_REMOVED_TXNS: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter tracking number of txns received that are idempotent duplicates
+/// 记录收到的幂等重复交易数量。
 pub static CORE_MEMPOOL_IDEMPOTENT_TXNS: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_core_mempool_idempotent_txns_count",
@@ -201,7 +206,7 @@ pub static CORE_MEMPOOL_IDEMPOTENT_TXNS: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter tracking number of txns received that are gas upgraded for the same sequence number
+/// 记录同一发送方和序列号上用更高 gas 替换旧交易的次数。
 pub static CORE_MEMPOOL_GAS_UPGRADED_TXNS: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_core_mempool_gas_upgraded_txns_count",
@@ -228,7 +233,7 @@ pub fn core_mempool_txn_commit_latency(
         .observe(latency.as_secs_f64());
 }
 
-/// Bucket a raw consensus pull count into a low-cardinality label.
+/// 把原始 consensus pull 次数压缩成低基数标签，避免指标 label 爆炸。
 pub fn pull_count_label(pull_count: usize) -> &'static str {
     match pull_count {
         0 => "0",
@@ -241,8 +246,8 @@ pub fn pull_count_label(pull_count: usize) -> &'static str {
     }
 }
 
-/// Counter tracking latency of txns reaching various stages in committing
-/// (e.g. time from txn entering core mempool to being pulled in consensus block)
+/// 跟踪交易从进入 core mempool 到 commit 相关阶段的延迟。
+/// 例如从插入到被 consensus block 拉取的时间，可用于定位 ready queue 或 consensus 拉取积压。
 static CORE_MEMPOOL_TXN_COMMIT_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_core_mempool_txn_commit_latency",
@@ -253,8 +258,8 @@ static CORE_MEMPOOL_TXN_COMMIT_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter tracking latency of txns reaching various stages
-/// (e.g. time from txn entering core mempool to being pulled in consensus block)
+/// 跟踪交易到达各 mempool 阶段的端到端延迟，并携带 priority 和 pull_count 等维度。
+/// 这些标签帮助区分广播、parking lot、consensus pull 和 commit/reject 边界上的等待时间。
 static CORE_MEMPOOL_TXN_LATENCIES: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_core_mempool_txn_latencies",
@@ -307,8 +312,7 @@ static CORE_MEMPOOL_TXN_RANKING_SCORE: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(histogram_opts, &["stage", "status"]).unwrap()
 });
 
-/// Counter for number of periodic garbage-collection (=GC) events that happen, regardless of
-/// how many txns were actually cleaned up in this GC event
+/// 记录周期性 GC 事件触发次数，不关心本轮实际删除了多少交易。
 pub static CORE_MEMPOOL_GC_EVENT_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_core_mempool_gc_event_count",
@@ -317,8 +321,7 @@ pub static CORE_MEMPOOL_GC_EVENT_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
         .unwrap()
 });
 
-/// Counter for number of periodic client garbage-collection (=GC) events that happen with eager
-/// expiration, regardless of how many txns were actually cleaned up in this GC event
+/// 记录带 eager expiration 的客户端过期 GC 触发次数，不关心本轮实际删除了多少交易。
 pub static CORE_MEMPOOL_GC_EAGER_EXPIRE_EVENT_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_core_mempool_gc_eager_expire_event_count",
@@ -326,7 +329,7 @@ pub static CORE_MEMPOOL_GC_EAGER_EXPIRE_EVENT_COUNT: Lazy<IntCounter> = Lazy::ne
         .unwrap()
 });
 
-/// Counter tracking time for how long a transaction stayed in core-mempool before being garbage-collected
+/// 跟踪交易被 GC 前在 core mempool 中停留的时间，并区分 active 与 parked 状态。
 pub static CORE_MEMPOOL_GC_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_core_mempool_gc_latency",
@@ -373,7 +376,7 @@ pub static CORE_MEMPOOL_PARKING_LOT_EVICTED_LATENCY: Lazy<Histogram> = Lazy::new
     .unwrap()
 });
 
-/// Counter of pending network events to Mempool
+/// 记录等待送入 mempool 的网络事件队列状态。
 pub static PENDING_MEMPOOL_NETWORK_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_mempool_pending_network_events",
@@ -383,8 +386,8 @@ pub static PENDING_MEMPOOL_NETWORK_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter of number of txns processed in each consensus/state sync message
-/// (e.g. # txns in block pulled by consensus, # txns committed from state sync)
+/// 记录每条 consensus 或 state sync 消息中处理的交易数量。
+/// 例如 consensus 拉块返回的交易数，或 state sync commit 通知中的交易数。
 static MEMPOOL_SERVICE_TXNS: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_mempool_service_transactions",
@@ -401,7 +404,7 @@ pub fn mempool_service_transactions(label: &'static str, num: usize) {
         .observe(num as f64)
 }
 
-/// Histogram for the byte size of transactions processed in get_block
+/// 记录 `get_block` 返回给 consensus 的交易总字节数。
 pub static MEMPOOL_SERVICE_BYTES_GET_BLOCK: Lazy<Histogram> = Lazy::new(|| {
     register_histogram!(
         "aptos_mempool_service_bytes_get_block",
@@ -410,8 +413,8 @@ pub static MEMPOOL_SERVICE_BYTES_GET_BLOCK: Lazy<Histogram> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking latency of mempool processing requests from consensus/state sync
-/// A 'fail' result means the mempool's callback response to consensus/state sync failed.
+/// 跟踪 mempool 处理 consensus/state sync 请求的耗时。
+/// `fail` 表示 mempool 回调响应 consensus/state sync 失败，不表示交易本身被 VM 或执行拒绝。
 static MEMPOOL_SERVICE_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_mempool_service_latency_ms",
@@ -433,12 +436,12 @@ pub fn mempool_service_start_latency_timer(label: &'static str, result: &str) ->
         .start_timer()
 }
 
-/// Counter for types of network messages received by shared mempool
+/// 记录 shared mempool 收到的网络事件类型。
 static SHARED_MEMPOOL_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_shared_mempool_events",
         "Number of network events received by shared mempool",
-        &["event"] // type of event: "new_peer", "lost_peer", "message"
+        &["event"] // 事件类型："new_peer"、"lost_peer" 或 "message"。
     )
     .unwrap()
 });
@@ -447,7 +450,7 @@ pub fn shared_mempool_event_inc(event: &'static str) {
     SHARED_MEMPOOL_EVENTS.with_label_values(&[event]).inc();
 }
 
-/// Counter for tracking e2e latency for mempool to process txn submission requests from clients and peers
+/// 跟踪 mempool 处理客户端和 peer 交易提交请求的端到端耗时。
 static PROCESS_TXN_SUBMISSION_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_shared_mempool_request_latency",
@@ -469,7 +472,7 @@ pub fn process_txn_submit_latency_timer_client() -> HistogramTimer {
         .start_timer()
 }
 
-/// Counter for tracking e2e latency for mempool to process get txn by hash requests from clients and peers
+/// 跟踪 mempool 处理按 hash 查询交易请求的端到端耗时。
 static PROCESS_GET_TXN_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_shared_mempool_get_txn_request_latency",
@@ -485,7 +488,7 @@ pub fn process_get_txn_latency_timer_client() -> HistogramTimer {
         .start_timer()
 }
 
-/// Tracks latency of different stages of txn processing (e.g. vm validation, storage read)
+/// 跟踪交易处理拆分阶段耗时，例如 VM 校验、过滤和存储读取。
 pub static PROCESS_TXN_BREAKDOWN_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_mempool_process_txn_breakdown_latency",
@@ -495,7 +498,7 @@ pub static PROCESS_TXN_BREAKDOWN_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking latency for mempool to broadcast to a peer
+/// 跟踪 shared mempool 向单个 peer 执行广播的耗时。
 static SHARED_MEMPOOL_BROADCAST_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_mempool_broadcast_latency",
@@ -511,7 +514,7 @@ pub fn shared_mempool_broadcast_latency(network_id: NetworkId, latency: Duration
         .observe(latency.as_secs_f64());
 }
 
-/// Counter for tracking roundtrip-time from sending a broadcast to receiving ACK for that broadcast
+/// 跟踪从发送 broadcast 到收到对应 ACK 的往返时间。
 pub static SHARED_MEMPOOL_BROADCAST_RTT: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_shared_mempool_broadcast_roundtrip_latency",
@@ -521,7 +524,7 @@ pub static SHARED_MEMPOOL_BROADCAST_RTT: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter tracking number of mempool broadcasts that have not been ACK'ed for
+/// 跟踪已经发送但尚未收到 ACK 的 broadcast 数量。
 static SHARED_MEMPOOL_PENDING_BROADCASTS_COUNT: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "aptos_shared_mempool_pending_broadcasts_count",
@@ -538,7 +541,7 @@ pub fn shared_mempool_pending_broadcasts(peer: &PeerNetworkId) -> IntGauge {
     ])
 }
 
-/// Counter tracking the number of peers that changed priority in shared mempool
+/// 跟踪 shared mempool 中优先级发生变化的 peer 数量。
 pub static SHARED_MEMPOOL_PRIORITY_CHANGE_COUNT: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_shared_mempool_priority_change_count",
@@ -556,8 +559,8 @@ static SHARED_MEMPOOL_TRANSACTIONS_PROCESSED: Lazy<IntCounterVec> = Lazy::new(||
         "aptos_shared_mempool_transactions_processed",
         "Number of transactions received and handled by shared mempool",
         &[
-            "status", // state of transaction processing: "received", "success", status code from failed txn processing
-            "network", // state of transaction processing: "received", "success", status code from failed txn processing
+            "status",  // 交易处理状态："received"、"success" 或失败处理返回的状态码。
+            "network", // 交易来源网络。
         ]
     )
     .unwrap()
@@ -569,7 +572,7 @@ pub fn shared_mempool_transactions_processed_inc(status: &str, network: &str) {
         .inc();
 }
 
-/// Counter for number of transactions in each mempool broadcast sent
+/// 记录每次 mempool broadcast 发出的交易数量。
 static SHARED_MEMPOOL_TRANSACTION_BROADCAST_SIZE: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_shared_mempool_transaction_broadcast",
@@ -585,7 +588,7 @@ pub fn shared_mempool_broadcast_size(network_id: NetworkId, num_txns: usize) {
         .observe(num_txns as f64);
 }
 
-/// Counter for the number and type of broadcast events that shared mempool executes
+/// 记录 shared mempool 执行的 broadcast 事件数量和类型。
 static SHARED_MEMPOOL_BROADCAST_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_shared_mempool_broadcast_events",
@@ -662,7 +665,7 @@ pub static VM_RECONFIG_UPDATE_FAIL_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for failed network sends
+/// 记录网络发送失败次数。
 static NETWORK_SEND_FAIL: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_mempool_network_send_fail_count",
@@ -691,7 +694,7 @@ pub fn unexpected_msg_count_inc(network_id: &NetworkId) {
         .inc();
 }
 
-/// Counter for failed callback response to JSON RPC
+/// 记录响应 JSON RPC 回调失败次数。
 pub static CLIENT_CALLBACK_FAIL: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_mempool_json_rpc_callback_fail_count",
@@ -700,8 +703,7 @@ pub static CLIENT_CALLBACK_FAIL: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for how many ACKs were received with an invalid request_id that this node's mempool
-/// did not send
+/// 记录收到的无效 ACK 数量：其中 `request_id` 并非本节点 mempool 发送过的 broadcast。
 static INVALID_ACK_RECEIVED_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_mempool_unrecognized_ack_received_count",
@@ -717,7 +719,7 @@ pub fn invalid_ack_inc(network_id: NetworkId, label: &'static str) {
         .inc();
 }
 
-/// Counter for number of times a DB read resulted in error
+/// 记录 mempool 读 DB 失败次数。
 pub static DB_ERROR: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_mempool_db_error_count",
@@ -726,8 +728,7 @@ pub static DB_ERROR: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for the current number of active upstream peers mempool can
-/// broadcast to, summed across each of its networks
+/// 记录当前可供 mempool 广播的 active upstream peer 数量，按网络分别统计。
 static ACTIVE_UPSTREAM_PEERS_COUNT: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "aptos_mempool_active_upstream_peers_count",
@@ -741,7 +742,7 @@ pub fn active_upstream_peers(network_id: &NetworkId) -> IntGauge {
     ACTIVE_UPSTREAM_PEERS_COUNT.with_label_values(&[network_id.as_str()])
 }
 
-/// Duration of each run of the event loop.
+/// shared mempool 主事件循环每轮运行耗时。
 pub static MAIN_LOOP: Lazy<DurationHistogram> = Lazy::new(|| {
     DurationHistogram::new(
         register_histogram!(

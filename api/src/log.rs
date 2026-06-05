@@ -21,15 +21,17 @@ const REQUEST_SOURCE_CLIENT_UNKNOWN: &str = "unknown";
 static REQUEST_SOURCE_CLIENT_REGEX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"aptos-[a-zA-Z\-]+/[0-9A-Za-z\.\-]+").unwrap());
 
-/// Extracts trace_id and span_id from the traceparent header (W3C Trace Context format).
-/// Format: version-trace_id-parent_id-trace_flags
-/// Example: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
-/// Returns (trace_id, span_id) if valid, otherwise generates them.
+/// 从 `traceparent` header 提取 `trace_id` 和 `span_id`。
+///
+/// `traceparent` 使用 W3C Trace Context 格式：
+/// `version-trace_id-parent_id-trace_flags`，例如
+/// `00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01`。格式缺失或
+/// 非法时生成本地 fallback ID，保证请求生命周期日志仍可关联。
 fn extract_trace_context(request: &Request) -> (Option<String>, Option<String>) {
-    // First, try to extract from traceparent header
+    // 优先使用客户端传入的 traceparent，便于跨网关/SDK 串联追踪。
     if let Some(traceparent) = request.headers().get(TRACEPARENT) {
         if let Ok(traceparent_str) = traceparent.to_str() {
-            // W3C Trace Context format: version-trace_id-parent_id-trace_flags
+            // W3C Trace Context 格式：version-trace_id-parent_id-trace_flags。
             let parts: Vec<&str> = traceparent_str.split('-').collect();
             if parts.len() == 4 && parts[1].len() == 32 && parts[2].len() == 16 {
                 return (Some(parts[1].to_string()), Some(parts[2].to_string()));
@@ -37,8 +39,8 @@ fn extract_trace_context(request: &Request) -> (Option<String>, Option<String>) 
         }
     }
 
-    // If no traceparent header or invalid format, generate IDs
-    // Use a simple timestamp-based ID as fallback
+    // 没有 traceparent 或格式非法时，用时间戳生成 fallback ID。
+    // 这只用于日志关联，不参与请求正确性或去重。
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -48,9 +50,11 @@ fn extract_trace_context(request: &Request) -> (Option<String>, Option<String>) 
     (Some(trace_id), Some(span_id))
 }
 
-/// Logs information about the request and response if the response status code
-/// is >= 500, to help us debug since this will be an error on our side.
-/// We also do general logging of the status code alone regardless of what it is.
+/// 记录请求/响应日志并更新 API 指标。
+///
+/// 5xx 会以更高优先级采样记录，因为通常代表服务端错误；4xx 更多是接入层解析、
+/// 校验或业务拒绝。这里观察到的是 REST 生命周期的 HTTP 结果，不代表交易最终
+/// 执行、提交或上链结果。
 pub async fn middleware_log<E: Endpoint>(next: E, request: Request) -> Result<Response> {
     let start = std::time::Instant::now();
 
@@ -101,7 +105,7 @@ pub async fn middleware_log<E: Endpoint>(next: E, request: Request) -> Result<Re
         sample!(SampleRate::Duration(Duration::from_secs(1)), debug!(log));
     }
 
-    // Log response statuses generally.
+    // 记录仅按状态码聚合的请求耗时。
     RESPONSE_STATUS
         .with_label_values(&[log.status.to_string().as_str()])
         .observe(elapsed.as_secs_f64());
@@ -111,7 +115,7 @@ pub async fn middleware_log<E: Endpoint>(next: E, request: Request) -> Result<Re
         .map(|operation_id| operation_id.0)
         .unwrap_or("operation_id_not_set");
 
-    // Log response status per-endpoint + method.
+    // 按 endpoint、method 和状态码记录请求耗时。
     HISTOGRAM
         .with_label_values(&[
             log.method.as_str(),
@@ -120,7 +124,7 @@ pub async fn middleware_log<E: Endpoint>(next: E, request: Request) -> Result<Re
         ])
         .observe(elapsed.as_secs_f64());
 
-    // Push a counter based on the request source, sliced up by endpoint + method.
+    // 按 SDK/client 来源、endpoint 和状态码累计请求数。
     REQUEST_SOURCE_CLIENT
         .with_label_values(&[
             determine_request_source_client(&log.aptos_client),
@@ -140,30 +144,25 @@ pub async fn middleware_log<E: Endpoint>(next: E, request: Request) -> Result<Re
     Ok(response)
 }
 
-// Each of our clients includes a header value called X_APTOS_CLIENT that identifies
-// that client. This string follows a particular format: <identifier>/<version>,
-// where <identifier> always starts with `aptos-`. This function ensure this string
-// matches the specified format and returns it if it does. You can see more specifics
-// about how we extract info from the string by looking at the regex we match on.
+// Aptos 客户端会通过 X_APTOS_CLIENT header 标识 SDK/工具来源。约定格式为
+// <identifier>/<version>，其中 <identifier> 以 `aptos-` 开头。这里用 regex
+// 抽取最后一个合法片段，避免把任意 header 内容写入指标 label。
 fn determine_request_source_client(aptos_client: &Option<String>) -> &str {
-    // If the header is not set we can't determine the request source.
+    // header 缺失时无法判断请求来源，统一归类为 unknown。
     let aptos_client = match aptos_client {
         Some(aptos_client) => aptos_client,
         None => return REQUEST_SOURCE_CLIENT_UNKNOWN,
     };
 
-    // If there were no matches, we can't determine the request source. If there are
-    // multiple matches for some reason, instead of logging nothing, we use whatever
-    // value we matched on last.
+    // 没有匹配时归类为 unknown；如果异常地出现多个匹配，使用最后一个合法片段。
     match REQUEST_SOURCE_CLIENT_REGEX.find_iter(aptos_client).last() {
         Some(capture) => capture.as_str(),
         None => REQUEST_SOURCE_CLIENT_UNKNOWN,
     }
 }
 
-// TODO: Figure out how to have certain fields be borrowed, like in the
-// original implementation.
-/// HTTP request log, keeping track of the requests
+// TODO: 研究如何像旧实现一样让部分字段以借用形式保存，减少分配。
+/// HTTP 请求日志结构，记录一次 REST 请求生命周期中的接入信息和响应摘要。
 #[derive(Schema)]
 pub struct HttpRequestLog {
     #[schema(display)]

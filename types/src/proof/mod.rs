@@ -36,7 +36,10 @@ use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 
-/// Verifies that a given `transaction_info` exists in the ledger using provided proof.
+/// 使用给定证明验证 `transaction_info` 是否被指定 `LedgerInfo` 的交易累加器根承诺。
+///
+/// 调用方必须已经信任 `ledger_info`，例如它通过 validator set、waypoint 或更高层状态同步
+/// 流程验证过。这里验证的是交易版本、`TransactionInfo` 哈希和 accumulator proof 的一致性。
 fn verify_transaction_info(
     ledger_info: &LedgerInfo,
     transaction_version: Version,
@@ -67,6 +70,7 @@ pub struct MerkleTreeInternalNode<H> {
 }
 
 impl<H: CryptoHasher> MerkleTreeInternalNode<H> {
+    /// 构造仅用于哈希计算的 Merkle 内部节点。
     pub fn new(left_child: HashValue, right_child: HashValue) -> Self {
         Self {
             left_child,
@@ -89,6 +93,7 @@ pub type TransactionAccumulatorInternalNode = MerkleTreeInternalNode<Transaction
 pub type EventAccumulatorInternalNode = MerkleTreeInternalNode<EventAccumulatorHasher>;
 pub type TestAccumulatorInternalNode = MerkleTreeInternalNode<TestOnlyHasher>;
 
+/// Sparse Merkle Tree 的叶子节点，承诺状态键哈希与状态值哈希。
 #[derive(Clone, Copy, CryptoHasher, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct SparseMerkleLeafNode {
@@ -97,18 +102,22 @@ pub struct SparseMerkleLeafNode {
 }
 
 impl SparseMerkleLeafNode {
+    /// 使用键哈希和值哈希构造叶子。
     pub fn new(key: HashValue, value_hash: HashValue) -> Self {
         SparseMerkleLeafNode { key, value_hash }
     }
 
+    /// 返回叶子中承诺的状态键哈希。
     pub fn key(&self) -> &HashValue {
         &self.key
     }
 
+    /// 返回叶子中承诺的状态值哈希。
     pub fn value_hash(&self) -> &HashValue {
         &self.value_hash
     }
 
+    /// 计算叶子节点哈希。
     pub fn calc_hash(&self) -> HashValue {
         CryptoHash::hash(self)
     }

@@ -26,6 +26,9 @@ use std::{
 };
 
 #[derive(Debug)]
+/// 全局 state key registry 中缓存的条目。
+///
+/// 同一 key 的反序列化结构、物理编码字节和哈希值在这里共享，避免重复编码和哈希计算。
 pub struct Entry {
     pub deserialized: StateKeyInner,
     pub encoded: Bytes,
@@ -68,6 +71,10 @@ impl Drop for Entry {
     }
 }
 
+/// 按两个逻辑 key 分组的弱引用 registry。
+///
+/// registry 只保存 `Weak<Entry>`，因此不会延长 `StateKey` 条目的生命周期；最后一个强引用释放后，
+/// `Drop` 路径会尝试清理对应弱引用。
 pub(crate) struct TwoKeyRegistry<Key1, Key2> {
     inner: RwLock<HashMap<Key1, HashMap<Key2, Weak<Entry>>>>,
 }
@@ -110,8 +117,8 @@ where
         Ref2: Eq + Hash + ToOwned<Owned = Key2> + ?Sized,
         Gen: FnOnce() -> Result<StateKeyInner>,
     {
-        // generate the entry content outside the lock
-        // n.b. construct Entry only when decided to insert to registry, to save on drop
+        // 在锁外生成 entry 内容。
+        // 注意：只有确定要插入 registry 时才构造 Entry，以减少 drop 成本。
         let deserialized = inner_gen()?;
         let encoded = deserialized.encode().expect("Failed to encode StateKey.");
         let hash_value = {
@@ -135,11 +142,11 @@ where
                 },
                 Some(weak) => match weak.upgrade() {
                     Some(entry) => {
-                        // some other thread has added it
+                        // 其他线程已经添加了该条目。
                         entry
                     },
                     None => {
-                        // previous version of this key is being dropped.
+                        // 该 key 的前一个版本正在被 drop。
                         let entry = Entry::new(deserialized, encoded, hash_value);
                         Self::insert_key2(map2, key2.to_owned(), entry)
                     },
@@ -200,12 +207,16 @@ const NUM_TABLE_ITEM_SHARDS: usize = 8;
 const NUM_RAW_SHARDS: usize = 4;
 
 #[derive(Default)]
+/// state key 的全局分片 registry。
+///
+/// resource、module、table item 和 raw key 使用不同分片，既降低锁竞争，也保持各类 key
+/// 的编码/哈希缓存互不混淆。
 pub struct StateKeyRegistry {
     resource_shards: [TwoKeyRegistry<StructTag, AccountAddress>; NUM_RESOURCE_SHARDS],
     resource_group_shards: [TwoKeyRegistry<StructTag, AccountAddress>; NUM_RESOURCE_GROUP_SHARDS],
     module_shards: [TwoKeyRegistry<AccountAddress, Identifier>; NUM_MODULE_SHARDS],
     table_item_shards: [TwoKeyRegistry<TableHandle, Vec<u8>>; NUM_TABLE_ITEM_SHARDS],
-    raw_shards: [TwoKeyRegistry<Vec<u8>, ()>; NUM_RAW_SHARDS], // for tests only
+    raw_shards: [TwoKeyRegistry<Vec<u8>, ()>; NUM_RAW_SHARDS], // 仅用于测试。
 }
 
 impl StateKeyRegistry {

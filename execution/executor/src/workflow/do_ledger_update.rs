@@ -20,6 +20,11 @@ use std::sync::Arc;
 pub struct DoLedgerUpdate;
 
 impl DoLedgerUpdate {
+    /// 基于可提交交易和 state checkpoint 生成 ledger update。
+    ///
+    /// 输入的 `parent_accumulator` 通过 `Arc` 共享给输出，表示本次 append 的父边界；新生成的
+    /// transaction accumulator 只描述本批交易扩展后的内存状态，真正写入数据库仍发生在后续
+    /// commit 阶段。
     pub fn run(
         execution_output: &ExecutionOutput,
         state_checkpoint_output: &StateCheckpointOutput,
@@ -27,13 +32,14 @@ impl DoLedgerUpdate {
     ) -> Result<LedgerUpdateOutput> {
         let _timer = OTHER_TIMERS.timer_with(&["do_ledger_update"]);
 
-        // Assemble `TransactionInfo`s
+        // 逐笔组装 `TransactionInfo`，把交易 hash、写集 hash、事件 root、checkpoint hash、
+        // gas、状态码和辅助信息 hash 固化为 ledger accumulator 的叶子。
         let (transaction_infos, transaction_info_hashes) = Self::assemble_transaction_infos(
             &execution_output.to_commit,
             state_checkpoint_output.state_checkpoint_hashes.clone(),
         );
 
-        // Calculate root hash
+        // 基于父 accumulator 追加本批叶子，得到新的 root hash；这里不修改父对象。
         let transaction_accumulator = Arc::new(parent_accumulator.append(&transaction_info_hashes));
 
         Ok(LedgerUpdateOutput::new(
@@ -57,7 +63,8 @@ impl DoLedgerUpdate {
                 let txn = &to_commit.transactions[i];
                 let txn_output = &to_commit.transaction_outputs[i];
                 let persisted_auxiliary_info = &to_commit.persisted_auxiliary_infos[i];
-                // Use the auxiliary info hash directly from the persisted info
+                // 辅助信息 hash 直接来自持久化辅助信息。`TimestampNotYetAssignedV1` 在这里
+                // 仍未分配最终时间戳，因此不能提前写入 hash。
                 let auxiliary_info_hash = match persisted_auxiliary_info {
                     PersistedAuxiliaryInfo::None => None,
                     PersistedAuxiliaryInfo::V1 { .. } => {

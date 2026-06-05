@@ -42,6 +42,10 @@ impl fmt::Display for SyncOutcome {
     }
 }
 
+/// 根据随 certified node 携带的 LedgerInfo 判断是否切换到 state sync。
+///
+/// 这里的安全边界很窄：只有当 LedgerInfo 超出本地 DAG/执行窗口时才验证其签名并触发同步；
+/// 未触发同步时，certified node 仍会回到常规 DAG 处理路径，由节点证书和 DAG 规则继续校验。
 pub(super) struct StateSyncTrigger {
     epoch_state: Arc<EpochState>,
     ledger_info_provider: Arc<dyn TLedgerInfoProvider>,
@@ -79,7 +83,7 @@ impl StateSyncTrigger {
         Ok(())
     }
 
-    /// This method checks if a state sync is required
+    /// 检查收到的 certified node 是否携带了需要 state sync 的 commit proof。
     pub(super) async fn check(&self, node: CertifiedNodeMessage) -> anyhow::Result<SyncOutcome> {
         let ledger_info_with_sigs = node.ledger_info();
 
@@ -89,7 +93,7 @@ impl StateSyncTrigger {
             return Ok(SyncOutcome::Synced(Some(node)));
         }
 
-        // Only verify the certificate if we need to sync
+        // 只有真正需要同步时才验证 LedgerInfo 签名；否则避免在普通 DAG 快路径上重复开销。
         self.verify_ledger_info(ledger_info_with_sigs)?;
 
         if ledger_info_with_sigs.ledger_info().ends_epoch() {
@@ -105,10 +109,9 @@ impl StateSyncTrigger {
         Ok(SyncOutcome::NeedsSync(node))
     }
 
-    /// Fast forward in the decoupled-execution pipeline if the block exists there
+    /// 如果 commit proof 指向的 anchor 已经在解耦执行流水线中排序，则直接通知 proof 推进。
     async fn notify_commit_proof(&self, ledger_info: &LedgerInfoWithSignatures) {
-        // if the anchor exists between ledger info round and highest ordered round
-        // Note: ledger info round <= highest ordered round
+        // 条件要求 LedgerInfo round 已超过本地 committed anchor，且该 anchor 已在 DAG 中 ordered。
         if self
             .ledger_info_provider
             .get_highest_committed_anchor_round()
@@ -126,8 +129,10 @@ impl StateSyncTrigger {
         }
     }
 
-    /// Check if we're far away from this ledger info and need to sync.
-    /// This ensures that the block referred by the ledger info is not in buffer manager.
+    /// 判断本地是否已落后到无法通过 DAG fetch 补齐。
+    ///
+    /// 返回 true 表示 LedgerInfo 指向的 block 很可能已经不在本地 buffer/window 中，需要走
+    /// execution state sync；返回 false 则继续让常规 DAG 路径处理该 certified node。
     fn need_sync_for_ledger_info(&self, li: &LedgerInfoWithSignatures) -> bool {
         if li.commit_info().round()
             <= self
@@ -138,12 +143,10 @@ impl StateSyncTrigger {
         }
 
         let dag_reader = self.dag_store.read();
-        // check whether if DAG order round is behind the given ledger info committed round
-        // (meaning consensus is behind) or
-        // the local highest committed anchor round is 2*DAG_WINDOW behind the given ledger info round
-        // (meaning execution is behind the DAG window)
+        // 检查两类落后：DAG 最高 round 已明显落后于 LedgerInfo committed round，或本地执行
+        // committed anchor 落后超过 2*DAG_WINDOW。
 
-        // fetch can't work since nodes are garbage collected
+        // 此时依赖 fetch 已不可靠，因为缺失节点可能已经被对端垃圾回收。
         dag_reader.is_empty()
             || dag_reader.highest_round() + 1 + self.dag_window_size_config
                 < li.commit_info().round()
@@ -155,6 +158,10 @@ impl StateSyncTrigger {
     }
 }
 
+/// 执行 DAG state sync 的适配器。
+///
+/// 它创建一个临时 `DagStore` 承接远端 fetch 结果，随后让 execution client 同步到目标
+/// LedgerInfo。同步成功后返回临时 store 的内部值，调用方再决定如何替换当前 DAG 状态。
 pub(super) struct DagStateSynchronizer {
     epoch_state: Arc<EpochState>,
     time_service: TimeService,
@@ -203,10 +210,9 @@ impl DagStateSynchronizer {
             );
         }
 
-        // TODO: there is a case where DAG fetches missing nodes in window and a crash happens and when we restart,
-        // we end up with a gap between the DAG and we need to be smart enough to clean up the DAG before the gap.
+        // TODO: 如果 fetch 缺失窗口内节点后 crash，重启可能留下 DAG gap；后续需要在 gap 前清理。
 
-        // Create a new DAG store and Fetch blocks
+        // 创建临时 DAG store，并从目标 certified node 往回 fetch 窗口内节点。
         let target_round = node.round();
         let start_round = commit_li
             .commit_info()
@@ -234,7 +240,9 @@ impl DagStateSynchronizer {
         (request, responders, sync_dag_store)
     }
 
-    /// Note: Assumes that the sync checks have been done
+    /// 执行 fetch 和 execution sync。
+    ///
+    /// 前置条件：调用方已经通过 `StateSyncTrigger` 判定需要同步并验证目标 LedgerInfo。
     pub async fn sync_dag_to(
         &self,
         dag_fetcher: impl TDagFetcher,
@@ -262,6 +270,10 @@ impl DagStateSynchronizer {
     }
 }
 
+/// state sync 期间的 DAG RPC 过滤器。
+///
+/// 同步模式只缓存当前目标窗口内的 certified node；过旧消息被丢弃，远超目标窗口的新
+/// certified node 会返回给调用方以取消当前同步并重新评估更高目标。
 pub(crate) struct SyncModeMessageHandler {
     epoch_state: Arc<EpochState>,
     start_round: Round,

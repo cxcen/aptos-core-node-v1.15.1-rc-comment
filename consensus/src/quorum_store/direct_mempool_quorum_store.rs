@@ -24,6 +24,8 @@ use std::{
 use tokio::time::timeout;
 
 pub struct DirectMempoolQuorumStore {
+    /// consensus 侧的 payload request 入口。Direct mempool 模式绕过 ProofOfStore，
+    /// 请求边界只由 max txns/bytes 和 `PayloadFilter::DirectMempool` 决定。
     consensus_receiver: Receiver<GetPayloadCommand>,
     mempool_sender: Sender<QuorumStoreRequest>,
     mempool_txn_pull_timeout_ms: u64,
@@ -50,6 +52,8 @@ impl DirectMempoolQuorumStore {
         exclude_txns: Vec<TransactionSummary>,
     ) -> Result<Vec<SignedTransaction>, anyhow::Error> {
         let (callback, callback_rcv) = oneshot::channel();
+        // Direct mempool 模式没有 batch digest；过滤条件以 txn summary 传给 mempool，
+        // 由 mempool 排除已在 proposal/执行中的交易。
         let exclude_txns: BTreeMap<_, _> = exclude_txns
             .into_iter()
             .map(|txn| (txn, TransactionInProgress::new(0)))
@@ -98,6 +102,8 @@ impl DirectMempoolQuorumStore {
         let exclude_txns = match payload_filter {
             PayloadFilter::DirectMempool(exclude_txns) => exclude_txns,
             PayloadFilter::InQuorumStore(_) => {
+                // DirectMempoolQuorumStore 只服务 direct mempool payload；
+                // quorum-store payload filter 必须在上层路由到 QS payload manager。
                 unreachable!("Unknown payload_filter: {}", payload_filter)
             },
             PayloadFilter::Empty => Vec::new(),

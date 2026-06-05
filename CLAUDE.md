@@ -1,119 +1,81 @@
-# CLAUDE.md
+# Aptos Developer Documentation
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+> Developer documentation for the Aptos blockchain — Move smart contracts, SDKs, APIs, indexer, node operations, and AI tools.
 
-**Aptos CLI releases:** See `.cursor/skills/aptos-cli-release/SKILL.md` for version bumps and `crates/aptos/CHANGELOG.md` updates.
+Canonical site: https://aptos.dev
+Sitemap: https://aptos.dev/sitemap-index.xml
 
-## Project Overview
+This file is a compact router for LLMs and coding agents. It highlights the most useful Aptos docs first, while the full corpus remains available separately.
 
-Aptos Core is a layer 1 blockchain written primarily in Rust with Move smart contracts. It's a production-grade system with 200+ workspace crates organized into major subsystems: consensus, execution, storage, network, mempool, API, and Move VM.
+Machine-readable documentation:
+- [Curated low-token docs](https://aptos.dev/llms-small.txt): concise Aptos reference for agents and IDE assistants.
+- [Full documentation corpus](https://aptos.dev/llms-full.txt): complete rendered Aptos documentation for large-context ingestion.
 
-## Essential Commands
+Structured API assets (non-Markdown):
+- [Aptos Fullnode OpenAPI 3 spec](https://aptos.dev/aptos-spec.json): OpenAPI document for the node REST API (accounts, transactions, view functions, events).
+- [REST API reference (HTML)](https://aptos.dev/rest-api): browsable docs generated from the same spec on this site.
 
-### Build & Check
-```bash
-cargo build -p <package>           # Build a single package
-cargo check -p <package>           # Quick compile check (faster than build)
-cargo build --profile performance  # Optimized build with LTO
-```
+Agent tooling and canonical sources:
+- [Aptos MCP on npm](https://www.npmjs.com/package/@aptos-labs/aptos-mcp): run `npx @aptos-labs/aptos-mcp` to give IDEs on-chain queries, REST helpers, and Move tooling.
+- [Aptos Agent Skills](https://github.com/aptos-labs/aptos-agent-skills): installable skills for Move, TypeScript SDK, and dApp scaffolding.
+- [AI tools hub](https://aptos.dev/build/ai.md): MCP setup, Agent Skills, and LLMs.txt usage on one page (Markdown).
+- [Aptos Labs on GitHub](https://github.com/aptos-labs): official SDKs, tools, and sample code.
+- [Aptos Explorer](https://explorer.aptoslabs.com/): look up accounts, transactions, validators, and network health.
+- [Aptos standards (AIPs)](https://aptos.dev/build/smart-contracts/aptos-standards.md): tokens, naming, and other Aptos Improvement Proposal standards.
+- [Indexer GraphQL reference](https://aptos.dev/build/indexer/indexer-api/indexer-reference.md): schema-oriented reference for historical on-chain data (pairs with REST OpenAPI above).
 
-### Testing
-```bash
-cargo test -p <package>                    # Test a single package
-cargo test -p <package> -- <test_name>     # Run a specific test
-cargo test -p aptos-framework              # Framework tests
-cargo test -p smoke-test                   # E2E smoke tests
-cargo test -p e2e-move-tests               # Move e2e tests
-```
+Markdown access:
+- Documentation pages are available as rendered Markdown by appending `.md` to the canonical page URL.
+- Example: https://aptos.dev/build/guides/first-transaction -> https://aptos.dev/build/guides/first-transaction.md
 
-### Linting & Formatting
-```bash
-./scripts/rust_lint.sh              # Full lint (clippy + fmt + sort + machete)
-./scripts/rust_lint.sh --check      # Check-only mode for CI
-cargo xclippy                       # Just clippy
-cargo +nightly fmt                  # Just formatting
-```
+## Start Here
 
-### Move Framework Changes
-After modifying Move code in `aptos-move/framework/`:
-```bash
-cargo build -p aptos-cached-packages   # REQUIRED: rebuild cached packages
-```
+- [Get Started Building on Aptos](https://aptos.dev/build/get-started.md): Learn how to build on Aptos with smart contracts, indexer queries, SDKs, APIs, and comprehensive developer resources
+- [Ethereum to Aptos Migration Guide](https://aptos.dev/build/get-started/ethereum-cheatsheet.md): Comprehensive comparison and migration guide for Ethereum developers transitioning to Aptos blockchain development
+- [Your First Transaction](https://aptos.dev/build/guides/first-transaction.md): Create and submit your first transaction on Aptos blockchain - transfer coins between accounts with TypeScript and Python examples.
+- [Your First Move Module](https://aptos.dev/build/guides/first-move-module.md): Learn to compile, test, publish, and interact with Move smart contracts on Aptos blockchain from setup to deployment.
+- [Accounts](https://aptos.dev/network/blockchain/accounts.md): Understand Aptos accounts, their addresses, authentication schemes, key rotation, sequence numbers, and how they control assets and resources on-chain.
+- [Transactions and States](https://aptos.dev/network/blockchain/txns-states.md): Understand how transactions modify the blockchain state on Aptos, including transaction types, execution states, and the versioned database model.
+- [SDKs Overview](https://aptos.dev/build/sdks.md): Comprehensive software development kits for building on Aptos blockchain in TypeScript, Python, Go, Rust, C#, C++, Unity and more languages
+- [Aptos CLI – Install, Setup, and Use the Command-Line Interface](https://aptos.dev/build/cli.md): Learn how to install, configure, and use the Aptos CLI to compile Move contracts, interact with the blockchain, run a local network, and manage nodes.
 
-### Development Setup
-```bash
-./scripts/dev_setup.sh              # Install all build dependencies
-./scripts/dev_setup.sh -y           # Include Move Prover tools (z3, boogie)
-```
+## Smart Contracts
 
-## Architecture Overview
+- [Smart Contracts](https://aptos.dev/build/smart-contracts.md): Learn to write secure, efficient smart contracts on Aptos using the Move programming language with examples, tutorials, and developer resources
+- [The Move Book](https://aptos.dev/build/smart-contracts/book.md): Learn about book in Move programming language for Aptos smart contract development.
+- [Building with Objects](https://aptos.dev/build/smart-contracts/objects.md): Learn about objects for Aptos Objects in smart contract development.
+- [Randomness API](https://aptos.dev/build/smart-contracts/randomness.md): Learn about randomness for Move smart contract development on Aptos blockchain.
 
-### Core Transaction Flow
-1. **API Layer** (`api/`) - REST endpoints receive transactions
-2. **Mempool** (`mempool/`) - Transaction validation and ordering
-3. **Consensus** (`consensus/`) - Byzantine fault-tolerant ordering
-4. **Execution** (`execution/`) - Orchestrates VM execution
-5. **Block Executor** (`aptos-move/block-executor/`) - Parallel execution via Block-STM
-6. **Move** (`third_party/move/`) - Executes Move bytecode, Compiles Move, Verifies Move
-7. **Storage** (`storage/`) - Persistent state (JellyfishMerkleTree)
-8. **State Sync** (`state-sync/`) - Blockchain synchronization
+## APIs And Data
 
-### Move Framework Stack
-- `aptos-move/framework/move-stdlib/` - Core Move stdlib
-- `aptos-move/framework/aptos-stdlib/` - Aptos-specific stdlib
-- `aptos-move/framework/aptos-framework/` - Core chain modules (coin, account, staking)
-- `aptos-move/framework/aptos-token-objects/` - NFT standards
+- [Aptos APIs](https://aptos.dev/build/apis.md): Access the Aptos blockchain through various APIs including REST API, GraphQL, and specialized endpoints for different use cases
+- [Fullnode REST API](https://aptos.dev/build/apis/fullnode-rest-api.md): Low-level REST API for reading state, submitting transactions, and simulating operations on the Aptos blockchain
+- [Exchange Integration Guide](https://aptos.dev/build/guides/exchanges.md): Comprehensive guide for integrating Aptos and its assets into cryptocurrency exchanges with balance tracking and testing.
+- [Indexer API Access](https://aptos.dev/build/indexer/indexer-api.md): Access Aptos Indexer GraphQL API for historical data, transactions, fungible assets, and tokens with SDK integration and direct endpoints
+- [Indexer API Reference](https://aptos.dev/build/indexer/indexer-api/indexer-reference.md): Complete GraphQL API reference for Aptos Indexer with table schemas, query examples, and field documentation for tokens and accounts
+- [Transaction Stream Service](https://aptos.dev/build/indexer/txn-stream.md): Real-time transaction streaming service for Aptos blockchain data, supporting both Aptos-hosted and self-hosted deployment options
 
-### Key Crates
-- `aptos-types` - Core type definitions used everywhere
-- `aptos-vm` - VM integration and transaction execution
-- `aptos-crypto` - Cryptographic primitives (security-critical)
-- `aptos-api-types` - API request/response types
+## SDKs
 
-## Safety-Critical Code
+- [TypeScript SDK](https://aptos.dev/build/sdks/ts-sdk.md): Official TypeScript SDK for building applications on Aptos - the most comprehensive and up-to-date SDK
 
-These directories require extra care and should not be modified without explicit approval:
-- `consensus/safety-rules/` - Byzantine fault tolerance
-- `crates/aptos-crypto/` - Cryptographic implementations
-- `secure/` - Security-critical modules
-- `keyless/` - Keyless authentication
+## Advanced Topics
 
-## Commit Message Format
+- [Sponsored Transactions](https://aptos.dev/build/guides/sponsored-transactions.md): Allow applications to pay transaction fees for users, simplifying onboarding by removing the need for gas tokens.
+- [Orderless Transactions](https://aptos.dev/build/guides/orderless-transactions.md): Execute transactions out of order for multi-machine signing scenarios while maintaining replay protection and security.
+- [Aptos Keyless](https://aptos.dev/build/guides/aptos-keyless.md): Integrate Keyless accounts for seamless user onboarding using social logins instead of traditional private key management.
+- [Transaction Management](https://aptos.dev/build/guides/transaction-management.md): Build scalable transaction management systems on Aptos with proper account handling and sequence number management.
 
-```
-[area] Brief description (50 char max)
+## AI Tooling
 
-Detailed explanation of why, not what.
+- [AI Tools for Aptos Development](https://aptos.dev/build/ai.md): Use AI tools like Claude, Cursor, and GitHub Copilot to build on Aptos faster. Access the Aptos MCP server and LLMs.txt documentation feeds.
+- [Aptos Model Context Protocol (MCP)](https://aptos.dev/build/ai/aptos-mcp.md): Learn how to use the Aptos MCP server to build applications with AI tools like Cursor and Claude Code
+- [LLMs.txt](https://aptos.dev/llms-txt.md): How to get tools like Cursor, GitHub Copilot, ChatGPT, and Claude to understand Aptos documentation.
 
-Areas: consensus, mempool, network, storage, execution, vm, framework, api, cli, crypto, types
-```
+## Nodes And Operations
 
-## Common Patterns
-
-### Test Organization
-- Unit tests: `#[cfg(test)] mod tests { ... }` in source files
-- Integration tests: `<crate>/tests/` directories
-- Move tests: `#[test]` attributes in `.move` files
-
-### Error Handling
-- Prefer thiserror / anyhow `Result` for error handling
-- Use `expect()` over `unwrap()` with descriptive messages
-- Use checked arithmetic (`checked_add`, `saturating_sub`, etc.)
-- Infallible locks via `aptos-infallible` crate
-
-### Pattern Matching
-- Always use exhaustive `match` — never use a wildcard `_` arm to silence new enum variants
-
-### Conditional Test Code
-```rust
-#[cfg(any(test, feature = "fuzzing"))]
-fn test_helper() { ... }
-```
-
-## Move Coding Conventions
-
-- Struct names: CamlCase (`OrderedMap`)
-- Module names: snake_case (`ordered_map`)
-- Function names: snake_case (`register_currency`)
-- Constants: UPPER_SNAKE_CASE (`TREASURY_ADDRESS`)
-- Import types at top-level, use functions qualified by module
+- [Aptos Network Nodes](https://aptos.dev/network/nodes.md): Learn about validator nodes, validator fullnodes, and public fullnodes that power the Aptos network
+- [Run a Public Fullnode](https://aptos.dev/network/nodes/full-node.md): Deploy and operate your own public fullnode (PFN) to synchronize with the Aptos blockchain and stay up-to-date with the latest state.
+- [Run a Validator and VFN](https://aptos.dev/network/nodes/validator-node.md): Learn how to participate in the Aptos consensus protocol by deploying and running a validator node and validator fullnode (VFN) with step-by-step guidance.
+- [Latest Aptos Releases](https://aptos.dev/network/releases.md): Find the latest Aptos releases for mainnet, testnet, and devnet with their corresponding GitHub branches
+- [Aptos Glossary](https://aptos.dev/network/glossary.md): Comprehensive glossary of terms and concepts used throughout the Aptos ecosystem and documentation

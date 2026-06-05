@@ -10,6 +10,7 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// `0x1::fungible_asset::ConcurrentSupply` Move 资源的 Rust 表示。
 pub struct ConcurrentSupplyResource {
     pub current: AggregatorResource<u128>,
 }

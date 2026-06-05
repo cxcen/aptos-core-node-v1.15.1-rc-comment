@@ -1,30 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! The ConnectivityManager actor is responsible for ensuring that we are
-//! connected to a node if and only if it is an eligible node.
-//!
-//! A list of eligible nodes is received at initialization, and updates are
-//! received on changes to system membership. In our current system design, the
-//! Consensus actor informs the ConnectivityManager of eligible nodes.
-//!
-//! Different discovery sources notify the ConnectivityManager of updates to
-//! peers' addresses. Currently, there are 2 discovery sources (ordered by
-//! decreasing dial priority, i.e., first is highest priority):
-//!
-//! 1. Onchain discovery protocol
-//! 2. Seed peers from config
-//!
-//! In other words, if a we have some addresses discovered via onchain discovery
-//! and some seed addresses from our local config, we will try the onchain
-//! discovery addresses first and the local seed addresses after.
-//!
-//! When dialing a peer with a given list of addresses, we attempt each address
-//! in order with a capped exponential backoff delay until we eventually connect
-//! to the peer. The backoff is capped since, for validators specifically, it is
-//! absolutely important that we maintain connectivity with all peers and heal
-//! any partitions asap, as we aren't currently gossiping consensus messages or
-//! using a relay protocol.
+//! ConnectivityManager 根据 discovery 输出、静态种子、可信对端集合和当前连接状态，决定
+//! 哪些对端需要拨号、保留或断开。validator 网络通常只接受可信 validator/fullnode 对端，
+//! public fullnode 网络则可能允许更开放的发现来源；这些差异通过 `NetworkContext`、
+//! `AccessControlPolicy` 和 `PeerRole` 进入选择逻辑。
+//! 本 actor 只下发连接请求和断连请求，不拥有套接字；PeerManager 通过连接通知回写状态，
+//! 因此 shutdown、重试退避和 pending dial 的清理都必须保持幂等。
 
 use crate::{
     application::storage::PeersAndMetadata,
@@ -72,70 +54,66 @@ mod selection;
 #[cfg(test)]
 mod test;
 
-/// In addition to the backoff strategy, we also add some small random jitter to
-/// the delay before each dial. This jitter helps reduce the probability of
-/// simultaneous dials, especially in non-production environments where most nodes
-/// are spun up around the same time. Similarly, it smears the dials out in time
-/// to avoid spiky load / thundering herd issues where all dial requests happen
-/// around the same time at startup.
+/// 除退避策略外，每次拨号前额外加入的小随机抖动。
+///
+/// 该抖动降低节点同时启动时集中拨号的概率，避免 startup 阶段出现 thundering herd 或
+/// 连接请求尖峰。
 const MAX_CONNECTION_DELAY_JITTER: Duration = Duration::from_millis(100);
 
-/// The maximum amount of time to wait before timing out a connection attempt.
-/// This should be relatively small to avoid blocking dials for too long.
+/// 单次连接尝试的最大超时时间；保持较小值可以避免拨号任务长时间占用。
 const MAX_CONNECTION_TIMEOUT_SECS: u64 = 2;
 
-/// The maximum number of socket addresses to ping for a single address
+/// 对单个网络地址最多尝试 ping 的 socket 地址数量。
 const MAX_SOCKET_ADDRESSES_TO_PING: usize = 2;
 
-/// The amount of time to try other peers until dialing this peer again.
+/// 再次拨打同一 peer 前至少等待的时间。
 ///
-/// It's currently set to 5 minutes to ensure rotation through all (or most) peers
+/// 当前设为 5 分钟，用于在重试同一 peer 前尽量轮转到其他 peers。
 const TRY_DIAL_BACKOFF_TIME: Duration = Duration::from_secs(300);
 
-/// The ConnectivityManager actor.
+/// ConnectivityManager actor。
+///
+/// 该 actor 只维护发现到的 peer、pending dial 和已连接状态，并把拨号/断连请求交给
+/// PeerManager；它不直接拥有 socket。
 pub struct ConnectivityManager<TBackoff> {
     network_context: NetworkContext,
-    /// A handle to a time service for easily mocking time-related operations.
+    /// 时间服务句柄，便于测试中 mock tick、sleep 和 interval。
     time_service: TimeService,
-    /// Peers and metadata
+    /// 全局 peers/metadata 容器，用于读写 trusted peer set 和连接 metadata。
     peers_and_metadata: Arc<PeersAndMetadata>,
-    /// PeerId and address of remote peers to which this peer is connected.
+    /// 当前已经连接的远端 peer id 及其连接 metadata。
     connected: HashMap<PeerId, ConnectionMetadata>,
-    /// All information about peers from discovery sources.
+    /// 从 discovery 来源聚合出的全部 peer 信息。
     discovered_peers: Arc<RwLock<DiscoveredPeerSet>>,
-    /// Channel to send connection requests to PeerManager.
+    /// 发送给 PeerManager 的连接请求通道。
     connection_reqs_tx: ConnectionRequestSender,
-    /// Channel to receive notifications from PeerManager.
+    /// 从 PeerManager 接收连接状态通知的通道。
     connection_notifs_rx: conn_notifs_channel::Receiver,
-    /// Channel over which we receive requests from other actors.
+    /// 接收其他 actor 发来的 connectivity 请求。
     requests_rx: aptos_channels::Receiver<ConnectivityRequest>,
-    /// Peers queued to be dialed, potentially with some delay. The dial can be canceled by
-    /// sending over (or dropping) the associated oneshot sender.
+    /// 已排队等待拨号的 peers；通过对应 oneshot sender 可取消该 dial。
     dial_queue: HashMap<PeerId, oneshot::Sender<()>>,
-    /// The state of any currently executing dials. Used to keep track of what
-    /// the next dial delay and dial address should be for a given peer.
+    /// 正在执行或等待执行的 dial 状态，用于计算下一次延迟和地址轮转位置。
     dial_states: HashMap<PeerId, DialState<TBackoff>>,
-    /// Trigger connectivity checks every interval.
+    /// 触发 connectivity check 的周期。
     connectivity_check_interval: Duration,
-    /// Backoff strategy.
+    /// 用于失败后重试的退避策略。
     backoff_strategy: TBackoff,
-    /// Maximum delay b/w 2 consecutive attempts to connect with a disconnected peer.
+    /// 同一断连 peer 两次连续拨号之间允许的最大延迟。
     max_delay: Duration,
-    /// A local counter incremented on receiving an incoming message. Printing this in debugging
-    /// allows for easy debugging.
+    /// 本地事件计数器，仅用于调试日志关联。
     event_id: u32,
-    /// A way to limit the number of connected peers by outgoing dials.
+    /// 对主动拨出的连接数量限制；不限制入站连接。
     outbound_connection_limit: Option<usize>,
-    /// Whether we are using mutual authentication or not
+    /// 是否使用 mutual authentication。
     mutual_authentication: bool,
-    /// Whether or not to enable latency aware peer dialing
+    /// 是否启用基于延迟的 peer 拨号选择。
     enable_latency_aware_dialing: bool,
-    /// Access control policy for peer connections
+    /// peer 连接的访问控制策略。
     access_control_policy: Option<Arc<AccessControlPolicy>>,
 }
 
-/// Different sources for peer addresses, ordered by priority (Onchain=highest,
-/// Config=lowest).
+/// peer 地址的 discovery 来源，按优先级排序：on-chain 最高，config 最低。
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, Hash, PartialEq, Ord, PartialOrd, NumVariants, Serialize)]
 pub enum DiscoverySource {
@@ -162,15 +140,15 @@ impl fmt::Display for DiscoverySource {
     }
 }
 
-/// Requests received by the [`ConnectivityManager`] manager actor from upstream modules.
+/// 上游模块发送给 `ConnectivityManager` actor 的请求。
 #[derive(Debug, Serialize)]
 pub enum ConnectivityRequest {
-    /// Update set of discovered peers and associated info
+    /// 更新指定来源发现到的 peer set。
     UpdateDiscoveredPeers(DiscoverySource, PeerSet),
-    /// Gets current size of connected peers. This is useful in tests.
+    /// 获取当前已连接 peer 数量，主要用于测试。
     #[serde(skip)]
     GetConnectedSize(oneshot::Sender<usize>),
-    /// Gets current size of dial queue. This is useful in tests.
+    /// 获取当前 dial queue 大小，主要用于测试。
     #[serde(skip)]
     GetDialQueueSize(oneshot::Sender<usize>),
 }
@@ -182,13 +160,12 @@ struct DiscoveredPeerSet {
 
 impl DiscoveredPeerSet {
     #[cfg(test)]
-    /// Creates a new discovered peer set from the
-    /// specified peer set. This is used for testing.
+    /// 从指定 peer set 构造 discovered peer set，供测试直接设置内部状态。
     pub fn new_from_peer_set(peer_set: HashMap<PeerId, DiscoveredPeer>) -> Self {
         Self { peer_set }
     }
 
-    /// Gets the eligible peers from the discovered peer set
+    /// 返回 discovered set 中满足基本 eligibility 条件的 peers。
     fn get_eligible_peers(&self) -> PeerSet {
         self.peer_set
             .iter()
@@ -197,7 +174,7 @@ impl DiscoveredPeerSet {
             .collect()
     }
 
-    /// Removes the specified peer from the set if the state is empty
+    /// 如果指定 peer 已经没有地址和公钥状态，则从集合中移除。
     fn remove_peer_if_empty(&mut self, peer_id: &PeerId) {
         if let Entry::Occupied(entry) = self.peer_set.entry(*peer_id) {
             if entry.get().is_empty() {
@@ -206,14 +183,14 @@ impl DiscoveredPeerSet {
         }
     }
 
-    /// Updates the last dial time for the specified peer (if one was found)
+    /// 更新指定 peer 最近一次被尝试拨号的时间。
     fn update_last_dial_time(&mut self, peer_id: &PeerId) {
         if let Some(discovered_peer) = self.peer_set.get_mut(peer_id) {
             discovered_peer.update_last_dial_time()
         }
     }
 
-    /// Returns the ping latency for the specified peer (if one was found)
+    /// 返回指定 peer 的 ping latency，未知 peer 或尚未测量时返回 None。
     fn get_ping_latency_secs(&self, peer_id: &PeerId) -> Option<f64> {
         if let Some(discovered_peer) = self.peer_set.get(peer_id) {
             discovered_peer.ping_latency_secs
@@ -222,7 +199,7 @@ impl DiscoveredPeerSet {
         }
     }
 
-    /// Updates the ping latency for the specified peer (if one was found)
+    /// 更新指定 peer 的 ping latency。
     fn update_ping_latency_secs(&mut self, peer_id: &PeerId, latency_secs: f64) {
         if let Some(discovered_peer) = self.peer_set.get_mut(peer_id) {
             discovered_peer.set_ping_latency_secs(latency_secs)
@@ -230,15 +207,18 @@ impl DiscoveredPeerSet {
     }
 }
 
-/// Represents all the information for a discovered peer
+/// discovered peer 的聚合信息。
+///
+/// 地址和公钥按 discovery 来源分桶保存，`last_dial_time` 用于退避/轮转，`ping_latency_secs`
+/// 用于 latency-aware 拨号选择。
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct DiscoveredPeer {
     role: PeerRole,
     addrs: Addresses,
     keys: PublicKeys,
-    /// The last time the node was dialed
+    /// 最近一次尝试连接该节点的时间。
     last_dial_time: SystemTime,
-    /// The calculated peer ping latency (secs)
+    /// 已测得的 peer ping latency，单位为秒。
     ping_latency_secs: Option<f64>,
 }
 
@@ -253,32 +233,32 @@ impl DiscoveredPeer {
         }
     }
 
-    /// Peers without keys are not able to be mutually authenticated to
+    /// 没有公钥的 peer 无法完成 mutual authentication，因此不可作为 eligible peer。
     pub fn is_eligible(&self) -> bool {
         !self.keys.is_empty()
     }
 
-    /// Peers without addresses can't be dialed to
+    /// 没有地址的 peer 无法被主动拨号。
     pub fn is_eligible_to_be_dialed(&self) -> bool {
         self.is_eligible() && !self.addrs.is_empty()
     }
 
-    /// Returns true iff the peer's addresses and keys are empty
+    /// 当该 peer 的地址和公钥都为空时返回 true。
     pub fn is_empty(&self) -> bool {
         self.addrs.is_empty() && self.keys.is_empty()
     }
 
-    /// Updates the last time we tried to connect to this node
+    /// 更新最近一次尝试连接该节点的时间。
     pub fn update_last_dial_time(&mut self) {
         self.last_dial_time = SystemTime::now();
     }
 
-    /// Updates the ping latency for this peer
+    /// 更新该 peer 的 ping latency。
     pub fn set_ping_latency_secs(&mut self, latency_secs: f64) {
         self.ping_latency_secs = Some(latency_secs);
     }
 
-    /// Based on input, backoff on amount of time to dial a peer again
+    /// 根据退避窗口判断该 peer 是否刚被拨打过。
     pub fn has_dialed_recently(&self) -> bool {
         if let Ok(duration_since_last_dial) = self.last_dial_time.elapsed() {
             duration_since_last_dial < TRY_DIAL_BACKOFF_TIME
@@ -292,8 +272,7 @@ impl PartialOrd for DiscoveredPeer {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         let self_dialed_recently = self.has_dialed_recently();
         let other_dialed_recently = other.has_dialed_recently();
-
-        // Less recently dialed is prioritized over recently dialed
+        // 更久未拨打过的 peer 优先于最近拨打过的 peer。
         if !self_dialed_recently && other_dialed_recently {
             Some(Ordering::Less)
         } else if self_dialed_recently && !other_dialed_recently {
@@ -310,13 +289,11 @@ impl From<&DiscoveredPeer> for Peer {
     }
 }
 
-/// A set of `NetworkAddress`'s for a single peer, bucketed by DiscoverySource in
-/// priority order.
+/// 单个 peer 的网络地址集合，按 `DiscoverySource` 优先级分桶保存。
 #[derive(Clone, Default, PartialEq, Serialize)]
 struct Addresses([Vec<NetworkAddress>; DiscoverySource::NUM_VARIANTS]);
 
-/// Sets of `x25519::PublicKey`s for a single peer, bucketed by DiscoverySource
-/// in priority order.
+/// 单个 peer 的 x25519 public keys 集合，按 `DiscoverySource` 优先级分桶保存。
 #[derive(Clone, Default, PartialEq, Serialize)]
 struct PublicKeys([HashSet<x25519::PublicKey>; DiscoverySource::NUM_VARIANTS]);
 
@@ -327,14 +304,12 @@ enum DialResult {
     Failed(PeerManagerError),
 }
 
-/// The state needed to compute the next dial delay and dial addr for a given
-/// peer.
+/// 为指定 peer 计算下一次 dial delay 和 dial address 所需的状态。
 #[derive(Debug, Clone)]
 struct DialState<TBackoff> {
-    /// The current state of this peer's backoff delay.
+    /// 该 peer 当前的退避状态。
     backoff: TBackoff,
-    /// The index of the next address to dial. Index of an address in the `DiscoveredPeer`'s
-    /// `addrs` entry.
+    /// 下一次要拨打的地址下标，对应 `DiscoveredPeer` 的地址集合。
     addr_idx: usize,
 }
 
@@ -346,7 +321,7 @@ impl<TBackoff> ConnectivityManager<TBackoff>
 where
     TBackoff: Iterator<Item = Duration> + Clone,
 {
-    /// Creates a new instance of the [`ConnectivityManager`] actor.
+    /// 创建新的 `ConnectivityManager` actor 实例。
     pub fn new(
         network_context: NetworkContext,
         time_service: TimeService,
@@ -363,7 +338,7 @@ where
         enable_latency_aware_dialing: bool,
         access_control_policy: Option<Arc<AccessControlPolicy>>,
     ) -> Self {
-        // Verify that the trusted peers set exists and that it is empty
+        // 确认当前 network 的 trusted peer set 已存在且初始为空。
         let trusted_peers = peers_and_metadata
             .get_trusted_peers(&network_context.network_id())
             .unwrap_or_else(|error| {
@@ -400,28 +375,25 @@ where
             enable_latency_aware_dialing,
             access_control_policy,
         };
-
-        // Set the initial seed config addresses and public keys
+        // 用 seed config 初始化发现到的地址和公钥。
         connmgr.handle_update_discovered_peers(DiscoverySource::Config, seeds);
         connmgr
     }
 
-    /// Checks if a peer is allowed based on the access control policy
+    /// 根据访问控制策略判断 peer 是否允许连接。
     fn is_peer_allowed(&self, peer_id: &PeerId) -> bool {
         match &self.access_control_policy {
             Some(access_control_policy) => access_control_policy.is_peer_allowed(peer_id),
-            None => true, // Allow all peers by default
+            None => true, // 默认允许所有 peer。
         }
     }
 
-    /// Starts the [`ConnectivityManager`] actor.
+    /// 启动 `ConnectivityManager` actor 主循环。
     pub async fn start(mut self) {
-        // The ConnectivityManager actor is interested in 3 kinds of events:
-        // 1. Ticks to trigger connecitvity check. These are implemented using a clock based
-        //    trigger in production.
-        // 2. Incoming requests to connect or disconnect with a peer.
-        // 3. Notifications from PeerManager when we establish a new connection or lose an existing
-        //    connection with a peer.
+        // ConnectivityManager 关心三类事件：
+        // 1. 周期性 tick，用来触发 connectivity check；
+        // 2. 其他 actor 发来的连接/断连请求；
+        // 3. PeerManager 发送的新连接或连接丢失通知。
         let mut pending_dials = FuturesUnordered::new();
 
         let ticker = self.time_service.interval(self.connectivity_check_interval);
@@ -442,8 +414,7 @@ where
                     self.handle_request(req);
                 },
                 maybe_notif = self.connection_notifs_rx.next() => {
-                    // Shutdown the connectivity manager when the PeerManager
-                    // shuts down.
+                    // PeerManager 关闭时也关闭 ConnectivityManager。
                     match maybe_notif {
                         Some(notif) => {
                             self.handle_control_notification(notif);
@@ -470,8 +441,7 @@ where
         );
     }
 
-    /// Returns the trusted peers for the current network context.
-    /// If no set exists, an error is logged and None is returned.
+    /// 返回当前 network context 的 trusted peers；缺失时记录错误并返回 None。
     fn get_trusted_peers(&self) -> Option<PeerSet> {
         let network_id = self.network_context.network_id();
         match self.peers_and_metadata.get_trusted_peers(&network_id) {
@@ -488,21 +458,15 @@ where
         }
     }
 
-    /// Disconnect from all peers that are no longer eligible.
-    ///
-    /// For instance, a validator might leave the validator set after a
-    /// reconfiguration. If we are currently connected to this validator, calling
-    /// this function will close our connection to it.
+    /// 关闭已经不再 eligible 的现存连接。
     async fn close_stale_connections(&mut self) {
         if let Some(trusted_peers) = self.get_trusted_peers() {
-            // Identify stale peer connections
             let stale_peers = self
                 .connected
                 .iter()
                 .filter(|(peer_id, _)| !trusted_peers.contains_key(peer_id))
                 .filter_map(|(peer_id, metadata)| {
-                    // If we're using server only auth, we need to not evict unknown peers
-                    // TODO: We should prevent `Unknown` from discovery sources
+                    // TODO: discovery 来源应在更早阶段过滤掉 `Unknown` 角色。
                     if !self.mutual_authentication
                         && metadata.origin == ConnectionOrigin::Inbound
                         && (metadata.role == PeerRole::ValidatorFullNode
@@ -510,11 +474,10 @@ where
                     {
                         None
                     } else {
-                        Some(*peer_id) // The peer is stale
+                        Some(*peer_id) // 该 peer 已经陈旧。
                     }
                 });
-
-            // Close existing connections to stale peers
+            // 关闭所有 stale peer 的现存连接。
             for stale_peer in stale_peers {
                 info!(
                     NetworkSchema::new(&self.network_context).remote_peer(&stale_peer),
@@ -542,22 +505,20 @@ where
         }
     }
 
-    /// Cancel all pending dials to peers that are no longer eligible.
+    /// 取消所有已经不再 eligible 的 pending dials。
     ///
-    /// For instance, a validator might leave the validator set after a
-    /// reconfiguration. If there is a pending dial to this validator, calling
-    /// this function will remove it from the dial queue.
+    /// 例如 validator 在 reconfiguration 后离开 validator set 时，对它的 pending dial
+    /// 应从 dial queue 中移除。
     async fn cancel_stale_dials(&mut self) {
         if let Some(trusted_peers) = self.get_trusted_peers() {
-            // Identify stale peer dials
+            // 识别不再属于 trusted peer set 的 pending dials。
             let stale_peer_dials: Vec<AccountAddress> = self
                 .dial_queue
                 .keys()
                 .filter(|peer_id| !trusted_peers.contains_key(peer_id))
                 .copied()
                 .collect();
-
-            // Remove the stale dials from the dial queue
+            // 从 dial queue 中移除 stale dials；drop sender 会取消对应 future。
             for stale_peer_dial in stale_peer_dials {
                 debug!(
                     NetworkSchema::new(&self.network_context).remote_peer(&stale_peer_dial),
@@ -570,7 +531,7 @@ where
         }
     }
 
-    /// Identifies a set of peers to dial and queues them for dialing
+    /// 识别 eligible peers 并把它们加入拨号队列。
     async fn dial_eligible_peers<'a>(
         &'a mut self,
         pending_dials: &'a mut FuturesUnordered<BoxFuture<'static, PeerId>>,
@@ -580,78 +541,67 @@ where
         }
     }
 
-    /// Selects a set of peers to dial
+    /// 选择本轮需要主动拨号的 peers。
     async fn choose_peers_to_dial(&mut self) -> Vec<(PeerId, DiscoveredPeer)> {
-        // Get the eligible peers to dial
+        // 获取当前网络和本节点角色允许拨打的上游角色集合。
         let network_id = self.network_context.network_id();
         let role = self.network_context.role();
         let roles_to_dial = network_id.upstream_roles(&role);
-        // Filter eligible peers while holding the read lock to avoid cloning
-        // the entire discovered peer set. Only eligible peers are cloned.
+        // 持有读锁期间只克隆符合条件的 peers，避免复制完整 discovered peer set。
         let eligible_peers: Vec<_> = {
             let discovered_peers = self.discovered_peers.read();
             discovered_peers
                 .peer_set
                 .iter()
                 .filter(|(peer_id, peer)| {
-                    peer.is_eligible_to_be_dialed() // The node is eligible to dial
-                        && !self.connected.contains_key(peer_id) // The node is not already connected
-                        && !self.dial_queue.contains_key(peer_id) // There is no pending dial to this node
-                        && roles_to_dial.contains(&peer.role) // We can dial this role
-                        && self.is_peer_allowed(peer_id) // Check allow/block lists
+                    peer.is_eligible_to_be_dialed() // 该节点允许被主动拨号。
+                        && !self.connected.contains_key(peer_id) // 当前还没有现存连接。
+                        && !self.dial_queue.contains_key(peer_id) // 当前没有发往该节点的 pending dial。
+                        && roles_to_dial.contains(&peer.role) // 当前策略允许拨打该角色。
+                        && self.is_peer_allowed(peer_id) // 检查 allow/block 列表。
                 })
                 .map(|(peer_id, peer)| (*peer_id, peer.clone()))
                 .collect()
         };
-
-        // Initialize the dial state for any new peers
+        // 为新增 eligible peers 初始化 dial state。
         for (peer_id, _) in &eligible_peers {
             self.dial_states
                 .entry(*peer_id)
                 .or_insert_with(|| DialState::new(self.backoff_strategy.clone()));
         }
-
-        // Limit the number of dialed connections from a fullnode. Note: this does not
-        // limit the number of incoming connections. It only enforces that a fullnode
-        // cannot have more outgoing connections than the limit (including in-flight dials).
+        // outbound_connection_limit 只限制 fullnode 主动拨出的连接数量，不限制入站连接。
         let num_eligible_peers = eligible_peers.len();
         let num_peers_to_dial =
             if let Some(outbound_connection_limit) = self.outbound_connection_limit {
-                // Get the number of outbound connections
+                // 统计当前 outbound connections。
                 let num_outbound_connections = self
                     .connected
                     .iter()
                     .filter(|(_, metadata)| metadata.origin == ConnectionOrigin::Outbound)
                     .count();
-
-                // Add any pending dials to the count
+                // pending dials 也计入主动拨出连接预算。
                 let total_outbound_connections =
                     num_outbound_connections.saturating_add(self.dial_queue.len());
-
-                // Calculate the potential number of peers to dial
+                // 计算本轮还可以尝试拨号的 peer 数量。
                 let num_peers_to_dial =
                     outbound_connection_limit.saturating_sub(total_outbound_connections);
-
-                // Limit the number of peers to dial by the total number of eligible peers
+                // 不能超过实际 eligible peers 数量。
                 min(num_peers_to_dial, num_eligible_peers)
             } else {
-                num_eligible_peers // Otherwise, we attempt to dial all eligible peers
+                num_eligible_peers // 否则尝试拨打全部符合条件的 peer。
             };
-
-        // If we have no peers to dial, return early
+        // 没有可拨号容量时提前返回。
         if num_peers_to_dial == 0 {
             return vec![];
         }
-
-        // Prioritize the eligible peers and select the peers to dial
+        // 根据配置选择 latency-aware 选择或随机选择。
         if selection::should_select_peers_by_latency(
             &self.network_context,
             self.enable_latency_aware_dialing,
         ) {
-            // Ping the eligible peers (so that we can fetch missing ping latency information)
+            // 先 ping 缺少 latency 信息的 eligible peers。
             self.ping_eligible_peers(&eligible_peers).await;
-
-            // Choose the peers to dial (weighted by ping latency)
+            // 再按 ping latency 加权选择 peers。
             selection::choose_random_peers_by_ping_latency(
                 self.network_context,
                 eligible_peers,
@@ -659,31 +609,25 @@ where
                 self.discovered_peers.clone(),
             )
         } else {
-            // Choose the peers randomly
+            // 未启用 latency-aware 时随机选择 peers。
             selection::choose_peers_to_dial_randomly(eligible_peers, num_peers_to_dial)
         }
     }
 
-    /// Pings the eligible peers to calculate their ping latencies
-    /// and updates the discovered peer state accordingly.
+    /// 并发 ping 尚未有 latency 信息的 eligible peers。
     async fn ping_eligible_peers(&mut self, eligible_peers: &[(PeerId, DiscoveredPeer)]) {
-        // Identify the eligible peers that don't already have latency information
         let peers_to_ping = eligible_peers
             .iter()
             .filter(|(_, peer)| peer.ping_latency_secs.is_none())
             .collect::<Vec<_>>();
-
-        // If there are no peers to ping, return early
         let num_peers_to_ping = peers_to_ping.len();
         if num_peers_to_ping == 0 {
             return;
         }
-
-        // Spawn a task that pings each peer concurrently
         let ping_start_time = Instant::now();
         let mut ping_tasks = vec![];
         for (peer_id, peer) in &peers_to_ping {
-            // Get the network address for the peer
+            // 为该 peer 选择一个网络地址用于 latency ping。
             let network_context = self.network_context;
             let network_address = match self.dial_states.get(peer_id) {
                 Some(dial_state) => match dial_state.random_addr(&peer.addrs) {
@@ -694,7 +638,7 @@ where
                             "Peer {} does not have a network address!",
                             peer_id.short_str()
                         );
-                        continue; // Continue onto the next peer
+                        continue; // 继续处理下一个 peer。
                     },
                 },
                 None => {
@@ -703,27 +647,23 @@ where
                         "Peer {} does not have a dial state!",
                         peer_id.short_str()
                     );
-                    continue; // Continue onto the next peer
+                    continue; // 继续处理下一个 peer。
                 },
             };
-
-            // Ping the peer
+            // 生成实际执行 TCP connect-timeout 的 blocking ping 任务。
             let ping_task = spawn_latency_ping_task(
                 network_context,
                 *peer_id,
                 network_address,
                 self.discovered_peers.clone(),
             );
-
-            // Add the task to the list of ping tasks
+            // 将 ping 任务加入待等待列表。
             ping_tasks.push(ping_task);
         }
-
-        // Wait for all the ping tasks to complete (or timeout)
+        // 等待所有 ping 任务完成或各自超时。
         let num_ping_tasks = ping_tasks.len();
         join_all(ping_tasks).await;
-
-        // Log the peer ping latencies
+        // 记录本轮 ping 观测结果。
         log_peer_ping_latencies(
             self.network_context,
             self.discovered_peers.clone(),
@@ -733,22 +673,20 @@ where
         );
     }
 
-    /// Queues a dial to the specified peer
+    /// 将指定 peer 的 dial 加入 pending 队列。
     fn queue_dial_peer<'a>(
         &'a mut self,
         peer_id: PeerId,
         peer: DiscoveredPeer,
         pending_dials: &'a mut FuturesUnordered<BoxFuture<'static, PeerId>>,
     ) {
-        // If we're attempting to dial a Peer we must not be connected to it. This ensures that
-        // newly eligible, but not connected to peers, have their counter initialized properly.
+        // 准备主动拨号时该 peer 不应处于 connected 状态，先把连接指标置为 0。
         counters::peer_connected(&self.network_context, &peer_id, 0);
-
-        // Get the peer's dial state
+        // 获取该 peer 的 dial state，用来决定下一次地址和退避延迟。
         let dial_state = match self.dial_states.get_mut(&peer_id) {
             Some(dial_state) => dial_state,
             None => {
-                // The peer should have a dial state! If not, log an error and return.
+                // eligible peer 理论上必须已有 dial state；没有则记录错误并跳过。
                 error!(
                     NetworkSchema::new(&self.network_context).remote_peer(&peer_id),
                     "{} Peer {} does not have a dial state!",
@@ -758,10 +696,7 @@ where
                 return;
             },
         };
-
-        // Choose the next addr to dial for this peer. Currently, we just
-        // round-robin the selection, i.e., try the sequence:
-        // addr[0], .., addr[len-1], addr[0], ..
+        // 按 round-robin 地址顺序选择下一次要拨打的地址。
         let addr = match dial_state.next_addr(&peer.addrs) {
             Some(addr) => addr.clone(),
             None => {
@@ -774,21 +709,17 @@ where
                 return;
             },
         };
-
-        // Using the DialState's backoff strategy, compute the delay until
-        // the next dial attempt for this peer.
+        // 根据该 peer 当前退避状态计算下一次拨号前的延迟。
         let dial_delay = dial_state.next_backoff_delay(self.max_delay);
         let f_delay = self.time_service.sleep(dial_delay);
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
 
         let network_context = self.network_context;
-        // Create future which completes by either dialing after calculated
-        // delay or on cancellation.
+        // 创建 future：要么延迟结束后发起拨号，要么被取消信号提前终止。
         let connection_reqs_tx = self.connection_reqs_tx.clone();
         let f = async move {
-            // We dial after a delay. The dial can be canceled by sending to or dropping
-            // `cancel_rx`.
+            // `cancel_rx` 收到信号或 sender 被 drop 时，该 pending dial 被取消。
             let dial_result = futures::select! {
                 _ = f_delay.fuse() => {
                     info!(
@@ -808,21 +739,19 @@ where
                 _ = cancel_rx.fuse() => DialResult::Cancelled,
             };
             log_dial_result(network_context, peer_id, addr, dial_result);
-            // Send peer_id as future result so it can be removed from dial queue.
+            // future 结果返回 peer_id，主循环据此从 dial queue 中移除。
             peer_id
         };
         pending_dials.push(f.boxed());
-
-        // Update last dial time
+        // 记录最近一次尝试拨号的时间。
         self.discovered_peers
             .write()
             .update_last_dial_time(&peer_id);
         self.dial_queue.insert(peer_id, cancel_tx);
     }
 
-    // Note: We do not check that the connections to older incarnations of a node are broken, and
-    // instead rely on the node moving to a new epoch to break connections made from older
-    // incarnations.
+    // 注意：这里不检查旧 incarnation 节点的连接是否已经断开，而是依赖节点进入新 epoch
+    // 后自然打断旧 incarnation 建立的连接。
     async fn check_connectivity<'a>(
         &'a mut self,
         pending_dials: &'a mut FuturesUnordered<BoxFuture<'static, PeerId>>,
@@ -832,8 +761,7 @@ where
             "{} Checking connectivity",
             self.network_context
         );
-
-        // Log the eligible peers with addresses from discovery
+        // 周期性记录 discovery 中带地址的 eligible peers。
         sample!(SampleRate::Duration(Duration::from_secs(60)), {
             info!(
                 NetworkSchema::new(&self.network_context),
@@ -841,29 +769,25 @@ where
                 "Active discovered peers"
             )
         });
-
-        // Cancel dials to peers that are no longer eligible.
+        // 取消已经不再 eligible 的 pending dials。
         self.cancel_stale_dials().await;
-        // Disconnect from connected peers that are no longer eligible.
+        // 断开已经连接但不再 eligible 的 peers。
         self.close_stale_connections().await;
-        // Dial peers which are eligible but are neither connected nor queued for dialing in the
-        // future.
+        // 对 eligible 但尚未 connected 或 queued 的 peers 发起拨号。
         self.dial_eligible_peers(pending_dials).await;
-
-        // Update the metrics for any peer ping latencies
+        // 刷新 peer ping latency 相关指标。
         self.update_ping_latency_metrics();
     }
 
-    /// Updates the metrics for tracking pre-dial and connected peer ping latencies
+    /// 更新 pre-dial 和 connected peer ping latency 指标。
     fn update_ping_latency_metrics(&self) {
-        // Update the pre-dial peer ping latencies
+        // 更新 pre-dial peer ping latency 指标。
         for (_, peer) in self.discovered_peers.read().peer_set.iter() {
             if let Some(ping_latency_secs) = peer.ping_latency_secs {
                 counters::observe_pre_dial_ping_time(&self.network_context, ping_latency_secs);
             }
         }
-
-        // Update the connected peer ping latencies
+        // 更新已连接 peer 的 ping latency 指标。
         for peer_id in self.connected.keys() {
             if let Some(ping_latency_secs) =
                 self.discovered_peers.read().get_ping_latency_secs(peer_id)
@@ -900,14 +824,13 @@ where
         }
     }
 
-    /// Handles an update for newly discovered peers. This typically
-    /// occurs at node startup, and on epoch changes.
+    /// 处理新发现 peers 的更新，通常发生在节点启动或 epoch 变更时。
     fn handle_update_discovered_peers(
         &mut self,
         src: DiscoverySource,
         new_discovered_peers: PeerSet,
     ) {
-        // Log the update event
+        // 记录 discovery 更新事件。
         info!(
             NetworkSchema::new(&self.network_context),
             "{} Received updated list of discovered peers! Source: {:?}, num peers: {:?}",
@@ -915,8 +838,7 @@ where
             src,
             new_discovered_peers.len()
         );
-
-        // Remove peers that no longer have relevant network information
+        // 清除指定来源下已经不再携带相关网络信息的 peers。
         let mut keys_updated = false;
         let mut peers_to_check_remove = Vec::new();
         for (peer_id, peer) in self.discovered_peers.write().peer_set.iter_mut() {
@@ -938,27 +860,23 @@ where
                 peers_to_check_remove.push(*peer_id);
             }
         }
-
-        // Remove peers that no longer have state
+        // 删除已经没有任何状态的 peers。
         for peer_id in peers_to_check_remove {
             self.discovered_peers.write().remove_peer_if_empty(&peer_id);
         }
-
-        // Make updates to the peers accordingly
+        // 应用本次 discovery 更新。
         for (peer_id, discovered_peer) in new_discovered_peers {
-            // Don't include ourselves, because we don't need to dial ourselves
+            // 不把自己加入拨号候选，节点不需要主动拨号自己。
             if peer_id == self.network_context.peer_id() {
                 continue;
             }
-
-            // Create the new `DiscoveredPeer`, role is set when a `Peer` is first discovered
+            // 新 peer 第一次出现时创建 `DiscoveredPeer`，role 在首次发现时确定。
             let mut discovered_peers = self.discovered_peers.write();
             let peer = discovered_peers
                 .peer_set
                 .entry(peer_id)
                 .or_insert_with(|| DiscoveredPeer::new(discovered_peer.role));
-
-            // Update the peer's pubkeys
+            // 更新该 peer 的 public keys。
             let mut peer_updated = false;
             if peer.keys.update(src, discovered_peer.keys) {
                 info!(
@@ -973,8 +891,7 @@ where
                 keys_updated = true;
                 peer_updated = true;
             }
-
-            // Update the peer's addresses
+            // 更新该 peer 的地址。
             if peer.addrs.update(src, discovered_peer.addresses) {
                 info!(
                     NetworkSchema::new(&self.network_context).remote_peer(&peer_id),
@@ -987,26 +904,19 @@ where
                 );
                 peer_updated = true;
             }
-
-            // If we're currently trying to dial this peer, we reset their
-            // dial state. As a result, we will begin our next dial attempt
-            // from the first address (which might have changed) and from a
-            // fresh backoff (since the current backoff delay might be maxed
-            // out if we can't reach any of their previous addresses).
+            // 如果该 peer 当前已有 pending dial，则重置 dial state：下一次从新地址列表首个地址
+            // 开始，并使用新退避状态，避免旧地址失败造成的 max backoff 持续影响。
             if peer_updated {
                 if let Some(dial_state) = self.dial_states.get_mut(&peer_id) {
                     *dial_state = DialState::new(self.backoff_strategy.clone());
                 }
             }
         }
-
-        // update eligible peers accordingly
+        // public keys 变化会影响 eligibility，因此需要更新 trusted peer set。
         if keys_updated {
-            // For each peer, union all of the pubkeys from each discovery source
-            // to generate the new eligible peers set.
+            // 合并每个 peer 来自所有 discovery source 的 public keys，生成新的 eligible set。
             let new_eligible = self.discovered_peers.read().get_eligible_peers();
-
-            // Swap in the new eligible peers set
+            // 发布新的 eligible/trusted peer set。
             if let Err(error) = self
                 .peers_and_metadata
                 .set_trusted_peers(&self.network_context.network_id(), new_eligible)
@@ -1031,16 +941,14 @@ where
                 let peer_id = metadata.remote_peer_id;
                 counters::peer_connected(&self.network_context, &peer_id, 1);
                 self.connected.insert(peer_id, metadata);
-
-                // Cancel possible queued dial to this peer.
+                // 新连接建立后，取消该 peer 可能存在的 pending dial。
                 self.dial_states.remove(&peer_id);
                 self.dial_queue.remove(&peer_id);
             },
             peer_manager::ConnectionNotification::LostPeer(metadata, _network_id) => {
                 let peer_id = metadata.remote_peer_id;
                 if let Some(stored_metadata) = self.connected.get(&peer_id) {
-                    // Remove node from connected peers list.
-
+                    // 从 connected peers 列表中移除该节点。
                     counters::peer_connected(&self.network_context, &peer_id, 0);
 
                     info!(
@@ -1071,7 +979,7 @@ where
     }
 
     #[cfg(test)]
-    /// Returns the set of connected peers (for test purposes)
+    /// 返回 connected peers 集合，仅供测试断言使用。
     fn get_connected_peers(&self) -> HashMap<PeerId, ConnectionMetadata> {
         self.connected.clone()
     }
@@ -1132,7 +1040,7 @@ fn log_dial_result(
     }
 }
 
-/// Logs the total and individual ping latencies
+/// 记录本轮总 ping 耗时以及每个 eligible peer 的 ping latency。
 fn log_peer_ping_latencies(
     network_context: NetworkContext,
     discovered_peers: Arc<RwLock<DiscoveredPeerSet>>,
@@ -1140,7 +1048,7 @@ fn log_peer_ping_latencies(
     num_peers_pinged: usize,
     ping_start_time: Instant,
 ) {
-    // Log the total ping latency time
+    // 记录本轮 ping 的总耗时。
     let ping_latency_duration = Instant::now().duration_since(ping_start_time);
     info!(
         NetworkSchema::new(&network_context),
@@ -1149,8 +1057,7 @@ fn log_peer_ping_latencies(
         num_peers_pinged,
         ping_latency_duration.as_secs_f64()
     );
-
-    // Log the ping latencies for the eligible peers (sorted by latency)
+    // 按 latency 排序后记录 eligible peers 的单独 ping latency。
     let eligible_peers_and_latencies = {
         let peers = discovered_peers.read();
         peers
@@ -1170,8 +1077,7 @@ fn log_peer_ping_latencies(
     );
 }
 
-/// Spawns a task that pings the peer at the specified
-/// network address and updates the peer's ping latency.
+/// 启动一个 blocking 任务 ping 指定网络地址，并更新该 peer 的 ping latency。
 fn spawn_latency_ping_task(
     network_context: NetworkContext,
     peer_id: AccountAddress,
@@ -1179,7 +1085,7 @@ fn spawn_latency_ping_task(
     discovered_peers: Arc<RwLock<DiscoveredPeerSet>>,
 ) -> JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
-        // Extract the socket addresses from the network address
+        // 从 network address 中提取可拨打的 socket addresses。
         let socket_addresses = match network_address.to_socket_addrs() {
             Ok(socket_addresses) => socket_addresses.collect::<Vec<_>>(),
             Err(error) => {
@@ -1190,8 +1096,7 @@ fn spawn_latency_ping_task(
                 return;
             },
         };
-
-        // If no socket addresses were found, log an error and return
+        // 没有可用 socket address 时记录并返回。
         if socket_addresses.is_empty() {
             warn!(
                 NetworkSchema::new(&network_context),
@@ -1201,30 +1106,26 @@ fn spawn_latency_ping_task(
             );
             return;
         }
-
-        // Limit the number of socket addresses we'll try to connect to
+        // 限制单个 network address 实际尝试连接的 socket 地址数量。
         let socket_addresses = socket_addresses
             .iter()
             .take(MAX_SOCKET_ADDRESSES_TO_PING)
             .collect::<Vec<_>>();
-
-        // Attempt to connect to the socket addresses over TCP and time the connection
+        // 通过 TCP connect timeout 估算连接延迟。
         for socket_address in socket_addresses {
-            // Start the ping timer
+            // 启动本次 socket address 的 ping 计时。
             let start_time = Instant::now();
-
-            // Attempt to connect to the socket address
+            // 尝试连接 socket address。
             if let Ok(tcp_stream) = TcpStream::connect_timeout(
                 socket_address,
                 Duration::from_secs(MAX_CONNECTION_TIMEOUT_SECS),
             ) {
-                // We connected successfully, update the peer's ping latency
+                // 成功连接后，用耗时更新该 peer 的 ping latency。
                 let ping_latency_secs = start_time.elapsed().as_secs_f64();
                 discovered_peers
                     .write()
                     .update_ping_latency_secs(&peer_id, ping_latency_secs);
-
-                // Attempt to terminate the TCP stream cleanly
+                // 尝试干净关闭 TCP stream，避免留下半开连接。
                 if let Err(error) = tcp_stream.shutdown(Shutdown::Both) {
                     warn!(
                         NetworkSchema::new(&network_context),
@@ -1236,7 +1137,7 @@ fn spawn_latency_ping_task(
 
                 return;
             } else {
-                // Log an error if we failed to connect to the socket address
+                // 该 socket address 连接失败时记录日志，再尝试下一个地址。
                 info!(
                     NetworkSchema::new(&network_context),
                     "Failed to ping peer {} at socket address {:?} after pinging",
@@ -1271,8 +1172,7 @@ impl Addresses {
         self.len() == 0
     }
 
-    /// Update the addresses for the `DiscoverySource` bucket. Return `true` if
-    /// the addresses have actually changed.
+    /// 更新指定 `DiscoverySource` bucket 的地址；实际发生变化时返回 true。
     fn update(&mut self, src: DiscoverySource, addrs: Vec<NetworkAddress>) -> bool {
         let src_idx = src.as_usize();
         if self.0[src_idx] != addrs {
@@ -1291,7 +1191,7 @@ impl Addresses {
         self.0.iter().flatten().nth(idx)
     }
 
-    /// The Union isn't stable, and order is completely disregarded
+    /// 合并所有 discovery source 的地址；union 结果不保证稳定顺序。
     fn union(&self) -> Vec<NetworkAddress> {
         let set: HashSet<_> = self.0.iter().flatten().cloned().collect();
         set.into_iter().collect()
@@ -1300,8 +1200,7 @@ impl Addresses {
 
 impl fmt::Display for Addresses {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Write without the typical "Addresses(..)" around the output to reduce
-        // debug noise.
+        // 不输出典型的 "Addresses(..)" 包装，降低调试日志噪声。
         write!(f, "{:?}", self.0)
     }
 }
@@ -1346,8 +1245,7 @@ impl PublicKeys {
 
 impl fmt::Display for PublicKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Write without the typical "PublicKeys(..)" around the output to reduce
-        // debug noise.
+        // 不输出典型的 "PublicKeys(..)" 包装，降低调试日志噪声。
         write!(f, "{:?}", self.0)
     }
 }
@@ -1373,7 +1271,7 @@ where
         }
     }
 
-    /// Returns the address to dial (specified by the index) for this peer
+    /// 返回指定下标对应的可拨打地址。
     fn get_addr_at_index<'a>(
         &self,
         addr_index: usize,
@@ -1382,15 +1280,14 @@ where
         addrs.get(addr_index % addrs.len())
     }
 
-    /// Returns the current address to dial for this peer and updates
-    /// the internal state to point to the next address.
+    /// 返回当前要拨打的地址，并把内部状态推进到下一个地址。
     fn next_addr<'a>(&mut self, addrs: &'a Addresses) -> Option<&'a NetworkAddress> {
         let curr_addr = self.get_addr_at_index(self.addr_idx, addrs);
         self.addr_idx = self.addr_idx.wrapping_add(1);
         curr_addr
     }
 
-    /// Returns a random address to dial for this peer
+    /// 为该 peer 随机选择一个可拨打地址。
     fn random_addr<'a>(&self, addrs: &'a Addresses) -> Option<&'a NetworkAddress> {
         let addr_index = ::rand_latest::thread_rng().gen_range(0..addrs.len());
         self.get_addr_at_index(addr_index, addrs)

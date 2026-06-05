@@ -10,7 +10,7 @@ use aptos_metrics_core::{
 };
 use once_cell::sync::Lazy;
 
-// Useful observer metric labels
+// observer 常用指标标签。
 pub const BLOCK_PAYLOAD_LABEL: &str = "block_payload";
 pub const COMMIT_DECISION_LABEL: &str = "commit_decision";
 pub const COMMITTED_BLOCKS_LABEL: &str = "committed_blocks";
@@ -24,11 +24,11 @@ pub const PENDING_BLOCKS_BY_HASH_LABEL: &str = "pending_blocks_by_hash";
 pub const PENDING_BLOCKS_LABEL: &str = "pending_blocks";
 pub const STORED_PAYLOADS_LABEL: &str = "stored_payloads";
 
-// Useful state sync metric labels
+// state sync 常用指标标签。
 pub const STATE_SYNCING_FOR_FALLBACK: &str = "sync_for_fallback";
 pub const STATE_SYNCING_TO_COMMIT: &str = "sync_to_commit";
 
-/// Counter for tracking created subscriptions for the consensus observer
+/// 统计 consensus observer 创建订阅的次数。
 pub static OBSERVER_CREATED_SUBSCRIPTIONS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_observer_created_subscriptions",
@@ -38,7 +38,7 @@ pub static OBSERVER_CREATED_SUBSCRIPTIONS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking the number of times the block state was cleared by the consensus observer
+/// 统计 consensus observer 清空 block 状态的次数。
 pub static OBSERVER_CLEARED_BLOCK_STATE: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "consensus_observer_cleared_block_state",
@@ -46,7 +46,7 @@ pub static OBSERVER_CLEARED_BLOCK_STATE: Lazy<IntCounter> = Lazy::new(|| {
     ).unwrap()
 });
 
-/// Counter for tracking dropped (direct send) messages by the consensus observer
+/// 统计 consensus observer 丢弃 direct send 消息的次数。
 pub static OBSERVER_DROPPED_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_observer_dropped_messages",
@@ -56,7 +56,7 @@ pub static OBSERVER_DROPPED_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking invalid (direct send) messages by the consensus observer
+/// 统计 consensus observer 判定无效的 direct send 消息次数。
 pub static OBSERVER_INVALID_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_observer_invalid_messages",
@@ -66,7 +66,7 @@ pub static OBSERVER_INVALID_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking rejected (direct send) messages by the consensus observer
+/// 统计 consensus observer 拒绝处理的 direct send 消息次数。
 pub static OBSERVER_REJECTED_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_observer_rejected_messages",
@@ -76,7 +76,7 @@ pub static OBSERVER_REJECTED_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Gauge for tracking the number of active subscriptions for the consensus observer
+/// 跟踪 consensus observer 当前活跃订阅数。
 pub static OBSERVER_NUM_ACTIVE_SUBSCRIPTIONS: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "consensus_observer_num_active_subscriptions",
@@ -86,7 +86,7 @@ pub static OBSERVER_NUM_ACTIVE_SUBSCRIPTIONS: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Gauge for tracking the number of processed blocks by the consensus observer
+/// 跟踪 consensus observer 已处理或缓存的 block 数。
 pub static OBSERVER_NUM_PROCESSED_BLOCKS: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "consensus_observer_num_processed_blocks",
@@ -96,7 +96,7 @@ pub static OBSERVER_NUM_PROCESSED_BLOCKS: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Gauge for tracking the root ledger info round for the consensus observer
+/// 跟踪 consensus observer 当前 root ledger info round。
 pub static OBSERVER_ROOT_LEDGER_INFO_ROUND: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "consensus_observer_root_ledger_info_round",
@@ -106,7 +106,7 @@ pub static OBSERVER_ROOT_LEDGER_INFO_ROUND: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Gauge for tracking the latest ordered block round forwarded to the execution pipeline
+/// 跟踪已转发给执行 pipeline 的最新 ordered block round。
 pub static OBSERVER_FORWARDED_BLOCK_ROUND: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "consensus_observer_forwarded_block_round",
@@ -116,7 +116,7 @@ pub static OBSERVER_FORWARDED_BLOCK_ROUND: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Gauge for tracking the processed block rounds by the consensus observer
+/// 跟踪 consensus observer 各类已处理 block 的 round。
 pub static OBSERVER_PROCESSED_BLOCK_ROUNDS: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "consensus_observer_processed_block_rounds",
@@ -126,7 +126,7 @@ pub static OBSERVER_PROCESSED_BLOCK_ROUNDS: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking successful RPC responses received by the consensus observer
+/// 统计 consensus observer 收到成功 RPC 响应的次数。
 pub static OBSERVER_RECEIVED_MESSAGE_RESPONSES: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_observer_received_message_responses",
@@ -136,7 +136,7 @@ pub static OBSERVER_RECEIVED_MESSAGE_RESPONSES: Lazy<IntCounterVec> = Lazy::new(
     .unwrap()
 });
 
-/// Counter for tracking received (direct send) messages by the consensus observer
+/// 统计 consensus observer 收到 direct send 消息的次数。
 pub static OBSERVER_RECEIVED_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_observer_received_messages",
@@ -146,7 +146,7 @@ pub static OBSERVER_RECEIVED_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Gauge for tracking the rounds of received messages by the consensus observer
+/// 跟踪 consensus observer 收到消息所携带的 round。
 pub static OBSERVER_RECEIVED_MESSAGE_ROUNDS: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "consensus_observer_received_message_rounds",
@@ -156,7 +156,7 @@ pub static OBSERVER_RECEIVED_MESSAGE_ROUNDS: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking observer message processing latencies
+/// 跟踪 observer 消息处理耗时。
 pub static OBSERVER_MESSAGE_PROCESSING_LATENCIES: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "consensus_observer_message_processing_latency",
@@ -167,7 +167,7 @@ pub static OBSERVER_MESSAGE_PROCESSING_LATENCIES: Lazy<HistogramVec> = Lazy::new
     .unwrap()
 });
 
-/// Counter for tracking RPC request latencies sent by the consensus observer
+/// 跟踪 consensus observer 发出的 RPC 请求耗时。
 pub static OBSERVER_REQUEST_LATENCIES: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "consensus_observer_request_latencies",
@@ -177,7 +177,7 @@ pub static OBSERVER_REQUEST_LATENCIES: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking RPC error responses received by the consensus observer
+/// 统计 consensus observer 收到 RPC 错误响应的次数。
 pub static OBSERVER_SENT_MESSAGE_ERRORS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_observer_sent_message_errors",
@@ -187,7 +187,7 @@ pub static OBSERVER_SENT_MESSAGE_ERRORS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking sent RPC requests by the consensus observer
+/// 统计 consensus observer 发出的 RPC 请求次数。
 pub static OBSERVER_SENT_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_observer_sent_requests",
@@ -197,7 +197,7 @@ pub static OBSERVER_SENT_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Gauge for tracking when consensus observer has invoked state sync
+/// 跟踪 consensus observer 是否正在调用 state sync。
 pub static OBSERVER_STATE_SYNC_EXECUTING: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "consensus_observer_state_sync_executing",
@@ -207,7 +207,7 @@ pub static OBSERVER_STATE_SYNC_EXECUTING: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking state sync fallback invocations by the consensus observer
+/// 统计 consensus observer 触发 state sync fallback 的次数。
 pub static OBSERVER_STATE_SYNC_FALLBACK_COUNTER: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "consensus_observer_state_sync_fallback_counter",
@@ -216,7 +216,7 @@ pub static OBSERVER_STATE_SYNC_FALLBACK_COUNTER: Lazy<IntCounter> = Lazy::new(||
     .unwrap()
 });
 
-/// Counter for tracking terminated subscriptions for the consensus observer
+/// 统计 consensus observer 终止订阅的次数。
 pub static OBSERVER_TERMINATED_SUBSCRIPTIONS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_observer_terminated_subscriptions",
@@ -226,7 +226,7 @@ pub static OBSERVER_TERMINATED_SUBSCRIPTIONS: Lazy<IntCounterVec> = Lazy::new(||
     .unwrap()
 });
 
-/// Counter for pending network events for consensus observer and publisher
+/// 统计 consensus observer 和 publisher 的待处理网络事件。
 pub static PENDING_CONSENSUS_OBSERVER_NETWORK_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_observer_pending_network_events",
@@ -236,7 +236,7 @@ pub static PENDING_CONSENSUS_OBSERVER_NETWORK_EVENTS: Lazy<IntCounterVec> = Lazy
     .unwrap()
 });
 
-/// Gauge for tracking the number of active subscribers for the consensus publisher
+/// 跟踪 consensus publisher 当前活跃 subscriber 数。
 pub static PUBLISHER_NUM_ACTIVE_SUBSCRIBERS: Lazy<IntGaugeVec> = Lazy::new(|| {
     register_int_gauge_vec!(
         "consensus_publisher_num_active_subscribers",
@@ -246,7 +246,7 @@ pub static PUBLISHER_NUM_ACTIVE_SUBSCRIBERS: Lazy<IntGaugeVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking received RPC requests by the consensus publisher
+/// 统计 consensus publisher 收到 RPC 请求的次数。
 pub static PUBLISHER_RECEIVED_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_publisher_received_requests",
@@ -256,7 +256,7 @@ pub static PUBLISHER_RECEIVED_REQUESTS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking sent (direct send) message errors for the consensus publisher
+/// 统计 consensus publisher 发送 direct send 消息失败的次数。
 pub static PUBLISHER_SENT_MESSAGE_ERRORS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_publisher_sent_message_errors",
@@ -266,7 +266,7 @@ pub static PUBLISHER_SENT_MESSAGE_ERRORS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for tracking sent (direct send) messages by the consensus publisher
+/// 统计 consensus publisher 已发送 direct send 消息的次数。
 pub static PUBLISHER_SENT_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "consensus_publisher_sent_messages",
@@ -276,7 +276,7 @@ pub static PUBLISHER_SENT_MESSAGES: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Increments the given counter with the provided values
+/// 使用给定标签和 peer network id 递增 counter。
 pub fn increment_counter(
     counter: &Lazy<IntCounterVec>,
     label: &str,
@@ -288,12 +288,12 @@ pub fn increment_counter(
         .inc();
 }
 
-/// Increments the given counter without labels
+/// 递增不带标签的 counter。
 pub fn increment_counter_without_labels(counter: &Lazy<IntCounter>) {
     counter.inc();
 }
 
-/// Observes the value for the provided histogram and label
+/// 使用给定标签记录 histogram 样本值。
 pub fn observe_value_with_label(
     histogram: &Lazy<HistogramVec>,
     label: &str,
@@ -306,12 +306,12 @@ pub fn observe_value_with_label(
         .observe(value)
 }
 
-/// Sets the gauge with the specific network ID and value
+/// 按 network id 设置 gauge。
 pub fn set_gauge(counter: &Lazy<IntGaugeVec>, network_id: &NetworkId, value: i64) {
     counter.with_label_values(&[network_id.as_str()]).set(value);
 }
 
-/// Sets the gauge with the specific label and value
+/// 按单个标签设置 gauge。
 pub fn set_gauge_with_label(counter: &Lazy<IntGaugeVec>, label: &str, value: u64) {
     counter.with_label_values(&[label]).set(value as i64);
 }

@@ -1,19 +1,19 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! # An implementation of ProxyProtocol for HAProxy
+//! # HAProxy ProxyProtocol 实现
 //! <https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt>
 //!
-//! ## Limitations
-//! - Only supports ProxyProtocol V2
-//! - Rejects ProxyProtocol V1
-//! - Only supports IPv4 & IPv6 TCP mode
-//! - All other valid connections, will just drop the address information and use the proxy's one
-//! - Does not interpret TLVs
+//! ## 限制
+//! - 只支持 ProxyProtocol V2
+//! - 拒绝 ProxyProtocol V1
+//! - 只解析 IPv4 和 IPv6 TCP 模式
+//! - 其他合法连接会被接受，但忽略其中地址信息，继续使用 proxy 自身地址
+//! - 不解释 TLV
 //!
-//! ## Interpetations not in the spec
-//! - An address space that doesn't match the size expected is rejected e.g. too big for IPv4
-//! - Address space that's larger than the current supported requests is rejected
+//! ## 规范外的本地解释
+//! - 地址区域小于期望大小时拒绝，例如 IPv4 地址字段不足
+//! - 地址区域大于当前支持的请求也会被读入，但只使用已支持字段
 
 use aptos_types::network_address::NetworkAddress;
 use futures::io::{AsyncRead, AsyncReadExt};
@@ -23,18 +23,18 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
-/// Unique signature required at the beginning of every PPv2 connection
+/// 每条 PPv2 连接开头必须携带的固定签名。
 const PPV2_SIGNATURE: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
 ];
 
-// Commands
-/// Command for healthchecks and local traffic
+// 命令类型。
+/// healthcheck 和本地流量使用的命令。
 const PPV2_LOCAL: u8 = 0x20;
-/// Command for proxy traffic
+/// proxy 转发流量使用的命令。
 const PPV2_PROXY: u8 = 0x21;
 
-// Protocol families
+// 协议族。
 const LOCAL_PROTOCOL: u8 = 0x00;
 const TCP_IPV4: u8 = 0x11;
 const TCP_IPV6: u8 = 0x21;
@@ -43,20 +43,24 @@ const UDP_IPV4: u8 = 0x12;
 const UDP_IPV6: u8 = 0x22;
 const UDP_UNIX: u8 = 0x32;
 
-// Address sizes
+// 地址字段大小。
 const IPV4_SIZE: u16 = 12;
 const IPV6_SIZE: u16 = 36;
 
-/// Read a proxy protocol event and unwrap the address information associated.
+/// 读取 proxy protocol header，并提取其中携带的源地址信息。
+///
+/// 该函数只消费 PPv2 header 和地址区域；header 后面的业务数据保留在 stream 中，
+/// 供后续协议层继续读取。若命令或协议族表示本地/UDP/UNIX 流量，则按照本模块策略
+/// 接受连接但返回原始 proxy 地址。
 pub async fn read_header<T: AsyncRead + std::marker::Unpin>(
     original_addr: &NetworkAddress,
     stream: &mut T,
 ) -> io::Result<NetworkAddress> {
-    // This is small enough that it should not be fragmented by TCP
+    // 固定 header 只有 16 字节，正常情况下不会被 TCP 分片成多次语义消息。
     let mut header = [0u8; 16];
     stream.read_exact(&mut header).await?;
 
-    // If it's not proxy protocol, let's stop
+    // 签名不匹配说明这不是 PPv2 连接，立即停止解析。
     if header[0..12] != PPV2_SIGNATURE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -64,7 +68,7 @@ pub async fn read_header<T: AsyncRead + std::marker::Unpin>(
         ));
     }
 
-    // High 4 bits is version, low 4 bits is command
+    // 高 4 bit 是版本，低 4 bit 是命令。
     let version_and_command = header[12];
     match version_and_command {
         PPV2_LOCAL | PPV2_PROXY => (),
@@ -76,7 +80,7 @@ pub async fn read_header<T: AsyncRead + std::marker::Unpin>(
         },
     };
 
-    // High 4 bits is family, low 4 bits is protocol
+    // 高 4 bit 是地址族，低 4 bit 是传输协议。
     let family_and_protocol = header[13];
     let address_size: [u8; 2] = header[14..16].try_into().unwrap();
     let address_size = u16::from_be_bytes(address_size);
@@ -85,14 +89,13 @@ pub async fn read_header<T: AsyncRead + std::marker::Unpin>(
     stream.read_exact(&mut address_bytes).await?;
 
     let source_address = match family_and_protocol {
-        // TODO: Support UDP in the future
+        // TODO: 未来支持 UDP 地址解析。
         LOCAL_PROTOCOL | UDP_IPV4 | UDP_IPV6 | TCP_UNIX | UDP_UNIX => {
-            // UNSPEC, UDP, and UNIX Steam/datagram
-            // Accept connection but ignore address info as per spec
+            // UNSPEC、UDP 和 UNIX stream/datagram：接受连接，但按规范忽略地址信息。
             original_addr.clone()
         },
         TCP_IPV4 => {
-            // This is not mentioned in the spec, but if it doesn't match we might not read correctly
+            // 规范未明确要求该检查；这里校验大小，避免按 IPv4 布局读取越界或误读。
             if address_size < IPV4_SIZE {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -106,7 +109,7 @@ pub async fn read_header<T: AsyncRead + std::marker::Unpin>(
             NetworkAddress::from(socket_addr)
         },
         TCP_IPV6 => {
-            // This is not mentioned in the spec, but if it doesn't match we might not read correctly
+            // 规范未明确要求该检查；这里校验大小，避免按 IPv6 布局读取越界或误读。
             if address_size < IPV6_SIZE {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -154,27 +157,27 @@ mod test {
     const IPV6_ADDR_SIZE: &[u8; 2] = &[0x00, IPV6_SIZE as u8];
 
     async fn send_v4(sender: &mut MemorySocket) -> io::Result<()> {
-        sender.write_all(&PPV2_SIGNATURE).await?; // V2 signature
-        sender.write_all(&[PPV2_PROXY]).await?; // Version 2, Proxy
+        sender.write_all(&PPV2_SIGNATURE).await?; // V2 签名
+        sender.write_all(&[PPV2_PROXY]).await?; // 版本 2，Proxy
         sender.write_all(&[TCP_IPV4]).await?; // TCP IPv4
-        sender.write_all(IPV4_ADDR_SIZE).await?; // Size of address
-        sender.write_all(IPV4_ADDR_1).await?; // Sender address
-        sender.write_all(IPV4_ADDR_2).await?; // Receiver address
-        sender.write_all(PORT_80).await?; // Sender port
-        sender.write_all(PORT_80).await?; // Receiver port
-        sender.write_all(TEST_DATA).await // Data
+        sender.write_all(IPV4_ADDR_SIZE).await?; // 地址区域大小
+        sender.write_all(IPV4_ADDR_1).await?; // 发送方地址
+        sender.write_all(IPV4_ADDR_2).await?; // 接收方地址
+        sender.write_all(PORT_80).await?; // 发送方端口
+        sender.write_all(PORT_80).await?; // 接收方端口
+        sender.write_all(TEST_DATA).await // 业务数据
     }
 
     async fn send_v6(sender: &mut MemorySocket) -> io::Result<()> {
-        sender.write_all(&PPV2_SIGNATURE).await?; // V2 signature
-        sender.write_all(&[PPV2_PROXY]).await?; // Version 2, Proxy
+        sender.write_all(&PPV2_SIGNATURE).await?; // V2 签名
+        sender.write_all(&[PPV2_PROXY]).await?; // 版本 2，Proxy
         sender.write_all(&[TCP_IPV6]).await?; // TCP IPv6
-        sender.write_all(IPV6_ADDR_SIZE).await?; // Size of address
-        sender.write_all(IPV6_ADDR_1).await?; // Sender address
-        sender.write_all(IPV6_ADDR_2).await?; // Receiver address
-        sender.write_all(PORT_80).await?; // Sender port
-        sender.write_all(PORT_80).await?; // Receiver port
-        sender.write_all(TEST_DATA).await // Data
+        sender.write_all(IPV6_ADDR_SIZE).await?; // 地址区域大小
+        sender.write_all(IPV6_ADDR_1).await?; // 发送方地址
+        sender.write_all(IPV6_ADDR_2).await?; // 接收方地址
+        sender.write_all(PORT_80).await?; // 发送方端口
+        sender.write_all(PORT_80).await?; // 接收方端口
+        sender.write_all(TEST_DATA).await // 业务数据
     }
 
     #[test]
@@ -188,7 +191,7 @@ mod test {
 
         let reader = read_header(&original_addr, &mut receiver);
 
-        // Verify the correct address is picked up
+        // 验证能提取正确源地址。
         let client = async move {
             let addr = reader.await.expect("An address");
             let addresses: Vec<_> = addr.to_socket_addrs().unwrap().collect();
@@ -199,7 +202,7 @@ mod test {
 
         block_on(join(server, client));
 
-        // Check that data wrapped isn't affected
+        // 验证 header 后的业务数据不受解析影响。
         let check_data = async move {
             let data: &mut [u8; 4] = &mut [0; 4];
             receiver.read_exact(data).await.unwrap();
@@ -219,7 +222,7 @@ mod test {
         };
 
         let reader = read_header(&original_addr, &mut receiver);
-        // Verify the correct address is picked up
+        // 验证能提取正确源地址。
         let client = async move {
             let addr = reader.await.expect("An address");
             let addresses: Vec<_> = addr.to_socket_addrs().unwrap().collect();
@@ -233,7 +236,7 @@ mod test {
 
         block_on(join(server, client));
 
-        // Check that data wrapped isn't affected
+        // 验证 header 后的业务数据不受解析影响。
         let check_data = async move {
             let data: &mut [u8; 4] = &mut [0; 4];
             receiver.read_exact(data).await.unwrap();
@@ -260,20 +263,20 @@ mod test {
         let original_addr = NetworkAddress::mock();
 
         let server = async move {
-            sender.write_all(&PPV2_SIGNATURE).await.unwrap(); // V2 signature
-            sender.write_all(&[PPV2_PROXY]).await.unwrap(); // Version 2, Proxy
-            sender.write_all(address_byte).await.unwrap(); // Local, don't use address
-            sender.write_all(IPV4_ADDR_SIZE).await.unwrap(); // Size of address
-            sender.write_all(IPV4_ADDR_1).await.unwrap(); // Sender address
-            sender.write_all(IPV4_ADDR_2).await.unwrap(); // Receiver address
-            sender.write_all(PORT_80).await.unwrap(); // Sender port
-            sender.write_all(PORT_80).await.unwrap(); // Receiver port
-            sender.write_all(TEST_DATA).await.unwrap() // Data
+            sender.write_all(&PPV2_SIGNATURE).await.unwrap(); // V2 签名
+            sender.write_all(&[PPV2_PROXY]).await.unwrap(); // 版本 2，Proxy
+            sender.write_all(address_byte).await.unwrap(); // 本地/非 TCP，忽略地址
+            sender.write_all(IPV4_ADDR_SIZE).await.unwrap(); // 地址区域大小
+            sender.write_all(IPV4_ADDR_1).await.unwrap(); // 发送方地址
+            sender.write_all(IPV4_ADDR_2).await.unwrap(); // 接收方地址
+            sender.write_all(PORT_80).await.unwrap(); // 发送方端口
+            sender.write_all(PORT_80).await.unwrap(); // 接收方端口
+            sender.write_all(TEST_DATA).await.unwrap() // 业务数据
         };
 
         let reader = read_header(&original_addr, &mut receiver);
         let proxy_addr = original_addr.clone();
-        // Verify no change in the address
+        // 验证本地/非 TCP 类型不会替换原始 proxy 地址。
         let client = async move {
             let addr = reader.await.expect("An address");
             assert_eq!(addr, proxy_addr.clone());
@@ -281,7 +284,7 @@ mod test {
 
         block_on(join(server, client));
 
-        // Check that data wrapped isn't affected
+        // 验证 header 后的业务数据不受解析影响。
         let check_data = async move {
             let data: &mut [u8; 4] = &mut [0; 4];
             receiver.read_exact(data).await.unwrap();
@@ -293,19 +296,19 @@ mod test {
 
     #[test]
     fn test_error_handling() {
-        // Bad Header
+        // 错误 header。
         test_error_case(&[&[0; 12]]);
 
-        // Bad Version
+        // 错误版本。
         test_error_case(&[&PPV2_SIGNATURE, &[0x00]]);
 
-        // Bad Command
+        // 错误命令。
         test_error_case(&[&PPV2_SIGNATURE, &[0x22]]);
 
-        // Invalid address type
+        // 无效地址类型。
         test_error_case(&[&PPV2_SIGNATURE, &[PPV2_PROXY], &[0x55], &[0x00, 0x00]]);
 
-        // Invalid size mismatch IPv4 / IPv6
+        // IPv4 / IPv6 地址大小不匹配。
         test_error_case(&[&PPV2_SIGNATURE, &[PPV2_PROXY], &[TCP_IPV4], &[0x00, 0x00]]);
         test_error_case(&[&PPV2_SIGNATURE, &[PPV2_PROXY], &[TCP_IPV6], &[0x00, 0x00]]);
     }
@@ -321,7 +324,7 @@ mod test {
         };
 
         let reader = read_header(&original_addr, &mut receiver);
-        // Bad header should fail
+        // 错误 header 应失败。
         let client = async move {
             reader.await.expect_err("Expected error");
         };

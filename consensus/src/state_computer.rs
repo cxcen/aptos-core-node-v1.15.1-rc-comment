@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! consensus 与执行器/state sync 的状态推进桥。
+//!
+//! `ExecutionProxy` 实现 `StateComputer`，为 epoch 内 pipeline 提供 `PipelineBuilder`，并在需要追赶状态时把控制权
+//! 交给 state sync。核心安全边界是 `write_mutex` 中的 logical time：consensus pre-commit/commit 与 state sync
+//! 不能同时推进同一条存储时间线；进入 state sync 前后还必须调用 executor `finish()`/`reset()` 清理缓存状态。
+
 use crate::{
     block_preparer::BlockPreparer,
     consensus_observer::publisher::consensus_publisher::ConsensusPublisher, error::StateSyncError,
@@ -55,8 +61,10 @@ struct MutableState {
     enable_v2_observer_messages: bool,
 }
 
-/// Basic communication with the Execution module;
-/// implements StateComputer traits.
+/// execution 模块的 consensus 侧门面，并实现 `StateComputer`。
+///
+/// `state` 保存当前 epoch 专属的 payload manager、validator 集合、交易重排/去重器和网络发送端。
+/// epoch 结束后这些对象会被清空；下一 epoch 必须先调用 `new_epoch()` 再构造 pipeline。
 pub struct ExecutionProxy {
     executor: Arc<dyn BlockExecutorTrait>,
     txn_notifier: Arc<dyn TxnNotifier>,
@@ -138,63 +146,63 @@ impl ExecutionProxy {
 
 #[async_trait::async_trait]
 impl StateComputer for ExecutionProxy {
-    /// Best effort state synchronization for the specified duration
+    /// 在指定时长内尽力运行 state sync。
+    ///
+    /// 该调用会独占 logical time 锁，先释放 block executor 内存状态，再让 state sync 的 chunk executor
+    /// 执行并提交 chunk。成功后更新 logical time 并 reset block executor，使后续 pipeline 从最新提交状态读取。
     async fn sync_for_duration(
         &self,
         duration: Duration,
     ) -> Result<LedgerInfoWithSignatures, StateSyncError> {
-        // Grab the logical time lock
+        // 获取 logical time 锁，防止 state sync 与 consensus 写路径同时推进存储。
         let mut latest_logical_time = self.write_mutex.lock().await;
 
-        // Before state synchronization, we have to call finish() to free the
-        // in-memory SMT held by the BlockExecutor to prevent a memory leak.
+        // state sync 前调用 `finish()`，释放 BlockExecutor 持有的内存 SMT，避免旧 speculative 状态泄漏。
         self.executor.finish();
 
-        // Inject an error for fail point testing
+        // failpoint 测试注入错误，覆盖上层同步失败路径。
         fail_point!("consensus::sync_for_duration", |_| {
             Err(anyhow::anyhow!("Injected error in sync_for_duration").into())
         });
 
-        // Invoke state sync to synchronize for the specified duration. Here, the
-        // ChunkExecutor will process chunks and commit to storage. However, after
-        // block execution and commits, the internal state of the ChunkExecutor may
-        // not be up to date. So, it is required to reset the cache of the
-        // ChunkExecutor in state sync when requested to sync.
+        // 调用 state sync 执行指定时长的同步。这里由 ChunkExecutor 处理 chunk 并提交存储；
+        // state sync 内部需要在被请求同步时重置自己的 cache，确保 chunk 执行后的内部状态与提交版本一致。
         let result = monitor!(
             "sync_for_duration",
             self.state_sync_notifier.sync_for_duration(duration).await
         );
 
-        // Update the latest logical time
+        // 同步成功后更新 logical time，后续 pre-commit 检查会以这个 epoch/round 为边界。
         if let Ok(latest_synced_ledger_info) = &result {
             let ledger_info = latest_synced_ledger_info.ledger_info();
             let synced_logical_time = LogicalTime::new(ledger_info.epoch(), ledger_info.round());
             *latest_logical_time = synced_logical_time;
         }
 
-        // Similarly, after state synchronization, we have to reset the cache of
-        // the BlockExecutor to guarantee the latest committed state is up to date.
+        // state sync 后重置 BlockExecutor cache，保证下一次 block 执行读取最新 committed state。
         self.executor.reset()?;
 
-        // Return the result
+        // 保留 state sync 原始错误语义，转换为 consensus 使用的 `StateSyncError`。
         result.map_err(|error| {
             let anyhow_error: anyhow::Error = error.into();
             anyhow_error.into()
         })
     }
 
-    /// Synchronize to a commit that is not present locally.
+    /// 同步到本地尚未存在的目标 commit。
+    ///
+    /// 该路径用于 consensus 收到本地缺失的 commit proof 时交给 state sync 追赶。若 logical time 已经不低于目标，
+    /// 说明 pipeline 或其他同步路径已经推进到更高位置，可以直接返回。
     async fn sync_to_target(&self, target: LedgerInfoWithSignatures) -> Result<(), StateSyncError> {
-        // Grab the logical time lock and calculate the target logical time
+        // 获取 logical time 锁，并计算目标 commit 的逻辑时间。
         let mut latest_logical_time = self.write_mutex.lock().await;
         let target_logical_time =
             LogicalTime::new(target.ledger_info().epoch(), target.ledger_info().round());
 
-        // Before state synchronization, we have to call finish() to free the
-        // in-memory SMT held by BlockExecutor to prevent a memory leak.
+        // state sync 前释放 BlockExecutor 持有的内存 SMT，避免旧 speculative 状态跨同步边界存活。
         self.executor.finish();
 
-        // The pipeline phase already committed beyond the target block timestamp, just return.
+        // pipeline 已经提交到不低于目标 logical time，无需再次同步。
         if *latest_logical_time >= target_logical_time {
             warn!(
                 "State sync target {:?} is lower than already committed logical time {:?}",
@@ -203,9 +211,8 @@ impl StateComputer for ExecutionProxy {
             return Ok(());
         }
 
-        // This is to update QuorumStore with the latest known commit in the system,
-        // so it can set batches expiration accordingly.
-        // Might be none if called in the recovery path, or between epoch stop and start.
+        // 通知 QuorumStore 系统中最新已知 commit timestamp，使 batch expiration 可以按该时间清理。
+        // recovery 路径或 epoch stop/start 之间可能没有当前 epoch state，此时跳过通知。
         if let Some(inner) = self.state.read().as_ref() {
             let block_timestamp = target.commit_info().timestamp_usecs();
             inner
@@ -213,29 +220,25 @@ impl StateComputer for ExecutionProxy {
                 .notify_commit(block_timestamp, Vec::new());
         }
 
-        // Inject an error for fail point testing
+        // failpoint 测试注入错误，覆盖上层同步失败路径。
         fail_point!("consensus::sync_to_target", |_| {
             Err(anyhow::anyhow!("Injected error in sync_to_target").into())
         });
 
-        // Invoke state sync to synchronize to the specified target. Here, the
-        // ChunkExecutor will process chunks and commit to storage. However, after
-        // block execution and commits, the internal state of the ChunkExecutor may
-        // not be up to date. So, it is required to reset the cache of the
-        // ChunkExecutor in state sync when requested to sync.
+        // 调用 state sync 同步到目标 commit。ChunkExecutor 会执行并提交 chunk；
+        // state sync 负责在同步请求边界重置自己的 cache，确保 chunk 状态与提交版本一致。
         let result = monitor!(
             "sync_to_target",
             self.state_sync_notifier.sync_to_target(target).await
         );
 
-        // Update the latest logical time
+        // 同步调用返回后推进 logical time；即使 state sync 返回错误，上层也会按错误路径处理，不能让旧 pipeline 继续写入。
         *latest_logical_time = target_logical_time;
 
-        // Similarly, after state synchronization, we have to reset the cache of
-        // the BlockExecutor to guarantee the latest committed state is up to date.
+        // 重置 BlockExecutor cache，保证下一次执行从 state sync 后的 committed state 开始。
         self.executor.reset()?;
 
-        // Return the result
+        // 保留 state sync 原始错误语义，转换为 consensus 使用的 `StateSyncError`。
         result.map_err(|error| {
             let anyhow_error: anyhow::Error = error.into();
             anyhow_error.into()
@@ -279,8 +282,7 @@ impl StateComputer for ExecutionProxy {
         });
     }
 
-    // Clears the epoch-specific state. Only a sync_to call is expected before calling new_epoch
-    // on the next epoch.
+    // 清理 epoch 专属状态。下一次 `new_epoch()` 之前，预期只可能发生 `sync_to_target()` 这类恢复/追赶调用。
     fn end_epoch(&self) {
         self.state.write().take();
     }

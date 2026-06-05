@@ -4,6 +4,10 @@
 use aptos_network::protocols::network::RpcError;
 use thiserror::Error;
 
+/// consensus observer 子系统的边界错误。
+///
+/// 这些错误覆盖网络输入校验、订阅健康、observer 进度和 fallback 触发条件。错误
+/// 文案保留给日志和调试，`get_label()` 提供稳定的指标标签。
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("Invalid message error: {0}")]
@@ -41,7 +45,7 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns a summary label for the error
+    /// 返回用于日志和指标聚合的错误标签。
     pub fn get_label(&self) -> &'static str {
         match self {
             Self::InvalidMessageError(_) => "invalid_message_error",

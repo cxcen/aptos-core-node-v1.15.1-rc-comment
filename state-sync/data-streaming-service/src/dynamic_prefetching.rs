@@ -9,19 +9,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A simple container for the dynamic prefetching state
+/// 动态 prefetch 状态容器。
+///
+/// 该结构根据成功响应和 timeout 动态调整同一 stream 可并发发送的 data client 请求数量。
+/// 成功会逐步增大窗口，timeout 会降低窗口并冻结一段时间，避免在接近饱和时快速反弹。
 #[derive(Debug)]
 pub struct DynamicPrefetchingState {
-    // The data streaming service config
+    // data streaming service 配置，包含静态并发上限和动态 prefetch 参数。
     streaming_service_config: DataStreamingServiceConfig,
 
-    // The instant the last timeout occurred (if any)
+    // 最近一次 timeout 发生的时间；用于冻结 prefetch 值。
     last_timeout_instant: Option<Instant>,
 
-    // The maximum number of concurrent requests that can be executing at any given time
+    // 当前允许同时执行的最大请求数量。
     max_dynamic_concurrent_requests: u64,
 
-    // The time service to track elapsed time (e.g., during stream lag checks)
+    // 时间源，用于计算 timeout 后的冻结窗口。
     time_service: TimeService,
 }
 
@@ -30,12 +33,12 @@ impl DynamicPrefetchingState {
         data_streaming_service_config: DataStreamingServiceConfig,
         time_service: TimeService,
     ) -> Self {
-        // Get the initial prefetching value from the config
+        // 从配置读取初始 prefetch 窗口。
         let max_dynamic_concurrent_requests = data_streaming_service_config
             .dynamic_prefetching
             .initial_prefetching_value;
 
-        // Create and return the new dynamic prefetching state
+        // 创建新的动态 prefetch 状态。
         Self {
             streaming_service_config: data_streaming_service_config,
             last_timeout_instant: None,
@@ -44,24 +47,24 @@ impl DynamicPrefetchingState {
         }
     }
 
-    /// A simple helper function that returns the dynamic prefetching config
+    /// 返回动态 prefetch 配置。
     fn get_dynamic_prefetching_config(&self) -> &DynamicPrefetchingConfig {
         &self.streaming_service_config.dynamic_prefetching
     }
 
-    /// Returns true iff dynamic prefetching is enabled
+    /// 判断是否启用动态 prefetch。
     fn is_dynamic_prefetching_enabled(&self) -> bool {
         self.get_dynamic_prefetching_config()
             .enable_dynamic_prefetching
     }
 
-    /// Returns true iff the prefetching value is currently frozen (i.e.,
-    /// to avoid overly increasing the value near saturation). Freezing
-    /// occurs after a timeout and lasts for a configured duration.
+    /// 判断当前 prefetch 值是否处于冻结期。
+    ///
+    /// timeout 后会冻结一段配置时长，期间成功响应不会增大窗口，避免系统刚出现拥塞就立即恢复到高并发。
     fn is_prefetching_value_frozen(&self) -> bool {
         match self.last_timeout_instant {
             Some(last_failure_time) => {
-                // Get the time since the last failure and max freeze duration
+                // 计算距离最近 timeout 的时间和最大冻结时长。
                 let time_since_last_failure =
                     self.time_service.now().duration_since(last_failure_time);
                 let max_freeze_duration = Duration::from_secs(
@@ -69,81 +72,83 @@ impl DynamicPrefetchingState {
                         .timeout_freeze_duration_secs,
                 );
 
-                // Check if the time since the last failure is less than the freeze duration
+                // 未超过冻结时长时保持冻结。
                 time_since_last_failure < max_freeze_duration
             },
-            None => false, // No failures have occurred
+            None => false, // 尚未发生 timeout。
         }
     }
 
-    /// Returns the number of maximum concurrent requests that can be executing
-    /// at any given time. Depending on if dynamic prefetching is enabled, this
-    /// value will be dynamic or static (i.e., config defined).
+    /// 返回当前 stream 允许的最大并发请求数。
+    ///
+    /// 未启用动态 prefetch 时返回配置中的静态值；state stream 使用独立的 state 请求上限，其它 stream
+    /// 使用通用上限。启用动态 prefetch 时返回当前动态窗口。
     pub fn get_max_concurrent_requests(&self, stream_engine: &StreamEngine) -> u64 {
-        // If dynamic prefetching is disabled, use the static values defined
-        // in the config. Otherwise get the current dynamic max value.
+        // 动态 prefetch 关闭时使用静态配置；开启时使用当前动态窗口。
         let max_concurrent_requests = if !self.is_dynamic_prefetching_enabled() {
             match stream_engine {
                 StreamEngine::StateStreamEngine(_) => {
-                    // Use the configured max for state value requests
+                    // state value 请求使用独立上限。
                     self.streaming_service_config.max_concurrent_state_requests
                 },
                 _ => {
-                    // Use the configured max for all other requests
+                    // 其它请求使用通用并发上限。
                     self.streaming_service_config.max_concurrent_requests
                 },
             }
         } else {
-            // Otherwise, return the current max value
+            // 返回当前动态窗口。
             self.max_dynamic_concurrent_requests
         };
 
-        // Update the metrics for the max concurrent requests
+        // 同步更新并发窗口指标。
         metrics::set_max_concurrent_requests(max_concurrent_requests);
 
         max_concurrent_requests
     }
 
-    /// Increases the maximum number of concurrent requests that should be executing.
-    /// This is typically called after a successful response is received.
+    /// 增大最大并发请求数。
+    ///
+    /// 通常在收到成功响应后调用。若动态 prefetch 未启用，或 timeout 后仍处于冻结期，则不改变窗口。
     pub fn increase_max_concurrent_requests(&mut self) {
-        // If dynamic prefetching is disabled, or the value is currently frozen, do nothing
+        // 未启用或处于冻结期时保持当前值。
         if !self.is_dynamic_prefetching_enabled() || self.is_prefetching_value_frozen() {
             return;
         }
 
-        // Otherwise, get and increase the current max
+        // 按配置步长增加当前动态窗口。
         let dynamic_prefetching_config = self.get_dynamic_prefetching_config();
         let amount_to_increase = dynamic_prefetching_config.prefetching_value_increase;
         let max_dynamic_concurrent_requests = self
             .max_dynamic_concurrent_requests
             .saturating_add(amount_to_increase);
 
-        // Bound the value by the configured maximum
+        // 增长后不得超过配置最大值。
         let max_prefetching_value = dynamic_prefetching_config.max_prefetching_value;
         self.max_dynamic_concurrent_requests =
             min(max_dynamic_concurrent_requests, max_prefetching_value);
     }
 
-    /// Decreases the maximum number of concurrent requests that should be executing.
-    /// This is typically called after a timeout is received.
+    /// 减小最大并发请求数。
+    ///
+    /// 通常在请求 timeout 后调用。该函数会记录 timeout 时间，使后续成功响应在冻结窗口内不能增大并发。
     pub fn decrease_max_concurrent_requests(&mut self) {
-        // If dynamic prefetching is disabled, do nothing
+        // 未启用动态 prefetch 时不调整静态配置。
         if !self.is_dynamic_prefetching_enabled() {
             return;
         }
 
-        // Update the last failure time
+        // 记录 timeout 时间，启动冻结窗口。
         self.last_timeout_instant = Some(self.time_service.now());
 
-        // Otherwise, get and decrease the current max
+        // 按配置步长降低当前动态窗口。
         let dynamic_prefetching_config = self.get_dynamic_prefetching_config();
         let amount_to_decrease = dynamic_prefetching_config.prefetching_value_decrease;
         let max_dynamic_concurrent_requests = self
             .max_dynamic_concurrent_requests
             .saturating_sub(amount_to_decrease);
 
-        // Bound the value by the configured minimum
+        // 降低后不得低于配置最小值。
         let min_prefetching_value = dynamic_prefetching_config.min_prefetching_value;
         self.max_dynamic_concurrent_requests =
             max(max_dynamic_concurrent_requests, min_prefetching_value);
@@ -160,7 +165,7 @@ mod test {
 
     #[test]
     fn test_initialize_prefetching_state() {
-        // Create a data streaming service config with dynamic prefetching enabled
+        // 创建启用 dynamic prefetching 的 data streaming service 配置。
         let initial_prefetching_value = 5;
         let dynamic_prefetching_config = DynamicPrefetchingConfig {
             enable_dynamic_prefetching: true,
@@ -172,11 +177,11 @@ mod test {
             ..Default::default()
         };
 
-        // Create a new dynamic prefetching state
+        // 创建新的 dynamic prefetching state。
         let dynamic_prefetching_state =
             DynamicPrefetchingState::new(data_streaming_service_config, TimeService::mock());
 
-        // Verify that the state was initialized correctly
+        // 验证状态按配置正确初始化。
         assert_eq!(
             dynamic_prefetching_state.streaming_service_config,
             data_streaming_service_config
@@ -190,7 +195,7 @@ mod test {
 
     #[test]
     fn test_is_dynamic_prefetching_enabled() {
-        // Create a data streaming service config with dynamic prefetching enabled
+        // 创建启用 dynamic prefetching 的配置。
         let dynamic_prefetching_config = DynamicPrefetchingConfig {
             enable_dynamic_prefetching: true,
             ..Default::default()
@@ -200,14 +205,14 @@ mod test {
             ..Default::default()
         };
 
-        // Create a new dynamic prefetching state
+        // 创建新的 dynamic prefetching state。
         let dynamic_prefetching_state =
             DynamicPrefetchingState::new(data_streaming_service_config, TimeService::mock());
 
-        // Verify that dynamic prefetching is enabled
+        // 验证 dynamic prefetching 已启用。
         assert!(dynamic_prefetching_state.is_dynamic_prefetching_enabled());
 
-        // Create a data streaming service config with dynamic prefetching disabled
+        // 创建关闭 dynamic prefetching 的配置。
         let dynamic_prefetching_config = DynamicPrefetchingConfig {
             enable_dynamic_prefetching: false,
             ..Default::default()
@@ -217,17 +222,17 @@ mod test {
             ..Default::default()
         };
 
-        // Create a new dynamic prefetching state
+        // 创建新的 dynamic prefetching state。
         let dynamic_prefetching_state =
             DynamicPrefetchingState::new(data_streaming_service_config, TimeService::mock());
 
-        // Verify that dynamic prefetching is disabled
+        // 验证 dynamic prefetching 已关闭。
         assert!(!dynamic_prefetching_state.is_dynamic_prefetching_enabled());
     }
 
     #[test]
     fn test_is_prefetching_value_frozen() {
-        // Create a data streaming service config with dynamic prefetching enabled
+        // 创建启用 dynamic prefetching 的配置。
         let timeout_freeze_duration_secs = 10;
         let dynamic_prefetching_config = DynamicPrefetchingConfig {
             enable_dynamic_prefetching: true,
@@ -239,37 +244,37 @@ mod test {
             ..Default::default()
         };
 
-        // Create a new dynamic prefetching state
+        // 创建新的 dynamic prefetching state。
         let time_service = TimeService::mock();
         let mut dynamic_prefetching_state =
             DynamicPrefetchingState::new(data_streaming_service_config, time_service.clone());
 
-        // Verify that the prefetching value is not frozen initially
+        // 初始状态不应处于冻结期。
         assert!(!dynamic_prefetching_state.is_prefetching_value_frozen());
 
-        // Update the prefetcher state to simulate a timeout
+        // 通过降低并发模拟一次 timeout。
         dynamic_prefetching_state.decrease_max_concurrent_requests();
 
-        // Verify that the prefetching value is frozen
+        // timeout 后 prefetching 值应进入冻结期。
         assert!(dynamic_prefetching_state.is_prefetching_value_frozen());
 
-        // Elapse less time than the freeze duration
+        // 推进少于冻结窗口的时间。
         let time_service = time_service.into_mock();
         time_service.advance_secs(timeout_freeze_duration_secs - 1);
 
-        // Verify that the prefetching value is still frozen
+        // 冻结窗口未过期时仍应冻结。
         assert!(dynamic_prefetching_state.is_prefetching_value_frozen());
 
-        // Elapse more time than the freeze duration
+        // 推进超过冻结窗口的时间。
         time_service.advance_secs(timeout_freeze_duration_secs + 1);
 
-        // Verify that the prefetching value is no longer frozen
+        // 冻结窗口过期后应解除冻结。
         assert!(!dynamic_prefetching_state.is_prefetching_value_frozen());
     }
 
     #[test]
     fn test_get_max_concurrent_requests_disabled() {
-        // Create a data streaming service config with dynamic prefetching disabled
+        // 创建关闭 dynamic prefetching 的配置。
         let max_concurrent_requests = 10;
         let dynamic_prefetching_config = DynamicPrefetchingConfig {
             enable_dynamic_prefetching: false,
@@ -281,30 +286,30 @@ mod test {
             ..Default::default()
         };
 
-        // Create a new dynamic prefetching state
+        // 创建新的 dynamic prefetching state。
         let mut dynamic_prefetching_state =
             DynamicPrefetchingState::new(data_streaming_service_config, TimeService::mock());
 
-        // Verify that dynamic prefetching is disabled
+        // 验证 dynamic prefetching 已关闭。
         assert!(!dynamic_prefetching_state.is_dynamic_prefetching_enabled());
 
-        // Create a stream engine for transactions or outputs
+        // 创建 transactions-or-outputs stream engine。
         let stream_engine =
             create_transactions_or_outputs_stream_engine(data_streaming_service_config);
 
-        // Verify that the max concurrent requests is the static config value
+        // 动态 prefetching 关闭时，并发数应等于静态配置。
         verify_max_concurrent_requests(
             &mut dynamic_prefetching_state,
             &stream_engine,
             max_concurrent_requests,
         );
 
-        // Increase the max concurrent requests several times and verify the value
+        // 多次尝试增加并发，并验证值不变。
         for _ in 0..10 {
-            // Increase the max concurrent requests
+            // 尝试增加最大并发请求数。
             dynamic_prefetching_state.increase_max_concurrent_requests();
 
-            // Verify that the max concurrent requests is still the static config value
+            // 最大并发请求数仍应等于静态配置。
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
                 &stream_engine,
@@ -312,12 +317,12 @@ mod test {
             );
         }
 
-        // Decrease the max concurrent requests several times and verify the value
+        // 多次尝试降低并发，并验证值不变。
         for _ in 0..10 {
-            // Decrease the max concurrent requests
+            // 尝试降低最大并发请求数。
             dynamic_prefetching_state.decrease_max_concurrent_requests();
 
-            // Verify that the max concurrent requests is still the static config value
+            // 最大并发请求数仍应等于静态配置。
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
                 &stream_engine,
@@ -328,7 +333,7 @@ mod test {
 
     #[test]
     fn test_get_max_concurrent_state_requests_disabled() {
-        // Create a data streaming service config with dynamic prefetching disabled
+        // 创建关闭 dynamic prefetching 的配置。
         let max_concurrent_state_requests = 5;
         let dynamic_prefetching_config = DynamicPrefetchingConfig {
             enable_dynamic_prefetching: false,
@@ -340,29 +345,29 @@ mod test {
             ..Default::default()
         };
 
-        // Create a new dynamic prefetching state
+        // 创建新的 dynamic prefetching state。
         let mut dynamic_prefetching_state =
             DynamicPrefetchingState::new(data_streaming_service_config, TimeService::mock());
 
-        // Verify that dynamic prefetching is disabled
+        // 验证 dynamic prefetching 已关闭。
         assert!(!dynamic_prefetching_state.is_dynamic_prefetching_enabled());
 
-        // Create a stream engine for states
+        // 创建 state stream engine。
         let stream_engine = create_state_stream_engine(data_streaming_service_config);
 
-        // Verify that the max concurrent state requests is the static config value
+        // state stream 应使用静态 state 并发配置。
         verify_max_concurrent_requests(
             &mut dynamic_prefetching_state,
             &stream_engine,
             max_concurrent_state_requests,
         );
 
-        // Increase the max concurrent requests several times and verify the value
+        // 多次尝试增加并发，并验证值不变。
         for _ in 0..10 {
-            // Increase the max concurrent requests
+            // 尝试增加最大并发请求数。
             dynamic_prefetching_state.increase_max_concurrent_requests();
 
-            // Verify that the max concurrent requests is still the static config value
+            // 最大并发请求数仍应等于静态配置。
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
                 &stream_engine,
@@ -370,12 +375,12 @@ mod test {
             );
         }
 
-        // Decrease the max concurrent requests several times
+        // 多次尝试降低并发。
         for _ in 0..10 {
-            // Decrease the max concurrent requests
+            // 尝试降低最大并发请求数。
             dynamic_prefetching_state.decrease_max_concurrent_requests();
 
-            // Verify that the max concurrent requests is still the static config value
+            // 最大并发请求数仍应等于静态配置。
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
                 &stream_engine,
@@ -386,7 +391,7 @@ mod test {
 
     #[test]
     fn test_get_max_concurrent_requests() {
-        // Create a data streaming service config with dynamic prefetching enabled
+        // 创建启用 dynamic prefetching 的配置。
         let initial_prefetching_value = 5;
         let prefetching_value_increase = 1;
         let prefetching_value_decrease = 2;
@@ -402,28 +407,28 @@ mod test {
             ..Default::default()
         };
 
-        // Create a new dynamic prefetching state
+        // 创建新的 dynamic prefetching state。
         let mut dynamic_prefetching_state =
             DynamicPrefetchingState::new(data_streaming_service_config, TimeService::mock());
 
-        // Create a stream engine for transactions or outputs
+        // 创建 transactions-or-outputs stream engine。
         let stream_engine =
             create_transactions_or_outputs_stream_engine(data_streaming_service_config);
 
-        // Verify that the max concurrent requests is the initial prefetching value
+        // 初始最大并发请求数应等于 initial prefetching value。
         verify_max_concurrent_requests(
             &mut dynamic_prefetching_state,
             &stream_engine,
             initial_prefetching_value,
         );
 
-        // Increase the max concurrent requests several times and verify the value
+        // 多次增加并发，并验证按步长增长。
         let mut expected_max_requests = initial_prefetching_value;
         for _ in 0..10 {
-            // Increase the max concurrent requests
+            // 增加最大并发请求数。
             dynamic_prefetching_state.increase_max_concurrent_requests();
 
-            // Verify that the max concurrent requests has increased correctly
+            // 验证最大并发请求数按预期增加。
             expected_max_requests += prefetching_value_increase;
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
@@ -432,12 +437,12 @@ mod test {
             );
         }
 
-        // Decrease the max concurrent requests several times and verify the value
+        // 多次降低并发，并验证按步长下降。
         for _ in 0..3 {
-            // Decrease the max concurrent requests
+            // 降低最大并发请求数。
             dynamic_prefetching_state.decrease_max_concurrent_requests();
 
-            // Verify that the max concurrent requests has decreased correctly
+            // 验证最大并发请求数按预期降低。
             expected_max_requests -= prefetching_value_decrease;
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
@@ -449,7 +454,7 @@ mod test {
 
     #[test]
     fn test_get_max_concurrent_requests_max_value() {
-        // Create a data streaming service config with dynamic prefetching enabled
+        // 创建启用 dynamic prefetching 的配置。
         let initial_prefetching_value = 10;
         let prefetching_value_increase = 2;
         let max_prefetching_value = 30;
@@ -465,27 +470,27 @@ mod test {
             ..Default::default()
         };
 
-        // Create a new dynamic prefetching state
+        // 创建新的 dynamic prefetching state。
         let mut dynamic_prefetching_state =
             DynamicPrefetchingState::new(data_streaming_service_config, TimeService::mock());
 
-        // Create a stream engine for states
+        // 创建 state stream engine。
         let stream_engine = create_state_stream_engine(data_streaming_service_config);
 
-        // Verify that the max concurrent requests is the initial prefetching value
+        // 启用 dynamic prefetching 后，state stream 也使用初始动态值。
         verify_max_concurrent_requests(
             &mut dynamic_prefetching_state,
             &stream_engine,
             initial_prefetching_value,
         );
 
-        // Increase the max concurrent requests several times and verify the value
+        // 多次增加并发，并验证按步长增长。
         let mut expected_max_requests = initial_prefetching_value;
         for _ in 0..10 {
-            // Increase the max concurrent requests
+            // 增加最大并发请求数。
             dynamic_prefetching_state.increase_max_concurrent_requests();
 
-            // Verify that the max concurrent requests has increased correctly
+            // 验证最大并发请求数按预期增加。
             expected_max_requests += prefetching_value_increase;
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
@@ -494,12 +499,12 @@ mod test {
             );
         }
 
-        // Increase the max concurrent requests many more times and verify the value
+        // 继续多次增加并发，验证不会超过最大值。
         for _ in 0..100 {
-            // Increase the max concurrent requests
+            // 增加最大并发请求数。
             dynamic_prefetching_state.increase_max_concurrent_requests();
 
-            // Verify that the max concurrent requests has increased to the max value
+            // 最大并发请求数应被限制在配置最大值。
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
                 &stream_engine,
@@ -510,7 +515,7 @@ mod test {
 
     #[test]
     fn test_get_max_concurrent_requests_min_value() {
-        // Create a data streaming service config with dynamic prefetching enabled
+        // 创建启用 dynamic prefetching 的配置。
         let initial_prefetching_value = 20;
         let prefetching_value_decrease = 1;
         let min_prefetching_value = 2;
@@ -526,28 +531,28 @@ mod test {
             ..Default::default()
         };
 
-        // Create a new dynamic prefetching state
+        // 创建新的 dynamic prefetching state。
         let mut dynamic_prefetching_state =
             DynamicPrefetchingState::new(data_streaming_service_config, TimeService::mock());
 
-        // Create a stream engine for transactions or outputs
+        // 创建 transactions-or-outputs stream engine。
         let stream_engine =
             create_transactions_or_outputs_stream_engine(data_streaming_service_config);
 
-        // Verify that the max concurrent requests is the initial prefetching value
+        // 初始最大并发请求数应等于 initial prefetching value。
         verify_max_concurrent_requests(
             &mut dynamic_prefetching_state,
             &stream_engine,
             initial_prefetching_value,
         );
 
-        // Decrease the max concurrent requests several times and verify the value
+        // 多次降低并发，并验证按步长下降。
         let mut expected_max_requests = initial_prefetching_value;
         for _ in 0..18 {
-            // Decrease the max concurrent requests
+            // 降低最大并发请求数。
             dynamic_prefetching_state.decrease_max_concurrent_requests();
 
-            // Verify that the max concurrent requests has decreased correctly
+            // 验证最大并发请求数按预期降低。
             expected_max_requests -= prefetching_value_decrease;
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
@@ -556,12 +561,12 @@ mod test {
             );
         }
 
-        // Decrease the max concurrent requests many more times and verify the value
+        // 继续多次降低并发，验证不会低于最小值。
         for _ in 0..100 {
-            // Decrease the max concurrent requests
+            // 降低最大并发请求数。
             dynamic_prefetching_state.decrease_max_concurrent_requests();
 
-            // Verify that the max concurrent requests has decreased to the min value
+            // 最大并发请求数应被限制在配置最小值。
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
                 &stream_engine,
@@ -572,7 +577,7 @@ mod test {
 
     #[test]
     fn test_prefetching_value_frozen() {
-        // Create a data streaming service config with dynamic prefetching enabled
+        // 创建启用 dynamic prefetching 的配置。
         let initial_prefetching_value = 5;
         let prefetching_value_increase = 1;
         let prefetching_value_decrease = 2;
@@ -590,22 +595,22 @@ mod test {
             ..Default::default()
         };
 
-        // Create a new dynamic prefetching state
+        // 创建新的 dynamic prefetching state。
         let time_service = TimeService::mock();
         let mut dynamic_prefetching_state =
             DynamicPrefetchingState::new(data_streaming_service_config, time_service.clone());
 
-        // Create a stream engine for transactions or outputs
+        // 创建 transactions-or-outputs stream engine。
         let stream_engine =
             create_transactions_or_outputs_stream_engine(data_streaming_service_config);
 
-        // Increase the max concurrent requests several times and verify the value
+        // 多次增加并发，并验证按步长增长。
         let mut expected_max_requests = initial_prefetching_value;
         for _ in 0..10 {
-            // Increase the max concurrent requests
+            // 增加最大并发请求数。
             dynamic_prefetching_state.increase_max_concurrent_requests();
 
-            // Verify that the max concurrent requests has increased correctly
+            // 验证最大并发请求数按预期增加。
             expected_max_requests += prefetching_value_increase;
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
@@ -614,11 +619,11 @@ mod test {
             );
         }
 
-        // Update the prefetcher state to simulate a timeout and verify the value is frozen
+        // 通过 timeout 降低并发，并验证值进入冻结期。
         dynamic_prefetching_state.decrease_max_concurrent_requests();
         assert!(dynamic_prefetching_state.is_prefetching_value_frozen());
 
-        // Verify that the max concurrent requests has decreased correctly
+        // 验证最大并发请求数按预期降低。
         let mut expected_max_requests = expected_max_requests - prefetching_value_decrease;
         verify_max_concurrent_requests(
             &mut dynamic_prefetching_state,
@@ -626,12 +631,12 @@ mod test {
             expected_max_requests,
         );
 
-        // Increase the max concurrent requests several more times
+        // 冻结期内继续尝试增加并发。
         for _ in 0..100 {
-            // Increase the max concurrent requests
+            // 尝试增加最大并发请求数。
             dynamic_prefetching_state.increase_max_concurrent_requests();
 
-            // Verify that the max concurrent requests has not changed (the value is frozen)
+            // 冻结期内最大并发请求数不应变化。
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
                 &stream_engine,
@@ -639,11 +644,11 @@ mod test {
             );
         }
 
-        // Elapse less time than the freeze duration
+        // 推进少于冻结窗口的时间。
         let time_service = time_service.into_mock();
         time_service.advance_secs(timeout_freeze_duration_secs - 1);
 
-        // Increase the max concurrent requests and verify the prefetching value is still frozen
+        // 冻结窗口未过期时，增加并发仍不应生效。
         dynamic_prefetching_state.increase_max_concurrent_requests();
         assert!(dynamic_prefetching_state.is_prefetching_value_frozen());
         verify_max_concurrent_requests(
@@ -652,12 +657,12 @@ mod test {
             expected_max_requests,
         );
 
-        // Decrease the max concurrent requests several times
+        // 冻结期内降低并发仍应生效。
         for _ in 0..3 {
-            // Decrease the max concurrent requests
+            // 降低最大并发请求数。
             dynamic_prefetching_state.decrease_max_concurrent_requests();
 
-            // Verify that the max concurrent requests has decreased correctly
+            // 验证最大并发请求数按预期降低。
             expected_max_requests -= prefetching_value_decrease;
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
@@ -666,16 +671,16 @@ mod test {
             );
         }
 
-        // Elapse more time than the freeze duration and verify the value is not frozen
+        // 推进超过冻结窗口，并验证解除冻结。
         time_service.advance_secs(timeout_freeze_duration_secs + 1);
         assert!(!dynamic_prefetching_state.is_prefetching_value_frozen());
 
-        // Increase the max concurrent requests several times and verify the value is not frozen
+        // 解除冻结后增加并发应重新生效。
         for _ in 0..10 {
-            // Increase the max concurrent requests
+            // 增加最大并发请求数。
             dynamic_prefetching_state.increase_max_concurrent_requests();
 
-            // Verify that the max concurrent requests has increased correctly
+            // 验证最大并发请求数按预期增加。
             expected_max_requests += prefetching_value_increase;
             verify_max_concurrent_requests(
                 &mut dynamic_prefetching_state,
@@ -685,17 +690,17 @@ mod test {
         }
     }
 
-    /// Creates a stream engine for states
+    /// 创建 state stream engine。
     fn create_state_stream_engine(
         data_streaming_service_config: DataStreamingServiceConfig,
     ) -> StreamEngine {
-        // Create the stream request for states
+        // 创建 state stream request。
         let stream_request = StreamRequest::GetAllStates(GetAllStatesRequest {
             version: 0,
             start_index: 0,
         });
 
-        // Create and return the stream engine
+        // 创建并返回 stream engine。
         StreamEngine::new(
             data_streaming_service_config,
             &stream_request,
@@ -704,11 +709,11 @@ mod test {
         .unwrap()
     }
 
-    /// Creates a stream engine for transactions or outputs
+    /// 创建 transactions-or-outputs stream engine。
     fn create_transactions_or_outputs_stream_engine(
         data_streaming_service_config: DataStreamingServiceConfig,
     ) -> StreamEngine {
-        // Create the stream request for transactions or outputs
+        // 创建 transactions-or-outputs stream request。
         let stream_request =
             StreamRequest::GetAllTransactionsOrOutputs(GetAllTransactionsOrOutputsRequest {
                 start_version: 0,
@@ -717,7 +722,7 @@ mod test {
                 include_events: true,
             });
 
-        // Create and return the stream engine
+        // 创建并返回 stream engine。
         StreamEngine::new(
             data_streaming_service_config,
             &stream_request,
@@ -726,7 +731,7 @@ mod test {
         .unwrap()
     }
 
-    /// Verifies that the max concurrent requests is the expected value
+    /// 验证最大并发请求数等于期望值。
     fn verify_max_concurrent_requests(
         dynamic_prefetching_state: &mut DynamicPrefetchingState,
         stream_engine: &StreamEngine,

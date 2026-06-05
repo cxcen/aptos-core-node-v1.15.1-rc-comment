@@ -1,8 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! NibblePath library simplify operations with nibbles in a compact format for modified sparse
-//! Merkle tree by providing powerful iterators advancing by either bit or nibble.
+//! `NibblePath` 为 modified sparse Merkle tree/Jellyfish Merkle Tree 提供紧凑 nibble
+//! 路径操作，并暴露按 bit 或按 nibble 前进的 iterator。
 
 #[cfg(test)]
 mod nibble_path_test;
@@ -17,29 +17,30 @@ use proptest::{collection::vec, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{fmt, iter::FromIterator};
 
-/// NibblePath defines a path in Merkle tree in the unit of nibble (4 bits).
+/// `NibblePath` 以 nibble（4 bit）为单位表示 Merkle tree 中的路径。
+///
+/// 路径长度不能超过 [`ROOT_NIBBLE_HEIGHT`]；对奇数个 nibble，最后一个字节的低 4 bit
+/// 必须补 0，避免同一路径出现多种字节编码。
 #[derive(Clone, Hash, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct NibblePath {
-    /// Indicates the total number of nibbles in bytes. Either `bytes.len() * 2 - 1` or
-    /// `bytes.len() * 2`.
-    // Guarantees intended ordering based on the top-to-bottom declaration order of the struct's
-    // members.
+    /// 路径包含的 nibble 总数；只能是 `bytes.len() * 2 - 1` 或 `bytes.len() * 2`。
+    // 依赖结构体字段自上而下的声明顺序，保证期望的排序语义。
     num_nibbles: usize,
-    /// The underlying bytes that stores the path, 2 nibbles per byte. If the number of nibbles is
-    /// odd, the second half of the last byte must be 0.
+    /// 存储路径的底层字节，每字节 2 个 nibble。若 nibble 数为奇数，最后一个字节的后半
+    /// 个 nibble 必须为 0。
     bytes: Vec<u8>,
-    // invariant num_nibbles <= ROOT_NIBBLE_HEIGHT
+    // 不变量：num_nibbles <= ROOT_NIBBLE_HEIGHT。
 }
 
-/// Supports debug format by concatenating nibbles literally. For example, [0x12, 0xa0] with 3
-/// nibbles will be printed as "12a".
+/// Debug 格式会按字面量拼接 nibble。例如，包含 3 个 nibble 的 [0x12, 0xa0] 会打印为
+/// "12a"。
 impl fmt::Debug for NibblePath {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         self.nibbles().try_for_each(|x| write!(f, "{:x}", x))
     }
 }
 
-/// Convert a vector of bytes into `NibblePath` using the lower 4 bits of each byte as nibble.
+/// 从 nibble iterator 构造 `NibblePath`，每个输入值都会作为一个低 4 bit nibble 追加。
 impl FromIterator<Nibble> for NibblePath {
     fn from_iter<I: IntoIterator<Item = Nibble>>(iter: I) -> Self {
         let mut nibble_path = NibblePath::new_even(vec![]);
@@ -89,14 +90,14 @@ prop_compose! {
 }
 
 impl NibblePath {
-    /// Creates a new `NibblePath` from a vector of bytes assuming each byte has 2 nibbles.
+    /// 从字节向量创建新的 `NibblePath`，假设每个字节都包含 2 个有效 nibble。
     pub fn new_even(bytes: Vec<u8>) -> Self {
         assert!(bytes.len() <= ROOT_NIBBLE_HEIGHT / 2);
         let num_nibbles = bytes.len() * 2;
         NibblePath { num_nibbles, bytes }
     }
 
-    /// Similar to `new()` but asserts that the bytes have one less nibble.
+    /// 与 `new_even()` 类似，但断言最后一个字节只包含 1 个有效 nibble。
     pub fn new_odd(bytes: Vec<u8>) -> Self {
         assert!(bytes.len() <= ROOT_NIBBLE_HEIGHT / 2);
         assert_eq!(
@@ -115,11 +116,11 @@ impl NibblePath {
     fn new_from_byte_array(bytes: &[u8], num_nibbles: usize) -> Self {
         assert!(num_nibbles <= ROOT_NIBBLE_HEIGHT);
         if num_nibbles % 2 == 1 {
-            // Rounded up number of bytes to be considered
+            // 需要读取的字节数向上取整。
             let num_bytes = num_nibbles.div_ceil(2);
             assert!(bytes.len() >= num_bytes);
             let mut nibble_bytes = bytes[..num_bytes].to_vec();
-            // If number of nibbles is odd, make sure to pad the last nibble with 0s.
+            // 如果 nibble 数为奇数，确保最后一个低半字节补 0。
             let last_byte_padded = bytes[num_bytes - 1] & 0xF0;
             nibble_bytes[num_bytes - 1] = last_byte_padded;
             NibblePath::new_odd(nibble_bytes)
@@ -129,7 +130,7 @@ impl NibblePath {
         }
     }
 
-    /// Adds a nibble to the end of the nibble path.
+    /// 在 nibble path 末尾追加一个 nibble。
     pub fn push(&mut self, nibble: Nibble) {
         assert!(ROOT_NIBBLE_HEIGHT > self.num_nibbles);
         if self.num_nibbles.is_multiple_of(2) {
@@ -140,7 +141,7 @@ impl NibblePath {
         self.num_nibbles += 1;
     }
 
-    /// Pops a nibble from the end of the nibble path.
+    /// 从 nibble path 末尾弹出一个 nibble。
     pub fn pop(&mut self) -> Option<Nibble> {
         let poped_nibble = if self.num_nibbles.is_multiple_of(2) {
             self.bytes.last_mut().map(|last_byte| {
@@ -157,7 +158,7 @@ impl NibblePath {
         poped_nibble
     }
 
-    /// Returns the last nibble.
+    /// 返回最后一个 nibble。
     pub fn last(&self) -> Option<Nibble> {
         let last_byte_option = self.bytes.last();
         if self.num_nibbles.is_multiple_of(2) {
@@ -168,7 +169,7 @@ impl NibblePath {
         }
     }
 
-    /// Get the i-th bit.
+    /// 获取第 i 个 bit。
     fn get_bit(&self, i: usize) -> bool {
         assert!(i < self.num_nibbles * 4);
         let pos = i / 8;
@@ -176,13 +177,13 @@ impl NibblePath {
         ((self.bytes[pos] >> bit) & 1) != 0
     }
 
-    /// Get the i-th nibble.
+    /// 获取第 i 个 nibble。
     pub fn get_nibble(&self, i: usize) -> Nibble {
         assert!(i < self.num_nibbles);
         Nibble::from((self.bytes[i / 2] >> (if i % 2 == 1 { 0 } else { 4 })) & 0xF)
     }
 
-    /// Get a bit iterator iterates over the whole nibble path.
+    /// 获取覆盖整个 nibble path 的 bit iterator。
     pub fn bits(&self) -> BitIterator<'_> {
         BitIterator {
             nibble_path: self,
@@ -190,22 +191,22 @@ impl NibblePath {
         }
     }
 
-    /// Get a nibble iterator iterates over the whole nibble path.
+    /// 获取覆盖整个 nibble path 的 nibble iterator。
     pub fn nibbles(&self) -> NibbleIterator<'_> {
         NibbleIterator::new(self, 0, self.num_nibbles)
     }
 
-    /// Get the total number of nibbles stored.
+    /// 获取已存储的 nibble 总数。
     pub fn num_nibbles(&self) -> usize {
         self.num_nibbles
     }
 
-    ///  Returns `true` if the nibbles contains no elements.
+    /// 若不包含任何 nibble，则返回 `true`。
     pub fn is_empty(&self) -> bool {
         self.num_nibbles() == 0
     }
 
-    /// Get the underlying bytes storing nibbles.
+    /// 获取存储 nibble 的底层字节。
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -219,7 +220,7 @@ impl NibblePath {
         }
     }
 
-    // Returns the shard_id of the NibblePath, or None if it is root.
+    // 返回 NibblePath 的 shard_id；如果是 root，则返回 None。
     pub fn get_shard_id(&self) -> Option<usize> {
         if self.num_nibbles() > 0 {
             Some(usize::from(self.get_nibble(0)))
@@ -230,18 +231,18 @@ impl NibblePath {
 }
 
 pub trait Peekable: Iterator {
-    /// Returns the `next()` value without advancing the iterator.
+    /// 返回 `next()` 的值，但不推进 iterator。
     fn peek(&self) -> Option<Self::Item>;
 }
 
-/// BitIterator iterates a nibble path by bit.
+/// `BitIterator` 按 bit 遍历 nibble path。
 pub struct BitIterator<'a> {
     nibble_path: &'a NibblePath,
     pos: std::ops::Range<usize>,
 }
 
 impl Peekable for BitIterator<'_> {
-    /// Returns the `next()` value without advancing the iterator.
+    /// 返回 `next()` 的值，但不推进 iterator。
     fn peek(&self) -> Option<Self::Item> {
         if self.pos.start < self.pos.end {
             Some(self.nibble_path.get_bit(self.pos.start))
@@ -251,7 +252,7 @@ impl Peekable for BitIterator<'_> {
     }
 }
 
-/// BitIterator spits out a boolean each time. True/false denotes 1/0.
+/// `BitIterator` 每次产出一个布尔值，true/false 分别表示 1/0。
 impl Iterator for BitIterator<'_> {
     type Item = bool;
 
@@ -260,33 +261,32 @@ impl Iterator for BitIterator<'_> {
     }
 }
 
-/// Support iterating bits in reversed order.
+/// 支持按反向顺序遍历 bit。
 impl DoubleEndedIterator for BitIterator<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.pos.next_back().map(|i| self.nibble_path.get_bit(i))
     }
 }
 
-/// NibbleIterator iterates a nibble path by nibble.
+/// `NibbleIterator` 按 nibble 遍历 nibble path。
 #[derive(Debug)]
 pub struct NibbleIterator<'a> {
-    /// The underlying nibble path that stores the nibbles
+    /// 存储 nibble 的底层 nibble path。
     nibble_path: &'a NibblePath,
 
-    /// The current index, `pos.start`, will bump by 1 after calling `next()` until `pos.start ==
-    /// pos.end`.
+    /// 当前索引；每次调用 `next()` 后 `pos.start` 增加 1，直到 `pos.start == pos.end`。
     pos: std::ops::Range<usize>,
 
-    /// The start index of the iterator. At the beginning, `pos.start == start`. [start, pos.end)
-    /// defines the range of `nibble_path` this iterator iterates over. `nibble_path` refers to
-    /// the entire underlying buffer but the range may only be partial.
+    /// iterator 的起始索引。初始状态下 `pos.start == start`。[start, pos.end) 定义该
+    /// iterator 遍历的 `nibble_path` 范围；`nibble_path` 指向完整底层缓冲区，但遍历范围
+    /// 可以只是其中一段。
     start: usize,
-    // invariant self.start <= self.pos.start;
-    // invariant self.pos.start <= self.pos.end;
-    // invariant self.pos.end <= ROOT_NIBBLE_HEIGHT;
+    // 不变量：self.start <= self.pos.start。
+    // 不变量：self.pos.start <= self.pos.end。
+    // 不变量：self.pos.end <= ROOT_NIBBLE_HEIGHT。
 }
 
-/// NibbleIterator spits out a byte each time. Each byte must be in range [0, 16).
+/// `NibbleIterator` 每次产出一个 nibble；其数值范围必须是 [0, 16)。
 impl Iterator for NibbleIterator<'_> {
     type Item = Nibble;
 
@@ -296,7 +296,7 @@ impl Iterator for NibbleIterator<'_> {
 }
 
 impl Peekable for NibbleIterator<'_> {
-    /// Returns the `next()` value without advancing the iterator.
+    /// 返回 `next()` 的值，但不推进 iterator。
     fn peek(&self) -> Option<Self::Item> {
         if self.pos.start < self.pos.end {
             Some(self.nibble_path.get_nibble(self.pos.start))
@@ -318,17 +318,17 @@ impl<'a> NibbleIterator<'a> {
         }
     }
 
-    /// Returns a nibble iterator that iterates all visited nibbles.
+    /// 返回遍历所有已访问 nibble 的 iterator。
     pub fn visited_nibbles(&self) -> NibbleIterator<'a> {
         Self::new(self.nibble_path, self.start, self.pos.start)
     }
 
-    /// Returns a nibble iterator that iterates all remaining nibbles.
+    /// 返回遍历所有剩余 nibble 的 iterator。
     pub fn remaining_nibbles(&self) -> NibbleIterator<'a> {
         Self::new(self.nibble_path, self.pos.start, self.pos.end)
     }
 
-    /// Turn it into a `BitIterator`.
+    /// 将该范围转换为 `BitIterator`。
     pub fn bits(&self) -> BitIterator<'a> {
         BitIterator {
             nibble_path: self.nibble_path,
@@ -336,28 +336,27 @@ impl<'a> NibbleIterator<'a> {
         }
     }
 
-    /// Cut and return the range of the underlying `nibble_path` that this iterator is iterating
-    /// over as a new `NibblePath`
+    /// 将当前 iterator 覆盖的底层 `nibble_path` 范围截取出来，并作为新的 `NibblePath` 返回。
     pub fn get_nibble_path(&self) -> NibblePath {
         self.visited_nibbles()
             .chain(self.remaining_nibbles())
             .collect()
     }
 
-    /// Get the number of nibbles that this iterator covers.
+    /// 获取该 iterator 覆盖的 nibble 数。
     pub fn num_nibbles(&self) -> usize {
         assert!(self.start <= self.pos.end); // invariant
         self.pos.end - self.start
     }
 
-    /// Return `true` if the iteration is over.
+    /// 若遍历已经结束，则返回 `true`。
     pub fn is_finished(&self) -> bool {
         self.peek().is_none()
     }
 }
 
-/// Advance both iterators if their next nibbles are the same until either reaches the end or
-/// the find a mismatch. Return the number of matched nibbles.
+/// 当两个 iterator 的下一个 nibble 相同时同时推进，直到任一 iterator 结束或遇到不匹配。
+/// 返回匹配的 nibble 数量。
 pub fn skip_common_prefix<I1, I2>(x: &mut I1, y: &mut I2) -> usize
 where
     I1: Iterator + Peekable,

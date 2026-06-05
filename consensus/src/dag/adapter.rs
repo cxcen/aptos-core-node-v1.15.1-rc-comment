@@ -64,8 +64,8 @@ pub trait ProofNotifier: Send + Sync {
 pub(crate) fn compute_initial_block_and_ledger_info(
     ledger_info_from_storage: LedgerInfoWithSignatures,
 ) -> (BlockInfo, LedgerInfoWithSignatures) {
-    // We start from the block that storage's latest ledger info, if storage has end-epoch
-    // LedgerInfo, we generate the virtual genesis block
+    // DAG 从 storage 最新 LedgerInfo 对应的 block 开始；如果该 LedgerInfo 结束 epoch，
+    // 则生成虚拟 genesis block 作为新 epoch 的 pipeline 起点。
     if ledger_info_from_storage.ledger_info().ends_epoch() {
         let genesis =
             Block::make_genesis_block_from_ledger_info(ledger_info_from_storage.ledger_info());
@@ -153,7 +153,7 @@ impl OrderedNotifier for OrderedNotifierAdapter {
             node_digests.push(node.digest());
         }
         let parent_block_id = self.parent_block_info.read().id();
-        // construct the bitvec that indicates which nodes present in the previous round in CommitEvent
+        // 构造 CommitEvent 中表示上一 round 哪些父节点存在的 bitvec。
         let mut parents_bitvec = BitVec::with_num_bits(self.epoch_state.verifier.len() as u16);
         for parent in anchor.parents().iter() {
             if let Some(idx) = self
@@ -206,7 +206,7 @@ impl OrderedNotifier for OrderedNotifierAdapter {
                 LedgerInfo::new(block_info, anchor.digest()),
                 AggregateSignature::empty(),
             ),
-            // TODO: this needs to be properly integrated with pipeline_builder
+            // TODO: 这里还需要和 pipeline_builder 的 commit callback 正式集成。
             // callback: Box::new(
             //     move |committed_blocks: &[Arc<PipelinedBlock>],
             //           commit_decision: LedgerInfoWithSignatures| {
@@ -381,7 +381,7 @@ impl DAGStorage for StorageAdapter {
         for i in 1..=std::cmp::min(k, resource.length()) {
             let idx = (resource.next_idx() + resource.max_capacity() - i as u32)
                 % resource.max_capacity();
-            // idx is an u32, so it's not possible to fail to convert it to bytes
+            // `idx` 是 u32，BCS 序列化理论上不会失败；仍保留错误映射，避免存储读取路径 panic。
             let idx_bytes = bcs::to_bytes(&idx)
                 .map_err(|e| anyhow::anyhow!("Failed to serialize index: {:?}", e))?;
             let state_value = self
@@ -404,7 +404,7 @@ impl DAGStorage for StorageAdapter {
     }
 
     fn get_latest_ledger_info(&self) -> anyhow::Result<LedgerInfoWithSignatures> {
-        // TODO: use callback from notifier to cache the latest ledger info
+        // TODO: 使用 notifier callback 缓存最新 ledger info。
         Ok(self.aptos_db.get_latest_ledger_info()?)
     }
 

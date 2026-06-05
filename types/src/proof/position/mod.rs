@@ -1,14 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides an abstraction for positioning a node in a binary tree,
-//! A `Position` uniquely identifies the location of a node
+//! 二叉树节点位置抽象。
 //!
-//! In this implementation, `Position` is represented by the in-order-traversal sequence number
-//! of the node.  The process of locating a node and jumping between nodes is done through
-//! in-order position calculation, which can be done with bit manipulation.
+//! `Position` 唯一标识一个节点位置。本实现用节点的中序遍历序号表示 `Position`，定位节点和
+//! 在节点之间跳转都通过中序位置计算完成，而这些计算可用位运算高效实现。
 //!
-//! For example
+//! 例如：
 //! ```text
 //!      3
 //!     /  \
@@ -19,9 +17,9 @@
 //!
 //! 0   1  2   3 <[Leaf index]
 //! ```
-//! Note1: The in-order-traversal counts from 0
-//! Note2: The level of tree counts from leaf level, start from 0
-//! Note3: The leaf index starting from left-most leaf, starts from 0
+//! 说明 1：中序遍历编号从 0 开始。
+//! 说明 2：树层级从 leaf 层开始计数，leaf 层为 0。
+//! 说明 3：leaf index 从最左 leaf 开始计数，起点为 0。
 
 use crate::proof::definition::{LeafCount, MAX_ACCUMULATOR_LEAVES, MAX_ACCUMULATOR_PROOF_DEPTH};
 use anyhow::{ensure, Result};
@@ -32,7 +30,7 @@ mod position_test;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Position(u64);
-// invariant Position.0 < u64::MAX - 1
+// 不变量：`Position.0 < u64::MAX - 1`。
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum NodeDirection {
@@ -41,8 +39,7 @@ pub enum NodeDirection {
 }
 
 impl Position {
-    /// What level is this node in the tree, 0 if the node is a leaf,
-    /// 1 if the level is one above a leaf, etc.
+    /// 返回节点所在层级；leaf 为 0，leaf 上一层为 1，依此类推。
     pub fn level(self) -> u32 {
         (!self.0).trailing_zeros()
     }
@@ -51,14 +48,13 @@ impl Position {
         self.0 & 1 == 0
     }
 
-    /// What position is the node within the level? i.e. how many nodes
-    /// are to the left of this node at the same level
+    /// 返回节点在当前层从左数的位置，即同层左侧有多少节点。
     #[cfg(test)]
     fn pos_counting_from_left(self) -> u64 {
         self.0 >> (self.level() + 1)
     }
 
-    /// pos count start from 0 on each level
+    /// 根据层级和该层从 0 开始计数的位置构造 `Position`。
     pub fn from_level_and_pos(level: u32, pos: u64) -> Self {
         assert!(level < 64);
         assert!(1u64 << level > 0); // bitwise and integer operations don't mix.
@@ -88,7 +84,7 @@ impl Position {
         inorder_to_postorder(self.to_inorder_index())
     }
 
-    /// What is the parent of this node?
+    /// 返回该节点的父节点。
     pub fn parent(self) -> Self {
         assert!(self.0 < u64::MAX - 1); // invariant
         Self(
@@ -97,13 +93,13 @@ impl Position {
         )
     }
 
-    /// What is the left node of this node? Will overflow if the node is a leaf
+    /// 返回该节点的左子节点；若当前节点是 leaf 会溢出。
     pub fn left_child(self) -> Self {
         assert!(!self.is_leaf());
         Self::child(self, NodeDirection::Left)
     }
 
-    /// What is the right node of this node? Will overflow if the node is a leaf
+    /// 返回该节点的右子节点；若当前节点是 leaf 会溢出。
     pub fn right_child(self) -> Self {
         assert!(!self.is_leaf());
         Self::child(self, NodeDirection::Right)
@@ -120,9 +116,9 @@ impl Position {
         Self((self.0 | direction_bit) & !(isolate_rightmost_zero_bit(self.0) >> 1))
     }
 
-    /// Whether this position is a left child of its parent.  The observation is that,
-    /// after stripping out all right-most 1 bits, a left child will have a bit pattern
-    /// of xxx00(11..), while a right child will be represented by xxx10(11..)
+    /// 判断该位置是否是父节点的左子节点。
+    ///
+    /// 观察：去掉最右侧连续的 1 后，左子节点位形态为 `xxx00(11..)`，右子节点为 `xxx10(11..)`。
     pub fn is_left_child(self) -> bool {
         assert!(self.0 < u64::MAX - 1); // invariant
         self.0 & (isolate_rightmost_zero_bit(self.0) << 1) == 0
@@ -132,27 +128,26 @@ impl Position {
         !self.is_left_child()
     }
 
-    // Opposite of get_left_node_count_from_position.
+    // `get_left_node_count_from_position` 的反向操作。
     pub fn from_leaf_index(leaf_index: u64) -> Self {
         Self::from_level_and_pos(0, leaf_index)
     }
 
-    /// This method takes in a node position and return its sibling position
+    /// 返回该节点的 sibling 位置。
     ///
-    /// The observation is that, after stripping out the right-most common bits,
-    /// two sibling nodes flip the next right-most bits with each other.
-    /// To find out the right-most common bits, first remove all the right-most ones
-    /// because they are corresponding to level's indicator. Then remove next zero right after.
+    /// 观察：去掉最右侧公共位后，两个 sibling 会互相翻转下一个最右侧位。寻找公共位时，先移除
+    /// 表示层级的最右侧连续 1，再移除其后的 0。
     pub fn sibling(self) -> Self {
         assert!(self.0 < u64::MAX - 1); // invariant
         Self(self.0 ^ (isolate_rightmost_zero_bit(self.0) << 1))
     }
 
-    // Given a leaf index, calculate the position of a minimum root which contains this leaf
-    /// This method calculates the index of the smallest root which contains this leaf.
-    /// Observe that, the root position is composed by a "height" number of ones
+    // 给定 leaf index，计算包含该 leaf 的最小 root 位置。
+    /// 计算包含该 leaf 的最小 root index。
     ///
-    /// For example
+    /// 观察：root 位置由数量等于高度的连续 1 组成。
+    ///
+    /// 例如：
     /// ```text
     ///     0010010(node)
     ///     0011111(smearing)
@@ -175,25 +170,27 @@ impl Position {
         MAX_ACCUMULATOR_PROOF_DEPTH as u32 + 1 - index.leading_zeros()
     }
 
-    /// Given a node, find its right most child in its subtree.
-    /// Right most child is a Position, could be itself, at level 0
+    /// 查找该节点子树中的最右子节点。
+    ///
+    /// 返回值是 `Position`，在 level 0 时可能就是自身。
     pub fn right_most_child(self) -> Self {
         let level = self.level();
         Self(self.0 + (1_u64 << level) - 1)
     }
 
-    /// Given a node, find its left most child in its subtree
-    /// Left most child is a node, could be itself, at level 0
+    /// 查找该节点子树中的最左子节点。
+    ///
+    /// 在 level 0 时可能就是自身。
     pub fn left_most_child(self) -> Self {
-        // Turn off its right most x bits. while x=level of node
+        // 关闭最右侧 x 位，其中 x 为节点 level。
         let level = self.level();
         Self(turn_off_right_most_n_bits(self.0, level))
     }
 }
 
-// Some helper functions to perform general bit manipulation
+// 通用位操作辅助函数。
 
-/// Smearing all the bits starting from MSB with ones
+/// 从最高有效位开始把后续所有位涂抹为 1。
 fn smear_ones_for_u64(v: u64) -> u64 {
     let mut n = v;
     n |= n >> 1;
@@ -205,9 +202,9 @@ fn smear_ones_for_u64(v: u64) -> u64 {
     n
 }
 
-/// Turn off n right most bits
+/// 关闭最右侧 n 位。
 ///
-/// For example
+/// 例如：
 /// ```text
 ///     00010010101
 ///     -----------
@@ -219,8 +216,9 @@ fn turn_off_right_most_n_bits(v: u64, n: u32) -> u64 {
     (v >> n) << n
 }
 
-/// Finds the rightmost 0-bit, turns off all bits, and sets this bit to 1 in
-/// the result. For example:
+/// 找到最右侧 0-bit，清除其它位，并在结果中把该位设为 1。
+///
+/// 例如：
 ///
 /// ```text
 ///     01110111  (x)
@@ -235,28 +233,23 @@ fn isolate_rightmost_zero_bit(v: u64) -> u64 {
     !v & v.overflowing_add(1).0
 }
 
-// The following part of the position implementation is logically separate and
-// depends on our notion of freezable.  It should probably move to another module.
+// 以下 position 实现逻辑上独立，并依赖 freezable 概念；后续可考虑移动到其它模块。
 impl Position {
-    // Given index of right most leaf, calculate if a position is the root
-    // of a perfect subtree that does not contain any placeholder nodes.
+    // 给定最右 leaf 的 index，判断某位置是否是不包含 placeholder 节点的完美子树根。
     //
-    // First find its right most child
-    // the right most child of any node will be at leaf level, which will be a either placeholder
-    // node or leaf node. if right most child is a leaf node, then it is freezable.
-    // if right most child is larger than max_leaf_node, it is a placeholder node, and not
-    // freezable.
+    // 先找到最右子节点。任意节点的最右子节点都位于 leaf 层，可能是真实 leaf，也可能是 placeholder。
+    // 如果最右子节点是真实 leaf，则该节点 freezable；如果它大于 max_leaf_node，则是 placeholder，
+    // 不可 freeze。
     pub fn is_freezable(self, leaf_index: u64) -> bool {
         let leaf = Self::from_leaf_index(leaf_index);
         let right_most_child = self.right_most_child();
         right_most_child.0 <= leaf.0
     }
 
-    // Given index of right most leaf, calculate if a position should contain
-    // a placeholder node at this moment
-    // A node is a placeholder if both two conditions below are true:
-    // 1, the node's in order traversal seq > max_leaf_node's, and
-    // 2, the node does not have left child or right child.
+    // 给定最右 leaf 的 index，判断某位置此刻是否应包含 placeholder 节点。
+    // 节点满足以下两个条件时是 placeholder：
+    // 1. 节点的中序遍历序号大于 max_leaf_node 的序号；
+    // 2. 节点没有左子节点或右子节点。
     pub fn is_placeholder(self, leaf_index: u64) -> bool {
         let leaf = Self::from_leaf_index(leaf_index);
         if self.0 <= leaf.0 {
@@ -268,12 +261,12 @@ impl Position {
         true
     }
 
-    /// Creates an `AncestorIterator` using this position.
+    /// 基于当前位置创建 `AncestorIterator`。
     pub fn iter_ancestor(self) -> AncestorIterator {
         AncestorIterator { position: self }
     }
 
-    /// Creates an `AncestorSiblingIterator` using this position.
+    /// 基于当前位置创建 `AncestorSiblingIterator`。
     pub fn iter_ancestor_sibling(self) -> AncestorSiblingIterator {
         AncestorSiblingIterator { position: self }
     }
@@ -285,8 +278,7 @@ impl fmt::Display for Position {
     }
 }
 
-/// `AncestorSiblingIterator` generates current sibling position and moves itself to its parent
-/// position for each iteration.
+/// `AncestorSiblingIterator` 每次生成当前 sibling 位置，然后移动到父节点位置。
 #[derive(Debug)]
 pub struct AncestorSiblingIterator {
     position: Position,
@@ -302,8 +294,7 @@ impl Iterator for AncestorSiblingIterator {
     }
 }
 
-/// `AncestorIterator` generates current position and moves itself to its parent position for each
-/// iteration.
+/// `AncestorIterator` 每次生成当前位置，然后移动到父节点位置。
 #[derive(Debug)]
 pub struct AncestorIterator {
     position: Position,
@@ -319,11 +310,10 @@ impl Iterator for AncestorIterator {
     }
 }
 
-/// Traverse leaves from left to right in groups that forms full subtrees, yielding root positions
-/// of such subtrees.
-/// Note that each 1-bit in num_leaves corresponds to a full subtree.
-/// For example, in the below tree of 5=0b101 leaves, the two 1-bits corresponds to Fzn2 and L4
-/// accordingly.
+/// 从左到右遍历 leaf，并按组成 full subtree 的分组产出这些子树的 root position。
+///
+/// `num_leaves` 中每个 1-bit 对应一个 full subtree。例如下方 5=0b101 个 leaf 的树中，
+/// 两个 1-bit 分别对应 Fzn2 和 L4。
 ///
 /// ```text
 ///            Non-fzn
@@ -340,7 +330,7 @@ impl Iterator for AncestorIterator {
 pub struct FrozenSubTreeIterator {
     bitmap: u64,
     seen_leaves: u64,
-    // invariant seen_leaves < u64::MAX - bitmap
+    // 不变量：`seen_leaves < u64::MAX - bitmap`。
 }
 
 impl FrozenSubTreeIterator {
@@ -362,20 +352,18 @@ impl Iterator for FrozenSubTreeIterator {
             return None;
         }
 
-        // Find the remaining biggest full subtree.
-        // The MSB of the bitmap represents it. For example for a tree of 0b1010=10 leaves, the
-        // biggest and leftmost full subtree has 0b1000=8 leaves, which can be got by smearing all
-        // bits after MSB with 1-bits (got 0b1111), right shift once (got 0b0111) and add 1 (got
-        // 0b1000=8). At the same time, we also observe that the in-order numbering of a full
-        // subtree root is (num_leaves - 1) greater than that of the leftmost leaf, and also
-        // (num_leaves - 1) less than that of the rightmost leaf.
+        // 找到剩余最大的 full subtree。
+        // bitmap 的 MSB 表示它。例如 0b1010=10 个 leaf 的树，最大且最左的 full subtree 有
+        // 0b1000=8 个 leaf：把 MSB 后所有位涂为 1 得到 0b1111，右移一次得到 0b0111，再加 1
+        // 得到 0b1000=8。同时可观察到 full subtree root 的中序编号比最左 leaf 大
+        // (num_leaves - 1)，也比最右 leaf 小 (num_leaves - 1)。
         let root_offset = smear_ones_for_u64(self.bitmap) >> 1;
         assert!(root_offset < self.bitmap); // relate bit logic to integer logic
         let num_leaves = root_offset + 1;
         let leftmost_leaf = Position::from_leaf_index(self.seen_leaves);
         let root = Position::from_inorder_index(leftmost_leaf.to_inorder_index() + root_offset);
 
-        // Mark it consumed.
+        // 标记这部分已消费。
         self.bitmap &= !num_leaves;
         self.seen_leaves += num_leaves;
 
@@ -383,19 +371,16 @@ impl Iterator for FrozenSubTreeIterator {
     }
 }
 
-/// Given an accumulator of size `current_num_leaves`, `FrozenSubtreeSiblingIterator` yields the
-/// positions of required subtrees if we want to append these subtrees to the existing accumulator
-/// to generate a bigger one of size `new_num_leaves`.
+/// 给定大小为 `current_num_leaves` 的 accumulator，产出扩展到 `new_num_leaves` 时所需子树的位置。
 ///
-/// See [`crate::proof::accumulator::InMemoryAccumulator::append_subtrees`] for more details.
+/// 详见 [`crate::proof::accumulator::InMemoryAccumulator::append_subtrees`]。
 pub struct FrozenSubtreeSiblingIterator {
     current_num_leaves: LeafCount,
     remaining_new_leaves: LeafCount,
 }
 
 impl FrozenSubtreeSiblingIterator {
-    /// Constructs a new `FrozenSubtreeSiblingIterator` given the size of current accumulator and
-    /// the size of the bigger accumulator.
+    /// 根据当前 accumulator 大小和目标 accumulator 大小构造 `FrozenSubtreeSiblingIterator`。
     pub fn new(current_num_leaves: LeafCount, new_num_leaves: LeafCount) -> Self {
         assert!(
             new_num_leaves <= MAX_ACCUMULATOR_LEAVES,
@@ -416,9 +401,9 @@ impl FrozenSubtreeSiblingIterator {
         }
     }
 
-    /// Helper function to return the next set of leaves that form a complete subtree.  For
-    /// example, if there are 5 leaves (..0101), 2 ^ (63 - 61 leading zeros) = 4 leaves should be
-    /// taken next.
+    /// 返回下一批能组成完整子树的 leaf 数。
+    ///
+    /// 例如剩余 5 个 leaf（..0101）时，下一批应取 `2 ^ (63 - 61 leading zeros) = 4` 个 leaf。
     fn next_new_leaf_batch(&self) -> LeafCount {
         let zeros = self.remaining_new_leaves.leading_zeros();
         1 << (MAX_ACCUMULATOR_PROOF_DEPTH - zeros as usize)
@@ -433,10 +418,9 @@ impl Iterator for FrozenSubtreeSiblingIterator {
             return None;
         }
 
-        // Now we compute the size of the next subtree. If there is a rightmost frozen subtree, we
-        // may combine it with a subtree of the same size, or append a smaller one on the right. In
-        // case self.current_num_leaves is zero and there is no rightmost frozen subtree, the
-        // largest possible one is appended.
+        // 计算下一个子树大小。如果存在最右 frozen subtree，可以把它与相同大小的新子树合并，
+        // 或在右侧追加更小子树。若 `self.current_num_leaves` 为 0 且没有最右 frozen subtree，
+        // 则追加尽可能大的子树。
         let next_subtree_leaves = if self.current_num_leaves > 0 {
             let rightmost_frozen_subtree_leaves = 1 << self.current_num_leaves.trailing_zeros();
             if self.remaining_new_leaves >= rightmost_frozen_subtree_leaves {
@@ -448,8 +432,7 @@ impl Iterator for FrozenSubtreeSiblingIterator {
             self.next_new_leaf_batch()
         };
 
-        // Now that the size of the next subtree is known, we compute the leftmost and rightmost
-        // leaves in this subtree. The root of the subtree is then the middle of these two leaves.
+        // 已知下一个子树大小后，计算该子树最左和最右 leaf；子树 root 是二者中点。
         let first_leaf_index = self.current_num_leaves;
         let last_leaf_index = first_leaf_index + next_subtree_leaves - 1;
         self.current_num_leaves += next_subtree_leaves;
@@ -465,29 +448,25 @@ fn children_of_node(node: u64) -> u64 {
     (isolate_rightmost_zero_bit(node) << 1) - 2
 }
 
-/// In a post-order tree traversal, how many nodes are traversed before `node`
-/// not including nodes that are children of `node`.
+/// 在后序遍历中，计算遍历到 `node` 前已经经过多少节点，不包含 `node` 的子节点。
 fn nodes_to_left_of(node: u64) -> u64 {
-    // If node = 0b0100111, ones_up_to_level = 0b111
+    // 若 node = 0b0100111，则 ones_up_to_level = 0b111。
     let ones_up_to_level = isolate_rightmost_zero_bit(node) - 1;
-    // Unset all the 1s due to the level
+    // 清除由 level 产生的所有 1。
     let unset_level_zeros = node ^ ones_up_to_level;
 
-    // What remains is a 1 bit set every time a node navigated right
-    // For example, consider node=5=0b101. unset_level_zeros=0b100.
-    // the 1 bit in unset_level_zeros at position 2 represents the
-    // fact that 5 is the right child at the level 1. At this level
-    // there are 2^2 - 1 children on the left hand side.
+    // 剩余位中，每次路径向右走都会留下一个 1。
+    // 例如 node=5=0b101，unset_level_zeros=0b100，其中位置 2 的 1 表示 5 是 level 1
+    // 上的右子节点；在这一层，左侧有 2^2 - 1 个子节点。
     //
-    // So what we do is subtract the count of one bits from unset_level_zeros
-    // to account for the fact that if the node is the right child at level
-    // n that there are 2^n - 1 children.
+    // 因此从 unset_level_zeros 中减去 1-bit 数量，用于抵消“level n 的右子节点左侧有
+    // 2^n - 1 个子节点”这一事实。
     unset_level_zeros - u64::from(unset_level_zeros.count_ones())
 }
 
-/// Given `node`, an index in an in-order traversal of a perfect binary tree,
-/// what order would the node be visited in in post-order traversal?
-/// For example, consider this tree of in-order nodes.
+/// 给定完美二叉树中序遍历编号 `node`，返回它在后序遍历中的访问顺序。
+///
+/// 例如考虑以下中序编号树：
 ///
 /// ```text
 ///      3
@@ -498,7 +477,7 @@ fn nodes_to_left_of(node: u64) -> u64 {
 /// 0   2  4   6
 /// ```
 ///
-/// The post-order ordering of the nodes is:
+/// 后序遍历编号为：
 /// ```text
 ///      6
 ///     /  \
@@ -518,7 +497,7 @@ pub fn inorder_to_postorder(node: u64) -> u64 {
 }
 
 pub fn postorder_to_inorder(mut node: u64) -> u64 {
-    // The number of nodes in a full binary tree with height `n` is `2^n - 1`.
+    // 高度为 `n` 的满二叉树节点数是 `2^n - 1`。
     let mut full_binary_size = !0u64;
     let mut bitmap = 0u64;
     for i in (0..64).rev() {

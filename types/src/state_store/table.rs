@@ -10,6 +10,9 @@ use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(proptest_derive::Arbitrary))]
+/// Move table handle 的 Rust 表示。
+///
+/// 底层仍是 `AccountAddress`，以保持与 Move table extension、BCS 编码和 API/indexer 展示一致。
 pub struct TableHandle(pub AccountAddress);
 
 impl TableHandle {
@@ -41,6 +44,7 @@ impl From<&move_table_extension::TableHandle> for TableHandle {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(proptest_derive::Arbitrary))]
+/// Move table 的键和值类型信息。
 pub struct TableInfo {
     pub key_type: TypeTag,
     pub value_type: TypeTag,

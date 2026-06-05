@@ -28,20 +28,22 @@ use sha3::{Digest, Sha3_256};
 use std::sync::Arc;
 use triomphe::Arc as TriompheArc;
 
-/// A runtime environment which can be used for VM initialization and more. Contains features
-/// used by execution, gas parameters, VM configs and global caches. Note that it is the user's
-/// responsibility to make sure the environment is consistent, for now it should only be used per
-/// block of transactions because all features or configs are updated only on per-block basis.
+/// Aptos VM 初始化和执行复用的 runtime environment。
+///
+/// environment 包含 execution 使用的 feature flags、timed features、gas parameters、VMConfig、
+/// native table 和全局 cache。调用方需要保证它与执行视图一致；当前应按 block 维度使用，因为链上
+/// feature/config 更新也是按 block 生效。
 pub struct AptosEnvironment(TriompheArc<Environment>);
 
 impl AptosEnvironment {
-    /// Returns new execution environment based on the current state.
+    /// 基于当前 state 构造新的执行环境。
     pub fn new(state_view: &impl StateView) -> Self {
         Self(TriompheArc::new(Environment::new(state_view, false, None)))
     }
 
-    /// Returns new execution environment based on the current state, also using the provided gas
-    /// hook for native functions for gas calibration.
+    /// 基于当前 state 构造新的执行环境，并为 native gas calibration 注入 gas hook。
+    ///
+    /// hook 接收 native gas expression 的动态 AST，只用于观测/校准，不改变实际扣费。
     pub fn new_with_gas_hook(
         state_view: &impl StateView,
         gas_hook: Arc<dyn Fn(DynamicExpression) + Send + Sync>,
@@ -53,78 +55,78 @@ impl AptosEnvironment {
         )))
     }
 
-    /// Returns new execution environment based on the current state, also injecting create signer
-    /// native for government proposal simulation. Should not be used for regular execution.
+    /// 基于当前 state 构造新的执行环境，并为 governance proposal simulation 注入 create signer native。
+    ///
+    /// 该路径只服务治理模拟，不应在普通 transaction 执行中使用。
     pub fn new_with_injected_create_signer_for_gov_sim(state_view: &impl StateView) -> Self {
         Self(TriompheArc::new(Environment::new(state_view, true, None)))
     }
 
-    /// Returns new environment but with delayed field optimization enabled. Should only be used by
-    /// block executor where this optimization is needed. Note: whether the optimization will be
-    /// enabled or not depends on the feature flag.
+    /// 构造启用 delayed field optimization 的环境。
+    ///
+    /// 该优化只应由需要它的 block executor 使用；是否真正启用仍取决于链上 feature flag。
     pub fn new_with_delayed_field_optimization_enabled(state_view: &impl StateView) -> Self {
         let env = Environment::new(state_view, false, None).try_enable_delayed_field_optimization();
         Self(TriompheArc::new(env))
     }
 
-    /// Returns the [ChainId] used by this environment.
+    /// 返回该环境使用的 [ChainId]。
     #[inline]
     pub fn chain_id(&self) -> ChainId {
         self.0.chain_id
     }
 
-    /// Returns the [Features] used by this environment.
+    /// 返回该环境使用的链上 [Features]。
     #[inline]
     pub fn features(&self) -> &Features {
         &self.0.features
     }
 
-    /// Returns the [TimedFeatures] used by this environment.
+    /// 返回该环境根据 chain id、reconfiguration time 和 override 计算出的 [TimedFeatures]。
     #[inline]
     pub fn timed_features(&self) -> &TimedFeatures {
         &self.0.timed_features
     }
 
-    /// Returns the prepared verifying key for keyless validation.
+    /// 返回 keyless validation 使用的 prepared verifying key。
     #[inline]
     pub fn keyless_pvk(&self) -> Option<&PreparedVerifyingKey<Bn254>> {
         self.0.keyless_pvk.as_ref()
     }
 
-    /// Returns keyless configurations.
+    /// 返回 keyless 配置。
     #[inline]
     pub fn keyless_configuration(&self) -> Option<&Configuration> {
         self.0.keyless_configuration.as_ref()
     }
 
-    /// Returns the [VMConfig] used by this environment.
+    /// 返回该环境使用的 [VMConfig]。
     #[inline]
     pub fn vm_config(&self) -> &VMConfig {
         self.0.runtime_environment.vm_config()
     }
 
-    /// Returns the gas feature used by this environment.
+    /// 返回该环境使用的 gas feature version。
     #[inline]
     pub fn gas_feature_version(&self) -> u64 {
         self.0.gas_feature_version
     }
 
-    /// Returns the gas parameters used by this environment, and an error if they were not found
-    /// on-chain.
+    /// 返回该环境使用的 VM/native gas 参数；若链上未找到则保留初始化错误。
     #[inline]
     pub fn gas_params(&self) -> &Result<AptosGasParameters, String> {
         &self.0.gas_params
     }
 
-    /// Returns the storage gas parameters used by this environment, and an error if they were not
-    /// found on-chain.
+    /// 返回该环境使用的 storage gas 参数；若链上未找到则保留初始化错误。
     #[inline]
     pub fn storage_gas_params(&self) -> &Result<StorageGasParameters, String> {
         &self.0.storage_gas_params
     }
 
-    /// Returns true if create_signer native was injected for the government proposal simulation.
-    /// Deprecated, and should not be used.
+    /// 返回是否为 governance proposal simulation 注入了 create signer native。
+    ///
+    /// 该入口已废弃，不应在新代码中使用。
     #[inline]
     #[deprecated]
     pub fn inject_create_signer_for_gov_sim(&self) -> bool {
@@ -132,12 +134,12 @@ impl AptosEnvironment {
         self.0.inject_create_signer_for_gov_sim
     }
 
-    /// Returns the hash of the serialized verifier config in this environment.
+    /// 返回该环境中 serialized verifier config 的 hash。
     pub fn verifier_config_hash(&self) -> &[u8; 32] {
         self.0.runtime_environment.verifier_config_hash()
     }
 
-    /// Returns true if runtime checks can be performed after execution.
+    /// 返回 runtime checks 是否可以延后到执行后统一执行。
     pub fn async_runtime_checks_enabled(&self) -> bool {
         self.0.async_runtime_checks_enabled
     }
@@ -164,43 +166,38 @@ impl WithRuntimeEnvironment for AptosEnvironment {
 }
 
 struct Environment {
-    /// Specifies the chain, i.e., testnet, mainnet, etc.
+    /// chain 标识，例如 testnet 或 mainnet。
     chain_id: ChainId,
 
-    /// Set of features enabled in this environment.
+    /// 当前环境启用的链上 feature flag 集合。
     features: Features,
-    /// Set of timed features enabled in this environment.
+    /// 当前环境启用的 timed feature 集合。
     timed_features: TimedFeatures,
 
-    /// The prepared verification key for keyless accounts. Optional because it might not be set
-    /// on-chain or might fail to parse.
+    /// keyless account 的 prepared verification key。链上可能未设置，或治理写入的内容解析失败。
     keyless_pvk: Option<PreparedVerifyingKey<Bn254>>,
-    /// Some keyless configurations which are not frequently updated.
+    /// 更新频率较低的 keyless 配置。
     keyless_configuration: Option<Configuration>,
 
-    /// Gas feature version used in this environment.
+    /// 当前环境使用的 gas feature version。
     gas_feature_version: u64,
-    /// Gas parameters used in this environment. Error is stored if gas parameters were not found
-    /// on-chain.
+    /// 当前环境使用的 VM/native gas 参数；读取失败时保留错误供调用方处理。
     gas_params: Result<AptosGasParameters, String>,
-    /// Storage gas parameters used in this environment. Error is stored if gas parameters were not
-    /// found on-chain.
+    /// 当前环境使用的 storage gas 参数；读取失败时保留错误供调用方处理。
     storage_gas_params: Result<StorageGasParameters, String>,
 
-    /// The runtime environment, containing global struct type and name caches, and VM configs.
+    /// MoveVM runtime environment，包含全局 struct type/name cache 和 VMConfig。
     runtime_environment: RuntimeEnvironment,
 
-    /// True if we need to inject create signer native for government proposal simulation.
-    /// Deprecated, and will be removed in the future.
+    /// 是否需要为 governance proposal simulation 注入 create signer native。该字段已废弃。
     #[deprecated]
     inject_create_signer_for_gov_sim: bool,
 
-    /// Hash of configs used in this environment. Used to be able to compare environments.
+    /// 当前 environment 使用的 config hash，用于快速比较两个 environment 是否等价。
     hash: [u8; 32],
 
-    /// If true, runtime checks such as paranoid may not be performed during speculative execution
-    /// of transactions, but instead once at post-commit time based on the collected execution
-    /// trace. This is a node config and will never change for the lifetime of the environment.
+    /// 为 true 时，paranoid 等 runtime checks 可以在 speculative execution 中只收集 trace，
+    /// 再基于 trace 在 post-commit 阶段统一执行一次。这是 node config，在 environment 生命周期内不变。
     async_runtime_checks_enabled: bool,
 }
 
@@ -210,12 +207,12 @@ impl Environment {
         inject_create_signer_for_gov_sim: bool,
         gas_hook: Option<Arc<dyn Fn(DynamicExpression) + Send + Sync>>,
     ) -> Self {
-        // We compute and store a hash of configs in order to distinguish different environments.
+        // 计算并保存 config hash，用于区分不同 environment。所有会影响执行语义的链上配置都应写入 hash。
         let mut sha3_256 = Sha3_256::new();
         let features =
             fetch_config_and_update_hash::<Features>(&mut sha3_256, state_view).unwrap_or_default();
 
-        // If no chain ID is in storage, we assume we are in a testing environment.
+        // 如果 storage 中没有 chain ID，则认为处于测试环境。
         let chain_id = fetch_config_and_update_hash::<ChainId>(&mut sha3_256, state_view)
             .unwrap_or_else(ChainId::test);
         let timestamp_micros =
@@ -225,7 +222,7 @@ impl Environment {
 
         let mut timed_features_builder = TimedFeaturesBuilder::new(chain_id, timestamp_micros);
         if let Some(profile) = get_timed_feature_override() {
-            // We need to ensure the override is taken into account for the hash.
+            // timed feature override 会改变执行语义，因此也必须纳入 environment hash。
             let profile_bytes = bcs::to_bytes(&profile)
                 .expect("Timed features override should always be serializable");
             sha3_256.update(&profile_bytes);
@@ -235,10 +232,9 @@ impl Environment {
         let timed_features = timed_features_builder.build();
 
         // TODO(Gas):
-        //   Right now, we have to use some dummy values for gas parameters if they are not found
-        //   on-chain. This only happens in a edge case that is probably related to write set
-        //   transactions or genesis, which logically speaking, shouldn't be handled by the VM at
-        //   all. We should clean up the logic here once we get that refactored.
+        //   当前如果链上找不到 gas parameters，需要使用 dummy 值继续构造 environment。这通常只出现在
+        //   write set transaction 或 genesis 等边界路径；从逻辑上看这些路径不应由普通 VM 执行处理。
+        //   后续重构后应清理这段兜底逻辑。
         let (gas_params, storage_gas_params, gas_feature_version) =
             get_gas_parameters(&mut sha3_256, &features, state_view);
         let (native_gas_params, misc_gas_params, ty_builder) = match &gas_params {
@@ -278,8 +274,8 @@ impl Environment {
         );
         let runtime_environment = RuntimeEnvironment::new_with_config(natives, vm_config);
 
-        // We use an `Option` to handle the VK not being set on-chain, or an incorrect VK being set
-        // via governance (although, currently, we do check for that in `keyless_account.move`).
+        // 使用 `Option` 是为了处理链上未设置 VK，或治理写入了无法解析 VK 的情况；目前
+        // `keyless_account.move` 也会做相关检查。
         let keyless_pvk =
             Groth16VerificationKey::fetch_keyless_config(state_view).and_then(|(vk, vk_bytes)| {
                 sha3_256.update(&vk_bytes);
@@ -318,7 +314,7 @@ impl Environment {
     }
 }
 
-/// Fetches config from storage and updates the hash if it exists. Returns the fetched config.
+/// 从 storage 读取 config；若存在，则把原始 bytes 写入 hash 并返回解析后的 config。
 fn fetch_config_and_update_hash<T: OnChainConfig>(
     sha3_256: &mut Sha3_256,
     state_view: &impl StateView,
@@ -340,11 +336,11 @@ pub mod tests {
 
     #[test]
     fn test_new_environment() {
-        // This creates an empty state.
+        // 构造空 state。
         let state_view = MockStateView::empty();
         let env = Environment::new(&state_view, false, None);
 
-        // Check default values.
+        // 检查默认值。
         assert_eq!(&env.features, &Features::default());
         assert_eq!(env.chain_id.id(), ChainId::test().id());
         assert!(
@@ -393,16 +389,16 @@ pub mod tests {
 
         let state_views = [
             MockStateView::empty(),
-            // Change configuration resource (epoch change).
+            // 改变 configuration resource（epoch change）。
             state_view_with_non_default_config(non_default_configuration),
-            // Change features set.
+            // 改变 feature set。
             state_view_with_non_default_config(non_default_features),
-            // Different chain ID.
+            // 不同 chain ID。
             state_view_with_non_default_config(ChainId::mainnet()),
-            // Different gas schedules:
-            //  - different feature version,
-            //  - same feature version, but an extra parameter,
-            //  - completely different gas schedule.
+            // 不同 gas schedule：
+            //  - feature version 不同；
+            //  - feature version 相同但多一个参数；
+            //  - gas schedule 完全不同。
             state_view_with_non_default_config(GasScheduleV2 {
                 feature_version: 12,
                 entries: vec![],
@@ -446,7 +442,7 @@ pub mod tests {
             assert!(not_enabled);
         }
 
-        // Injected.
+        // 注入 create signer native 的治理模拟环境。
         let env = AptosEnvironment::new_with_injected_create_signer_for_gov_sim(&state_view);
         #[allow(deprecated)]
         let enabled = env.inject_create_signer_for_gov_sim();

@@ -1,18 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! [`Peer`] manages a single connection to a remote peer after the initial connection
-//! establishment and handshake.
-//!
-//! Its responsibilities include sending and receiving [`NetworkMessage`]s
-//! over-the-wire, maintaining a completion queue of pending RPC requests (through
-//! the [`InboundRpcs`] and [`OutboundRpcs`] completion queues), and eventually
-//! shutting down when the [`PeerManager`] requests it or the connection is lost.
-//!
-//! [`Peer`] owns the actual underlying connection socket and is reponsible for
-//! the socket's shutdown, graceful or otherwise.
-//!
-//! [`PeerManager`]: crate::peer_manager::PeerManager
+//! `Peer` 管理单条已完成 transport/Noise/handshake 升级的连接。它拥有底层套接字、
+//! outbound writer task、RPC/direct-send/stream 多路复用状态，以及发给 PeerManager 的连接
+//! 终止通知。
+//! 上层请求先进入 KLAST 队列，满时会保留最新消息并丢弃旧消息以施加背压；入站消息还会
+//! 经过 per-peer rate limiter。drop 或 writer task 结束都会关闭连接方向，PeerManager 再通过
+//! 连接通知清理连接元数据和 sender clone。
 
 use crate::{
     counters::{
@@ -64,28 +58,28 @@ pub mod fuzzing;
 
 pub(crate) mod rate_limiter;
 
-/// Requests [`Peer`] receives from the [`PeerManager`](crate::peer_manager::PeerManager).
+/// PeerManager 发给单个 Peer actor 的出站请求。
 #[derive(Debug)]
 pub enum PeerRequest {
-    /// Send an RPC request to peer.
+    /// 向远端 peer 发送 RPC 请求。
     SendRpc(OutboundRpcRequest),
-    /// Fire-and-forget style message send to peer.
+    /// 向远端 peer 发送 fire-and-forget direct-send 消息。
     SendDirectSend(Message),
 }
 
-/// The reason for closing a network connection
+/// 关闭网络连接的原因。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum DisconnectReason {
-    ConnectionClosed, // The connection was gracefully closed (e.g., by the peer)
-    InputOutputError, // An I/O error occurred on the connection (e.g., when reading messages)
-    NetworkHealthCheckFailure, // The connection failed the network health check (e.g., pings)
-    PeerMonitoringPingFailure, // The connection failed the peer monitoring ping check
-    RequestedByPeerManager, // The peer manager requested the connection to be closed
-    StaleConnection,  // The connection is stale (e.g., when a validator leaves the validator set)
+    ConnectionClosed,          // 连接被对端等来源正常关闭。
+    InputOutputError,          // 连接读写消息时发生 I/O 错误。
+    NetworkHealthCheckFailure, // 连接未通过网络健康检查，例如 ping。
+    PeerMonitoringPingFailure, // 连接未通过 peer monitoring ping 检查。
+    RequestedByPeerManager,    // PeerManager 主动要求关闭该连接。
+    StaleConnection,           // 连接已经陈旧，例如 validator 离开 validator set。
 }
 
 impl DisconnectReason {
-    /// Returns a string label for the disconnect reason
+    /// 返回 disconnect reason 的指标/日志标签。
     pub fn get_label(&self) -> String {
         let label = match self {
             DisconnectReason::ConnectionClosed => "ConnectionClosed",
@@ -110,39 +104,38 @@ enum State {
     ShuttingDown(DisconnectReason),
 }
 
-/// The `Peer` actor manages a single connection to another remote peer after
-/// the initial connection establishment and handshake.
+/// Peer actor 管理一条已建立并完成握手的远端连接。
 pub struct Peer<TSocket> {
-    /// The network instance this Peer actor is running under.
+    /// 当前 Peer actor 所属的网络实例。
     network_context: NetworkContext,
-    /// A handle to a tokio executor.
+    /// 用于启动 writer/multiplex 子任务的 tokio executor。
     executor: Handle,
-    /// A handle to a time service for easily mocking time-related operations.
+    /// 可 mock 的时间服务。
     time_service: TimeService,
-    /// Connection specific information.
+    /// 当前连接的 metadata。
     connection_metadata: ConnectionMetadata,
-    /// Underlying connection.
+    /// 底层连接 socket；start() 时会被 split 成读写两半。
     connection: Option<TSocket>,
-    /// Channel to notify PeerManager that we've disconnected.
+    /// 用于通知 PeerManager 当前连接已经断开。
     connection_notifs_tx: aptos_channels::Sender<TransportNotification<TSocket>>,
-    /// Channel to receive requests from PeerManager to send messages and rpcs.
+    /// 接收 PeerManager 发来的出站消息/RPC 请求。
     peer_reqs_rx: aptos_channel::Receiver<ProtocolId, PeerRequest>,
-    /// Where to send inbound messages and rpcs.
+    /// 入站消息按 ProtocolId 分发到对应上游应用 handler。
     upstream_handlers:
         Arc<HashMap<ProtocolId, aptos_channel::Sender<(PeerId, ProtocolId), ReceivedMessage>>>,
-    /// Inbound rpc request queue for handling requests from remote peer.
+    /// 入站 RPC 队列，等待上游应用处理请求并生成响应。
     inbound_rpcs: InboundRpcs,
-    /// Outbound rpc request queue for sending requests to remote peer and handling responses.
+    /// 出站 RPC 队列，等待远端响应并通知上游调用方。
     outbound_rpcs: OutboundRpcs,
-    /// Flag to indicate if the actor is being shut down.
+    /// actor 当前状态；ShuttingDown 会退出主循环并进入关闭流程。
     state: State,
-    /// The maximum size of an inbound or outbound request frame
+    /// 单个入站或出站 frame 的最大大小。
     max_frame_size: usize,
-    /// The maximum size of an inbound or outbound request message
+    /// 单条入站或出站消息的最大大小。
     max_message_size: usize,
-    /// Inbound stream buffer
+    /// 入站大消息 stream 的重组缓冲区。
     inbound_stream: InboundStreamBuffer,
-    /// Optional per-peer inbound rate limiter
+    /// 可选的 per-peer 入站限流器。
     inbound_rate_limiter: Option<InboundMessageRateLimiter>,
 }
 
@@ -174,9 +167,7 @@ where
         } = connection;
         let remote_peer_id = connection_metadata.remote_peer_id;
         let max_fragments = max_message_size / max_frame_size;
-        // Build sub-components first, then move time_service into Self.
-        // This keeps clone count the same (2 clones for InboundRpcs/OutboundRpcs)
-        // but lets Self receive the original rather than a third clone.
+        // 先构造 RPC 子组件，再把原始 time_service 移入 Self，避免额外 clone。
         let inbound_rpcs = InboundRpcs::new(
             network_context,
             time_service.clone(),
@@ -222,19 +213,14 @@ where
             self.network_context,
             remote_peer_id.short_str()
         );
-
-        // Split the connection into a ReadHalf and a WriteHalf.
+        // 把连接拆成读半和写半，Peer 主循环负责读，writer task 负责写。
         let (read_socket, write_socket) =
             tokio::io::split(self.connection.take().unwrap().compat());
 
         let mut reader =
             MultiplexMessageStream::new(read_socket.compat(), self.max_frame_size).fuse();
         let writer = MultiplexMessageSink::new(write_socket.compat_write(), self.max_frame_size);
-
-        // Start writer "process" as a separate task. We receive two handles to
-        // communicate with the task:
-        //   1. `write_reqs_tx`: Queue of pending NetworkMessages to write.
-        //   2. `close_tx`: Handle to close the task and underlying connection.
+        // 启动独立 writer task，并拿到写请求队列和关闭信号通道。
         let (mut write_reqs_tx, writer_close_tx) = Self::start_writer_task(
             &self.executor,
             self.time_service.clone(),
@@ -245,32 +231,24 @@ where
             self.max_message_size,
         );
 
-        // TODO: split up the main event loop into multiple tasks (e.g., one for handling
-        // inbound messages, one for handling outbound requests, etc.). This would allow
-        // us to parallelize the handling of different events and avoid task blocking.
-
-        // Start main Peer event loop.
+        // TODO: 将主事件循环拆成多个任务，例如单独处理请求、入站消息和关闭路径。
+        // 当前 select 同时推进本地请求、socket 读取和 RPC 完成任务。任一输入通道关闭或 reader EOF
+        // 都会切到 shutdown 状态；未完成 RPC 不会阻止连接关闭，只能通过 oneshot 取消反馈给调用方。
         let reason = loop {
             if let State::ShuttingDown(reason) = self.state {
                 break reason;
             }
 
             futures::select! {
-                // Handle a new outbound request from the PeerManager.
                 maybe_request = self.peer_reqs_rx.next() => {
                     match maybe_request {
                         Some(request) => self.handle_outbound_request(request, &mut write_reqs_tx),
-                        // The PeerManager is requesting this connection to close
-                        // by dropping the corresponding peer_reqs_tx handle.
                         None => self.shutdown(DisconnectReason::RequestedByPeerManager),
                     }
                 },
-                // Handle a new inbound MultiplexMessage that we've just read off
-                // the wire from the remote peer.
                 maybe_message = reader.next() => {
                     match maybe_message {
                         Some(message) =>  {
-                            // Apply inbound rate limiting (if required)
                             if let Some(rate_limiter) = &mut self.inbound_rate_limiter {
                                 if let Err(err) = rate_limiter.throttle(&message).await {
                                     warn!(
@@ -284,8 +262,7 @@ where
                                     continue;
                                 }
                             }
-
-                            // Handle the inbound message
+                            // 通过 rate limiter 后再处理入站 multiplex message。
                             if let Err(err) = self.handle_inbound_message(message, &mut write_reqs_tx) {
                                 warn!(
                                     NetworkSchema::new(&self.network_context)
@@ -298,24 +275,20 @@ where
                                 );
                             }
                         },
-                        // The socket was gracefully closed by the remote peer.
+                        // reader 返回 None 表示远端正常关闭 socket。
                         None => self.shutdown(DisconnectReason::ConnectionClosed),
                     }
                 },
-                // Drive the queue of pending inbound rpcs. When one is fulfilled
-                // by an upstream protocol, send the response to the remote peer.
+                // 推进入站 RPC completion queue；应用层完成响应后写回远端。
                 maybe_response = self.inbound_rpcs.next_completed_response() => {
-                    // Extract the relevant metadata from the message
+                    // 提取 request id/protocol 仅用于错误日志。
                     let message_metadata = match &maybe_response {
                         Ok((response, protocol_id)) => Some((response.request_id, *protocol_id)),
                         _ => None,
                     };
-
-                    // Send the response to the remote peer
+                    // 把应用响应写入出站 writer 队列。
                     if let Err(error) = self.inbound_rpcs.send_outbound_response(&mut write_reqs_tx, maybe_response) {
-                        // It's quite common for applications to drop an RPC request.
-                        // If this happens, we want to avoid logging a warning/error
-                        // (as it makes the logs noisy). Otherwise, we log normally.
+                        // 应用层主动 drop RPC 响应通道较常见，使用 debug 降低日志噪声。
                         let network_schema = NetworkSchema::new(&self.network_context)
                             .connection_metadata(&self.connection_metadata);
                         let error_string = format!("{} Error in handling inbound rpc request (metadata: {:?}), error: {}", self.network_context,  message_metadata, error);
@@ -337,27 +310,21 @@ where
                         }
                     }
                 },
-                // Poll the queue of pending outbound rpc tasks for the next
-                // successfully or unsuccessfully completed request.
+                // 推进出站 RPC completion queue，清理 pending map 并更新指标。
                 (request_id, maybe_completed_request) = self.outbound_rpcs.next_completed_request() => {
                     self.outbound_rpcs.handle_completed_request(request_id, maybe_completed_request);
                 }
             }
         };
-
-        // Finish shutting down the connection. Close the writer task and notify
-        // PeerManager that this connection has shutdown.
+        // 主循环退出后关闭 writer task，并通知 PeerManager 连接终止。
         self.do_shutdown(write_reqs_tx, writer_close_tx, reason)
             .await;
     }
 
-    // Start a new task on the given executor which is responsible for writing outbound messages on
-    // the wire. The function returns two channels which can be used to send instructions to the
-    // task:
-    // 1. The first channel is used to send outbound NetworkMessages to the task
-    // 2. The second channel is used to instruct the task to close the connection and terminate.
-    // If outbound messages are queued when the task receives a close instruction, it discards
-    // them and immediately closes the connection.
+    /// 在 executor 上启动出站 writer task。
+    ///
+    /// 返回两个通道：第一个用于提交待写 NetworkMessage；第二个用于要求 writer 关闭连接。
+    /// close 信号到达时，尚未进入底层 sink 的排队消息会被丢弃，连接会尽快 flush/close。
     fn start_writer_task(
         executor: &Handle,
         time_service: TimeService,
@@ -379,11 +346,12 @@ where
             );
         let (close_tx, mut close_rx) = oneshot::channel();
 
+        // writer 前分成普通消息和 stream fragment 两级通道：`write_reqs_rx` 接收 Peer 的本地请求，
+        // multiplex task 再把大消息拆片。最外层 KLAST 对 DirectSend/RPC 写入施加背压，close oneshot
+        // 用于 shutdown 时打断 writer 等待。
         let (mut msg_tx, msg_rx) = aptos_channels::new(1024, &counters::PENDING_MULTIPLEX_MESSAGE);
         let (stream_msg_tx, stream_msg_rx) =
             aptos_channels::new(1024, &counters::PENDING_MULTIPLEX_STREAM);
-
-        // this task ends when the multiplex task ends (by dropping the senders) or receiving a close instruction
         let writer_task = async move {
             let mut stream = select(msg_rx, stream_msg_rx);
             let log_context =
@@ -412,6 +380,9 @@ where
                 network_context,
                 remote_peer_id.short_str()
             );
+
+            // close 信号到达后仍尝试 flush/close，给已进入底层 sink 的消息一次有界时间写出机会。
+            // 超时或错误只影响关闭日志，PeerManager 会继续按断连路径清理元数据。
             let flush_and_close = async {
                 writer.flush().await?;
                 writer.close().await?;
@@ -449,12 +420,12 @@ where
                 },
             }
         };
-        // the task ends when the write_reqs_tx is dropped
         let multiplex_task = async move {
             let mut outbound_stream =
                 OutboundStream::new(max_frame_size, max_message_size, stream_msg_tx);
             while let Some(message) = write_reqs_rx.next().await {
-                // either channel full would block the other one
+                // 大消息拆分为 stream header/fragments，普通消息直接进入 writer 通道。两个路径都
+                // 通过有界 channel 把 writer 背压传回这里；失败说明 writer 已经关闭或正在关闭。
                 let result = if outbound_stream.should_stream(&message) {
                     outbound_stream.stream_message(message).await
                 } else {
@@ -503,7 +474,7 @@ where
                         let sender = PeerNetworkId::new(network_id, sender);
                         match handler.push(key, ReceivedMessage::new(message, sender)) {
                             Err(_err) => {
-                                // NOTE: aptos_channel never returns other than Ok(()), but we might switch to tokio::sync::mpsc and then this would work
+                                // aptos_channel 当前不会返回 Err；保留分支便于未来切换通道实现。
                                 counters::direct_send_messages(
                                     &self.network_context,
                                     DECLINED_LABEL,
@@ -564,7 +535,7 @@ where
                 }
             },
             NetworkMessage::RpcResponse(_) => {
-                // non-reference cast identical to this match case
+                // match 已经确认类型，重新取出 response 以把 message 所有权交给 outbound_rpcs。
                 let NetworkMessage::RpcResponse(response) = message else {
                     unreachable!("NetworkMessage type changed between match and let")
                 };
@@ -608,9 +579,7 @@ where
             Ok(message) => message,
             Err(err) => match err {
                 ReadError::DeserializeError(_, _, ref frame_prefix) => {
-                    // DeserializeError's are recoverable so we'll let the other
-                    // peer know about the error and log the issue, but we won't
-                    // close the connection.
+                    // 反序列化错误可恢复：通知远端解析失败并保留连接。
                     let message_type = frame_prefix.as_ref().first().unwrap_or(&0);
                     let protocol_id = frame_prefix.as_ref().get(1).unwrap_or(&0);
                     let error_code = ErrorCode::parsing_error(*message_type, *protocol_id);
@@ -620,7 +589,7 @@ where
                     return Err(err.into());
                 },
                 ReadError::IoError(_) => {
-                    // IoErrors are mostly unrecoverable so just close the connection.
+                    // I/O 错误通常不可恢复，进入断连流程。
                     self.shutdown(DisconnectReason::InputOutputError);
                     return Err(err.into());
                 },
@@ -644,10 +613,9 @@ where
             request
         );
         match request {
-            // To send an outbound DirectSendMsg, we just bump some counters and
-            // push it onto our outbound writer queue.
+            // DirectSend 只需要更新指标并写入出站 writer 队列。
             PeerRequest::SendDirectSend(message) => {
-                // Create the direct send message
+                // 构造 wire 层 DirectSendMsg。
                 let message_len = message.mdata.len();
                 let protocol_id = message.protocol_id;
                 let message = NetworkMessage::DirectSendMsg(DirectSendMsg {
@@ -697,19 +665,17 @@ where
         }
     }
 
-    /// Updates the outbound direct send metrics (e.g., messages and bytes sent)
+    /// 更新出站 direct-send 的消息数、字节数和应用层出站流量指标。
     fn update_outbound_direct_send_metrics(&mut self, protocol_id: ProtocolId, data_len: u64) {
-        // Update the metrics for the sent direct send message
+        // 更新 direct-send 发送指标。
         counters::direct_send_messages(&self.network_context, SENT_LABEL).inc();
         counters::direct_send_bytes(&self.network_context, SENT_LABEL).inc_by(data_len);
-
-        // Update the general network traffic metrics
+        // 同步更新通用网络应用流量指标。
         network_application_outbound_traffic(self.network_context, protocol_id, data_len);
     }
 
     fn shutdown(&mut self, reason: DisconnectReason) {
-        // Set the state of the actor to `State::ShuttingDown` to true ensures that the peer actor
-        // will terminate and close the connection.
+        // 切到 ShuttingDown 后，Peer 主循环会退出并执行 do_shutdown。
         self.state = State::ShuttingDown(reason);
     }
 
@@ -719,12 +685,9 @@ where
         writer_close_tx: oneshot::Sender<()>,
         reason: DisconnectReason,
     ) {
-        // Drop the sender to shut down multiplex task.
+        // 先 drop Peer 持有的写请求 sender，使 multiplex task 看到输入结束；随后用 close oneshot
+        // 要求 writer flush/close。二者配合保证 shutdown 不再接收新出站消息。
         drop(write_req_tx);
-
-        // Send a close instruction to the writer task. On receipt of this
-        // instruction, the writer task drops all pending outbound messages and
-        // closes the connection.
         if let Err(e) = writer_close_tx.send(()) {
             info!(
                 NetworkSchema::new(&self.network_context)
@@ -737,7 +700,7 @@ where
         }
 
         let remote_peer_id = self.remote_peer_id();
-        // Send a PeerDisconnected event to PeerManager.
+        // 通知 PeerManager 当前 Peer actor 对应的连接已经断开。
         if let Err(e) = self
             .connection_notifs_tx
             .send(TransportNotification::Disconnected(

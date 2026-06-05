@@ -4,7 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Request to get a EpochChangeProof from current_epoch to target_epoch
+/// 请求从 `start_epoch` 到 `end_epoch` 的 `EpochChangeProof`，
+/// 用于节点补齐 epoch 切换证明并同步 validator set。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EpochRetrievalRequest {
     pub start_epoch: u64,

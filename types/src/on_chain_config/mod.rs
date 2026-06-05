@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Aptos 链上配置的 Rust 侧公共入口。
+//!
+//! 这些类型把 `0x1` 下的 Move 资源反序列化为 Rust 配置，并在 epoch
+//! 切换后被 VM、共识、执行器、状态同步和 API 读取。这里的默认值和
+//! `deserialize_into_config()` 回放兼容语义是安全边界的一部分：缺失配置不能
+//! 随意解释成新行为，否则历史交易重放或新旧节点协同会出现分叉风险。
+
 use crate::{
     access_path::AccessPath,
     account_config::CORE_CODE_ADDRESS,
@@ -66,9 +73,9 @@ pub use self::{
     validator_set::{ConsensusScheme, ValidatorSet},
 };
 
-/// To register an on-chain config in Rust:
-/// 1. Implement the `OnChainConfig` trait for the Rust representation of the config
-/// 2. Add the config's `ConfigID` to `ON_CHAIN_CONFIG_REGISTRY`
+/// 在 Rust 侧注册链上配置时，需要为配置的 Rust 表示实现 `OnChainConfig`，
+/// 并把对应 `ConfigID` 纳入配置注册表。`ConfigID` 由地址、模块名和类型名
+/// 共同决定，必须与 Move 资源路径保持一致。
 
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ConfigID(&'static str, &'static str, &'static str);
@@ -89,6 +96,10 @@ impl fmt::Display for ConfigID {
     }
 }
 
+/// 从某个配置载体读取指定 `OnChainConfig` 的抽象接口。
+///
+/// 共识和执行路径通常通过 `OnChainConfigPayload` 在同一个 epoch 内共享
+/// 配置视图，因此 provider 不应在一次 payload 生命周期内改变底层字节语义。
 pub trait OnChainConfigProvider: Debug + Clone + Send + Sync + 'static {
     fn get<T: OnChainConfig>(&self) -> Result<T>;
 }
@@ -116,6 +127,7 @@ impl OnChainConfigProvider for InMemoryOnChainConfig {
 
 #[derive(Clone, Debug)]
 pub struct OnChainConfigPayload<P: OnChainConfigProvider> {
+    /// 这批配置所属的 epoch。调用方用它把配置视图和共识/执行状态绑定。
     epoch: u64,
     provider: Arc<P>,
 }
@@ -137,13 +149,16 @@ impl<P: OnChainConfigProvider> OnChainConfigPayload<P> {
     }
 }
 
-/// Trait to be implemented by a storage type from which to read on-chain configs
+/// 能按 `StateKey` 读取链上配置原始字节的存储抽象。
 pub trait ConfigStorage {
     fn fetch_config_bytes(&self, state_key: &StateKey) -> Option<Bytes>;
 }
 
-/// Trait to be implemented by a Rust struct representation of an on-chain config
-/// that is stored in storage as a serialized byte array
+/// 链上配置 Rust 表示需要实现的 trait。
+///
+/// 默认假设 Move 资源直接以 BCS 编码为 `Self`。部分配置在 Move 侧以
+/// `vector<u8>` 包装真实配置，这类类型必须覆盖 `deserialize_into_config()`，
+/// 否则节点会把同一链上字节解释成错误配置。
 pub trait OnChainConfig: Send + Sync + DeserializeOwned {
     const ADDRESS: &'static str = "0x1";
     const MODULE_IDENTIFIER: &'static str;
@@ -154,27 +169,21 @@ pub trait OnChainConfig: Send + Sync + DeserializeOwned {
         Self::TYPE_IDENTIFIER,
     );
 
-    // Single-round BCS deserialization from bytes to `Self`
-    // This is the expected deserialization pattern if the Rust representation lives natively in Move.
-    // but sometimes `deserialize_into_config` may need an extra customized round of deserialization
-    // when the data is represented as opaque vec<u8> in Move.
-    // In the override, we can reuse this default logic via this function
-    // Note: we cannot directly call the default `deserialize_into_config` implementation
-    // in its override - this will just refer to the override implementation itself
+    // 单轮 BCS 反序列化：当 Move 资源布局和 Rust 结构一一对应时使用。
+    // 若 Move 侧存的是不透明 `vector<u8>`，具体类型需要额外解包；覆盖实现中
+    // 可以调用该函数复用默认逻辑。不能在覆盖实现中直接调用默认
+    // `deserialize_into_config()`，那只会递归回覆盖实现本身。
     fn deserialize_default_impl(bytes: &[u8]) -> Result<Self> {
         bcs::from_bytes::<Self>(bytes)
             .map_err(|e| format_err!("[on-chain config] Failed to deserialize into config: {}", e))
     }
 
-    // Function for deserializing bytes to `Self`
-    // It will by default try one round of BCS deserialization directly to `Self`
-    // The implementation for the concrete type should override this function if this
-    // logic needs to be customized
+    // 将链上字节反序列化为 `Self`。默认走单轮 BCS；包装型配置必须覆盖。
     fn deserialize_into_config(bytes: &[u8]) -> Result<Self> {
         Self::deserialize_default_impl(bytes)
     }
 
-    /// TODO: This does not work if `T`'s reflection on the Move side is using resource groups.
+    /// TODO: 如果 `T` 在 Move 侧位于 resource group 中，这个读取路径目前不可用。
     fn fetch_config<T>(storage: &T) -> Option<Self>
     where
         T: ConfigStorage + ?Sized,
@@ -182,8 +191,7 @@ pub trait OnChainConfig: Send + Sync + DeserializeOwned {
         Some(Self::fetch_config_and_bytes(storage)?.0)
     }
 
-    /// Same as [Self::fetch_config], but also returns the underlying bytes that were used to
-    /// deserialize into config.
+    /// 与 [Self::fetch_config] 相同，但同时返回实际参与反序列化的链上字节。
     fn fetch_config_and_bytes<T>(storage: &T) -> Option<(Self, Bytes)>
     where
         T: ConfigStorage + ?Sized,
@@ -239,7 +247,7 @@ pub fn struct_tag_for_config(config_id: ConfigID) -> StructTag {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ConfigurationResource {
     epoch: u64,
-    /// Unix epoch timestamp (in microseconds) of the last reconfiguration time.
+    /// 最近一次 reconfiguration 的 Unix epoch 时间戳，单位为微秒。
     last_reconfiguration_time: u64,
     events: EventHandle,
 }
@@ -249,7 +257,7 @@ impl ConfigurationResource {
         self.epoch
     }
 
-    /// Return the last Unix epoch timestamp (in microseconds) of the last reconfiguration time.
+    /// 返回最近一次 reconfiguration 的 Unix epoch 时间戳，单位为微秒。
     pub fn last_reconfiguration_time_micros(&self) -> u64 {
         self.last_reconfiguration_time
     }

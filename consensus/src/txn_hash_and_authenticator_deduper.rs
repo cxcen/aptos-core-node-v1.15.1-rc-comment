@@ -10,29 +10,28 @@ use aptos_types::transaction::SignedTransaction;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
-/// An implementation of TransactionDeduper. Duplicate filtering is done using the pair
-/// (raw_txn.hash(), authenticator). Both the hash and signature are required because dedup
-/// happens before signatures are verified and transaction prologue is checked. (So, e.g., a bad
-/// transaction could contain a txn and signature that are unrelated.) If the checks are done
-/// beforehand only one of the txn hash or signature would be required.
+/// TransactionDeduper 的一个实现。重复过滤使用 (raw_txn.hash(), authenticator) 这组值。
+/// 由于去重发生在签名验证和 transaction prologue 检查之前，因此 hash 和签名都需要参与判断。
+/// （例如，一个无效 transaction 可能包含互不相关的 txn 和签名。）如果这些检查预先完成，
+/// 则只需要 txn hash 或签名中的一个即可。
 ///
-/// The implementation is written to avoid and/or parallelize the most expensive operations. Below
-/// are the steps:
-/// 1. Mark possible duplicates (sequential): Using a helper HashMap, mark transactions with 2+
-///    (sender, seq_no) pairs as possible duplicates. If no possible duplicates, return the original
-///    transactions.
-/// 2. Calculate txn hashes (parallel): For all possible duplicates, calculate the txn hash. This
-///    is an expensive operation.
-/// 3. Filter duplicates (sequential): Using a helper HashSet with the txn hashes calculated above
-///    and signatures, filter actual duplicate transactions.
+/// 这里的输入是 block preparation 阶段已经收集到的 `SignedTransaction` 列表，而不是
+/// mempool 的完整候选池；它只删除同一输入中完全相同的交易签名组合，并保留第一次出现的顺序。
+/// 对于只有 sender/replay protector 相同、但 hash 或 authenticator 不同的交易，后续 VM/prologue
+/// 仍必须按 block 中的顺序处理。也就是说，去重是执行前的局部 CPU 优化，不能替代共识排序、
+/// 签名验证或已排序 block 的执行义务。
 ///
-/// Possible future optimizations:
-/// a. Note the possible duplicates in Step 1 are independent of each other, so they could be
-///    grouped independently and run in parallel in Step 3.
-/// b. Txn hashes are calculated at many places within a validator. A per-txn hash cache could speed
-///    up dedup or later operations.
-/// c. If signature verification is moved to before dedup, then only the signature has to be matched
-///    for duplicates and not the hash.
+/// 该实现会尽量避开最昂贵的操作，或将其并行化。步骤如下：
+/// 1. 标记可能重复项（顺序执行）：借助辅助 HashMap，将具有 2 个或更多相同 (sender, seq_no)
+///    对的 transaction 标记为可能重复项。如果没有可能重复项，直接返回原始 transactions。
+/// 2. 计算 txn hashes（并行执行）：为所有可能重复项计算 txn hash。这是成本较高的操作。
+/// 3. 过滤重复项（顺序执行）：借助辅助 HashSet，以及上一步计算出的 txn hashes 和签名，
+///    过滤真正重复的 transactions。
+///
+/// 未来可能的优化：
+/// a. 第 1 步中的可能重复项彼此独立，因此可以独立分组，并在第 3 步中并行执行。
+/// b. validator 内部很多位置都会计算 txn hashes。按 txn 建立 hash 缓存可以加速去重或后续操作。
+/// c. 如果签名验证移动到去重之前，则判断重复项时只需要匹配签名，而不需要匹配 hash。
 pub(crate) struct TxnHashAndAuthenticatorDeduper {}
 
 impl TransactionDeduper for TxnHashAndAuthenticatorDeduper {
@@ -70,7 +69,7 @@ impl TransactionDeduper for TxnHashAndAuthenticatorDeduper {
             })
             .collect();
 
-        // TODO: Possibly parallelize. See struct comment.
+        // TODO: 可能可以并行化。参见 struct 注释。
         let mut seen_hashes = HashSet::new();
         let mut num_duplicates: usize = 0;
         let filtered: Vec<_> = hash_and_authenticators
@@ -100,7 +99,7 @@ impl TxnHashAndAuthenticatorDeduper {
     }
 }
 
-// TODO[Orderless]: Update these tests also when generating transactions with nonce.
+// TODO[Orderless]: 生成带 nonce 的 transaction 时，也需要同步更新这些测试。
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -123,9 +122,9 @@ mod tests {
 
     struct Account {
         addr: AccountAddress,
-        /// The current private key for this account.
+        /// 该账户当前使用的私钥。
         pub privkey: Ed25519PrivateKey,
-        /// The current public key for this account.
+        /// 该账户当前使用的公钥。
         pub pubkey: Ed25519PublicKey,
     }
 
@@ -243,7 +242,7 @@ mod tests {
             .sign(&sender.privkey, sender.pubkey.clone())
             .unwrap()
             .into_inner();
-        // Different txn, same sender and sequence number. Should not be filtered.
+        // 不同 transaction，但 sender 和 sequence number 相同；不应被过滤。
         let txn_0b = peer_to_peer_txn(sender.addr, receiver.addr, 0, 100)
             .sign(&sender.privkey, sender.pubkey)
             .unwrap()
@@ -262,12 +261,12 @@ mod tests {
         let sender = Account::new();
         let bad_signer = Account::new();
 
-        // Txn signed by a bad signer (not the sender)
+        // 由错误 signer（不是 sender）签名的 transaction。
         let txn_0a = empty_txn(sender.addr, 0, 100)
             .sign(&bad_signer.privkey, bad_signer.pubkey.clone())
             .unwrap()
             .into_inner();
-        // Same txn, but signed by the correct signer (sender). Should not be filtered.
+        // 同一 transaction，但由正确 signer（sender）签名；不应被过滤。
         let txn_0b = empty_txn(sender.addr, 0, 100)
             .sign(&sender.privkey, sender.pubkey.clone())
             .unwrap()
@@ -278,7 +277,7 @@ mod tests {
         assert_eq!(txns, deduped_txns);
     }
 
-    // The perf tests are simple micro-benchmarks and just output results without checking for regressions
+    // perf 测试只是简单微基准，只输出结果，不检查回归。
     static PERF_TXN_PER_BLOCK: usize = 10_000;
 
     fn measure_dedup_time(

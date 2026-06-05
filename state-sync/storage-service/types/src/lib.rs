@@ -14,18 +14,16 @@ pub mod responses;
 #[cfg(test)]
 mod tests;
 
-/// The suffix to append to data request and responses labels
-/// (if the request/response requires compression).
+/// 请求或响应启用压缩时追加到指标标签上的后缀。
 const COMPRESSION_SUFFIX_LABEL: &str = "_compressed";
 
-/// A type alias for different epochs.
+/// epoch 编号类型别名。
 pub type Epoch = u64;
 
-/// Shorthand error typing
+/// storage service 类型层的标准 Result。
 pub type Result<T, E = StorageServiceError> = ::std::result::Result<T, E>;
 
-/// A storage service error that can be returned to the client on a failure
-/// to process a service request.
+/// storage service 处理请求失败时返回给 client 的错误。
 #[derive(Clone, Debug, Deserialize, Error, PartialEq, Eq, Serialize)]
 pub enum StorageServiceError {
     #[error("Internal service error: {0}")]
@@ -38,13 +36,12 @@ pub enum StorageServiceError {
     TooManyRequests(String),
 }
 
-/// A single storage service message sent or received over AptosNet.
+/// 通过 AptosNet 发送或接收的一条 storage service 消息。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum StorageServiceMessage {
-    /// A request to the storage service.
+    /// 发往 storage service 的请求。
     Request(StorageServiceRequest),
-    /// A response from the storage service. If there was an error while handling
-    /// the request, the service will return an [`StorageServiceError`] error.
+    /// storage service 响应；请求处理失败时携带 `StorageServiceError`。
     Response(Result<StorageServiceResponse>),
 }

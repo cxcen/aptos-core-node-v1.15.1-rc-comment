@@ -21,6 +21,12 @@ use aptos_vm_types::{
 use fail::fail_point;
 use move_core_types::vm_status::{StatusCode, VMStatus};
 
+/// Block-STM 调用 Aptos VM 的任务适配器。
+///
+/// 每个 worker 会通过 `init()` 构造自己的 `AptosVM` 实例；执行单笔交易时，Block-STM 提供的
+/// view 同时承担状态读取、资源组读取、code storage 和 kill switch 职责。返回的
+/// `ExecutionStatus` 会把 VM 状态映射成 Block-STM 的调度语义，例如重新执行、跳过剩余交易或
+/// 直接中止。
 pub struct AptosExecutorTask {
     vm: AptosVM,
     id: StateViewId,
@@ -42,9 +48,9 @@ impl ExecutorTask for AptosExecutorTask {
         Self { vm, id }
     }
 
-    // This function is called by the BlockExecutor for each transaction it intends
-    // to execute (via the ExecutorTask trait). It can be as a part of sequential
-    // execution, or speculatively as a part of a parallel execution.
+    // BlockExecutor 通过 `ExecutorTask` trait 为每笔交易调用该函数。调用可能来自顺序执行，也
+    // 可能来自并行推测执行；因此函数不能依赖交易一定按区块顺序完成，只能通过传入的 view
+    // 和 `txn_idx` 注册读写依赖。
     fn execute_transaction(
         &self,
         view: &(impl ExecutorView
@@ -96,8 +102,9 @@ impl ExecutorTask for AptosExecutorTask {
                     ExecutionStatus::Success(AptosTransactionOutput::new(vm_output))
                 }
             },
-            // execute_single_transaction only returns an error when transactions that should never fail
-            // (BlockMetadataTransaction and GenesisTransaction) return an error themselves.
+            // `execute_single_transaction` 只有在理论上不应失败的系统交易
+            // `BlockMetadataTransaction` 或 `GenesisTransaction` 自身返回错误时才走 `Err`。
+            // 普通用户交易失败会被编码在 `VMOutput` 的状态里。
             Err(err) => {
                 if err.status_code() == StatusCode::SPECULATIVE_EXECUTION_ABORT_ERROR {
                     ExecutionStatus::SpeculativeExecutionAbortError(
@@ -120,8 +127,8 @@ impl ExecutorTask for AptosExecutorTask {
         if txn.is_valid() {
             if let Transaction::GenesisTransaction(WriteSetPayload::Direct(_)) = txn.expect_valid()
             {
-                // WriteSetPayload::Direct cannot be handled in mode where delayed_field_optimization or
-                // resource_groups_split_in_change_set is enabled.
+                // `WriteSetPayload::Direct` 在启用 `delayed_field_optimization` 或
+                // `resource_groups_split_in_change_set` 的模式下无法走动态 change set 物化路径。
                 return false;
             }
         }

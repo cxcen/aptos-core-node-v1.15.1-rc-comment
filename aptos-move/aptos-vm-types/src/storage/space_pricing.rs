@@ -11,6 +11,9 @@ use aptos_types::{
 use move_core_types::gas_algebra::NumBytes;
 use std::fmt::Debug;
 
+/// storage 空间费的收费和退款结果。
+///
+/// `charge` 是本次交易需要额外支付的 fee，`refund` 是删除 state slot 时从 metadata deposit 中返还的 fee。
 pub struct ChargeAndRefund {
     pub charge: Fee,
     pub refund: Fee,
@@ -27,9 +30,9 @@ impl ChargeAndRefund {
 
 #[derive(Clone, Debug)]
 pub enum DiskSpacePricing {
-    /// With per state slot free write quota
+    /// 旧版空间费：每个 state slot 有 free write quota，event 和 transaction storage 仍按 legacy 规则收费。
     V1,
-    /// With per txn ephemeral storage fee discount
+    /// 新版空间费：使用可退款 bytes deposit，ephemeral event/transaction storage 不再收 legacy 空间费。
     V2,
 }
 
@@ -42,7 +45,10 @@ impl DiskSpacePricing {
         }
     }
 
-    /// Calculates the storage fee for a state slot allocation.
+    /// 计算 state slot 写入的空间费和退款。
+    ///
+    /// 调用方传入的 `WriteOpInfo` 已经包含当前写入大小、历史大小和可变 metadata。creation 会设置
+    /// deposit，modification 只在需要时追加 bytes deposit，deletion 返还 metadata 中记录的 deposit。
     pub fn charge_refund_write_op(
         &self,
         params: &TransactionGasParameters,
@@ -54,7 +60,9 @@ impl DiskSpacePricing {
         }
     }
 
-    /// Calculates the storage fee for an event.
+    /// 计算 event 的 legacy storage fee。
+    ///
+    /// V2 下 event 视为 ephemeral storage，不再收取 legacy 空间费。
     pub fn legacy_storage_fee_per_event(
         &self,
         params: &TransactionGasParameters,
@@ -68,9 +76,9 @@ impl DiskSpacePricing {
         }
     }
 
-    /// Calculates the discount applied to the event storage fees, based on a free quota.
+    /// 基于 free quota 计算 event storage fee 折扣。
     ///
-    /// This is specific to DiskSpacePricingV1, and applicable to only event bytes.
+    /// 该逻辑只适用于 `DiskSpacePricing::V1`，且只作用于 event bytes。
     pub fn legacy_storage_discount_for_events(
         &self,
         params: &TransactionGasParameters,
@@ -85,7 +93,7 @@ impl DiskSpacePricing {
         }
     }
 
-    /// Calculates the storage fee for the transaction.
+    /// 计算交易本身持久化的 legacy storage fee。
     pub fn legacy_storage_fee_for_transaction_storage(
         &self,
         params: &TransactionGasParameters,
@@ -102,7 +110,7 @@ impl DiskSpacePricing {
         }
     }
 
-    // ----- private methods -----
+    // ----- 私有方法 -----
 
     fn discounted_write_op_size_for_v1(
         params: &TransactionGasParameters,
@@ -151,15 +159,14 @@ impl DiskSpacePricing {
         }
     }
 
-    /// n.b. logcic for bytes fee:
-    /// * When slot increase in size on modification, charge additionally into the deposit.
-    ///     * legacy slots that didn't pay bytes deposits won't get charged for the bytes allocated for free.
-    ///     * Considering pricing change, charge only to the point where the total deposit for bytes don't go
-    ///       beyond `current_price_per_byte * num_current_bytes`
-    /// * When slot decrease in size, don't refund, to simplify implementation.
-    /// * If slot doesn't change in size on modification, no charging even if pricing changes.
-    /// * Refund only on deletion.
-    /// * There's no longer non-refundable penalty when a slot larger than 1KB gets touched.
+    /// V2 bytes fee 规则：
+    /// - modification 使 slot 变大时，向 deposit 追加收费；
+    /// - 未支付 bytes deposit 的 legacy slot 不会为原本免费分配的 bytes 补收费；
+    /// - 若价格变化，只收费到 `current_price_per_byte * num_current_bytes` 对应的目标 deposit；
+    /// - slot 变小时不退款，以简化实现；
+    /// - slot 大小不变时，即使价格变化也不收费；
+    /// - 只有 deletion 会退款；
+    /// - 触碰大于 1KB 的 slot 不再有不可退款 penalty。
     fn charge_refund_write_op_v2(
         params: &TransactionGasParameters,
         op: WriteOpInfo,
@@ -172,7 +179,7 @@ impl DiskSpacePricing {
 
         match op.op_size {
             Creation { .. } => {
-                // permanent storage fee
+                // 永久 storage fee。
                 let slot_deposit = u64::from(params.storage_fee_per_state_slot);
 
                 op.metadata_mut.maybe_upgrade();
@@ -185,7 +192,7 @@ impl DiskSpacePricing {
                 }
             },
             Modification { write_len } => {
-                // Change of slot size or per byte price can result in a charge or refund of the bytes fee.
+                // slot 大小或每 byte 价格变化可能导致 bytes fee 追加收费。
                 let old_bytes_deposit = op.metadata_mut.bytes_deposit();
                 let state_bytes_charge =
                     if write_len > op.prev_size && target_bytes_deposit > old_bytes_deposit {
@@ -230,8 +237,8 @@ impl DiskSpacePricing {
         match self {
             Self::V1 => params.legacy_storage_fee_per_state_slot_create * NumSlots::new(1),
             Self::V2 => {
-                // This is an underestimation of the fee for account creation, because AccountResource has a
-                // vector and two optional addresses in it which will expand to more bytes on-chain
+                // 这是 account creation fee 的下界估算：`AccountResource` 含有 vector 和两个 optional
+                // addresses，上链序列化后会展开为更多 bytes。
                 params.storage_fee_per_state_slot * NumSlots::new(1)
                     + params.storage_fee_per_state_byte
                         * NumBytes::new(std::mem::size_of::<AccountResource>() as u64)

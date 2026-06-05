@@ -12,12 +12,12 @@ use futures::channel::oneshot;
 use serde::Serialize;
 use std::fmt;
 
-/// Request received by PeerManager from upstream actors.
+/// PeerManager 从上游 actor 收到的请求。
 #[derive(Debug, Serialize)]
 pub enum PeerManagerRequest {
-    /// Send an RPC request to a remote peer.
+    /// 向远端 peer 发送 RPC 请求。
     SendRpc(PeerId, #[serde(skip)] OutboundRpcRequest),
-    /// Fire-and-forget style message send to a remote peer.
+    /// 向远端 peer 发送 fire-and-forget direct-send 消息。
     SendDirectSend(PeerId, #[serde(skip)] Message),
 }
 
@@ -37,9 +37,9 @@ pub enum ConnectionRequest {
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub enum ConnectionNotification {
-    /// Connection with a new peer has been established.
+    /// 已与新 peer 建立连接。
     NewPeer(ConnectionMetadata, NetworkId),
-    /// Connection to a peer has been terminated. This could have been triggered from either end.
+    /// 与 peer 的连接已经终止，可能由任一端触发。
     LostPeer(ConnectionMetadata, NetworkId),
 }
 

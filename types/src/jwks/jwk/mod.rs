@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 单个 JWK 的 Move/Rust 互转。
+//!
+//! 链上存储使用 `JWKMoveStruct` 包装 Move `Any` variant；Rust 验证路径通常先转为
+//! `JWK` enum，再按 RSA 或 unsupported 类型处理。unsupported JWK 只能保留和传播
+//! 原始载荷，不能用于 keyless JWT 签名验证。
+
 #![allow(clippy::match_result_ok)]
 
 use crate::{
@@ -18,11 +24,10 @@ use std::{
     fmt::{Debug, Formatter},
 };
 
-/// Reflection of Move type `0x1::jwks::JWK`.
-/// When you load an on-chain config that contains some JWK(s), the JWK will be of this type.
-/// When you call a Move function from rust that takes some JWKs as input, pass in JWKs of this type.
-/// Otherwise, it is recommended to convert this to the rust enum `JWK` below for better rust experience.
-/// See its doc in Move for more details.
+/// Move 类型 `0x1::jwks::JWK` 的 Rust 映射。
+///
+/// 读取包含 JWK 的链上配置时会得到该类型；从 Rust 调用接收 JWK 的 Move 函数时
+/// 也应传入该类型。若只在 Rust 侧处理，建议转换成下面的 `JWK` enum。
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 pub struct JWKMoveStruct {
     pub variant: MoveAny,
@@ -49,7 +54,7 @@ impl From<RSA_JWK> for JWKMoveStruct {
     }
 }
 
-/// The JWK type that can be converted from/to `JWKMoveStruct` but easier to use in rust.
+/// 更适合 Rust 侧使用的 JWK enum，可与 `JWKMoveStruct` 互转。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Union)]
 pub enum JWK {
     RSA(RSA_JWK),

@@ -1,7 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines the gas parameters for Move Stdlib.
+//! 本模块定义 Move Stdlib native function 的 gas 参数。
+//!
+//! 这些参数只覆盖 native 内部执行、序列化、hash、string/vector/memory 操作等成本；native 返回
+//! user abort 或 invariant violation 时，错误分类由 native interface 负责。
 
 use crate::{
     gas_feature_versions::{RELEASE_V1_18, RELEASE_V1_24},
@@ -25,10 +28,10 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [hash_sha3_256_base: InternalGas, "hash.sha3_256.base", 147040],
         [hash_sha3_256_per_byte: InternalGasPerByte, "hash.sha3_256.per_byte", 1650],
 
-        // Note(Gas): this initial value is guesswork.
+        // Note(Gas): 该初始值是估算值。
         [signer_borrow_address_base: InternalGas, "signer.borrow_address.base", 7350],
 
-        // Note(Gas): these initial values are guesswork.
+        // Note(Gas): 以下 string 参数初始值是估算值。
         [string_check_utf8_base: InternalGas, "string.check_utf8.base", 11020],
         [string_check_utf8_per_byte: InternalGasPerByte, "string.check_utf8.per_byte", 290],
         [string_is_char_boundary_base: InternalGas, "string.is_char_boundary.base", 11020],
@@ -38,7 +41,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [string_index_of_per_byte_pattern: InternalGasPerByte, "string.index_of.per_byte_pattern", 730],
         [string_index_of_per_byte_searched: InternalGasPerByte, "string.index_of.per_byte_searched", 360],
 
-        // Note(Gas): these initial values are guesswork.
+        // Note(Gas): 以下 BCS serialized size 参数初始值是估算值。
         [bcs_serialized_size_base: InternalGas, { RELEASE_V1_18.. => "bcs.serialized_size.base" }, 7350],
         [bcs_serialized_size_per_byte_serialized: InternalGasPerByte, { RELEASE_V1_18.. => "bcs.serialized_size.per_byte_serialized" }, 360],
         [bcs_serialized_size_failure: InternalGas, { RELEASE_V1_18.. => "bcs.serialized_size.failure" }, 36760],

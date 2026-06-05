@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 打印指定 snapshot 中某个 leaf index 对应的 state key。
+//!
+//! 该命令根据本地 state Merkle DB 选择 `before_version` 之前的最新 root，
+//! 再按 leaf index 读取 leaf。输出只用于人工定位 key，不证明 snapshot root 可信。
+
 use crate::{db_debugger::common::DbDir, schema::jellyfish_merkle_node::JellyfishMerkleNodeSchema};
 use aptos_crypto::hash::CryptoHash;
 use aptos_jellyfish_merkle::{iterator::JellyfishMerkleIterator, node_type::NodeKey};

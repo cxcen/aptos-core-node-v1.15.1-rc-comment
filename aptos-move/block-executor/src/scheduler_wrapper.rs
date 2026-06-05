@@ -22,15 +22,13 @@ use std::{
 
 #[derive(Copy, Clone)]
 pub(crate) enum SchedulerWrapper<'a> {
-    // The AtomicBool contains a flag that determines whether to skip module reads
-    // when performing validation. BlockSTMv1 uses this as an optimization to
-    // avoid unnecessary work when no modules have been published. BlockSTMv2 has
-    // a different validation logic, and does not require this flag. The flag is
-    // stored in SchedulerWrapper only for a write (it's never read), to simplify
-    // the implementation in executor.rs and avoid passing atomic booleans.
+    // 该 AtomicBool 表示 validation 时是否可以跳过 module reads。BlockSTMv1 用它作为优化：
+    // 如果当前 block 没有发布模块，就避免不必要的模块读校验。BlockSTMv2 的 validation 逻辑
+    // 不需要这个标志。这里仅保存写入端引用（本文件不读取），以简化 executor.rs 的调用路径，
+    // 避免到处传递 atomic boolean。
     V1(&'a Scheduler, &'a AtomicBool),
-    // For V2, the usize is the worker ID which is obtained from the scheduler
-    // while committing a txn.
+    // V2 变体中的 u32 是提交交易时从 scheduler 获取的 worker ID，用于记录该 worker 的
+    // validation requirement 和提交状态。
     V2(&'a SchedulerV2, u32),
 }
 
@@ -82,8 +80,8 @@ impl SchedulerWrapper<'_> {
     ) -> Result<(), PanicError> {
         match self {
             SchedulerWrapper::V1(_, skip_module_reads_validation) => {
-                // Relaxed suffices as syncronization (reducing validation index) occurs after
-                // setting the module read validation flag.
+                // `Relaxed` 足够：该标志只作为优化开关，不承载数据可见性；真正的同步发生在
+                // 设置标志之后降低 validation index 的调度路径上。
                 skip_module_reads_validation.store(false, Ordering::Relaxed);
             },
             SchedulerWrapper::V2(scheduler, worker_id) => {
@@ -116,8 +114,8 @@ impl SchedulerWrapper<'_> {
     {
         match self {
             SchedulerWrapper::V1(_, _) => {
-                // Updating the scheduler state not required as the execute method invoked
-                // in [executor::execute_txn_after_commit] does not take in the scheduler.
+                // V1 的 post-commit 重执行路径不需要更新 scheduler 状态，因为
+                // [executor::execute_txn_after_commit] 调用的 execute 方法不接收 scheduler。
                 update_transaction_on_abort::<T, E>(txn_idx, last_input_output, versioned_cache);
             },
             SchedulerWrapper::V2(scheduler, _) => {

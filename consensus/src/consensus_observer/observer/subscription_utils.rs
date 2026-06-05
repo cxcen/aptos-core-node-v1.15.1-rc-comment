@@ -26,12 +26,13 @@ use std::{
     sync::Arc,
 };
 
-// A useful constant for representing the maximum ping latency
+// 缺少 ping latency 元数据时使用的最大延迟占位值。
 const MAX_PING_LATENCY_SECS: f64 = 10_000.0;
 
-/// Attempts to create the given number of new subscriptions
-/// from the connected peers and metadata. Any active or unhealthy
-/// subscriptions are excluded from the selection process.
+/// 尝试从已连接 peers 中创建指定数量的新订阅。
+///
+/// active subscriptions、不健康 subscriptions，以及已经订阅本节点 publisher 的 peers
+/// 都会被排除，避免双向订阅或立即重试失败 peer。
 pub async fn create_new_subscriptions(
     consensus_observer_config: ConsensusObserverConfig,
     consensus_observer_client: Arc<
@@ -45,7 +46,7 @@ pub async fn create_new_subscriptions(
     active_subscription_peers: Vec<PeerNetworkId>,
     unhealthy_subscription_peers: Vec<PeerNetworkId>,
 ) -> Vec<ConsensusObserverSubscription> {
-    // Sort the potential peers for subscription requests
+    // 按订阅优先级排序候选 peers。
     let mut sorted_potential_peers = match sort_peers_for_subscriptions(
         connected_peers_and_metadata,
         active_subscription_peers,
@@ -60,17 +61,17 @@ pub async fn create_new_subscriptions(
         },
     };
 
-    // Verify that we have potential peers to subscribe to
+    // 没有候选 peer 时直接返回。
     if sorted_potential_peers.is_empty() {
         warn!(LogSchema::new(LogEntry::ConsensusObserver)
             .message("There are no potential peers to subscribe to!"));
         return vec![];
     }
 
-    // Go through the potential peers and attempt to create new subscriptions
+    // 按排序结果依次尝试创建订阅。
     let mut created_subscriptions = vec![];
     for _ in 0..num_subscriptions_to_create {
-        // If there are no peers left to subscribe to, return early
+        // 候选 peer 耗尽时提前结束。
         if sorted_potential_peers.is_empty() {
             info!(
                 LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
@@ -82,7 +83,7 @@ pub async fn create_new_subscriptions(
             break;
         }
 
-        // Attempt to create a new subscription
+        // 尝试创建一个新订阅。
         let (observer_subscription, failed_subscription_peers) = create_single_subscription(
             consensus_observer_config,
             consensus_observer_client.clone(),
@@ -92,27 +93,27 @@ pub async fn create_new_subscriptions(
         )
         .await;
 
-        // Remove the failed peers from the sorted list
+        // 从候选集中移除本轮失败的 peers，避免重复请求。
         sorted_potential_peers.retain(|peer| !failed_subscription_peers.contains(peer));
 
-        // Process a successful subscription creation
+        // 处理创建成功的订阅。
         if let Some(observer_subscription) = observer_subscription {
-            // Remove the peer from the sorted list (for the next selection)
+            // 从候选集中移除已成功订阅的 peer。
             sorted_potential_peers
                 .retain(|peer| *peer != observer_subscription.get_peer_network_id());
 
-            // Add the newly created subscription to the subscription list
+            // 将新订阅加入结果列表。
             created_subscriptions.push(observer_subscription);
         }
     }
 
-    // Return the list of created subscriptions
+    // 返回成功创建的订阅列表。
     created_subscriptions
 }
 
-/// Attempts to create a new subscription to a single peer from the
-/// sorted list of potential peers. If successful, the new subscription
-/// is returned, alongside any peers with failed attempts.
+/// 从排序后的候选 peer 列表中创建一个订阅。
+///
+/// 返回成功创建的订阅，以及本次尝试失败的 peers，供调用方从候选集中剔除。
 async fn create_single_subscription(
     consensus_observer_config: ConsensusObserverConfig,
     consensus_observer_client: Arc<
@@ -124,7 +125,7 @@ async fn create_single_subscription(
 ) -> (Option<ConsensusObserverSubscription>, Vec<PeerNetworkId>) {
     let mut peers_with_failed_attempts = vec![];
     for potential_peer in sorted_potential_peers {
-        // Log the subscription attempt
+        // 记录订阅尝试。
         info!(
             LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                 "Attempting to subscribe to potential peer: {}!",
@@ -132,17 +133,17 @@ async fn create_single_subscription(
             ))
         );
 
-        // Send a subscription request to the peer and wait for the response
+        // 发送 Subscribe RPC 并等待 ACK。
         let subscription_request = ConsensusObserverRequest::Subscribe;
         let request_timeout_ms = consensus_observer_config.network_request_timeout_ms;
         let response = consensus_observer_client
             .send_rpc_request_to_peer(&potential_peer, subscription_request, request_timeout_ms)
             .await;
 
-        // Process the response and update the active subscription
+        // 根据响应决定是否创建本地订阅状态。
         match response {
             Ok(ConsensusObserverResponse::SubscribeAck) => {
-                // Log the successful subscription
+                // 记录订阅成功。
                 info!(
                     LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                         "Successfully subscribed to peer: {}!",
@@ -150,7 +151,7 @@ async fn create_single_subscription(
                     ))
                 );
 
-                // Create the new subscription
+                // 创建本地 subscription 对象。
                 let subscription = ConsensusObserverSubscription::new(
                     consensus_observer_config,
                     db_reader.clone(),
@@ -158,11 +159,11 @@ async fn create_single_subscription(
                     time_service.clone(),
                 );
 
-                // Return the successful subscription
+                // 返回成功订阅及此前失败 peers。
                 return (Some(subscription), peers_with_failed_attempts);
             },
             Ok(response) => {
-                // We received an invalid response
+                // 收到非预期响应，视为该 peer 订阅失败。
                 warn!(
                     LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                         "Got unexpected response type for subscription request: {:?}",
@@ -170,11 +171,11 @@ async fn create_single_subscription(
                     ))
                 );
 
-                // Add the peer to the list of failed attempts
+                // 记录失败 peer。
                 peers_with_failed_attempts.push(potential_peer);
             },
             Err(error) => {
-                // We encountered an error while sending the request
+                // 发送订阅 RPC 失败。
                 warn!(
                     LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
                         "Failed to send subscription request to peer: {}! Error: {:?}",
@@ -182,29 +183,29 @@ async fn create_single_subscription(
                     ))
                 );
 
-                // Add the peer to the list of failed attempts
+                // 记录失败 peer。
                 peers_with_failed_attempts.push(potential_peer);
             },
         }
     }
 
-    // We failed to create a new subscription
+    // 所有候选 peer 都尝试失败。
     (None, peers_with_failed_attempts)
 }
 
-/// Gets the distance from the validators for the specified peer from the peer metadata
+/// 从 peer metadata 读取该 peer 距 validator set 的距离。
 fn get_distance_for_peer(
     peer_network_id: &PeerNetworkId,
     peer_metadata: &PeerMetadata,
 ) -> Option<u64> {
-    // Get the distance for the peer
+    // 读取 peer monitoring metadata 中的 validator distance。
     let peer_monitoring_metadata = peer_metadata.get_peer_monitoring_metadata();
     let distance = peer_monitoring_metadata
         .latest_network_info_response
         .as_ref()
         .map(|response| response.distance_from_validators);
 
-    // If the distance is missing, log a warning
+    // 缺少 distance 时记录告警。
     if distance.is_none() {
         warn!(
             LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
@@ -217,16 +218,16 @@ fn get_distance_for_peer(
     distance
 }
 
-/// Gets the latency for the specified peer from the peer metadata
+/// 从 peer metadata 读取该 peer 的平均 ping latency。
 fn get_latency_for_peer(
     peer_network_id: &PeerNetworkId,
     peer_metadata: &PeerMetadata,
 ) -> Option<f64> {
-    // Get the latency for the peer
+    // 读取 peer monitoring metadata 中的 ping latency。
     let peer_monitoring_metadata = peer_metadata.get_peer_monitoring_metadata();
     let latency = peer_monitoring_metadata.average_ping_latency_secs;
 
-    // If the latency is missing, log a warning
+    // 缺少 latency 时记录告警。
     if latency.is_none() {
         warn!(
             LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
@@ -239,79 +240,76 @@ fn get_latency_for_peer(
     latency
 }
 
-/// Produces a list of sorted peers to service the subscription requests.
-/// Any active or unhealthy subscriptions are excluded from the selection process.
-/// Likewise, any peers currently subscribed to us are also excluded.
+/// 生成用于订阅请求的排序 peer 列表。
+///
+/// active、不健康和已经订阅本节点的 peers 都会被排除。
 fn sort_peers_for_subscriptions(
     mut connected_peers_and_metadata: HashMap<PeerNetworkId, PeerMetadata>,
     active_subscription_peers: Vec<PeerNetworkId>,
     unhealthy_subscription_peers: Vec<PeerNetworkId>,
     consensus_publisher: Option<Arc<ConsensusPublisher>>,
 ) -> Option<Vec<PeerNetworkId>> {
-    // Remove any peers we're already subscribed to
+    // 排除已经订阅的 peers。
     for active_subscription_peer in active_subscription_peers {
         let _ = connected_peers_and_metadata.remove(&active_subscription_peer);
     }
 
-    // Remove any unhealthy subscription peers
+    // 排除刚被判定不健康的 peers。
     for unhealthy_peer in unhealthy_subscription_peers {
         let _ = connected_peers_and_metadata.remove(&unhealthy_peer);
     }
 
-    // Remove any peers that are currently subscribed to us
+    // 排除当前已经订阅本节点 publisher 的 peers，避免互相订阅。
     if let Some(consensus_publisher) = consensus_publisher {
         for peer_network_id in consensus_publisher.get_active_subscribers() {
             let _ = connected_peers_and_metadata.remove(&peer_network_id);
         }
     }
 
-    // Sort the peers by subscription optimality
+    // 按订阅最优性排序剩余 peers。
     let sorted_peers = sort_peers_by_subscription_optimality(&connected_peers_and_metadata);
 
-    // Return the sorted peers
+    // 返回排序后的 peers。
     Some(sorted_peers)
 }
 
-/// Sorts the peers by subscription optimality (in descending order of
-/// optimality). This requires: (i) sorting the peers by distance from the
-/// validator set and ping latency (lower values are more optimal); and (ii)
-/// filtering out peers that don't support consensus observer.
+/// 按订阅最优性对 peers 排序。
 ///
-/// Note: we prioritize distance over latency as we want to avoid close
-/// but not up-to-date peers. If peers don't have sufficient metadata
-/// for sorting, they are given a lower priority.
+/// 排序先看距离 validator set 的距离，再看 ping latency，两个值越低越优。没有
+/// consensus observer 协议支持的 peer 会被过滤；缺少 metadata 的 peer 使用较差的
+/// 默认值，因此优先级较低。
 pub fn sort_peers_by_subscription_optimality(
     peers_and_metadata: &HashMap<PeerNetworkId, PeerMetadata>,
 ) -> Vec<PeerNetworkId> {
-    // Group peers and latencies by validator distance, i.e., distance -> [(peer, latency)]
+    // 按 validator distance 分组 peers，即 distance -> [(peer, latency)]。
     let mut unsupported_peers = Vec::new();
     let mut peers_and_latencies_by_distance = BTreeMap::new();
     for (peer_network_id, peer_metadata) in peers_and_metadata {
-        // Verify that the peer supports consensus observer
+        // 只考虑同时支持 observer direct send 和 RPC 的 peers。
         if !supports_consensus_observer(peer_metadata) {
             unsupported_peers.push(*peer_network_id);
-            continue; // Skip the peer
+            continue; // 跳过不支持 consensus observer 的 peer。
         }
 
-        // Get the distance and latency for the peer
+        // 获取该 peer 的 distance 和 latency。
         let distance = get_distance_for_peer(peer_network_id, peer_metadata);
         let latency = get_latency_for_peer(peer_network_id, peer_metadata);
 
-        // If the distance is not found, use the maximum distance
+        // 缺少 distance 时使用最大 distance。
         let distance =
             distance.unwrap_or(aptos_peer_monitoring_service_types::MAX_DISTANCE_FROM_VALIDATORS);
 
-        // If the latency is not found, use a large latency
+        // 缺少 latency 时使用较大的 latency。
         let latency = latency.unwrap_or(MAX_PING_LATENCY_SECS);
 
-        // Add the peer and latency to the distance group
+        // 将 peer 和 latency 加入对应 distance 分组。
         peers_and_latencies_by_distance
             .entry(distance)
             .or_insert_with(Vec::new)
             .push((*peer_network_id, OrderedFloat(latency)));
     }
 
-    // If there are peers that don't support consensus observer, log them
+    // 记录不支持 consensus observer 的 peers。
     if !unsupported_peers.is_empty() {
         info!(
             LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
@@ -322,18 +320,17 @@ pub fn sort_peers_by_subscription_optimality(
         );
     }
 
-    // Sort the peers by distance and latency. Note: BTreeMaps are
-    // sorted by key, so the entries will be sorted by distance in ascending order.
+    // BTreeMap 按 distance 升序遍历；每个 distance 分组内部再按 latency 升序排序。
     let mut sorted_peers_and_latencies = Vec::new();
     for (_, mut peers_and_latencies) in peers_and_latencies_by_distance {
-        // Sort the peers by latency
+        // 按 latency 排序同 distance peers。
         peers_and_latencies.sort_by_key(|(_, latency)| *latency);
 
-        // Add the peers to the sorted list (in sorted order)
+        // 按排序结果追加到总列表。
         sorted_peers_and_latencies.extend(peers_and_latencies);
     }
 
-    // Log the sorted peers and latencies
+    // 记录排序结果，便于诊断订阅选择。
     info!(
         LogSchema::new(LogEntry::ConsensusObserver).message(&format!(
             "Sorted {} peers by subscription optimality! Peers and latencies: {:?}",
@@ -342,14 +339,14 @@ pub fn sort_peers_by_subscription_optimality(
         ))
     );
 
-    // Only return the sorted peers (without the latencies)
+    // 只返回 peer id，不暴露排序用 latency。
     sorted_peers_and_latencies
         .into_iter()
         .map(|(peer, _)| peer)
         .collect()
 }
 
-/// Returns true iff the peer metadata indicates support for consensus observer
+/// 当 peer metadata 显示同时支持 observer direct send 和 RPC 时返回 true。
 fn supports_consensus_observer(peer_metadata: &PeerMetadata) -> bool {
     peer_metadata.supports_protocol(ProtocolId::ConsensusObserver)
         && peer_metadata.supports_protocol(ProtocolId::ConsensusObserverRpc)

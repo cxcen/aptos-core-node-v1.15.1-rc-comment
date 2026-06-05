@@ -8,7 +8,11 @@ use aptos_types::block_executor::partitioner::ShardId;
 use aptos_vm::AptosVM;
 use std::net::SocketAddr;
 
-/// An implementation of the remote executor service that runs in a standalone process.
+/// 以独立进程运行的远程执行服务封装。
+///
+/// 构造时会启动网络 controller、metrics pusher 和 shard 执行线程；
+/// `ProcessExecutorService` 持有内部 `ExecutorService`，显式 `shutdown()` 或
+/// drop 时都会关闭网络层，使阻塞在通道上的后台执行循环自然退出。
 pub struct ProcessExecutorService {
     executor_service: ExecutorService,
 }
@@ -51,6 +55,7 @@ impl ProcessExecutorService {
 
 impl Drop for ProcessExecutorService {
     fn drop(&mut self) {
+        // 进程入口使用局部变量持有该对象；Ctrl-C 后离开作用域时也能走同一关闭路径。
         self.shutdown();
     }
 }

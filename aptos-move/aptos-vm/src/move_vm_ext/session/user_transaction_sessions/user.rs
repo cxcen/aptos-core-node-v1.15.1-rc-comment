@@ -64,7 +64,10 @@ impl<'r> UserSession<'r> {
         }
     }
 
-    /// Finishes the user session if there is no module publishing request.
+    /// 在没有模块发布请求时结束用户 session。
+    ///
+    /// 该路径只合并 prologue change set 与用户主体 change set，不处理 module bundle，也不会运行
+    /// `init_module`。返回的 change set 仍需由 epilogue 继续消费。
     pub(crate) fn finish(
         self,
         change_set_configs: &ChangeSetConfigs,
@@ -76,8 +79,11 @@ impl<'r> UserSession<'r> {
         Ok(change_set)
     }
 
-    /// Finishes the session while also processing the publish request, and running module
-    /// initialization if necessary.
+    /// 结束用户 session，同时处理模块发布请求并在需要时运行 `init_module`。
+    ///
+    /// 模块 bundle 会先进入 staged module storage，使新模块的 metadata 和资源组信息对
+    /// `init_module` 可见。函数返回 `UserSessionChangeSet`，其中用户资源写集和 module 写集仍
+    /// 分开保存，直到 epilogue 结束后才组合成最终 `VMOutput`。
     pub(crate) fn finish_with_module_publishing_and_initialization(
         mut self,
         resolver: &impl AptosMoveResolver,
@@ -92,8 +98,8 @@ impl<'r> UserSession<'r> {
         modules: &[CompiledModule],
         compatability_checks: Compatibility,
     ) -> Result<UserSessionChangeSet, VMStatus> {
-        // Stage module bundle on top of module storage. In case modules cannot be added (for
-        // example, fail compatibility checks, create cycles, etc.), we return an error here.
+        // 先把 module bundle 暂存到现有 module storage 之上。如果新增模块无法通过兼容性检查、
+        // 形成循环依赖或其它加载约束失败，这里直接返回错误，用户 session 不会继续初始化模块。
         let staging_module_storage = StagingModuleStorage::create_with_compat_config(
             &destination,
             compatability_checks,
@@ -103,9 +109,10 @@ impl<'r> UserSession<'r> {
 
         let init_func_name = ident_str!("init_module");
         for module in modules {
-            // INVARIANT:
-            //   We have charged for the old version (if it exists) before when pre-processing the
-            //   module bundle. We have also charged for the new versions as well.
+            // 不变量：
+            // - 预处理 module bundle 时已经为旧版本模块计费。
+            // - 新版本模块也已经完成计费。
+            // 因此这里运行 `init_module` 时只处理初始化逻辑，不重新计算模块字节成本。
             if features.is_lazy_loading_enabled() {
                 traversal_context
                     .check_is_special_or_visited(module.self_addr(), module.self_name())
@@ -115,7 +122,7 @@ impl<'r> UserSession<'r> {
             if module_storage
                 .unmetered_check_module_exists(module.self_addr(), module.self_name())?
             {
-                // Module existed before, so do not run initialization.
+                // 模块此前已经存在，发布只是升级；不运行新模块初始化函数。
                 continue;
             }
 
@@ -131,7 +138,8 @@ impl<'r> UserSession<'r> {
                             init_func_name,
                             &[],
                         ) {
-                            // We need to check that init_module function we found is well-formed.
+                            // 即使 loader 找到了 `init_module`，也必须先检查其签名和可见性是否满足
+                            // 模块初始化规则。
                             verifier::module_init::legacy_verify_module_init_function(module)
                                 .map_err(|e| e.finish(Location::Undefined))?;
 
@@ -141,8 +149,8 @@ impl<'r> UserSession<'r> {
                                 gas_meter,
                                 traversal_context,
                                 &loader,
-                                // We should never enable trace record for init_module - it runs on
-                                // newly published state so it is safer to do checks in-place.
+                                // `init_module` 运行在刚发布的 staged state 上，不启用 trace
+                                // record；就地检查能避免 trace 回放和新模块可见性之间产生偏差。
                                 &mut NoOpTraceRecorder,
                             )?;
                         }
@@ -171,8 +179,8 @@ impl<'r> UserSession<'r> {
                                 gas_meter,
                                 traversal_context,
                                 &loader,
-                                // We should never enable trace record for init_module - it runs on
-                                // newly published state so it is safer to do checks in-place.
+                                // `init_module` 运行在刚发布的 staged state 上，不启用 trace
+                                // record；就地检查能避免 trace 回放和新模块可见性之间产生偏差。
                                 &mut NoOpTraceRecorder,
                             )?;
                         }
@@ -182,8 +190,8 @@ impl<'r> UserSession<'r> {
             })?;
         }
 
-        // Get the changes from running module initialization. Note that here we use the staged
-        // module storage to ensure resource group metadata from new modules is visible.
+        // 获取模块初始化产生的 change set。这里必须使用 staged module storage，因为新模块的
+        // 资源组 metadata 只有在暂存视图中才可见。
         let Self { session } = self;
         let change_set = session.finish_with_squashed_change_set(
             change_set_configs,

@@ -14,10 +14,18 @@ use aptos_logger::trace;
 use aptos_types::state_store::{StateView, TStateView};
 use itertools::Itertools;
 
+/// coordinator 侧的远程 state view RPC 服务。
+///
+/// 服务持有当前 block 的 state view，并处理各执行 shard 的 KV 批量请求。
+/// `RemoteExecutorClient::execute_block` 在发送执行命令前安装 state view，
+/// 在所有 shard 返回后清空它；网络通道关闭时服务循环停止。
 pub struct RemoteStateViewService<S: StateView + Sync + Send + 'static> {
+    /// 远程 shard 发来的 KV 请求接收端。
     kv_rx: Receiver<Message>,
+    /// 发回各远程 shard 的 KV 响应发送端。
     kv_tx: Arc<Vec<Sender<Message>>>,
     thread_pool: Arc<rayon::ThreadPool>,
+    /// 当前正在执行 block 的 state view；block 结束后必须清空。
     state_view: Arc<RwLock<Option<Arc<S>>>>,
 }
 
@@ -52,16 +60,19 @@ impl<S: StateView + Sync + Send + 'static> RemoteStateViewService<S> {
     }
 
     pub fn set_state_view(&self, state_view: Arc<S>) {
+        // coordinator 在发送执行命令前安装本次 block 的 state view。
         let mut state_view_lock = self.state_view.write().unwrap();
         *state_view_lock = Some(state_view);
     }
 
     pub fn drop_state_view(&self) {
+        // 所有 shard 返回后释放 state view，避免后续请求读到上一批状态。
         let mut state_view_lock = self.state_view.write().unwrap();
         *state_view_lock = None;
     }
 
     pub fn start(&self) {
+        // 网络 controller 关闭时 kv_rx 断开，服务循环退出。
         while let Ok(message) = self.kv_rx.recv() {
             let state_view = self.state_view.clone();
             let kv_txs = self.kv_tx.clone();
@@ -76,7 +87,7 @@ impl<S: StateView + Sync + Send + 'static> RemoteStateViewService<S> {
         state_view: Arc<RwLock<Option<Arc<S>>>>,
         kv_tx: Arc<Vec<Sender<Message>>>,
     ) {
-        // we don't know the shard id until we deserialize the message, so lets default it to 0
+        // 反序列化前还不知道请求方 shard_id，计时指标先使用默认 shard 0。
         let _timer = REMOTE_EXECUTOR_TIMER
             .with_label_values(&["0", "kv_requests"])
             .start_timer();

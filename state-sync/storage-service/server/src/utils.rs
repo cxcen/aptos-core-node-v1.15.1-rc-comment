@@ -23,7 +23,10 @@ use mini_moka::sync::Cache;
 use once_cell::sync::Lazy;
 use std::{sync::Arc, time::Instant};
 
-/// Gets the epoch ending ledger info at the given epoch
+/// 获取指定 epoch 的 epoch ending ledger info。
+///
+/// 该 helper 复用 `Handler::process_request()`，因此仍会经过 request moderation、LRU cache 和 storage
+/// response 构造路径。它只在 server 内部使用，响应不会走网络，所以请求禁用压缩。
 pub fn get_epoch_ending_ledger_info<T: StorageReaderInterface>(
     cached_storage_server_summary: Arc<ArcSwap<StorageServerSummary>>,
     optimistic_fetches: Arc<DashMap<PeerNetworkId, OptimisticFetchRequest>>,
@@ -35,17 +38,18 @@ pub fn get_epoch_ending_ledger_info<T: StorageReaderInterface>(
     storage: T,
     time_service: TimeService,
 ) -> aptos_storage_service_types::Result<LedgerInfoWithSignatures, Error> {
-    // Create a new storage request for the epoch ending ledger info
+    // 构造只请求单个 epoch 的 storage request。
     let data_request = DataRequest::GetEpochEndingLedgerInfos(EpochEndingLedgerInfoRequest {
         start_epoch: epoch,
         expected_end_epoch: epoch,
     });
     let storage_request = StorageServiceRequest::new(
         data_request,
-        false, // Don't compress because this isn't going over the wire
+        // 内部调用不经过网络，不需要压缩响应。
+        false,
     );
 
-    // Process the request
+    // 使用 handler 统一执行审核和读取逻辑。
     let handler = Handler::new(
         cached_storage_server_summary,
         optimistic_fetches,
@@ -57,7 +61,7 @@ pub fn get_epoch_ending_ledger_info<T: StorageReaderInterface>(
     );
     let storage_response = handler.process_request(peer_network_id, storage_request, true);
 
-    // Verify the response
+    // 校验响应类型并取出第一个 ledger info。
     match storage_response {
         Ok(storage_response) => match &storage_response.get_data_response() {
             Ok(DataResponse::EpochEndingLedgerInfos(epoch_change_proof)) => {
@@ -81,11 +85,14 @@ pub fn get_epoch_ending_ledger_info<T: StorageReaderInterface>(
     }
 }
 
-/// Notifies a peer of new data according to the target ledger info
-/// and returns a copy of the raw data response that was sent.
+/// 按目标 ledger info 通知 peer 有新数据可用。
 ///
-/// Note: we don't need to check the size of the response because:
-/// (i) each sub-part should already be checked; and (ii) responses
+/// 函数先处理普通 missing data request，再把返回的普通响应转换成 `New*` 响应，并通过原 RPC sender
+/// 回复给 peer。返回值是已发送的原始 data response 副本，subscription 状态机会用它推进 known
+/// version/epoch。
+///
+/// 不需要在这里重新检查响应大小：每个子响应在 storage 读取阶段已经应用 chunk/frame 限制，外层转换只增加
+/// target ledger info。
 pub fn notify_peer_of_new_data<T: StorageReaderInterface>(
     cached_storage_server_summary: Arc<ArcSwap<StorageServerSummary>>,
     optimistic_fetches: Arc<DashMap<PeerNetworkId, OptimisticFetchRequest>>,
@@ -99,7 +106,7 @@ pub fn notify_peer_of_new_data<T: StorageReaderInterface>(
     target_ledger_info: LedgerInfoWithSignatures,
     response_sender: ResponseSender,
 ) -> aptos_storage_service_types::Result<DataResponse, Error> {
-    // Handle the storage service request to fetch the missing data
+    // 先用普通 storage 请求读取 peer 缺失的数据。
     let use_compression = missing_data_request.use_compression;
     let handler = Handler::new(
         cached_storage_server_summary,
@@ -113,7 +120,7 @@ pub fn notify_peer_of_new_data<T: StorageReaderInterface>(
     let storage_response =
         handler.process_request(peer_network_id, missing_data_request.clone(), true);
 
-    // Transform the missing data into an optimistic fetch response
+    // 将普通响应转换为等待新数据路径使用的 `New*` 响应。
     let transformed_data_response = match storage_response {
         Ok(storage_response) => match storage_response.get_data_response() {
             Ok(DataResponse::TransactionsWithProof(transactions_with_proof)) => {
@@ -174,7 +181,7 @@ pub fn notify_peer_of_new_data<T: StorageReaderInterface>(
         },
     };
 
-    // Create the storage service response
+    // 按原请求 compression 标志构造协议响应。
     let storage_response =
         match StorageServiceResponse::new(transformed_data_response.clone(), use_compression) {
             Ok(storage_response) => storage_response,
@@ -186,15 +193,16 @@ pub fn notify_peer_of_new_data<T: StorageReaderInterface>(
             },
         };
 
-    // Send the response to the peer
+    // 消费 sender，把响应发回等待中的 peer。
     handler.send_response(missing_data_request, Ok(storage_response), response_sender);
 
     Ok(transformed_data_response)
 }
 
-/// An utility that calls and times the given function. The metric histogram
-/// is updated with the given labels (e.g., peer, request result and duration).
-/// If no start time is specified, the timer begins before calling the function.
+/// 调用函数并记录执行耗时。
+///
+/// histogram label 可以来自 `(peer, request)`，也可以来自额外 `histogram_label`。如果调用方提供
+/// `start_time`，计时从该时间开始；否则从调用函数前开始。函数结果会追加 success/failure label。
 pub fn execute_and_time_duration<T, F>(
     histogram: &Lazy<HistogramVec>,
     peer_and_request: Option<(&PeerNetworkId, &StorageServiceRequest)>,
@@ -205,34 +213,36 @@ pub fn execute_and_time_duration<T, F>(
 where
     F: FnOnce() -> Result<T, Error>,
 {
-    // Start the timer (if not already started)
+    // 没有外部起始时间时，以当前时间作为计时起点。
     let start_time = start_time.unwrap_or_else(Instant::now);
 
-    // Call the function and get the result
+    // 执行被计时函数，并保留其原始结果。
     let result = function_to_call();
 
-    // Identify the result label
+    // 根据函数是否成功选择结果 label。
     let result_label = if result.is_ok() {
         metrics::RESULT_SUCCESS
     } else {
         metrics::RESULT_FAILURE
     };
 
-    // Determine the label values to use
+    // 按约定组装 histogram labels。
     let mut label_values = vec![];
     if let Some((peer, request)) = peer_and_request {
-        // Add the peer and request labels
+        // 添加网络和请求类型 labels。
         label_values.push(peer.network_id().as_str().into());
         label_values.push(request.get_label());
     }
     if let Some(histogram_label) = histogram_label {
-        label_values.push(histogram_label); // Add the histogram label
+        // 添加调用方提供的额外 label。
+        label_values.push(histogram_label);
     }
-    label_values.push(result_label.into()); // Add the result label to the end
+    // result label 固定放在最后。
+    label_values.push(result_label.into());
 
-    // Observe the function duration
+    // 记录耗时。
     metrics::observe_duration(histogram, label_values, start_time);
 
-    // Return the result
+    // 保持原函数返回值不变。
     result
 }

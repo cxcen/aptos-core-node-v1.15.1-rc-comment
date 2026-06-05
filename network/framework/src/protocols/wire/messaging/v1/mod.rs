@@ -1,13 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines the AptosNet v1 message types, how they are
-//! serialized/deserialized, and provides a `Sink` and `Stream` implementation
-//! for sending `NetworkMessage`s over an abstract IO object (presumably a socket).
-//!
-//! The [AptosNet Specification](https://github.com/aptos-labs/aptos-core/blob/main/documentation/specifications/network/messaging-v1.md)
-//! describes in greater detail how these messages are sent and received
-//! over-the-wire.
+//! messaging v1 定义 Peer 之间在线路上传输的最小消息类型：RPC request/response、
+//! DirectSend 和错误帧。`MultiplexMessageStream` 负责从长度分隔 frame 反序列化消息，
+//! `MultiplexMessageSink` 负责序列化并写回 socket。
+//! 反序列化失败、未知协议和写入失败都会被转换成显式错误，供 Peer 决定是否关闭连接。
 
 use crate::protocols::{stream::StreamMessage, wire::handshake::v1::ProtocolId};
 use bytes::Bytes;
@@ -34,7 +31,7 @@ use tokio_util::{
 #[cfg(test)]
 mod test;
 
-/// Most primitive message type set on the network.
+/// 网络上最基础的应用消息类型集合。
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub enum NetworkMessage {
@@ -52,7 +49,7 @@ pub enum MultiplexMessage {
 }
 
 impl NetworkMessage {
-    /// The size of the raw data excluding the headers
+    /// 返回不包含消息头的原始 payload 大小。
     pub fn data_len(&self) -> usize {
         match self {
             NetworkMessage::Error(_) => 0,
@@ -66,9 +63,9 @@ impl NetworkMessage {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub enum ErrorCode {
-    /// Failed to parse NetworkMessage when interpreting according to provided protocol version.
+    /// 按当前协议版本解析 NetworkMessage 失败。
     ParsingError(ParsingErrorType),
-    /// A message was received for a protocol that is not supported over this connection.
+    /// 收到了当前连接不支持的协议消息。
     NotSupported(NotSupportedType),
 }
 
@@ -78,8 +75,7 @@ impl ErrorCode {
     }
 }
 
-/// Flags an invalid network message with as much header information as possible. This is a message
-/// that this peer cannot even parse its header information.
+/// 标记无法解析 header 的非法网络消息，并尽可能保留 header 字节。
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct ParsingErrorType {
@@ -87,8 +83,7 @@ pub struct ParsingErrorType {
     protocol: u8,
 }
 
-/// Flags an unsupported network message.  This is a message that a peer can parse its header
-/// information but does not have a handler.
+/// 标记 header 可解析但本连接没有对应 handler 的消息。
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub enum NotSupportedType {
@@ -96,21 +91,18 @@ pub enum NotSupportedType {
     DirectSendMsg(ProtocolId),
 }
 
-/// Create alias RequestId for `u32`.
+/// RPC 请求 id 的别名。
 pub type RequestId = u32;
 
-/// Create alias Priority for u8.
+/// 消息优先级的别名，范围为 0..=255。
 pub type Priority = u8;
 
 pub trait IncomingRequest {
     fn protocol_id(&self) -> crate::ProtocolId;
-    /// Returns a reference to the raw payload bytes.
-    /// Note: returns `&[u8]` (slice) instead of `&Vec<u8>` for flexibility.
-    /// This allows future migration to `bytes::Bytes` without changing the trait.
+    /// 返回原始 payload 字节切片，便于未来从 Vec 迁移到 Bytes 时保持 trait 稳定。
     fn data(&self) -> &[u8];
 
-    /// Converts the `SerializedMessage` into its deserialized version of `TMessage` based on the
-    /// `ProtocolId`.  See: [`crate::ProtocolId::from_bytes`]
+    /// 根据 ProtocolId 把序列化请求反序列化为应用层消息类型。
     fn to_message<TMessage: DeserializeOwned>(&self) -> anyhow::Result<TMessage> {
         self.protocol_id().from_bytes(self.data())
     }
@@ -119,13 +111,13 @@ pub trait IncomingRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct RpcRequest {
-    /// `protocol_id` is a variant of the ProtocolId enum.
+    /// 上层应用协议标识。
     pub protocol_id: ProtocolId,
-    /// RequestId for the RPC Request.
+    /// 当前连接内的 RPC request id。
     pub request_id: RequestId,
-    /// Request priority in the range 0..=255.
+    /// RPC 请求优先级，范围为 0..=255。
     pub priority: Priority,
-    /// Request payload. This will be parsed by the application-level handler.
+    /// RPC 请求 payload，由应用层 handler 解析。
     #[serde(with = "serde_bytes")]
     pub raw_request: Vec<u8>,
 }
@@ -143,12 +135,11 @@ impl IncomingRequest for RpcRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct RpcResponse {
-    /// RequestId for corresponding request. This is copied as is from the RpcRequest.
+    /// 对应 RpcRequest 的 request id，原样复制。
     pub request_id: RequestId,
-    /// Response priority in the range 0..=255. This will likely be same as the priority of
-    /// corresponding request.
+    /// RPC 响应优先级，通常与对应请求一致。
     pub priority: Priority,
-    /// Response payload.
+    /// RPC 响应 payload。
     #[serde(with = "serde_bytes")]
     pub raw_response: Vec<u8>,
 }
@@ -156,11 +147,11 @@ pub struct RpcResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct DirectSendMsg {
-    /// `protocol_id` is a variant of the ProtocolId enum.
+    /// 上层应用协议标识。
     pub protocol_id: ProtocolId,
-    /// Message priority in the range 0..=255.
+    /// DirectSend 消息优先级，范围为 0..=255。
     pub priority: Priority,
-    /// Message payload.
+    /// DirectSend payload。
     #[serde(with = "serde_bytes")]
     pub raw_msg: Vec<u8>,
 }
@@ -175,7 +166,7 @@ impl IncomingRequest for DirectSendMsg {
     }
 }
 
-/// Errors from reading and deserializing network messages off the wire.
+/// 从 wire 读取并反序列化网络消息时可能产生的错误。
 #[derive(Debug, Error)]
 pub enum ReadError {
     #[error("network message stream: failed to deserialize network message frame: {0}, frame length: {1}, frame prefix: {2:?}")]
@@ -185,7 +176,7 @@ pub enum ReadError {
     IoError(#[from] io::Error),
 }
 
-/// Errors from serializing and sending network messages on the wire.
+/// 序列化并写出网络消息时可能产生的错误。
 #[derive(Debug, Error)]
 pub enum WriteError {
     #[error("network message sink: failed to serialize network message: {0}")]
@@ -195,8 +186,7 @@ pub enum WriteError {
     IoError(#[from] io::Error),
 }
 
-/// Returns a fully configured length-delimited codec for writing/reading
-/// serialized [`NetworkMessage`] frames to/from a socket.
+/// 返回用于读写序列化 NetworkMessage frame 的 length-delimited codec。
 pub fn network_message_frame_codec(max_frame_size: usize) -> LengthDelimitedCodec {
     LengthDelimitedCodec::builder()
         .max_frame_length(max_frame_size)
@@ -204,11 +194,11 @@ pub fn network_message_frame_codec(max_frame_size: usize) -> LengthDelimitedCode
         .big_endian()
         .new_codec()
 }
-
-/// A `Stream` of inbound `MultiplexMessage`s read and deserialized from an
-/// underlying socket.
 #[pin_project]
 pub struct MultiplexMessageStream<TReadSocket: AsyncRead + Unpin> {
+    /// 长度分隔的读半边。
+    ///
+    /// pin 后直接委托 `poll_next`；底层 codec/socket 负责在没有完整 frame 时注册 wake。
     #[pin]
     framed_read: FramedRead<Compat<TReadSocket>, LengthDelimitedCodec>,
 }
@@ -226,17 +216,17 @@ impl<TReadSocket: AsyncRead + Unpin> Stream for MultiplexMessageStream<TReadSock
     type Item = Result<MultiplexMessage, ReadError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // 先让 length-delimited codec 聚合完整 frame；只有拿到完整 frame 后才做 BCS 反序列化。
+        // `Pending` 不保留额外状态，wake 由 framed_read 绑定到底层 socket。
         match self.project().framed_read.poll_next(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 let frame = frame.freeze();
 
                 match bcs::from_bytes(&frame) {
                     Ok(message) => Poll::Ready(Some(Ok(message))),
-                    // Failed to deserialize the NetworkMessage
                     Err(err) => {
                         let mut frame = frame;
                         let frame_len = frame.len();
-                        // Keep a few bytes from the frame for debugging
                         frame.truncate(8);
                         let err = ReadError::DeserializeError(err, frame_len, frame);
                         Poll::Ready(Some(Err(err)))
@@ -249,11 +239,11 @@ impl<TReadSocket: AsyncRead + Unpin> Stream for MultiplexMessageStream<TReadSock
         }
     }
 }
-
-/// A `Sink` of outbound `NetworkMessage`s that will be serialized and sent over
-/// an underlying socket.
 #[pin_project]
 pub struct MultiplexMessageSink<TWriteSocket: AsyncWrite> {
+    /// 长度分隔的写半边。
+    ///
+    /// `poll_ready`/`poll_flush`/`poll_close` 全部委托给它，使背压和关闭语义与底层 socket 保持一致。
     #[pin]
     framed_write: FramedWrite<Compat<TWriteSocket>, LengthDelimitedCodec>,
 }
@@ -282,6 +272,7 @@ impl<TWriteSocket: AsyncWrite> Sink<&MultiplexMessage> for MultiplexMessageSink<
     type Error = WriteError;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // writer task 在调用 `start_send` 前必须先通过 readiness；这里把 socket 背压透传给上层。
         self.project()
             .framed_write
             .poll_ready(cx)
@@ -289,6 +280,7 @@ impl<TWriteSocket: AsyncWrite> Sink<&MultiplexMessage> for MultiplexMessageSink<
     }
 
     fn start_send(self: Pin<&mut Self>, message: &MultiplexMessage) -> Result<(), Self::Error> {
+        // 序列化在进入底层 sink 前完成；失败时不会写出部分 frame。
         let frame = bcs::to_bytes(message).map_err(WriteError::SerializeError)?;
         let frame = Bytes::from(frame);
 
@@ -299,6 +291,7 @@ impl<TWriteSocket: AsyncWrite> Sink<&MultiplexMessage> for MultiplexMessageSink<
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // flush 推进已经交给 framed_write 的 frame；Pending 时由底层写半边注册 wake。
         self.project()
             .framed_write
             .poll_flush(cx)
@@ -306,6 +299,7 @@ impl<TWriteSocket: AsyncWrite> Sink<&MultiplexMessage> for MultiplexMessageSink<
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // close 负责刷新并关闭写半边，Peer shutdown 会在有界 timeout 内轮询该 future。
         self.project()
             .framed_write
             .poll_close(cx)

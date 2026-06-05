@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Aptos native function 表的构造入口。
+//!
+//! 本模块只负责按 gas feature、timed feature 和链上 feature 组装 native 函数及测试扩展；
+//! native 的实际执行发生在 Move session 中，输出仍通过 session finish 进入 `VMChangeSet`。
+
 #[cfg(feature = "testing")]
 use aptos_aggregator::resolver::TAggregatorV1View;
 #[cfg(feature = "testing")]

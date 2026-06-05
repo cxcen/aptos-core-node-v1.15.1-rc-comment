@@ -1,6 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! secret shared key 阻塞的 ordered block 队列。
+//!
+//! 队列按共识排序保存 block，只有队头批次所有需要解密 key 的 round 都 resolved 后才释放前缀。
+
 use crate::{
     block_storage::tracing::{observe_block, BlockStage},
     pipeline::buffer_manager::OrderedBlocks,
@@ -13,7 +17,7 @@ use std::{
     sync::Arc,
 };
 
-/// Maintain the ordered blocks received from consensus and corresponding secret shares
+/// 保存一批 ordered blocks 以及仍待 secret shared key 的 round 集合。
 pub struct QueueItem {
     ordered_blocks: OrderedBlocks,
     offsets_by_round: HashMap<Round, usize>,
@@ -64,7 +68,7 @@ impl QueueItem {
 
     pub fn set_secret_shared_key(&mut self, round: Round, key: SecretSharedKey) {
         let offset = self.offset(round);
-        // Guard against setting a key for an already-resolved round.
+        // 防止对已 resolved 的 round 重复设置 key。
         if self.pending_secret_key_rounds.contains(&round) {
             observe_block(
                 self.blocks()[offset].timestamp_usecs(),
@@ -76,8 +80,9 @@ impl QueueItem {
         }
     }
 
-    /// Resolve a round that has no encrypted transactions (no key needed).
-    /// Removes the round from the pending set so the queue can make progress.
+    /// 处理没有加密交易的 round。
+    ///
+    /// 该 round 不需要 key，直接从 pending 集合移除以允许队列继续前进。
     pub fn resolve_round_without_key(&mut self, round: Round) {
         self.pending_secret_key_rounds.remove(&round);
     }
@@ -91,7 +96,7 @@ impl QueueItem {
     }
 }
 
-/// Maintain ordered blocks that have pending secret shares
+/// 保存仍有 secret shared key 未就绪的 ordered block 批次。
 pub struct BlockQueue {
     queue: BTreeMap<Round, QueueItem>,
 }
@@ -114,7 +119,7 @@ impl BlockQueue {
         assert!(self.queue.insert(item.first_round(), item).is_none());
     }
 
-    /// Dequeue all ordered blocks prefix that have secret shared key
+    /// 弹出从队头开始所有 key 都已就绪或已跳过的 ordered block 前缀。
     pub fn dequeue_ready_prefix(&mut self) -> Vec<OrderedBlocks> {
         let mut ready_prefix = vec![];
         while let Some((_starting_round, item)) = self.queue.first_key_value() {
@@ -132,7 +137,7 @@ impl BlockQueue {
         ready_prefix
     }
 
-    /// Return the `QueueItem` that contains the given round, if exists.
+    /// 查找包含指定 round 的队列项。
     pub fn item_mut(&mut self, round: Round) -> Option<&mut QueueItem> {
         self.queue
             .range_mut(0..=round)
@@ -150,7 +155,7 @@ mod tests {
         secret_sharing::test_utils::{create_metadata, create_secret_shared_key, TestContext},
     };
 
-    /// Helper: mark all rounds in a QueueItem as secret-shared so it becomes ready.
+    /// 测试辅助：把一个 `QueueItem` 的所有 round 标记为 secret-shared，使其变为 ready。
     fn mark_all_ready(ctx: &TestContext, item: &mut QueueItem) {
         let rounds: Vec<Round> = item.pending_secret_key_rounds.iter().copied().collect();
         for round in rounds {

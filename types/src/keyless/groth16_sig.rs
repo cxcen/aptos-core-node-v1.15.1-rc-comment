@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! keyless Groth16 证明和零知识签名包装。
+//!
+//! Groth16 证明只证明 public inputs hash 对应的 statement；调用方还必须确保该
+//! hash 是按当前 keyless circuit、JWT claim、JWK 和链上配置构造的。training
+//! wheels 签名是电路缺陷缓解措施，不替代 Groth16 验证。
+
 use crate::{
     keyless::{
         bn254_circom::{
@@ -19,8 +25,10 @@ use ark_ff::{BigInteger, PrimeField};
 use ark_groth16::{Groth16, PreparedVerifyingKey, Proof};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// NOTE: We do not deserialize these into affine points because we want to avoid doing unnecessary
-/// work, since other validation steps might fail before we even get to the point of deserialization.
+/// 压缩形式保存的 Groth16 proof。
+///
+/// 注意：这里不立即反序列化为 affine points，因为其他校验步骤可能先失败；
+/// 延迟反序列化可避免不必要的椭圆曲线点检查开销。
 #[derive(
     Copy, Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize, CryptoHasher, BCSCryptoHash,
 )]
@@ -35,27 +43,28 @@ pub struct Groth16Proof {
 #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
 pub struct ZeroKnowledgeSig {
     pub proof: ZKP,
-    /// The expiration horizon that the circuit should enforce on the expiration date committed in
-    /// the nonce. This must be <= `Configuration::max_expiration_horizon_secs`.
+    /// circuit 对 nonce 中承诺的过期时间应强制执行的 horizon。
+    ///
+    /// 必须小于等于 `Configuration::max_expiration_horizon_secs`。
     pub exp_horizon_secs: u64,
-    /// An optional extra field (e.g., `"<name>":"<val>"`) that will be matched publicly in the JWT
+    /// 可选的额外公开字段，例如 `"<name>":"<val>"`，需要在 JWT 中公开匹配。
     pub extra_field: Option<String>,
-    /// Will be set to the override `aud` value that the circuit should match, instead of the `aud`
-    /// in the IDC. This will allow users to recover keyless accounts bound to an application that
-    /// is no longer online.
+    /// circuit 应匹配的 override `aud` 值，而不是 IDC 中的 `aud`。
+    ///
+    /// 该字段允许用户恢复绑定到已下线应用的 keyless 账户。
     pub override_aud_val: Option<String>,
-    /// A signature on the proof and the statement (via the training wheels SK) to mitigate against
-    /// flaws in our circuit.
+    /// training wheels 私钥对 proof 和 statement 的签名，用于缓解 circuit 缺陷风险。
     pub training_wheels_signature: Option<EphemeralSignature>,
 }
 
-/// This struct is used to wrap together the Groth16 ZKP and the statement it proves so that the
-/// prover service can sign them together. It is only used during signature verification & never
-/// sent over the network.
+/// Groth16 ZKP 及其证明 statement 的包装。
+///
+/// prover service 用它把 proof 与 statement 一起签名。该结构只在签名验证中使用，
+/// 不通过网络发送。
 #[derive(Clone, Debug, CryptoHasher, BCSCryptoHash, Hash, PartialEq, Eq)]
 pub struct Groth16ProofAndStatement {
     pub proof: Groth16Proof,
-    // TODO(keyless): implement Serialize/Deserialize for Fr and use Fr here directly
+    // TODO(keyless): 为 Fr 实现 Serialize/Deserialize 后可直接使用 Fr。
     pub public_inputs_hash: [u8; 32],
 }
 
@@ -80,12 +89,10 @@ impl<'de> Deserialize<'de> for Groth16ProofAndStatement {
         D: Deserializer<'de>,
     {
         if deserializer.is_human_readable() {
-            // In order to preserve the Serde data model and help analysis tools,
-            // make sure to wrap our value in a container with the same name
-            // as the original type.
+            // 为保留 Serde 数据模型并帮助分析工具，将值包装在同名容器中。
             //
-            // In this case, we use the serde(with = "hex") macro, which causes public_inputs_hash
-            // to deserialize from a hex string.
+            // human-readable 模式使用 `serde(with = "hex")`，使 public_inputs_hash
+            // 从 hex 字符串反序列化。
             #[derive(::serde::Deserialize)]
             #[serde(rename = "Groth16ProofAndStatement")]
             struct Value {
@@ -100,8 +107,8 @@ impl<'de> Deserialize<'de> for Groth16ProofAndStatement {
                 public_inputs_hash: value.public_inputs_hash,
             })
         } else {
-            // Same as above, except this time we don't use the serde(with = "hex") macro, so that
-            // serde uses default behavior for serialization.
+            // 与上面相同，但非 human-readable 模式不使用 `serde(with = "hex")`，
+            // 让 serde 使用默认二进制行为。
             #[derive(::serde::Deserialize)]
             #[serde(rename = "Groth16ProofAndStatement")]
             struct Value {
@@ -203,7 +210,7 @@ impl Groth16Proof {
         &self.c
     }
 
-    /// NOTE: For testing only. (And used in `testsuite/generate-format`.)
+    /// 注意：仅用于测试，并被 `testsuite/generate-format` 使用。
     pub fn dummy_proof() -> Self {
         Groth16Proof {
             a: G1Bytes::new_from_vec(vec![0u8; G1_PROJECTIVE_COMPRESSED_NUM_BYTES]).unwrap(),

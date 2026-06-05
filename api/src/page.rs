@@ -23,7 +23,10 @@ impl Page {
         }
     }
 
-    /// Compute the start of the page for transactions
+    /// 计算交易分页的起始 version。
+    ///
+    /// 未显式指定 `start` 时默认取最后一页；显式指定时会校验不超过当前可见
+    /// ledger version。pruner 下界由调用方的 storage 查询继续处理。
     pub fn compute_start<E: BadRequestError>(
         &self,
         limit: u16,
@@ -34,7 +37,7 @@ impl Page {
         self.start(last_page_start, max, ledger_info)
     }
 
-    /// Retrieve the start of the page
+    /// 取出分页起点并校验不超过当前查询上界。
     fn start<E: BadRequestError>(
         &self,
         default: u64,
@@ -55,12 +58,12 @@ impl Page {
         Ok(start)
     }
 
-    /// Retrieve the start version
+    /// 返回调用方显式提供的起始值。
     pub fn start_option(&self) -> Option<u64> {
         self.start
     }
 
-    /// Get the page size for the request
+    /// 计算本次请求实际使用的 page size。
     pub fn limit<E: BadRequestError>(&self, ledger_info: &LedgerInfo) -> Result<u16, E> {
         determine_limit(
             self.limit,
@@ -72,11 +75,11 @@ impl Page {
 }
 
 pub fn determine_limit<E: BadRequestError>(
-    // The limit requested by the user, if any.
+    // 调用方请求的 limit；没有传入时使用默认值。
     requested_limit: Option<u16>,
-    // The default limit to use, if requested_limit is None.
+    // requested_limit 为 None 时使用的默认 limit。
     default_limit: u16,
-    // The ceiling on the limit. If the requested value is higher than this, we just use this value.
+    // endpoint 配置的上限；请求值超过该上限时截断到上限。
     max_limit: u16,
     ledger_info: &LedgerInfo,
 ) -> Result<u16, E> {
@@ -88,7 +91,7 @@ pub fn determine_limit<E: BadRequestError>(
             ledger_info,
         ));
     }
-    // If we go over the max page size, we return the max page size
+    // 超过最大 page size 时做截断，而不是拒绝请求，以保持分页 API 兼容性。
     if limit > max_limit {
         Ok(max_limit)
     } else {

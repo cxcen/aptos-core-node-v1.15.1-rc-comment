@@ -5,11 +5,11 @@ use crate::COMPRESSION_SUFFIX_LABEL;
 use aptos_types::transaction::Version;
 use serde::{Deserialize, Serialize};
 
-/// A storage service request.
+/// storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct StorageServiceRequest {
-    pub data_request: DataRequest, // The data to fetch from the storage service
-    pub use_compression: bool,     // Whether or not the client wishes data to be compressed
+    pub data_request: DataRequest, // 要从 storage service 获取的数据。
+    pub use_compression: bool,     // client 是否希望响应数据被压缩。
 }
 
 impl StorageServiceRequest {
@@ -20,7 +20,7 @@ impl StorageServiceRequest {
         }
     }
 
-    /// Returns a summary label for the request
+    /// 返回请求的指标/日志摘要标签。
     pub fn get_label(&self) -> String {
         let mut label = self.data_request.get_label().to_string();
         if self.use_compression {
@@ -30,33 +30,33 @@ impl StorageServiceRequest {
     }
 }
 
-/// A single data request.
+/// 单个数据读取请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum DataRequest {
-    GetEpochEndingLedgerInfos(EpochEndingLedgerInfoRequest), // Fetches a list of epoch ending ledger infos
-    GetNewTransactionOutputsWithProof(NewTransactionOutputsWithProofRequest), // Optimistically fetches new transaction outputs
-    GetNewTransactionsWithProof(NewTransactionsWithProofRequest), // Optimistically fetches new transactions
-    GetNumberOfStatesAtVersion(Version), // Fetches the number of states at the specified version
-    GetServerProtocolVersion,            // Fetches the protocol version run by the server
-    GetStateValuesWithProof(StateValuesWithProofRequest), // Fetches a list of states with a proof
-    GetStorageServerSummary,             // Fetches a summary of the storage server state
-    GetTransactionOutputsWithProof(TransactionOutputsWithProofRequest), // Fetches a list of transaction outputs with a proof
-    GetTransactionsWithProof(TransactionsWithProofRequest), // Fetches a list of transactions with a proof
-    GetNewTransactionsOrOutputsWithProof(NewTransactionsOrOutputsWithProofRequest), // Optimistically fetches new transactions or outputs
-    GetTransactionsOrOutputsWithProof(TransactionsOrOutputsWithProofRequest), // Fetches a list of transactions or outputs with a proof
-    SubscribeTransactionOutputsWithProof(SubscribeTransactionOutputsWithProofRequest), // Subscribes to transaction outputs with a proof
-    SubscribeTransactionsOrOutputsWithProof(SubscribeTransactionsOrOutputsWithProofRequest), // Subscribes to transactions or outputs with a proof
-    SubscribeTransactionsWithProof(SubscribeTransactionsWithProofRequest), // Subscribes to transactions with a proof
+    GetEpochEndingLedgerInfos(EpochEndingLedgerInfoRequest), // 获取 epoch ending ledger info 列表。
+    GetNewTransactionOutputsWithProof(NewTransactionOutputsWithProofRequest), // 乐观获取新 transaction output。
+    GetNewTransactionsWithProof(NewTransactionsWithProofRequest), // 乐观获取新 transaction。
+    GetNumberOfStatesAtVersion(Version),                          // 获取指定版本的 state 数量。
+    GetServerProtocolVersion,                                     // 获取 server 协议版本。
+    GetStateValuesWithProof(StateValuesWithProofRequest), // 获取带 proof 的 state value 列表。
+    GetStorageServerSummary, // 获取 storage server 当前可服务数据摘要。
+    GetTransactionOutputsWithProof(TransactionOutputsWithProofRequest), // 获取带 proof 的 transaction output 列表。
+    GetTransactionsWithProof(TransactionsWithProofRequest), // 获取带 proof 的 transaction 列表。
+    GetNewTransactionsOrOutputsWithProof(NewTransactionsOrOutputsWithProofRequest), // 乐观获取 transaction 或 output。
+    GetTransactionsOrOutputsWithProof(TransactionsOrOutputsWithProofRequest), // 获取带 proof 的 transaction 或 output。
+    SubscribeTransactionOutputsWithProof(SubscribeTransactionOutputsWithProofRequest), // 订阅带 proof 的 transaction output。
+    SubscribeTransactionsOrOutputsWithProof(SubscribeTransactionsOrOutputsWithProofRequest), // 订阅 transaction 或 output。
+    SubscribeTransactionsWithProof(SubscribeTransactionsWithProofRequest), // 订阅带 proof 的 transaction。
 
-    // All the requests listed below are for transaction data v2 (i.e., transactions with auxiliary information).
-    // TODO: eventually we should deprecate all the old request types.
-    GetTransactionDataWithProof(GetTransactionDataWithProofRequest), // Fetches transaction data with a proof
-    GetNewTransactionDataWithProof(GetNewTransactionDataWithProofRequest), // Optimistically fetches new transaction data with a proof
-    SubscribeTransactionDataWithProof(SubscribeTransactionDataWithProofRequest), // Subscribes to transaction data with a proof
+    // 以下请求用于 transaction data v2，即带 auxiliary information 的交易数据。
+    // TODO: 后续逐步废弃旧 request 类型。
+    GetTransactionDataWithProof(GetTransactionDataWithProofRequest), // 获取带 proof 的 transaction data。
+    GetNewTransactionDataWithProof(GetNewTransactionDataWithProofRequest), // 乐观获取带 proof 的新 transaction data。
+    SubscribeTransactionDataWithProof(SubscribeTransactionDataWithProofRequest), // 订阅带 proof 的 transaction data。
 }
 
 impl DataRequest {
-    /// Returns a summary label for the request
+    /// 返回请求的指标/日志摘要标签。
     pub fn get_label(&self) -> &'static str {
         match self {
             Self::GetEpochEndingLedgerInfos(_) => "get_epoch_ending_ledger_infos",
@@ -80,7 +80,7 @@ impl DataRequest {
             },
             Self::SubscribeTransactionsWithProof(_) => "subscribe_transactions_with_proof",
 
-            // Transaction data v2 requests (transactions with auxiliary data)
+            // transaction data v2 请求包含 auxiliary data。
             Self::GetTransactionDataWithProof(request) => match request
                 .transaction_data_request_type
             {
@@ -121,7 +121,7 @@ impl DataRequest {
         }
     }
 
-    /// Returns true iff the request is an optimistic fetch request
+    /// 返回该请求是否为 optimistic fetch。
     pub fn is_optimistic_fetch(&self) -> bool {
         matches!(self, &Self::GetNewTransactionOutputsWithProof(_))
             || matches!(self, &Self::GetNewTransactionsWithProof(_))
@@ -129,17 +129,17 @@ impl DataRequest {
             || matches!(self, &Self::GetNewTransactionDataWithProof(_))
     }
 
-    /// Returns true iff the request is a protocol version request
+    /// 返回该请求是否只读取协议版本。
     pub fn is_protocol_version_request(&self) -> bool {
         matches!(self, &Self::GetServerProtocolVersion)
     }
 
-    /// Returns true iff the request is a storage summary request
+    /// 返回该请求是否读取 storage summary。
     pub fn is_storage_summary_request(&self) -> bool {
         matches!(self, &Self::GetStorageServerSummary)
     }
 
-    /// Returns true iff the request is a subscription request
+    /// 返回该请求是否为 subscription 请求。
     pub fn is_subscription_request(&self) -> bool {
         matches!(self, &Self::SubscribeTransactionOutputsWithProof(_))
             || matches!(self, &Self::SubscribeTransactionsWithProof(_))
@@ -147,14 +147,14 @@ impl DataRequest {
             || matches!(self, Self::SubscribeTransactionDataWithProof(_))
     }
 
-    /// Returns true iff the request is a transaction data v2 request
+    /// 返回该请求是否为 transaction data v2 请求。
     pub fn is_transaction_data_v2_request(&self) -> bool {
         matches!(self, &Self::GetTransactionDataWithProof(_))
             || matches!(self, &Self::GetNewTransactionDataWithProof(_))
             || matches!(self, &Self::SubscribeTransactionDataWithProof(_))
     }
 
-    /// Creates and returns a request to get transaction data with a proof
+    /// 创建读取带 proof 的 transaction data 请求。
     pub fn get_transaction_data_with_proof(
         proof_version: u64,
         start_version: u64,
@@ -173,7 +173,7 @@ impl DataRequest {
         })
     }
 
-    /// Creates and returns a request to get new transaction output data with a proof
+    /// 创建读取带 proof 的 transaction output data 请求。
     pub fn get_transaction_output_data_with_proof(
         proof_version: u64,
         start_version: u64,
@@ -190,7 +190,7 @@ impl DataRequest {
         })
     }
 
-    /// Creates and returns a request to get new transaction or output data with a proof
+    /// 创建读取带 proof 的 transaction 或 output data 请求。
     pub fn get_transaction_or_output_data_with_proof(
         proof_version: u64,
         start_version: u64,
@@ -211,7 +211,7 @@ impl DataRequest {
         })
     }
 
-    /// Creates and returns a request to get new transaction data with a proof
+    /// 创建乐观读取带 proof 的新 transaction data 请求。
     pub fn get_new_transaction_data_with_proof(
         known_version: u64,
         known_epoch: u64,
@@ -228,7 +228,7 @@ impl DataRequest {
         })
     }
 
-    /// Creates and returns a request to get new transaction output data with a proof
+    /// 创建乐观读取带 proof 的新 transaction output data 请求。
     pub fn get_new_transaction_output_data_with_proof(
         known_version: u64,
         known_epoch: u64,
@@ -243,7 +243,7 @@ impl DataRequest {
         })
     }
 
-    /// Creates and returns a request to get new transaction or output data with a proof
+    /// 创建乐观读取带 proof 的新 transaction 或 output data 请求。
     pub fn get_new_transaction_or_output_data_with_proof(
         known_version: u64,
         known_epoch: u64,
@@ -262,7 +262,7 @@ impl DataRequest {
         })
     }
 
-    /// Creates and returns a request to subscribe to transaction with a proof
+    /// 创建订阅带 proof 的 transaction data 请求。
     pub fn subscribe_transaction_data_with_proof(
         subscription_stream_metadata: SubscriptionStreamMetadata,
         subscription_stream_index: u64,
@@ -279,7 +279,7 @@ impl DataRequest {
         })
     }
 
-    /// Creates and returns a request to subscribe to transaction output with a proof
+    /// 创建订阅带 proof 的 transaction output data 请求。
     pub fn subscribe_transaction_output_data_with_proof(
         subscription_stream_metadata: SubscriptionStreamMetadata,
         subscription_stream_index: u64,
@@ -294,7 +294,7 @@ impl DataRequest {
         })
     }
 
-    /// Creates and returns a request to subscribe to transaction or output with a proof
+    /// 创建订阅带 proof 的 transaction 或 output data 请求。
     pub fn subscribe_transaction_or_output_data_with_proof(
         subscription_stream_metadata: SubscriptionStreamMetadata,
         subscription_stream_index: u64,
@@ -314,136 +314,126 @@ impl DataRequest {
     }
 }
 
-/// A storage service request for fetching a list of epoch ending ledger infos.
+/// 读取一组 epoch ending ledger info 的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct EpochEndingLedgerInfoRequest {
-    pub start_epoch: u64,        // The epoch to start at
-    pub expected_end_epoch: u64, // The epoch to finish at
+    pub start_epoch: u64,        // 起始 epoch。
+    pub expected_end_epoch: u64, // 结束 epoch。
 }
 
-/// A storage service request for fetching a new transaction output list
-/// beyond the already known version and epoch.
+/// 读取已知 version/epoch 之后的新 transaction output 列表的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct NewTransactionOutputsWithProofRequest {
-    pub known_version: u64, // The highest known output version
-    pub known_epoch: u64,   // The highest known epoch
+    pub known_version: u64, // 已知最高 output version。
+    pub known_epoch: u64,   // 已知最高 epoch。
 }
 
-/// A storage service request for fetching a new transaction list
-/// beyond the already known version and epoch.
+/// 读取已知 version/epoch 之后的新 transaction 列表的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct NewTransactionsWithProofRequest {
-    pub known_version: u64,   // The highest known transaction version
-    pub known_epoch: u64,     // The highest known epoch
-    pub include_events: bool, // Whether or not to include events in the response
+    pub known_version: u64,   // 已知最高 transaction version。
+    pub known_epoch: u64,     // 已知最高 epoch。
+    pub include_events: bool, // 响应中是否包含 event。
 }
 
-/// A storage service request for fetching a list of state
-/// values at a specified version.
+/// 读取指定 version 上一组 state value 的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct StateValuesWithProofRequest {
-    pub version: u64,     // The version to fetch the state values at
-    pub start_index: u64, // The index to start fetching state values (inclusive)
-    pub end_index: u64,   // The index to stop fetching state values (inclusive)
+    pub version: u64,     // 读取 state value 的目标 version。
+    pub start_index: u64, // state value 起始索引，包含边界。
+    pub end_index: u64,   // state value 结束索引，包含边界。
 }
 
-/// A storage service request for fetching a transaction output list with a
-/// corresponding proof.
+/// 读取 transaction output 列表及对应 proof 的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct TransactionOutputsWithProofRequest {
-    pub proof_version: u64, // The version the proof should be relative to
-    pub start_version: u64, // The starting version of the transaction output list
-    pub end_version: u64,   // The ending version of the transaction output list (inclusive)
+    pub proof_version: u64, // proof 对齐的目标 version。
+    pub start_version: u64, // transaction output 列表起始 version。
+    pub end_version: u64,   // transaction output 列表结束 version，包含边界。
 }
 
-/// A storage service request for fetching a transaction list with a
-/// corresponding proof.
+/// 读取 transaction 列表及对应 proof 的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct TransactionsWithProofRequest {
-    pub proof_version: u64,   // The version the proof should be relative to
-    pub start_version: u64,   // The starting version of the transaction list
-    pub end_version: u64,     // The ending version of the transaction list (inclusive)
-    pub include_events: bool, // Whether or not to include events in the response
+    pub proof_version: u64,   // proof 对齐的目标 version。
+    pub start_version: u64,   // transaction 列表起始 version。
+    pub end_version: u64,     // transaction 列表结束 version，包含边界。
+    pub include_events: bool, // 响应中是否包含 event。
 }
 
-/// A storage service request for fetching a new transaction or output list
-/// beyond the already known version and epoch.
+/// 读取已知 version/epoch 之后的新 transaction 或 output 列表的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct NewTransactionsOrOutputsWithProofRequest {
-    pub known_version: u64,             // The highest known version
-    pub known_epoch: u64,               // The highest known epoch
-    pub include_events: bool,           // Whether or not to include events in the response
-    pub max_num_output_reductions: u64, // The max num of output reductions before transactions are returned
+    pub known_version: u64,             // 已知最高 version。
+    pub known_epoch: u64,               // 已知最高 epoch。
+    pub include_events: bool,           // 响应中是否包含 event。
+    pub max_num_output_reductions: u64, // 返回 transactions 前允许的最大 output 降级次数。
 }
 
-/// A storage service request for fetching a transaction list with a
-/// corresponding proof or an output list with a corresponding proof.
+/// 读取 transaction 列表或 output 列表及对应 proof 的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct TransactionsOrOutputsWithProofRequest {
-    pub proof_version: u64,   // The version the proof should be relative to
-    pub start_version: u64,   // The starting version of the transaction/output list
-    pub end_version: u64,     // The ending version of the transaction/output list (inclusive)
-    pub include_events: bool, // Whether or not to include events (if transactions are returned)
-    pub max_num_output_reductions: u64, // The max num of output reductions before transactions are returned
+    pub proof_version: u64,             // proof 对齐的目标 version。
+    pub start_version: u64,             // transaction/output 列表起始 version。
+    pub end_version: u64,               // transaction/output 列表结束 version，包含边界。
+    pub include_events: bool,           // 返回 transactions 时是否包含 event。
+    pub max_num_output_reductions: u64, // 返回 transactions 前允许的最大 output 降级次数。
 }
 
-/// A storage service request for subscribing to transaction
-/// outputs with a corresponding proof.
+/// 订阅 transaction output 及对应 proof 的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct SubscribeTransactionOutputsWithProofRequest {
-    pub subscription_stream_metadata: SubscriptionStreamMetadata, // The metadata for the subscription stream request
-    pub subscription_stream_index: u64, // The request index of the subscription stream
+    pub subscription_stream_metadata: SubscriptionStreamMetadata, // subscription stream 请求元数据。
+    pub subscription_stream_index: u64, // subscription stream 内的请求索引。
 }
 
-/// A storage service request for subscribing to transactions
-/// or outputs with a corresponding proof.
+/// 订阅 transactions 或 outputs 及对应 proof 的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct SubscribeTransactionsOrOutputsWithProofRequest {
-    pub subscription_stream_metadata: SubscriptionStreamMetadata, // The metadata for the subscription stream request
-    pub subscription_stream_index: u64, // The request index of the subscription stream
-    pub include_events: bool,           // Whether or not to include events in the response
-    pub max_num_output_reductions: u64, // The max num of output reductions before transactions are returned
+    pub subscription_stream_metadata: SubscriptionStreamMetadata, // subscription stream 请求元数据。
+    pub subscription_stream_index: u64, // subscription stream 内的请求索引。
+    pub include_events: bool,           // 响应中是否包含 event。
+    pub max_num_output_reductions: u64, // 返回 transactions 前允许的最大 output 降级次数。
 }
 
-/// A storage service request for subscribing to transactions
-/// with a corresponding proof.
+/// 订阅 transactions 及对应 proof 的 storage service 请求。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct SubscribeTransactionsWithProofRequest {
-    pub subscription_stream_metadata: SubscriptionStreamMetadata, // The metadata for the subscription stream request
-    pub subscription_stream_index: u64, // The request index of the subscription stream
-    pub include_events: bool,           // Whether or not to include events in the response
+    pub subscription_stream_metadata: SubscriptionStreamMetadata, // subscription stream 请求元数据。
+    pub subscription_stream_index: u64, // subscription stream 内的请求索引。
+    pub include_events: bool,           // 响应中是否包含 event。
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct SubscriptionStreamMetadata {
-    pub known_version_at_stream_start: u64, // The highest known transaction version at stream start
-    pub known_epoch_at_stream_start: u64,   // The highest known epoch at stream start
-    pub subscription_stream_id: u64,        // The unique id of the subscription stream
+    pub known_version_at_stream_start: u64, // stream 开始时已知的最高 transaction version。
+    pub known_epoch_at_stream_start: u64,   // stream 开始时已知的最高 epoch。
+    pub subscription_stream_id: u64,        // subscription stream 的唯一 ID。
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct GetTransactionDataWithProofRequest {
-    pub transaction_data_request_type: TransactionDataRequestType, // The type of transaction data to request
-    pub proof_version: u64,      // The version the proof should be relative to
-    pub start_version: u64,      // The starting version of the data
-    pub end_version: u64,        // The ending version of the data (inclusive)
-    pub max_response_bytes: u64, // The max number of bytes to return in the response
+    pub transaction_data_request_type: TransactionDataRequestType, // 请求的 transaction data 类型。
+    pub proof_version: u64,                                        // proof 对齐的目标 version。
+    pub start_version: u64,                                        // 数据起始 version。
+    pub end_version: u64,                                          // 数据结束 version，包含边界。
+    pub max_response_bytes: u64,                                   // 响应最多返回的字节数。
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct GetNewTransactionDataWithProofRequest {
-    pub transaction_data_request_type: TransactionDataRequestType, // The type of transaction data to request
-    pub known_version: u64,                                        // The highest known version
-    pub known_epoch: u64,                                          // The highest known epoch
-    pub max_response_bytes: u64, // The max number of bytes to return in the response
+    pub transaction_data_request_type: TransactionDataRequestType, // 请求的 transaction data 类型。
+    pub known_version: u64,                                        // 已知最高 version。
+    pub known_epoch: u64,                                          // 已知最高 epoch。
+    pub max_response_bytes: u64,                                   // 响应最多返回的字节数。
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct SubscribeTransactionDataWithProofRequest {
-    pub transaction_data_request_type: TransactionDataRequestType, // The type of transaction data to request
-    pub subscription_stream_metadata: SubscriptionStreamMetadata, // The metadata for the subscription stream request
-    pub subscription_stream_index: u64, // The request index of the subscription stream
-    pub max_response_bytes: u64,        // The max number of bytes to return in the response
+    pub transaction_data_request_type: TransactionDataRequestType, // 请求的 transaction data 类型。
+    pub subscription_stream_metadata: SubscriptionStreamMetadata, // subscription stream 请求元数据。
+    pub subscription_stream_index: u64, // subscription stream 内的请求索引。
+    pub max_response_bytes: u64,        // 响应最多返回的字节数。
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -455,10 +445,10 @@ pub enum TransactionDataRequestType {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct TransactionData {
-    pub include_events: bool, // Whether to include events with the transactions
+    pub include_events: bool, // 是否随 transactions 返回 events。
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct TransactionOrOutputData {
-    pub include_events: bool, // Whether to include events with the transactions
+    pub include_events: bool, // 返回 transactions 时是否包含 events。
 }

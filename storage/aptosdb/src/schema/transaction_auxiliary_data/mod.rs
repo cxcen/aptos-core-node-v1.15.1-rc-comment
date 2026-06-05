@@ -1,16 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for TransactionAuxiliaryData structure.
+//! 本模块定义 `TransactionAuxiliaryData` 的物理存储 schema。
 //!
-//! Serialized signed transaction bytes identified by version.
+//! key 是交易版本，value 是交易辅助数据的 BCS 字节。
 //! ```text
 //! |<--key-->|<-----value---->|
 //! | version | txn_auxiliary_data bytes |
 //! ```
 //!
-//! `Version` is serialized in big endian so that records in RocksDB will be in order of it's
-//! numeric value.
+//! `Version` 使用 big-endian 编码，使辅助数据与交易、交易信息表可按相同版本顺序扫描。
 
 use crate::schema::{ensure_slice_len_eq, TRANSACTION_AUXILIARY_DATA_CF_NAME};
 use anyhow::Result;

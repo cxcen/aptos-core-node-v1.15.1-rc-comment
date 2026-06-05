@@ -43,8 +43,12 @@ const AC_SMP_CHANNEL_BUFFER_SIZE: usize = 1_024;
 const INTRA_NODE_CHANNEL_BUFFER_SIZE: usize = 1;
 const DEFAULT_MAX_NUM_WORKER_THREADS: usize = 32;
 
-/// Bootstraps the API and transaction streaming services. Returns the
-/// Mempool client receiver, runtimes, and the Mempool client sender.
+/// 启动 API、内部 indexer、indexer gRPC 和交易流相关服务。
+///
+/// 该函数在 mempool 启动前创建 `MempoolClientSender/Receiver`。API、indexer table info
+/// 和 indexer gRPC 持有 sender，用于把提交交易或订阅相关请求送入后续启动的
+/// mempool；receiver 会返回给调用方并转交给 mempool runtime。返回的 runtime 需要被
+/// `AptosHandle` 持有，否则对应后台任务会随 runtime drop 而停止。
 pub fn bootstrap_api_and_streaming(
     node_config: &NodeConfig,
     db_rw: DbReaderWriter,
@@ -61,7 +65,8 @@ pub fn bootstrap_api_and_streaming(
     Option<Runtime>,
     MempoolClientSender,
 )> {
-    // Create the mempool client and sender
+    // 先创建 API/AC 到 mempool 的有界通道。buffer 较大是为了吸收短时间提交峰值；
+    // 真正的交易接收、校验和拒绝语义仍由 mempool 消费端决定。
     let (mempool_client_sender, mempool_client_receiver) =
         mpsc::channel(AC_SMP_CHANNEL_BUFFER_SIZE);
 
@@ -87,7 +92,8 @@ pub fn bootstrap_api_and_streaming(
 
     let indexer_readers = IndexerReaders::new(indexer_async_v2, txn_event_reader);
 
-    // Create the API runtime
+    // 将可用的内部 indexer 组合成统一 reader。API 会共享这个 trait object，但不拥有
+    // indexer 后台任务的生命周期；runtime 仍由返回值向外层传递。
     let indexer_reader: Option<Arc<dyn IndexerReader>> = indexer_readers.map(|readers| {
         let trait_object: Arc<dyn IndexerReader> = Arc::new(readers);
         trait_object
@@ -106,7 +112,8 @@ pub fn bootstrap_api_and_streaming(
         None
     };
 
-    // Creates the indexer grpc runtime
+    // indexer gRPC 与 REST API 共享 DB、mempool sender 和 indexer reader，但独立持有
+    // runtime。关闭其中一个 runtime 不应隐式关闭另一个服务。
     let indexer_grpc = bootstrap_indexer_grpc(
         node_config,
         chain_id,
@@ -126,7 +133,12 @@ pub fn bootstrap_api_and_streaming(
     ))
 }
 
-/// Starts consensus and returns the runtime
+/// 启动 consensus runtime，并返回共识存储代理和 Quorum Store DB。
+///
+/// 调用方必须只在 validator 路径传入有效的 reconfiguration subscription。共识任务会
+/// 持有网络接口、state sync notifier、mempool sender、执行存储句柄和可选 observer
+/// publisher；返回的 runtime 与 DB handle 需要被外层持有以保持 epoch manager、
+/// round manager 和 Quorum Store 后台任务存活。
 pub fn start_consensus_runtime(
     node_config: &NodeConfig,
     db_rw: DbReaderWriter,
@@ -165,7 +177,12 @@ pub fn start_consensus_runtime(
     consensus
 }
 
-/// Create the mempool runtime and start mempool
+/// 创建 mempool runtime，并返回 consensus/Quorum Store 向 mempool 拉取 batch 的 sender。
+///
+/// 这里把 API client receiver、网络接口、state sync commit listener 和 reconfig
+/// listener 一次性交给 mempool bootstrap。`INTRA_NODE_CHANNEL_BUFFER_SIZE` 为 1，
+/// 让 consensus 到 mempool 的 batch 请求保持强背压：如果 mempool 没有及时消费，
+/// 共识侧不会无限排队旧请求。
 pub fn start_mempool_runtime_and_get_consensus_sender(
     node_config: &mut NodeConfig,
     db_rw: &DbReaderWriter,
@@ -175,11 +192,13 @@ pub fn start_mempool_runtime_and_get_consensus_sender(
     mempool_client_receiver: Receiver<MempoolClientRequest>,
     peers_and_metadata: Arc<PeersAndMetadata>,
 ) -> (Runtime, Sender<QuorumStoreRequest>) {
-    // Create a communication channel between consensus and mempool
+    // consensus/Quorum Store 到 mempool 的内部通道只承载拉取 batch 或拒绝通知，不承载
+    // API 提交交易。小 buffer 让请求方观察到 mempool 的处理能力。
     let (consensus_to_mempool_sender, consensus_to_mempool_receiver) =
         mpsc::channel(INTRA_NODE_CHANNEL_BUFFER_SIZE);
 
-    // Bootstrap and start mempool
+    // 启动 mempool 后，核心池状态由 mempool runtime 持有；调用方只保留用于后续装配的
+    // consensus sender。
     let instant = Instant::now();
     let mempool = aptos_mempool::bootstrap(
         node_config,
@@ -197,16 +216,21 @@ pub fn start_mempool_runtime_and_get_consensus_sender(
     (mempool, consensus_to_mempool_sender)
 }
 
-/// Spawns a new thread for the admin service
+/// 启动 admin service。
+///
+/// admin service 自行管理监听线程或 runtime，返回值必须被外层保存；drop 返回 handle
+/// 会触发服务生命周期结束。
 pub fn start_admin_service(node_config: &NodeConfig) -> AdminService {
     AdminService::new(node_config)
 }
 
-/// Starts the node inspection service and returns the runtime.
+/// 启动 node inspection service 并返回其 runtime。
 ///
-/// Pass an `Arc<InspectionServiceComponents>` whose fields are initially `None`.
-/// After the rest of the node has initialised, call `components.set(...)` to
-/// inject the live values, at which point all endpoints will become fully operational.
+/// 调用方应传入字段初始为 `None` 的 `Arc<InspectionServiceComponents>`。inspection
+/// 服务会先启动，但部分 endpoint 在节点其他组件装配完成前只能看到空组件；外层随后
+/// 调用 `components.set(...)` 注入 live values，endpoint 才具备完整诊断能力。这个
+/// 顺序允许 inspection 端口尽早可见，同时避免在网络、mempool 或 state sync 尚未创建
+/// 时构造悬空引用。
 pub fn start_node_inspection_service(
     node_config: &NodeConfig,
     components: Arc<InspectionServiceComponents>,
@@ -214,23 +238,28 @@ pub fn start_node_inspection_service(
     aptos_inspection_service::start_inspection_service(node_config.clone(), components)
 }
 
-/// Starts the peer monitoring service and returns the runtime
+/// 启动 peer monitoring service 并返回其 runtime。
+///
+/// server 侧消费网络事件并读取本地存储生成健康响应；可选 client 侧会周期性向 peer
+/// 发起监控 RPC。二者共享同一个 runtime 和 `PeersAndMetadata`，因此 runtime 必须由
+/// 外层持有，直到节点关闭。
 pub fn start_peer_monitoring_service(
     node_config: &NodeConfig,
     network_interfaces: ApplicationNetworkInterfaces<PeerMonitoringServiceMessage>,
     db_reader: Arc<dyn DbReader>,
 ) -> Runtime {
-    // Get the network client and events
+    // 拆出网络 client 与 service events：client 用于主动 RPC，events 用于 server 接收请求。
     let network_client = network_interfaces.network_client;
     let network_service_events = network_interfaces.network_service_events;
 
-    // Create a new runtime for the monitoring service
+    // peer monitoring 使用独立 runtime，避免监控 RPC 的阻塞或背压影响共识、mempool
+    // 和 state sync 的关键任务调度。
     let peer_monitoring_service_runtime = aptos_runtimes::spawn_named_runtime(
         "peer-mon".into(),
         node_config.peer_monitoring_service.num_threads,
     );
 
-    // Create and spawn the peer monitoring server
+    // server 持有 DB reader 的轻量封装，只读取健康和存储相关信息，不拥有提交路径。
     let peer_monitoring_network_events =
         PeerMonitoringServiceNetworkEvents::new(network_service_events);
     let peer_monitoring_server = PeerMonitoringServiceServer::new(
@@ -243,7 +272,7 @@ pub fn start_peer_monitoring_service(
     );
     peer_monitoring_service_runtime.spawn(peer_monitoring_server.start());
 
-    // Spawn the peer monitoring client
+    // client 是可选组件；关闭配置时节点仍可响应其他 peer 的监控请求。
     if node_config
         .peer_monitoring_service
         .enable_peer_monitoring_client
@@ -257,11 +286,14 @@ pub fn start_peer_monitoring_service(
         );
     }
 
-    // Return the runtime
+    // 返回 runtime 以延长 server/client task 生命周期。
     peer_monitoring_service_runtime
 }
 
-/// Starts the telemetry service and grabs the build information
+/// 启动 telemetry service，并把构建信息随遥测上报。
+///
+/// remote log receiver 和 logger filter update job 都是可选输入；service 返回 runtime
+/// 后由外层持有。遥测失败不改变节点共识或执行状态，但能影响运维可观测性。
 pub fn start_telemetry_service(
     node_config: &NodeConfig,
     remote_log_rx: Option<Receiver<TelemetryLog>>,

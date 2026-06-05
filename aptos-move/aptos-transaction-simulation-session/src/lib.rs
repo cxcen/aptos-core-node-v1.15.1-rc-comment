@@ -7,4 +7,5 @@ mod session;
 mod state_store;
 mod txn_output;
 
+// 对外只暴露会话驱动类型；配置、delta 持久化和输出落盘格式保持为内部实现细节。
 pub use session::{BlockTimestamp, NewBlockResult, Session};

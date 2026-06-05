@@ -14,6 +14,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token 模块 `TokenDeposit` 事件的 Rust 表示。
 pub struct TokenDeposit {
     account: AccountAddress,
     id: TokenId,
@@ -21,12 +22,14 @@ pub struct TokenDeposit {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+/// token v1 `TokenId` 的 Rust 表示。
 pub struct TokenId {
     token_data_id: TokenDataId,
     property_version: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+/// token v1 `TokenDataId` 的 Rust 表示。
 pub struct TokenDataId {
     creator: AccountAddress,
     collection: String,

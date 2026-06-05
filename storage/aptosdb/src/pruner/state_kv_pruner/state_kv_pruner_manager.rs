@@ -14,18 +14,25 @@ use aptos_storage_interface::Result;
 use aptos_types::transaction::{AtomicVersion, Version};
 use std::sync::{atomic::Ordering, Arc};
 
-/// The `PrunerManager` for `StateKvPruner`.
+/// `StateKvPruner` 的 manager。
+///
+/// 该 manager 与 ledger pruner 使用相同的窗口和批次策略，但目标数据是 state kv stale value。
+/// 它只推进目标和最小可读版本，实际删除由后台 `PrunerWorker` 执行。
 pub(crate) struct StateKvPrunerManager {
+    /// state kv 数据库句柄，用于读取/写入 pruner progress。
     state_kv_db: Arc<StateKvDb>,
-    /// Pruner name for metrics and logging.
+    /// 指标和日志使用的 pruner 名称，区分 hot/cold state kv。
     name: &'static str,
-    /// DB version window, which dictates how many version of state values to keep.
+    /// state value 保留版本窗口。
     prune_window: Version,
-    /// It is None iff the pruner is not enabled.
+    /// 后台 worker；为 `None` 表示配置未启用 state kv pruner。
     pruner_worker: Option<PrunerWorker>,
-    /// Ideal batch size of the versions to be sent to the state kv pruner.
+    /// 唤醒 state kv pruner 的理想版本批次大小。
     pruning_batch_size: usize,
-    /// The minimal readable version for the ledger data.
+    /// state kv 数据当前最小可读版本。
+    ///
+    /// 使用 `SeqCst` 让提交线程、读路径和测试以统一顺序观察边界推进；真实数据删除由 RocksDB
+    /// batch 成功和持久化 progress 保证。
     min_readable_version: AtomicVersion,
 }
 
@@ -44,10 +51,12 @@ impl PrunerManager for StateKvPrunerManager {
         self.min_readable_version.load(Ordering::SeqCst)
     }
 
-    /// Sets pruner target version when necessary.
+    /// 根据最新提交版本决定是否唤醒 state kv pruner。
+    ///
+    /// 只有积累了至少一个配置批次的待裁剪版本，且仍满足保留窗口时，才更新 worker 目标。
     fn maybe_set_pruner_target_db_version(&self, latest_version: Version) {
         let min_readable_version = self.get_min_readable_version();
-        // Only wake up the state kv pruner if there are `ledger_pruner_pruning_batch_size` pending
+        // 只有待裁剪版本数达到配置批次后才唤醒 state kv pruner，避免每个提交版本都触发后台任务。
         if self.is_pruner_enabled()
             && latest_version
                 >= min_readable_version + self.pruning_batch_size as u64 + self.prune_window
@@ -57,6 +66,8 @@ impl PrunerManager for StateKvPrunerManager {
     }
 
     fn save_min_readable_version(&self, min_readable_version: Version) -> Result<()> {
+        // fast sync/finalize 路径直接播种最小可读版本，不等待后台删除；重启后 state kv pruner
+        // 会把持久化 progress 当作新的起点。
         self.min_readable_version
             .store(min_readable_version, Ordering::SeqCst);
 
@@ -140,6 +151,8 @@ impl StateKvPrunerManager {
     fn set_pruner_target_db_version(&self, latest_version: Version) {
         assert!(self.pruner_worker.is_some());
         let min_readable_version = latest_version.saturating_sub(self.prune_window);
+        // 读路径会先看到新的最小可读边界，worker 随后异步删除 stale value。这样不会把已经决定
+        // 裁剪的历史版本继续暴露给状态读取或 proof 生成。
         self.min_readable_version
             .store(min_readable_version, Ordering::SeqCst);
 

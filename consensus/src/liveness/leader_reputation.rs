@@ -31,10 +31,10 @@ use std::{
 
 pub type VotingPowerRatio = f64;
 
-/// Interface to query committed NewBlockEvent.
+/// 查询已提交 `NewBlockEvent` 的接口。
 pub trait MetadataBackend: Send + Sync {
-    /// Return a contiguous NewBlockEvent window in which last one is at target_round or
-    /// latest committed, return all previous one if not enough.
+    /// 返回连续的 `NewBlockEvent` 窗口。窗口最新端位于 `target_round` 或最新提交事件；
+    /// 历史不足时返回所有可用事件。
     fn get_block_metadata(
         &self,
         target_epoch: u64,
@@ -44,9 +44,9 @@ pub trait MetadataBackend: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct VersionedNewBlockEvent {
-    /// event
+    /// 已反序列化的 `NewBlockEvent`。
     pub event: NewBlockEvent,
-    /// version
+    /// 该事件所在交易版本。
     pub version: u64,
 }
 
@@ -72,7 +72,7 @@ impl AptosDBBackend {
         locked: &mut MutexGuard<'_, Option<(Vec<VersionedNewBlockEvent>, u64, bool)>>,
         latest_db_version: u64,
     ) -> Result<(Vec<VersionedNewBlockEvent>, u64, bool)> {
-        // assumes target round is not too far from latest commit
+        // 假设目标 round 距离最新提交不太远，因此一次读取 window + seek_len 即可覆盖。
         let limit = self.window_size + self.seek_len;
 
         let events = self.aptos_db.get_latest_block_events(limit)?;
@@ -107,15 +107,15 @@ impl AptosDBBackend {
         events: &Vec<VersionedNewBlockEvent>,
         hit_end: bool,
     ) -> (Vec<NewBlockEvent>, HashValue) {
-        // Do not warn when round==0, because check will always be unsure of whether we have
-        // all events from the previous epoch. If there is an actual issue, next round will log it.
+        // round == 0 时不告警，因为此时无法确认是否拥有前一 epoch 的完整事件。
+        // 如果确有问题，下一 round 会记录。
         if target_round != 0 {
             let has_larger = events.first().is_some_and(|e| {
                 (e.event.epoch(), e.event.round()) >= (target_epoch, target_round)
             });
             if !has_larger {
-                // error, and not a fatal, in an unlikely scenario that we have many failed consecutive rounds,
-                // and nobody has any newer successful blocks.
+                // 这是异常但不是致命错误：连续大量失败且没有更新的成功块时，可能只会降低
+                // proposer 选择质量。
                 warn!(
                     "Local history is too old, asking for {} epoch and {} round, and latest from db is {} epoch and {} round! Elected proposers are unlikely to match!!",
                     target_epoch, target_round, events.first().map_or(0, |e| e.event.epoch()), events.first().map_or(0, |e| e.event.round()))
@@ -166,7 +166,7 @@ impl AptosDBBackend {
 }
 
 impl MetadataBackend for AptosDBBackend {
-    // assume the target_round only increases
+    // 假设调用方传入的 `target_round` 单调递增。
     fn get_block_metadata(
         &self,
         target_epoch: u64,
@@ -174,7 +174,7 @@ impl MetadataBackend for AptosDBBackend {
     ) -> (Vec<NewBlockEvent>, HashValue) {
         let mut locked = self.db_result.lock();
         let latest_db_version = self.aptos_db.get_latest_ledger_info_version().unwrap_or(0);
-        // lazy init db_result
+        // 惰性初始化 DB 结果缓存。
         if locked.is_none() {
             if let Err(e) = self.refresh_db_result(&mut locked, latest_db_version) {
                 warn!(
@@ -184,7 +184,7 @@ impl MetadataBackend for AptosDBBackend {
             }
         }
         let (events, version, hit_end) = {
-            // locked is somenthing
+            // 前面已确保 `locked` 是 Some。
             #[allow(clippy::unwrap_used)]
             let result = locked.as_ref().unwrap();
             (&result.0, result.1, result.2)
@@ -193,7 +193,7 @@ impl MetadataBackend for AptosDBBackend {
         let has_larger = events
             .first()
             .is_some_and(|e| (e.event.epoch(), e.event.round()) >= (target_epoch, target_round));
-        // check if fresher data has potential to give us different result
+        // 如果更新的 DB 版本可能改变窗口结果，则刷新缓存。
         if !has_larger && version < latest_db_version {
             let fresh_db_result = self.refresh_db_result(&mut locked, latest_db_version);
             match fresh_db_result {
@@ -201,7 +201,7 @@ impl MetadataBackend for AptosDBBackend {
                     self.get_from_db_result(target_epoch, target_round, &events, hit_end)
                 },
                 Err(e) => {
-                    // fails if requested events were pruned / or we never backfil them.
+                    // 请求的事件被裁剪，或历史从未补齐时会失败。
                     warn!(
                         error = ?e, "[leader reputation] Fail to refresh window",
                     );
@@ -214,9 +214,9 @@ impl MetadataBackend for AptosDBBackend {
     }
 }
 
-/// Interface to calculate weights for proposers based on history.
+/// 根据历史表现计算 proposer 权重的接口。
 pub trait ReputationHeuristic: Send + Sync {
-    /// Return the weights of all candidates based on the history.
+    /// 基于历史返回所有候选者的权重。
     fn get_weights(
         &self,
         epoch: u64,
@@ -226,9 +226,8 @@ pub trait ReputationHeuristic: Send + Sync {
 }
 
 pub struct NewBlockEventAggregation {
-    // Window sizes are in number of successful blocks, not number of rounds.
-    // i.e. we can be looking at different number of rounds for the same window,
-    // dependig on how many failures we have.
+    // 窗口大小按成功块数量计，而不是按 round 数计。因此失败越多，同一窗口覆盖的
+    // round 范围可能越长。
     voter_window_size: usize,
     proposer_window_size: usize,
     reputation_window_from_stale_end: bool,
@@ -461,28 +460,23 @@ impl NewBlockEventAggregation {
     }
 }
 
-/// Heuristic that looks at successful and failed proposals, as well as voting history,
-/// to define node reputation, used for leader selection.
+/// 根据成功 proposal、失败 proposal 和投票历史计算节点声誉的启发式策略。
 ///
-/// We want to optimize leader selection to primarily maximize network's throughput,
-/// but we also, in combinatoin with staking rewards logic, need to be reasonably fair.
+/// leader reputation 主要用于提升网络吞吐，同时也要与 staking rewards 逻辑保持
+/// 足够公平。它只影响未来 proposer 权重，不改变已有 round 的安全判断。
 ///
-/// Logic is:
-///  * if proposer round failure rate within the proposer window is strictly above threshold, use failed_weight (default 1).
-///  * otherwise, if node had no proposal rounds and no successful votes, use inactive_weight (default 10).
-///  * otherwise, use the default active_weight (default 100).
+/// 逻辑：
+/// * 如果 proposer 窗口内失败率严格高于阈值，使用 `failed_weight`（默认 1）；
+/// * 否则，如果节点没有 proposal 机会且没有成功投票，使用 `inactive_weight`（默认 10）；
+/// * 其他情况使用 `active_weight`（默认 100）。
 ///
-/// We primarily want to avoid failed rounds, as they have a largest negative effect on the network.
-/// So if we see a node having failures to propose, when it was the leader, we want to avoid that node.
-/// We add a threshold (instead of penalizing on a single failure), so that transient issues in the network,
-/// or malicious behaviour of the next leader is avoided. In general, we expect there to be
-/// proposer_window_size/num_validators opportunities for a node to be a leader, so a single failure, or a
-/// subset of following leaders being malicious will not be enough to exclude a node.
-/// On the other hand, single failure, without any successes before will exclude the note.
-/// Threshold probably makes the most sense to be between:
-///  * 10% (aggressive exclusion with 1 failure in 10 proposals being enough for exclusion)
-///  * and 33% (much less aggressive exclusion, with 1 failure for every 2 successes, should still reduce failed
-///    rounds by at least 66%, and is enough to avoid byzantine attacks as well as the rest of the protocol)
+/// 失败 round 对网络影响最大，因此当某节点作为 leader 多次失败时，应降低其被选中概率。
+/// 阈值用于避免因单次瞬时网络问题或后续 leader 恶意行为而过度惩罚。通常一个节点在窗口内
+/// 约有 `proposer_window_size / num_validators` 次 leader 机会，因此单次失败或少数后继
+/// leader 恶意不足以排除该节点；但如果节点此前没有任何成功记录，单次失败也会触发降权。
+/// 阈值通常位于：
+/// * 10%：更激进，10 次 proposal 中 1 次失败即可排除；
+/// * 33%：更保守，每 2 次成功对应 1 次失败才降权，仍能显著减少失败 round。
 pub struct ProposerAndVoterHeuristic {
     author: Author,
     active_weight: u64,
@@ -552,8 +546,10 @@ impl ReputationHeuristic for ProposerAndVoterHeuristic {
     }
 }
 
-/// Committed history based proposer election implementation that could help bias towards
-/// successful leaders to help improve performance.
+/// 基于已提交历史的 proposer election 实现。
+///
+/// 它把选择概率偏向近期表现更稳定的 leader，以提升性能；所有诚实节点必须基于同一
+/// committed history 得到一致结果。
 pub struct LeaderReputation {
     epoch: u64,
     epoch_to_proposers: HashMap<u64, Vec<Author>>,
@@ -591,9 +587,9 @@ impl LeaderReputation {
         }
     }
 
-    // Compute chain health metrics, and
-    // - return participating voting power percentage for the window_for_chain_health
-    // - update metric counters for different windows
+    // 计算链健康指标：
+    // - 返回 `window_for_chain_health` 内参与的 voting power 比例；
+    // - 更新不同窗口大小对应的指标。
     fn compute_chain_health_and_add_metrics(
         &self,
         history: &[NewBlockEvent],
@@ -603,7 +599,7 @@ impl LeaderReputation {
             .epoch_to_proposers
             .get(&self.epoch)
             .expect("Epoch should always map to proposers");
-        // use f64 counter, as total voting power is u128
+        // total voting power 是 u128，指标使用 f64 表示比例。
         let total_voting_power = self.voting_powers.iter().map(|v| *v as f64).sum();
         CHAIN_HEALTH_TOTAL_VOTING_POWER.set(total_voting_power);
         CHAIN_HEALTH_TOTAL_NUM_VALIDATORS.set(candidates.len() as i64);
@@ -615,7 +611,7 @@ impl LeaderReputation {
         {
             let chosen = self.window_for_chain_health == *participants_window_size;
             let sample_fraction = participants_window_size / 10;
-            // Sample longer durations
+            // 对较长窗口做抽样，避免指标维度和计算成本过高。
             if chosen || sample_fraction <= 1 || (round % sample_fraction as u64) == 1 {
                 let participants: HashSet<_> = NewBlockEventAggregation::count_votes_custom(
                     &self.epoch_to_proposers,
@@ -643,7 +639,7 @@ impl LeaderReputation {
                     .sum();
 
                 if counter_index == max(CHAIN_HEALTH_WINDOW_SIZES.len() - 2, 0) {
-                    // Only emit this for one window value. Currently defaults to 100
+                    // 该指标只对一个窗口值输出；当前默认窗口为 100。
                     candidates.iter().for_each(|author| {
                         if participants.contains(author) {
                             CONSENSUS_PARTICIPATION_STATUS
@@ -663,7 +659,7 @@ impl LeaderReputation {
                     .set(participants.len() as i64);
 
                 if chosen {
-                    // do not treat chain as unhealthy, if chain just started, and we don't have enough history to decide.
+                    // 链刚启动且历史不足时，不把链判定为不健康。
                     let voting_power_participation_ratio: VotingPowerRatio =
                         if history.len() < *participants_window_size && self.epoch <= 2 {
                             1.0
@@ -707,7 +703,7 @@ impl ProposerElection for LeaderReputation {
         let proposers = &self.epoch_to_proposers[&self.epoch];
         assert_eq!(weights.len(), proposers.len());
 
-        // Multiply weights by voting power:
+        // 将声誉权重乘以 voting power，得到最终抽样权重。
         let stake_weights: Vec<u128> = weights
             .iter_mut()
             .enumerate()
@@ -779,10 +775,9 @@ pub(crate) fn extract_epoch_to_proposers_impl(
         if num_rounds > needed_rounds {
             break;
         }
-        // LI contains validator set for next epoch (i.e. in next_epoch_state)
-        // so after adding the number of rounds in the epoch, we need to process the
-        // corresponding ValidatorSet on the previous ledger info,
-        // before checking if we are done.
+        // LI 携带的是下一 epoch 的 validator set（即 `next_epoch_state`）。
+        // 因此在累计一个 epoch 的 round 数后，需要先处理前一个 LI 上对应的
+        // ValidatorSet，再判断是否已收集完成。
         num_rounds += cur_epoch_rounds;
     }
 

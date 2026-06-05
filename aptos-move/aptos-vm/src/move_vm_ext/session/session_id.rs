@@ -19,11 +19,11 @@ pub enum SessionId {
         script_hash: Vec<u8>,
     },
     BlockMeta {
-        // block id
+        // 区块 id。
         id: HashValue,
     },
     Genesis {
-        // id to identify this specific genesis build
+        // 标识本次 genesis 构建的 id。
         id: HashValue,
     },
     Prologue {
@@ -36,7 +36,7 @@ pub enum SessionId {
         sequence_number: u64,
         script_hash: Vec<u8>,
     },
-    // For those runs that are not a transaction and the output of which won't be committed.
+    // 非交易执行使用的占位 id，其输出不会提交。
     Void,
     RunOnAbort {
         sender: AccountAddress,
@@ -44,7 +44,7 @@ pub enum SessionId {
         script_hash: Vec<u8>,
     },
     BlockMetaExt {
-        // block id
+        // 区块 id。
         id: HashValue,
     },
     ValidatorTxn {
@@ -75,7 +75,7 @@ pub enum SessionId {
         script_hash: Vec<u8>,
     },
     BlockEpilogue {
-        // block id
+        // 区块 id。
         id: HashValue,
     },
 }
@@ -205,37 +205,34 @@ impl SessionId {
         }
     }
 
-    // This is used in `monotonically_increasing_number` native function. Every call to the native function
-    // will output a monotonically increasing number.
-    // monotonically_increasing_number (128 bits) = 0 (8 bits -- Reserved for future use) || timestamp (64 bits) || transaction_index_inside_block (32 bits) || session_counter_inside_transaction (8 bits) || local_counter_inside_session (16 bits)
-    // This function is used to obtain `session_counter_inside_transaction`.
-    // The sessions here are organized in the increasing order in which they are created. Eg: Prologue < Txn < RunOnAbort < Epilogue.
-    // When introducing new session types, please check the order in which the sessions are created during a transaction execution and assign a number here accordingly.
+    // 供 `monotonically_increasing_number` native function 使用；每次调用都会生成递增值。
+    // monotonically_increasing_number（128 bits）= 0（8 bits，预留）||
+    // timestamp（64 bits）|| transaction_index_inside_block（32 bits）||
+    // session_counter_inside_transaction（8 bits）|| local_counter_inside_session（16 bits）。
+    // 本函数提供 `session_counter_inside_transaction`。这些 session 按交易执行时创建顺序递增，
+    // 例如 Prologue < Txn < RunOnAbort < Epilogue；新增 session 类型时必须按实际创建顺序分配编号。
     pub(crate) fn session_counter(&self) -> u8 {
         match self {
             Self::Genesis { .. } => 0,
 
-            // This session is only used in simulation. Output is not committed.
-            // It's okay to use any number here.
+            // 仅模拟使用，输出不会提交，因此编号只需保持不冲突。
             Self::Void => 5,
 
-            // BlockMetadata and BlockMetaData transactions have no sub-sessions.
-            // It's okay to use any number here.
+            // BlockMetadata 和 BlockMetaData transaction 没有子 session，编号只需保持不冲突。
             Self::BlockMeta { .. } => 10,
             Self::BlockMetaExt { .. } => 15,
 
-            // Validator transactions have no sub-sessions.
-            // It's okay to use any number here.
+            // Validator transaction 没有子 session，编号只需保持不冲突。
             Self::ValidatorTxn { .. } => 20,
 
-            // We should maintain the order: Prologue < Txn < RunOnAbort < Epilogue
+            // 必须保持顺序：Prologue < Txn < RunOnAbort < Epilogue。
             Self::Prologue { .. } => 25,
             Self::OrderlessTxnProlouge { .. } => 30,
 
             Self::Txn { .. } => 35,
             Self::OrderlessTxn { .. } => 40,
 
-            // RunOnAbort runs before epilogue, so it should be before epilogue
+            // RunOnAbort 在 epilogue 之前运行，因此编号必须小于 epilogue。
             Self::RunOnAbort { .. } => 45,
             Self::OrderlessRunOnAbort { .. } => 50,
 

@@ -45,10 +45,9 @@ use std::{iter::Iterator, time::Instant};
 impl DbWriter for AptosDB {
     fn pre_commit_ledger(&self, chunk: ChunkToCommit, sync_commit: bool) -> Result<()> {
         gauged_api("pre_commit_ledger", || {
-            // Pre-committing and committing in concurrency is allowed but not pre-committing at the
-            // same time from multiple threads, the same for committing.
-            // Consensus and state sync must hand over to each other after all pending execution and
-            // committing complete.
+            // 允许 pre-commit 与 commit 并行，但不允许多个 pre-commit 同时运行，也不允许多个
+            // commit 同时运行。consensus 与 state sync 在交接写入权之前，必须等待所有执行和提交
+            // 操作完成；否则两个来源会同时推进同一条版本时间线。
             let _lock = self
                 .pre_commit_lock
                 .try_lock()
@@ -84,10 +83,9 @@ impl DbWriter for AptosDB {
         chunk_opt: Option<ChunkToCommit>,
     ) -> Result<()> {
         gauged_api("commit_ledger", || {
-            // Pre-committing and committing in concurrency is allowed but not pre-committing at the
-            // same time from multiple threads, the same for committing.
-            // Consensus and state sync must hand over to each other after all pending execution and
-            // committing complete.
+            // 允许 commit 与正在进行的 pre-commit 重叠，但 commit 之间必须串行。这里的锁用于暴露
+            // 调用方协议错误，而不是替代版本范围检查；真正的连续性由 `get_and_check_commit_range`
+            // 验证。
             let _lock = self
                 .commit_lock
                 .try_lock()
@@ -97,18 +95,18 @@ impl DbWriter for AptosDB {
             let old_committed_ver = self.get_and_check_commit_range(version)?;
 
             let mut ledger_batch = SchemaBatch::new();
-            // Write down LedgerInfo if provided.
+            // 若提供 ledger info，先验证并写入确认边界。
             if let Some(li) = ledger_info_with_sigs {
                 self.check_and_put_ledger_info(version, li, &mut ledger_batch)?;
             }
-            // Write down commit progress
+            // 最后写入 overall commit progress，作为重启恢复时的确认进度来源。
             ledger_batch.put::<DbMetadataSchema>(
                 &DbMetadataKey::OverallCommitProgress,
                 &DbMetadataValue::Version(version),
             )?;
             self.ledger_db.metadata_db().write_schemas(ledger_batch)?;
 
-            // Notify the pruners, invoke the indexer, and update in-memory ledger info.
+            // 元数据落盘后再通知 pruner、indexer，并更新内存中的 latest ledger info。
             self.post_commit(old_committed_ver, version, ledger_info_with_sigs, chunk_opt)
         })
     }
@@ -132,7 +130,8 @@ impl DbWriter for AptosDB {
     ) -> Result<()> {
         let (output_with_proof, persisted_aux_info) = output_with_proof.into_parts();
         gauged_api("finalize_state_snapshot", || {
-            // Ensure the output with proof only contains a single transaction output and info
+            // state snapshot finalize 只接受一个 bootstrap 输出和一个对应的 transaction info；
+            // 更多输出意味着调用方传入了非预期的恢复边界。
             let num_transaction_outputs = output_with_proof.get_num_outputs();
             let num_transaction_infos = output_with_proof.proof.transaction_infos.len();
             ensure!(
@@ -146,10 +145,9 @@ impl DbWriter for AptosDB {
                 num_transaction_infos
             );
 
-            // TODO(joshlind): include confirm_or_save_frozen_subtrees in the change set
-            // bundle below.
+            // TODO(joshlind): 将 `confirm_or_save_frozen_subtrees` 纳入下方同一个 change set。
 
-            // Update the merkle accumulator using the given proof
+            // 使用已验证 proof 更新 transaction accumulator 的 frozen subtrees。
             let frozen_subtrees = output_with_proof
                 .proof
                 .ledger_info_to_transaction_infos_proof
@@ -161,11 +159,11 @@ impl DbWriter for AptosDB {
                 None,
             )?;
 
-            // Create a single change set for all further write operations
+            // 后续 ledger/state 写入聚合到同一组 batch，尽量保持恢复路径的落盘边界清晰。
             let mut ledger_db_batch = LedgerDbSchemaBatches::new();
             let mut sharded_kv_batch = self.state_kv_db.new_sharded_native_batches();
             let mut state_kv_metadata_batch = SchemaBatch::new();
-            // Save the target transactions, outputs, infos and events
+            // 保存目标交易、输出、transaction info 和 events。
             let (transactions, outputs): (Vec<Transaction>, Vec<TransactionOutput>) =
                 output_with_proof
                     .transactions_and_outputs
@@ -181,7 +179,7 @@ impl DbWriter for AptosDB {
                 .map(|output| output.write_set().clone())
                 .collect();
             let transaction_infos = output_with_proof.proof.transaction_infos;
-            // We should not save the key value since the value is already recovered for this version
+            // state snapshot 已经恢复了该版本的 key/value，因此这里不再重复保存状态 KV。
             restore_utils::save_transactions(
                 self.state_store.clone(),
                 self.ledger_db.clone(),
@@ -199,7 +197,7 @@ impl DbWriter for AptosDB {
                 false,
             )?;
 
-            // Save the epoch ending ledger infos
+            // 保存恢复所需的 epoch ending ledger infos。
             restore_utils::save_ledger_infos(
                 self.ledger_db.metadata_db(),
                 ledger_infos,
@@ -219,9 +217,9 @@ impl DbWriter for AptosDB {
                     &DbMetadataValue::Version(version),
                 )?;
 
-            // Apply the change set writes to the database (atomically) and update in-memory state
+            // 将 ledger change set 原子写入 DB，然后更新内存状态。
             //
-            // state kv and SMT should use shared way of committing.
+            // state KV 和 SMT 应继续使用统一提交路径；这里是 snapshot 恢复的特殊入口。
             self.ledger_db.write_schemas(ledger_db_batch)?;
 
             self.ledger_pruner.save_min_readable_version(version)?;
@@ -253,8 +251,8 @@ impl AptosDB {
         ensure!(!chunk.is_empty(), "chunk is empty, nothing to save.");
 
         let next_version = self.state_store.current_state_locked().next_version();
-        // Ensure the incoming committing requests are always consecutive and the version in
-        // buffered state is consistent with that in db.
+        // pre-commit 输入必须与 buffered state 的 next version 连续。若版本跳跃，说明共识或
+        // state sync 在没有 reset/finish 交接的情况下写入了不属于当前前缀的 chunk。
         ensure!(
             chunk.first_version == next_version,
             "The first version passed in ({}), and the next version expected by db ({}) are inconsistent.",
@@ -269,11 +267,13 @@ impl AptosDB {
         let _timer = OTHER_TIMERS_SECONDS.timer_with(&["save_transactions__work"]);
 
         let mut new_root_hash = HashValue::zero();
+        // pre-commit 会把同一 chunk 的各类数据并行写入不同 RocksDB 实例。这里不是跨 DB 原子事务：
+        // 如果任一任务 panic 或进程崩溃，重启路径需要根据各子库 progress 截断/重放到一致前缀。
+        // 因此调用方不能把 pre-commit 成功之前的中间状态暴露为 committed ledger。
         THREAD_MANAGER.get_non_exe_cpu_pool().scope(|s| {
-            // TODO(grao): Write progress for each of the following databases, and handle the
-            // inconsistency at the startup time.
+            // TODO(grao): 为下面每类 DB 单独写入 progress，并在启动时修复局部落盘后的不一致。
             //
-            // TODO(grao): Consider propagating the error instead of panic, if necessary.
+            // TODO(grao): 必要时把并行任务错误向上传播，替代当前 `unwrap` 触发 panic 的方式。
             s.spawn(|_| {
                 self.commit_events(chunk.first_version, chunk.transaction_outputs)
                     .unwrap()
@@ -339,7 +339,7 @@ impl AptosDB {
             &mut sharded_hot_state_kv_batches,
         )?;
 
-        // Write block index.
+        // 从 `NewBlockEvent` 中提取 block index，使后续可按 block height/version 反查边界。
         for (i, txn_out) in chunk.transaction_outputs.iter().enumerate() {
             for event in txn_out.events() {
                 if let Some(event_key) = event.event_key() {
@@ -364,6 +364,10 @@ impl AptosDB {
 
         let _timer =
             OTHER_TIMERS_SECONDS.timer_with(&["commit_state_kv_and_ledger_metadata___commit"]);
+        // ledger metadata、cold state KV 和 hot state KV 仍然分属不同 DB。每个子库在自己的 batch 中
+        // 写 progress，重启时 `sync_commit_progress` 会用这些 progress 找出共同前缀并清理多写数据。
+        // 这里写入 `LedgerCommitProgress` 只表示 pre-commit 的 ledger 侧进度，不等同于
+        // `OverallCommitProgress` 的最终确认。
         rayon::scope(|s| {
             s.spawn(|_| {
                 self.ledger_db
@@ -528,6 +532,9 @@ impl AptosDB {
     fn get_and_check_commit_range(&self, version_to_commit: Version) -> Result<Option<Version>> {
         let old_committed_ver = self.ledger_db.metadata_db().get_synced_version()?;
         let pre_committed_ver = self.state_store.current_state_locked().version();
+        // commit 只能把确认边界推进到已经 pre-committed 的前缀内。`old_committed_ver` 来自
+        // OverallCommitProgress，是重启后仍可信的确认进度；`pre_committed_ver` 来自 buffered state，
+        // 表示当前内存/DB 已准备好的上界。
         ensure!(
             old_committed_ver.is_none() || version_to_commit >= old_committed_ver.unwrap(),
             "Version too old to commit. Committed: {:?}; Trying to commit with LI: {}",
@@ -551,7 +558,7 @@ impl AptosDB {
     ) -> Result<(), AptosDbError> {
         let ledger_info = ledger_info_with_sig.ledger_info();
 
-        // Verify the version.
+        // ledger info 必须确认本次 commit 请求的目标版本。
         ensure!(
             ledger_info.version() == version,
             "Version in LedgerInfo doesn't match last version. {:?} vs {:?}",
@@ -559,7 +566,7 @@ impl AptosDB {
             version,
         );
 
-        // Verify the root hash.
+        // ledger info 中的 transaction accumulator root 必须与 pre-commit 已写入的 root 一致。
         let db_root_hash = self
             .ledger_db
             .transaction_accumulator_db()
@@ -574,7 +581,7 @@ impl AptosDB {
             li_root_hash,
         );
 
-        // Verify epoch continuity.
+        // 新 ledger info 的 epoch 必须紧接当前已知 epoch，不能跳过历史。
         let current_epoch = self
             .ledger_db
             .metadata_db()
@@ -587,7 +594,7 @@ impl AptosDB {
             current_epoch,
         );
 
-        // Ensure that state tree at the end of the epoch is persisted.
+        // epoch 结束版本必须已经持久化 state checkpoint，否则下个 epoch 启动无法锚定状态根。
         if ledger_info_with_sig.ledger_info().ends_epoch() {
             let state_snapshot = self.state_store.get_state_snapshot_before(version + 1)?;
             ensure!(
@@ -599,7 +606,7 @@ impl AptosDB {
             );
         }
 
-        // Put write to batch.
+        // 所有校验通过后，把 ledger info 加入同一个 metadata batch。
         self.ledger_db
             .metadata_db()
             .put_ledger_info(ledger_info_with_sig, ledger_batch)?;
@@ -613,8 +620,8 @@ impl AptosDB {
         ledger_info_with_sigs: Option<&LedgerInfoWithSignatures>,
         _chunk_opt: Option<ChunkToCommit>,
     ) -> Result<()> {
-        // If commit succeeds and there are at least one transaction written to the storage, we
-        // will inform the pruner thread to work.
+        // commit 进度前移后，再推进指标、通知订阅者并唤醒 pruner。没有新交易时不更新这些目标，
+        // 避免重复通知导致裁剪线程做无意义工作。
         if old_committed_version.is_none() || version > old_committed_version.unwrap() {
             let first_version = old_committed_version.map_or(0, |v| v + 1);
             let num_txns = version + 1 - first_version;
@@ -628,9 +635,8 @@ impl AptosDB {
                         AptosDbError::Other(format!("Failed to send update to subscriber: {}", err))
                     })?;
             }
-            // Activate the ledger pruner and state kv pruner.
-            // Note the state merkle pruner is activated when state snapshots are persisted
-            // in their async thread.
+            // 激活 ledger pruner 与 state KV pruner。state merkle pruner 由 snapshot 异步线程在
+            // 对应 state snapshot 持久化后激活，因为只有那时 stale node 才有安全裁剪边界。
             self.ledger_pruner
                 .maybe_set_pruner_target_db_version(version);
             self.state_store
@@ -642,7 +648,7 @@ impl AptosDB {
             }
         }
 
-        // Once everything is successfully persisted, update the latest in-memory ledger info.
+        // 所有持久化和通知成功后，更新内存中的 latest ledger info 与指标。
         if let Some(x) = ledger_info_with_sigs {
             self.ledger_db
                 .metadata_db()

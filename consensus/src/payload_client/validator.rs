@@ -9,8 +9,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// validator transaction payload 的拉取接口。
+///
+/// Validator transaction 来自本地 validator transaction pool，用于 DKG、JWK、
+/// Chunky DKG 等 validator 内部协议。该接口只按预算取出候选交易；是否符合当前
+/// on-chain config、是否已被窗口排除，以及最终是否进入 committed block，都由调用
+/// 方和后续共识/执行路径继续约束。
 #[async_trait::async_trait]
 pub trait ValidatorTxnPayloadClient: Send + Sync {
+    /// 在给定时间、数量和字节预算内拉取 validator transaction。
+    ///
+    /// `exclude` 是共识侧传入的过滤器，用于避免重复选择已知交易。实现必须把预算
+    /// 当成上限处理，不能因为本地池中有更多交易就阻塞 proposal 生成。
     async fn pull(
         &self,
         max_time: Duration,
@@ -74,6 +84,7 @@ impl ValidatorTxnPayloadClient for VTxnPoolState {
         max_bytes: u64,
         filter: vtxn_pool::TransactionFilter,
     ) -> Vec<ValidatorTransaction> {
+        // VTxnPoolState 使用绝对 deadline；这里把共识侧的相对预算转换成池内接口。
         let deadline = Instant::now().add(max_time);
         self.pull(deadline, max_items, max_bytes, filter)
     }

@@ -35,20 +35,22 @@ use aptos_types::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-/// All block data managed and used by the consensus observer.
-/// This is grouped into a single struct to avoid inconsistencies
-/// and race conditions when managing and updating the data.
+/// consensus observer 管理的全部 block 状态。
+///
+/// payload store、ordered block store、pending block store 和 root ledger info 聚合在同
+/// 一个结构中，调用方通常在外层用同一把 mutex 保护它，避免 payload 到达、ordered
+/// block 到达、commit callback 和 state sync fallback 并发更新时出现不一致。
 pub struct ObserverBlockData {
-    // The block payload store (containing the block transaction payloads)
+    // block payload store，保存网络传入且可能已验签的交易 payload。
     block_payload_store: BlockPayloadStore,
 
-    // The ordered block store (containing ordered blocks that are ready for execution)
+    // ordered block store，保存已通过排序证明且可进入执行路径的 block。
     ordered_block_store: OrderedBlockStore,
 
-    // The pending block store (containing pending blocks that are without payloads)
+    // pending block store，保存 ordered proof 已到但 payload 尚未齐全的 block。
     pending_block_store: PendingBlockStore,
 
-    // The latest ledger info
+    // observer 当前 root ledger info，作为清理缓存和构造 root pipeline futures 的锚点。
     root: LedgerInfoWithSignatures,
 }
 
@@ -57,26 +59,26 @@ impl ObserverBlockData {
         consensus_observer_config: ConsensusObserverConfig,
         db_reader: Arc<dyn DbReader>,
     ) -> Self {
-        // Get the latest ledger info from storage
+        // 从存储读取最新 ledger info 作为 observer root。
         let root = db_reader
             .get_latest_ledger_info()
             .expect("Failed to read latest ledger info from storage!");
 
-        // Create the observer block data
+        // 用存储 root 初始化 observer block data。
         Self::new_with_root(consensus_observer_config, root)
     }
 
-    /// Creates and returns a new observer block data with the given root ledger info
+    /// 使用指定 root ledger info 创建 observer block data。
     fn new_with_root(
         consensus_observer_config: ConsensusObserverConfig,
         root: LedgerInfoWithSignatures,
     ) -> Self {
-        // Create the various block stores
+        // 创建三类 block store，分别管理 payload、ordered 和 pending 状态。
         let block_payload_store = BlockPayloadStore::new(consensus_observer_config);
         let ordered_block_store = OrderedBlockStore::new(consensus_observer_config);
         let pending_block_store = PendingBlockStore::new(consensus_observer_config);
 
-        // Create the observer block data
+        // 组装 observer block data。
         Self {
             block_payload_store,
             ordered_block_store,
@@ -85,74 +87,74 @@ impl ObserverBlockData {
         }
     }
 
-    /// Returns true iff all the payloads for the given blocks exist
+    /// 当给定 blocks 的 payload 都已存在且通过校验时返回 true。
     pub fn all_payloads_exist(&self, blocks: &[Arc<PipelinedBlock>]) -> bool {
         self.block_payload_store.all_payloads_exist(blocks)
     }
 
-    /// Clears all block data and returns the root ledger info
+    /// 清空所有 block 缓存并返回当前 root ledger info。
     pub fn clear_block_data(&mut self) -> LedgerInfoWithSignatures {
-        // Clear the payload store
+        // 清理 payload store。
         self.block_payload_store.clear_all_payloads();
 
-        // Clear the ordered blocks
+        // 清理 ordered block store。
         self.ordered_block_store.clear_all_ordered_blocks();
 
-        // Clear the pending blocks
+        // 清理 pending block store。
         self.pending_block_store.clear_missing_blocks();
 
-        // Return the root ledger info
+        // 返回清理后的 root ledger info。
         self.root()
     }
 
-    /// Returns true iff we already have a payload entry for the given block
+    /// 当指定 block payload 已有缓存条目时返回 true。
     pub fn existing_payload_entry(&self, block_payload: &BlockPayload) -> bool {
         self.block_payload_store
             .existing_payload_entry(block_payload)
     }
 
-    /// Returns true iff the pending block store contains an entry for the given block
+    /// 当 pending store 已包含指定 ordered block 时返回 true。
     pub fn existing_pending_block(&self, ordered_block: &OrderedBlock) -> bool {
         self.pending_block_store
             .existing_pending_block(ordered_block)
     }
 
-    /// Returns a copy of the ordered blocks
+    /// 返回 ordered blocks 的快照副本。
     pub fn get_all_ordered_blocks(
         &self,
     ) -> BTreeMap<(u64, Round), (ObservedOrderedBlock, Option<CommitDecision>)> {
         self.ordered_block_store.get_all_ordered_blocks()
     }
 
-    /// Returns a reference to the block payloads
+    /// 返回 block payloads 的共享 map 句柄。
     pub fn get_block_payloads(&self) -> Arc<Mutex<BTreeMap<(u64, Round), BlockPayloadStatus>>> {
         self.block_payload_store.get_block_payloads()
     }
 
-    /// Returns the highest committed block epoch and round
+    /// 返回 observer 已知的最高 committed epoch 和 round。
     pub fn get_highest_committed_epoch_round(&self) -> (u64, Round) {
         if let Some(epoch_round) = self.ordered_block_store.get_highest_committed_epoch_round() {
-            // Return the highest committed epoch and round
+            // 返回 ordered store 记录的最高 committed epoch/round。
             epoch_round
         } else {
-            // Return the root epoch and round
+            // 尚未观察到 commit decision 时返回 root epoch/round。
             let root_block_info = self.root.commit_info().clone();
             (root_block_info.epoch(), root_block_info.round())
         }
     }
 
-    /// Returns the last ordered block
+    /// 返回最后一个 ordered block 的 block info；没有缓存时返回 root。
     pub fn get_last_ordered_block(&self) -> BlockInfo {
         if let Some(last_ordered_block) = self.ordered_block_store.get_last_ordered_block() {
-            // Return the last ordered block
+            // 返回缓存中的最后一个 ordered block。
             last_ordered_block.block_info()
         } else {
-            // Return the root block
+            // 没有 ordered block 时以 root block 作为边界。
             self.root.commit_info().clone()
         }
     }
 
-    /// Returns the ordered block for the given epoch and round (if any)
+    /// 返回指定 epoch/round 的 ordered block。
     pub fn get_ordered_block(
         &self,
         epoch: u64,
@@ -161,7 +163,10 @@ impl ObserverBlockData {
         self.ordered_block_store.get_ordered_block(epoch, round)
     }
 
-    /// Returns the parent block's pipeline futures
+    /// 返回父 block 的 pipeline futures。
+    ///
+    /// observer 将收到的 block 接到本地执行 pipeline 上；如果父 block 已在 ordered
+    /// store 中，沿用父 block futures，否则用 root ledger info 构造 root futures。
     pub fn get_parent_pipeline_futs(
         &self,
         block: &PipelinedBlock,
@@ -171,17 +176,17 @@ impl ObserverBlockData {
             .ordered_block_store
             .get_ordered_block(block.epoch(), block.quorum_cert().certified_block().round())
         {
-            // Return the parent block's pipeline futures
+            // 找到父 ordered block，复用其 pipeline futures。
             last_ordered_block.last_block().pipeline_futs()
         } else {
-            // Return the root block's pipeline futures
+            // 父 block 不在缓存中时回退到 root pipeline futures。
             Some(pipeline_builder.build_root(StateComputeResult::new_dummy(), self.root.clone()))
         }
     }
 
-    /// Handles commited blocks up to the given ledger info
+    /// 处理 commit callback，将 commit ledger info 及以前的缓存移除。
     fn handle_committed_blocks(&mut self, ledger_info: LedgerInfoWithSignatures) {
-        // Remove the committed blocks from the payload and ordered block stores
+        // 从 payload 和 ordered stores 中移除已提交 block。
         self.block_payload_store.remove_blocks_for_epoch_round(
             ledger_info.commit_info().epoch(),
             ledger_info.commit_info().round(),
@@ -189,7 +194,7 @@ impl ObserverBlockData {
         self.ordered_block_store
             .remove_blocks_for_commit(&ledger_info);
 
-        // Verify the ledger info is for the same epoch
+        // commit callback 必须和当前 root 处于同一 epoch，跨 epoch 由重配置路径处理。
         let root_commit_info = self.root.commit_info();
         if ledger_info.commit_info().epoch() != root_commit_info.epoch() {
             warn!(
@@ -202,9 +207,8 @@ impl ObserverBlockData {
             return;
         }
 
-        // Update the root ledger info. Note: we only want to do this if
-        // the new ledger info round is greater than the current root
-        // round. Otherwise, this can race with the state sync process.
+        // 只在新 ledger info round 大于当前 root 时更新 root。否则可能和 state sync
+        // 正在推进 root 的流程竞争，导致 observer 回退到旧 root。
         if ledger_info.commit_info().round() > root_commit_info.round() {
             let new_commit_info = ledger_info.commit_info();
             debug!(
@@ -225,7 +229,7 @@ impl ObserverBlockData {
         }
     }
 
-    /// Inserts the given block payload data into the payload store
+    /// 将 block payload 插入 payload store。
     pub fn insert_block_payload(
         &mut self,
         block_payload: BlockPayload,
@@ -235,19 +239,18 @@ impl ObserverBlockData {
             .insert_block_payload(block_payload, verified_payload_signatures);
     }
 
-    /// Inserts the observed ordered block into the ordered blocks
+    /// 将 observed ordered block 插入 ordered block store。
     pub fn insert_ordered_block(&mut self, observed_ordered_block: ObservedOrderedBlock) {
         self.ordered_block_store
             .insert_ordered_block(observed_ordered_block);
     }
 
-    /// Inserts a pending block (without payloads) into the store
+    /// 将 payload 尚未齐全的 pending block 插入 pending store。
     pub fn insert_pending_block(&mut self, pending_block: Arc<PendingBlockWithMetadata>) {
         self.pending_block_store.insert_pending_block(pending_block);
     }
 
-    /// Removes and returns the pending block from the store that is now
-    /// ready to be processed (after the new payload has been received).
+    /// 在新 payload 到达后，移除并返回已具备处理条件的 pending block。
     pub fn remove_ready_pending_block(
         &mut self,
         received_payload_epoch: u64,
@@ -260,55 +263,54 @@ impl ObserverBlockData {
         )
     }
 
-    /// Returns a clone of the current root ledger info
+    /// 返回当前 root ledger info 的克隆。
     pub fn root(&self) -> LedgerInfoWithSignatures {
         self.root.clone()
     }
 
-    /// Updates the metrics for the processed blocks
+    /// 更新 observer block 缓存相关指标。
     pub fn update_block_metrics(&self) {
-        // Update the payload store metrics
+        // 更新 payload store 指标。
         self.block_payload_store.update_payload_store_metrics();
 
-        // Update the ordered block metrics
+        // 更新 ordered block store 指标。
         self.ordered_block_store.update_ordered_blocks_metrics();
 
-        // Update the pending block metrics
+        // 更新 pending block store 指标。
         self.pending_block_store.update_pending_blocks_metrics();
     }
 
-    /// Updates the block data for the given commit decision
-    /// that will be used by state sync to catch us up.
+    /// 针对 state sync 即将追赶到的 commit decision 更新 block 缓存。
     pub fn update_blocks_for_state_sync_commit(&mut self, commit_decision: &CommitDecision) {
-        // Get the commit proof, epoch and round
+        // 取出 commit proof、epoch 和 round。
         let commit_proof = commit_decision.commit_proof();
         let commit_epoch = commit_decision.epoch();
         let commit_round = commit_decision.round();
 
-        // Update the root
+        // 将 root 推进到 commit proof。
         self.update_root(commit_proof.clone());
 
-        // Update the block payload store
+        // 清理 commit 及以前的 payload。
         self.block_payload_store
             .remove_blocks_for_epoch_round(commit_epoch, commit_round);
 
-        // Update the ordered block store
+        // 清理 commit 及以前的 ordered block。
         self.ordered_block_store
             .remove_blocks_for_commit(commit_proof);
     }
 
-    /// Updates the commit decision of the ordered block
+    /// 更新 ordered block 对应的 commit decision。
     pub fn update_ordered_block_commit_decision(&mut self, commit_decision: &CommitDecision) {
         self.ordered_block_store
             .update_commit_decision(commit_decision);
     }
 
-    /// Updates the root ledger info
+    /// 更新 root ledger info。
     pub fn update_root(&mut self, new_root: LedgerInfoWithSignatures) {
         self.root = new_root;
     }
 
-    /// Verifies all block payloads against the given ordered block
+    /// 对照 ordered block 校验所有对应 payload。
     pub fn verify_payloads_against_ordered_block(
         &mut self,
         ordered_block: &OrderedBlock,
@@ -317,7 +319,7 @@ impl ObserverBlockData {
             .verify_payloads_against_ordered_block(ordered_block)
     }
 
-    /// Verifies the block payload signatures against the given epoch state
+    /// 使用当前 epoch state 校验 block payload signatures。
     pub fn verify_payload_signatures(
         &mut self,
         epoch_state: &EpochState,
@@ -327,8 +329,9 @@ impl ObserverBlockData {
     }
 }
 
-/// Creates and returns a commit callback. This will update the
-/// root ledger info and remove the blocks from the given stores.
+/// 创建新版 pipeline 使用的 commit callback。
+///
+/// callback 在提交完成后推进 root ledger info，并清理已提交 block 对应的本地缓存。
 pub fn create_commit_callback(
     observer_block_data: Arc<Mutex<ObserverBlockData>>,
 ) -> Box<dyn FnOnce(WrappedLedgerInfo, LedgerInfoWithSignatures) + Send + Sync> {
@@ -339,7 +342,7 @@ pub fn create_commit_callback(
     })
 }
 
-/// Creates and returns the commit callback used by the old pipeline
+/// 创建旧版 pipeline 使用的 commit callback。
 pub fn create_commit_callback_deprecated(
     observer_block_data: Arc<Mutex<ObserverBlockData>>,
 ) -> StateComputerCommitCallBackType {

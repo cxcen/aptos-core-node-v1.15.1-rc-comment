@@ -27,19 +27,26 @@ pub enum FastSyncStatus {
     FINISHED,
 }
 
-/// This is a wrapper around [AptosDB] that is used to bootstrap the node for fast sync mode
+/// [AptosDB] 的 fast sync 启动包装器。
+///
+/// fast sync 初期需要一个只承载 genesis 的临时库来服务框架账户读取，同时把快照恢复和后续
+/// ledger/state 写入导向主库。状态机记录快照恢复是否已经开始/完成，reader 和 writer 依据该
+/// 状态选择委托对象，避免把 genesis 读取和恢复中的主库写入混在同一个可见视图里。
 pub struct FastSyncStorageWrapper {
-    // Used for storing genesis data during fast sync
+    // fast sync 期间只保存 genesis 数据，用于在快照完成前服务框架资源读取。
     temporary_db_with_genesis: Arc<AptosDB>,
-    // Used for restoring fast sync snapshot and all the read/writes afterwards
+    // 用于恢复 fast sync 快照，并承接快照完成后的所有读写。
     db_for_fast_sync: Arc<AptosDB>,
-    // This is for reading the fast_sync status to determine which db to use
+    // 记录 fast sync 阶段，reader/writer 根据它决定委托到临时库还是主库。
     fast_sync_status: Arc<RwLock<FastSyncStatus>>,
 }
 
 impl FastSyncStorageWrapper {
-    /// If the db is empty and configured to do fast sync, we return a FastSyncStorageWrapper
-    /// Otherwise, we return AptosDB directly and the FastSyncStorageWrapper is None
+    /// 如果主库为空且配置为 fast sync，则返回 `FastSyncStorageWrapper`；否则直接返回
+    /// `AptosDB`。
+    ///
+    /// 包装器只在全新节点启动快照同步时存在：主库用于快照和后续提交，secondary DB 保存
+    /// genesis，以便恢复完成前仍可读取框架状态。
     pub fn initialize_dbs(
         config: &NodeConfig,
         internal_indexer_db: Option<InternalIndexerDB>,
@@ -61,7 +68,7 @@ impl FastSyncStorageWrapper {
         }
 
         let mut db_dir = config.storage.dir();
-        // when the db is empty and configured to do fast sync, we will create a second DB
+        // 只有空库且启用 fast sync 时才创建第二个 DB；已有数据说明节点应按普通 AptosDB 启动。
         if config
             .state_sync
             .state_sync_driver
@@ -109,13 +116,13 @@ impl FastSyncStorageWrapper {
         *self.fast_sync_status.read()
     }
 
-    /// Check if the fast sync finished already
+    /// 检查 fast sync 快照是否已经完成；完成后 reader 也切到主库。
     fn is_fast_sync_bootstrap_finished(&self) -> bool {
         let status = self.get_fast_sync_status();
         status == FastSyncStatus::FINISHED
     }
 
-    /// Check if the fast sync started already
+    /// 检查 fast sync 快照是否已经开始；开始后 writer 必须写主库。
     fn is_fast_sync_bootstrap_started(&self) -> bool {
         let status = self.get_fast_sync_status();
         status == FastSyncStatus::STARTED

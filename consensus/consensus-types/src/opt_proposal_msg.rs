@@ -50,7 +50,8 @@ impl OptProposalMsg {
         &self.sync_info
     }
 
-    /// Verifies that the ProposalMsg is well-formed.
+    /// 校验 optimistic proposal 消息的静态格式。
+    /// 该路径要求 SyncInfo 的 HQC 正好是祖父区块 QC，且不能携带 timeout certificate。
     pub fn verify_well_formed(&self) -> Result<()> {
         self.block_data
             .verify_well_formed()
@@ -64,7 +65,7 @@ impl OptProposalMsg {
             self.block_data.epoch() == self.sync_info.epoch(),
             "ProposalMsg has different epoch number from SyncInfo"
         );
-        // Ensure the sync info has the grandparent QC
+        // 确保 SyncInfo 携带的是祖父区块 QC，而不是父区块 QC。
         ensure!(
             self.block_data.grandparent_qc().certified_block().id()
                 == self.sync_info.highest_quorum_cert().certified_block().id(),
@@ -85,7 +86,7 @@ impl OptProposalMsg {
             self.block_data,
             grandparent_round
         );
-        // Optimistic proposal shouldn't have a timeout certificate
+        // Optimistic proposal 不应同时携带 timeout certificate。
         ensure!(
             self.sync_info.highest_2chain_timeout_cert().is_none(),
             "Optimistic proposal shouldn't have a timeout certificate"
@@ -126,7 +127,7 @@ impl OptProposalMsg {
         payload_verify_result?;
         qc_verify_result?;
 
-        // Note that we postpone the verification of SyncInfo until it's being used.
+        // SyncInfo 的完整校验延迟到真正用于同步/推进 round 时执行。
         self.verify_well_formed()
     }
 }
@@ -144,7 +145,7 @@ mod tests {
         validator_verifier::random_validator_verifier,
     };
 
-    // Helper to create a OptProposalMsg for testing
+    // 构造测试用 `OptProposalMsg`。
     fn create_opt_proposal_msg(
         round: Round,
         epoch: u64,
@@ -161,7 +162,7 @@ mod tests {
             None,
         );
 
-        // Create a parent block info for the QC (the block before grandparent)
+        // 为 QC 构造父区块信息，也就是祖父区块之前的区块。
         let parent_of_grandparent = BlockInfo::new(
             epoch,
             grandparent_round.saturating_sub(1),
@@ -173,7 +174,7 @@ mod tests {
         );
 
         let parent_round = round.saturating_sub(1);
-        // Parent block's id should be the grandparent block's id
+        // 父区块的 parent id 应指向祖父区块 id。
         let parent_block = BlockInfo::new(
             epoch,
             parent_round,
@@ -187,7 +188,7 @@ mod tests {
         let grandparent_qc = gen_test_certificate(
             std::slice::from_ref(signer),
             grandparent_block.clone(),
-            parent_of_grandparent, // Use proper parent instead of BlockInfo::empty()
+            parent_of_grandparent, // 使用真实父区块，避免 `BlockInfo::empty()` 掩盖校验条件。
             None,
         );
 
@@ -211,7 +212,7 @@ mod tests {
         OptProposalMsg::new(opt_block_data, sync_info)
     }
 
-    // ========== verify() Tests ==========
+    // ========== verify() 测试 ==========
 
     #[test]
     fn test_verify_success() {
@@ -238,7 +239,7 @@ mod tests {
         let signer = signers.first().unwrap();
         let proof_cache = ProofCache::new(1024);
 
-        // Test round too low
+        // round 过低应失败。
         let msg_round_1 = create_opt_proposal_msg(1, 1, signer);
         assert!(msg_round_1
             .verify(
@@ -252,7 +253,7 @@ mod tests {
             )
             .is_err());
 
-        // Test epoch mismatch
+        // epoch 不匹配应失败。
         let msg = create_opt_proposal_msg(3, 1, signer);
         let genesis_qc = certificate_for_genesis();
         let sync_info = SyncInfo::new(
@@ -265,7 +266,7 @@ mod tests {
             vec![],
             Payload::empty(false),
             signer.author(),
-            2, // Different epoch
+            2, // 不同 epoch。
             block_data.round(),
             block_data.timestamp_usecs(),
             block_data.parent().clone(),
@@ -284,7 +285,7 @@ mod tests {
             )
             .is_err());
 
-        // Test with timeout cert
+        // 携带 timeout certificate 应失败。
         let msg = create_opt_proposal_msg(3, 1, signer);
         let block_data = msg.take_block_data();
         let grandparent_qc = block_data.grandparent_qc().clone();

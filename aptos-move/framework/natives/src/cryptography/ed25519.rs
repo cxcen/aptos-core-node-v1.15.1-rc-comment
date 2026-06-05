@@ -1,6 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Ed25519 native。
+//!
+//! public key validate 会检查压缩 Edwards-Y 编码能否解压到曲线点，并拒绝 small-order
+//! 点（Ed25519 cofactor = 8）。signature verify strict 先按参数逆序弹出 message、
+//! public key、signature，再分段扣反序列化和 hash/verify gas。普通校验失败返回
+//! `false`；错误长度在特定 feature flag 关闭时保留历史 Move abort。
+
 #[cfg(feature = "testing")]
 use aptos_crypto::ed25519::{Ed25519PrivateKey, Ed25519PublicKey};
 #[cfg(feature = "testing")]
@@ -26,7 +33,7 @@ use std::{collections::VecDeque, convert::TryFrom};
 pub mod abort_codes {
     pub const E_WRONG_PUBKEY_SIZE: u64 = 1;
     pub const E_WRONG_SIGNATURE_SIZE: u64 = 2;
-    /// Equivalent to `std::errors::internal(1)` in Move.
+    /// 等价于 Move 中的 `std::errors::internal(1)`。
     pub const E_ED25519_SIGN_COMPUTATION_FAILED: u64 = 0x0A_0001;
 }
 
@@ -35,8 +42,7 @@ pub mod abort_codes {
  *
  *   gas cost: base_cost + per_pubkey_deserialize_cost +? per_pubkey_small_order_check
  *
- * where +? indicates that the expression stops evaluating there if the previous gas-charging step
- * failed
+ * 其中 +? 表示前一个 gas charge 失败时停止继续计费和计算。
  **************************************************************************************************/
 fn native_public_key_validate(
     context: &mut SafeNativeContext,
@@ -71,8 +77,8 @@ fn native_public_key_validate(
         },
     };
 
-    // This deserialization only performs point-on-curve checks, so we check for small subgroup below
-    // NOTE(Gas): O(1) cost: some arithmetic for converting to (X, Y, Z, T) coordinates
+    // 解压只保证点在曲线上；small subgroup 需要在下方单独检查。
+    // NOTE(Gas): O(1)，主要是转换到 (X, Y, Z, T) 坐标的常数成本。
     let point = match CompressedEdwardsY(key_bytes_slice).decompress() {
         Some(point) => point,
         None => {
@@ -80,9 +86,8 @@ fn native_public_key_validate(
         },
     };
 
-    // Check if the point lies on a small subgroup. This is required when using curves with a
-    // small cofactor (e.g., in Ed25519, cofactor = 8).
-    // NOTE(Gas): O(1) cost: multiplies the point by the cofactor
+    // Ed25519 cofactor 为 8，必须拒绝 small-order 点以避免小子群攻击。
+    // NOTE(Gas): O(1)，把点乘以 cofactor。
     context.charge(ED25519_PER_PUBKEY_SMALL_ORDER_CHECK * NumArgs::one())?;
     let valid = !point.is_small_order();
 
@@ -97,8 +102,7 @@ fn native_public_key_validate(
  *                            +? ( per_sig_strict_verify_cost + per_msg_hashing_base_cost
  *                                 + per_msg_byte_hashing_cost * |msg| ) )
  *
- * where +? indicates that the expression stops evaluating there if the previous gas-charging step
- * failed
+ * 其中 +? 表示前一个 gas charge 失败时停止继续计费和计算。
  **************************************************************************************************/
 fn native_signature_verify_strict(
     context: &mut SafeNativeContext,
@@ -132,7 +136,7 @@ fn native_signature_verify_strict(
         },
     };
 
-    // NOTE(Gas): hashing the message to the group and a size-2 multi-scalar multiplication
+    // NOTE(Gas): 包含消息哈希和 size-2 multi-scalar multiplication。
     let hash_then_verify_cost = ED25519_PER_SIG_STRICT_VERIFY * NumArgs::one()
         + ED25519_PER_MSG_HASHING_BASE * NumArgs::one()
         + ED25519_PER_MSG_BYTE_HASHING * NumBytes::new(msg.len() as u64);
@@ -154,7 +158,7 @@ pub struct GasParameters {
     pub per_sig_deserialize: InternalGasPerArg,
     pub per_sig_strict_verify: InternalGasPerArg,
     pub per_msg_hashing_base: InternalGasPerArg,
-    pub per_msg_byte_hashing: InternalGasPerByte, // signature verification involves signing |msg| bytes
+    pub per_msg_byte_hashing: InternalGasPerByte, // 验签成本随 |msg| 字节数增长。
 }
 
 pub fn make_all(

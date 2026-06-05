@@ -1,9 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines physical storage schema for consensus quorum certificate (of a block).
+//! 本模块定义 consensus quorum certificate（属于某个 block）的物理存储 schema。
 //!
-//! Serialized quorum certificate bytes identified by block_hash.
+//! key 是 QC certified block 的 `HashValue` 原始 32 字节，value 是 `QuorumCert` 的 BCS
+//! 序列化字节。恢复时该 CF 通常与 `BlockSchema` 一起全量扫描，用来重建未提交 block
+//! 的投票证书上下文；它不等同于 ledger 的 commit proof，也不跳过上层对 epoch、round、
+//! validator signatures 和 certified block id 的一致性检查。
 //! ```text
 //! |<---key---->|<----value--->|
 //! | block_hash |  QuorumCert  |

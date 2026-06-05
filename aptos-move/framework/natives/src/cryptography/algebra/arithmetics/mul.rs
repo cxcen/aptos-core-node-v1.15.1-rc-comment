@@ -22,6 +22,7 @@ pub fn mul_internal(
     mut args: VecDeque<Value>,
 ) -> SafeNativeResult<SmallVec<[Value; 1]>> {
     assert_eq!(1, ty_args.len());
+    // 只支持域/Fq12 乘法；群和 GT 的乘法语义通过 add/scalar_mul 等 native 暴露。
     let structure_opt = structure_from_ty_arg!(context, &ty_args[0]);
     abort_unless_arithmetics_enabled_for_structure!(context, structure_opt);
     match structure_opt {

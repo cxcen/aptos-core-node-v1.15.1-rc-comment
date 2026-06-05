@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 use std::{marker::PhantomData, string::FromUtf8Error};
 
 #[derive(Debug, Serialize, Deserialize)]
+/// `0x1::coin::CoinInfo<C>` Move 资源的 Rust 表示。
+///
+/// 类型参数 `C` 决定 Move type tag；供应量可能由独立 aggregator state key 存储，因此测试和
+/// 在 API/indexer 读取时需要同时保留 CoinInfo 与 aggregator 值的 BCS 兼容布局。
 pub struct CoinInfoResource<C: CoinType> {
     name: Vec<u8>,
     symbol: Vec<u8>,
@@ -51,17 +55,16 @@ impl<C: CoinType> CoinInfoResource<C> {
         &self.supply
     }
 
-    /// Returns a new CoinInfo instance. Aggregator that tracks supply is
-    /// initialized with random handle/key. This function is useful if we
-    /// want to add CoinInfo to the fake data store.
+    /// 返回新的 CoinInfo 实例。
+    ///
+    /// 跟踪供应量的 aggregator 会用随机 handle/key 初始化；向 fake data store 添加 CoinInfo 时可用。
     pub fn random(limit: u128) -> Self {
         let handle = AccountAddress::random();
         let key = AccountAddress::random();
         Self::new(handle, key, limit)
     }
 
-    /// Returns a new CoinInfo instance. This function is useful if we want to
-    /// add CoinInfo to the fake data store.
+    /// 返回新的 CoinInfo 实例；向 fake data store 添加 CoinInfo 时可用。
     pub fn new(handle: AccountAddress, key: AccountAddress, limit: u128) -> Self {
         let aggregator = OptionalAggregatorV1Resource {
             aggregator: Some(AggregatorV1Resource::new(handle, key, limit)),
@@ -86,11 +89,11 @@ impl<C: CoinType> CoinInfoResource<C> {
             .state_key()
     }
 
-    /// Returns a writeset corresponding to the creation of CoinInfo in Move.
-    /// This can be passed to data store for testing total supply.
+    /// 返回与 Move 中创建 CoinInfo 对应的 writeset。
+    /// 可传给 data store 以测试 total supply。
     pub fn to_writeset(&self, supply: u128) -> anyhow::Result<WriteSet> {
         let value_state_key = self.supply_aggregator_state_key();
-        // We store CoinInfo and aggregatable value separately.
+        // 这里将 CoinInfo 和 aggregatable value 分开存储。
         let write_set = vec![
             (
                 StateKey::resource_typed::<Self>(&C::coin_info_address())?,

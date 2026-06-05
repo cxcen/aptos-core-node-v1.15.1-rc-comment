@@ -1,6 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! Aptos framework native function 注册入口。
+//!
+//! 所有 native 都通过 `SafeNativeBuilder` 包装成 `SafeNativeResult<SmallVec<[Value; 1]>>`：
+//! 参数由各 native 从 `VecDeque<Value>` 尾部按 Move 调用参数的逆序弹出，gas 由
+//! `SafeNativeContext::charge` 在反序列化、读取和计算前后分段扣除。正常返回值放入
+//! `SmallVec`；Move 级失败用 `SafeNativeError::abort`/`abort_with_message`；VM 扩展
+//! 不变量破坏用 `InvariantViolation`；需要 VM 继续执行动态调用时返回
+//! `SafeNativeError::FunctionDispatch`。
+
 #![forbid(unsafe_code)]
 
 pub mod account;
@@ -36,12 +45,16 @@ use move_vm_runtime::native_functions::{make_table_from_iter, NativeFunctionTabl
 use std::io::Read;
 
 pub mod status {
-    // Failure in parsing a struct type tag
+    // 解析 struct type tag 失败。
     pub const NFE_EXPECTED_STRUCT_TYPE_TAG: u64 = 0x1;
-    // Failure in address parsing (likely no correct length)
+    // address 字节解析失败，通常是长度不正确。
     pub const NFE_UNABLE_TO_PARSE_ADDRESS: u64 = 0x2;
 }
 
+/// 构造 Aptos framework 下所有 Move native 的注册表。
+///
+/// `framework_addr` 决定 native 绑定到哪个 framework 地址；`inject_create_signer_for_gov_sim`
+/// 只在治理模拟场景额外暴露 signer 创建 native，不改变普通执行路径。
 pub fn all_natives(
     framework_addr: AccountAddress,
     builder: &SafeNativeBuilder,

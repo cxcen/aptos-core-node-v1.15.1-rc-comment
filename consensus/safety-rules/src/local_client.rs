@@ -18,9 +18,9 @@ use aptos_types::{
 };
 use std::sync::Arc;
 
-/// A local interface into SafetyRules. Constructed in such a way that the container / caller
-/// cannot distinguish this API from an actual client/server process without being exposed to
-/// the actual container instead the caller can access a Box<dyn TSafetyRules>.
+/// SafetyRules 的本地同进程接口。
+/// 调用方只拿到 Box<dyn TSafetyRules>，因此使用方式与远程 client 一致；区别是这里共享同一个
+/// SafetyRules 实例和进程信任边界，不提供额外的进程级隔离。
 pub struct LocalClient {
     internal: Arc<RwLock<SafetyRules>>,
 }

@@ -1,8 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module defines all the gas parameters for transactions, along with their initial values
-//! in the genesis and a mapping between the Rust representation and the on-chain gas schedule.
+//! 本模块定义 transaction 级 gas 参数，以及它们在 genesis 初始值和链上 gas schedule 中的映射。
+//!
+//! 这里的参数覆盖交易固有 execution gas、交易/事件/write set 的 IO gas、长期 storage fee、
+//! dependency gas 与各类 limit。外部 `GasUnit` 会通过 `gas_unit_scaling_factor` 转为
+//! `InternalGasUnit`，而 storage fee 先以 `Octa` 表达，再按用户的 gas unit price 折算成 gas。
 
 use crate::{
     gas_schedule::VMGasParameters,
@@ -26,36 +29,35 @@ crate::gas_schedule::macros::define_gas_parameters!(
     "txn",
     VMGasParameters => .txn,
     [
-        // The flat minimum amount of gas required for any transaction.
-        // Charged at the start of execution.
-        // It is variable to charge more for more expensive authenticators, e.g., keyless
+        // 任意 transaction 的固定最低 gas，执行开始时收取。
+        // 该值可与额外认证成本叠加，例如 keyless transaction 会再收取单独成本。
         [
             min_transaction_gas_units: InternalGas,
             "min_transaction_gas_units",
             27_600_000
         ],
-        // Any transaction over this size will be charged an additional amount per byte.
+        // transaction 大于该大小后，超过部分按 byte 追加 intrinsic gas。
         [
             large_transaction_cutoff: NumBytes,
             "large_transaction_cutoff",
             600
         ],
-        // The units of gas that to be charged per byte over the `large_transaction_cutoff` in addition to
-        // `min_transaction_gas_units` for transactions whose size exceeds `large_transaction_cutoff`.
+        // transaction size 超过 `large_transaction_cutoff` 时，每个额外 byte 在
+        // `min_transaction_gas_units` 之外追加的 gas 单价。
         [
             intrinsic_gas_per_byte: InternalGasPerByte,
             "intrinsic_gas_per_byte",
             11_580
         ],
-        // We want this number and `MAX_PRICE_PER_GAS_UNIT` to always satisfy the inequality that
+        // 该值必须与 `MAX_PRICE_PER_GAS_UNIT` 一起满足：
         // MAXIMUM_NUMBER_OF_GAS_UNITS * MAX_PRICE_PER_GAS_UNIT < min(u64::MAX, GasUnits<GasCarrier>::MAX)
         [
             maximum_number_of_gas_units: Gas,
             "maximum_number_of_gas_units",
             aptos_global_constants::MAX_GAS_AMOUNT
         ],
-        // The minimum gas price that a transaction can be submitted with.
-        // TODO(Gas): should probably change this to something > 0
+        // transaction 可提交的最低 gas unit price。
+        // TODO(Gas): 该值最终可能需要调整为大于 0。
         [
             min_price_per_gas_unit: FeePerGasUnit,
             "min_price_per_gas_unit",
@@ -64,10 +66,10 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [
             high_limit_txn_min_price_per_gas_unit: FeePerGasUnit,
             { RELEASE_V1_45.. => "high_limit_txn_min_price_per_gas_unit" },
-            // 10x of the min_price_per_gas_unit (100).
+            // `min_price_per_gas_unit` 当前生产值 100 的 10 倍。
             1000
         ],
-        // The maximum gas unit price that a transaction can be submitted with.
+        // transaction 可提交的最高 gas unit price。
         [
             max_price_per_gas_unit: FeePerGasUnit,
             "max_price_per_gas_unit",
@@ -88,34 +90,30 @@ crate::gas_schedule::macros::define_gas_parameters!(
             "gas_unit_scaling_factor",
             GAS_SCALING_FACTOR
         ],
-        // Gas Parameters for reading data from storage.
+        // 从 storage 读取 state 时使用的 IO gas 参数。
         [
             storage_io_per_state_slot_read: InternalGasPerArg,
             { 0..=9 => "load_data.base", 10.. => "storage_io_per_state_slot_read"},
-            // At the current mainnet scale, we should assume most levels of the (hexary) JMT nodes
-            // in cache, hence target charging 1-2 4k-sized pages for each read. Notice the cost
-            // of seeking for the leaf node is covered by the first page of the "value size fee"
-            // (storage_io_per_state_byte_read) defined below.
+            // 按当前 mainnet 规模，假设 hexary JMT 的大多数上层节点在 cache 中，因此每次 read
+            // 目标计入 1-2 个 4KB page。寻找 leaf node 的成本由下面的
+            // `storage_io_per_state_byte_read` 首个 page 覆盖。
             3_023_850,
         ],
         [
             storage_io_per_state_byte_read: InternalGasPerByte,
             { 0..=9 => "load_data.per_byte", 10.. => "storage_io_per_state_byte_read"},
-            // Notice in the latest IoPricing, bytes are charged at 4k intervals (even the smallest
-            // read will be charged for 4KB) to reflect the assumption that every roughly 4k bytes
-            // might require a separate random IO upon the FS.
+            // 在最新 IoPricing 中，read bytes 按 4KB 区间计费，即最小 read 也按 4KB 收费；
+            // 这反映了约每 4KB 可能触发一次文件系统 random IO 的假设。
             1510,
         ],
         [load_data_failure: InternalGas, "load_data.failure", 0],
-        // Gas parameters for writing data to storage.
+        // 写入 storage 时使用的 IO gas 参数；这些不是长期 storage fee。
         [
             storage_io_per_state_slot_write: InternalGasPerArg,
             { 0..=9 => "write_data.per_op", 10.. => "storage_io_per_state_slot_write"},
-            // The cost of writing down the upper level new JMT nodes are shared between transactions
-            // because we write down the JMT in batches, however the bottom levels will be specific
-            // to each transactions assuming they don't touch exactly the same leaves. It's fair to
-            // target roughly 1-2 full internal JMT nodes (about 0.5-1KB in total) worth of writes
-            // for each write op.
+            // 上层新增 JMT 节点通过 batch 写入，由多笔 transaction 分摊；底层节点通常由单笔
+            // transaction 独占，除非多笔交易触碰完全相同 leaf。每个 write op 计入约 1-2 个完整
+            // internal JMT node（合计约 0.5-1KB）的写入成本是较合理的目标。
             895_680,
         ],
         [
@@ -147,32 +145,32 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [
             legacy_free_write_bytes_quota: NumBytes,
             { 5.. => "free_write_bytes_quota" },
-            1024, // 1KB free per state write
+            1024, // 每次 state write 赠送 1KB 免费额度。
         ],
         [
             legacy_free_event_bytes_quota: NumBytes,
             { 7..=13 => "free_event_bytes_quota", 14.. => "legacy_free_event_bytes_quota" },
-            1024, // 1KB free event bytes per transaction
+            1024, // 每笔 transaction 的 event bytes 赠送 1KB 免费额度。
         ],
         [
             max_bytes_per_write_op: NumBytes,
             { 5.. => "max_bytes_per_write_op" },
-            1 << 20, // a single state item is 1MB max
+            1 << 20, // 单个 state item 最大 1MB。
         ],
         [
             max_bytes_all_write_ops_per_transaction: NumBytes,
             { 5.. => "max_bytes_all_write_ops_per_transaction" },
-            10 << 20, // all write ops from a single transaction are 10MB max
+            10 << 20, // 单笔 transaction 的全部 write op 最大 10MB。
         ],
         [
             max_bytes_per_event: NumBytes,
             { 5.. => "max_bytes_per_event" },
-            1 << 20, // a single event is 1MB max
+            1 << 20, // 单个 event 最大 1MB。
         ],
         [
             max_bytes_all_events_per_transaction: NumBytes,
             { 5.. => "max_bytes_all_events_per_transaction"},
-            10 << 20, // all events from a single transaction are 10MB max
+            10 << 20, // 单笔 transaction 的全部 event 最大 10MB。
         ],
         [
             max_write_ops_per_transaction: NumSlots,
@@ -187,7 +185,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [
             storage_fee_per_state_slot: FeePerSlot,
             { 14.. => "storage_fee_per_state_slot" },
-            // 8 million APT for 2 billion state slots
+            // 20 亿 state slot 对应 800 万 APT。
             400_000,
         ],
         [
@@ -198,7 +196,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [
             storage_fee_per_state_byte: FeePerByte,
             { 14.. => "storage_fee_per_state_byte" },
-            // 8 million APT for 2 TB state bytes
+            // 2 TB state bytes 对应 800 万 APT。
             400,
         ],
         [
@@ -214,7 +212,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [
             max_execution_gas: InternalGas,
             { 7.. => "max_execution_gas" },
-            9_200_000_000, // 92ms of execution at 100k gas per ms
+            9_200_000_000, // 按每 ms 100k gas 计算，约 92ms execution。
         ],
         [
             max_execution_gas_gov: InternalGas,
@@ -224,7 +222,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [
             max_io_gas: InternalGas,
             { 7.. => "max_io_gas" },
-            10_000_000_000, // 100ms of IO at 100k gas per ms
+            10_000_000_000, // 按每 ms 100k gas 计算，约 100ms IO。
         ],
         [
             max_io_gas_gov: InternalGas,
@@ -234,7 +232,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [
             max_storage_fee: Fee,
             { 7.. => "max_storage_fee" },
-            20_0000_0000, // 20 APT
+            20_0000_0000, // 20 APT。
         ],
         [
             max_storage_fee_gov: Fee,
@@ -289,14 +287,14 @@ crate::gas_schedule::macros::define_gas_parameters!(
         [
             encrypted_txn_decryption_base_cost: InternalGas,
             { RELEASE_V1_45.. => "encrypted_txn_decryption.base" },
-            // 120ms e2e decryption latency amortized over 32 txns * 100M internal gas/ms.
-            // The per-block max is 64 encrypted txns, so we assume a half-full block.
+            // 120ms 端到端解密延迟按 32 笔交易摊销，并按每 ms 100M internal gas 折算。
+            // 每个 block 最多 64 笔 encrypted transaction，因此这里假设半满 block。
             375_000_000,
         ],
         [
             encrypted_txn_min_price_per_gas_unit: FeePerGasUnit,
             { RELEASE_V1_45.. => "encrypted_txn_min_price_per_gas_unit" },
-            200,  // 2x the current min_price_per_gas_unit (100)
+            200,  // 当前 `min_price_per_gas_unit` 生产值 100 的 2 倍。
         ],
     ]
 );
@@ -304,8 +302,7 @@ crate::gas_schedule::macros::define_gas_parameters!(
 use gas_params::*;
 
 impl TransactionGasParameters {
-    // TODO(Gas): Right now we are relying on this to avoid div by zero errors when using the all-zero
-    //            gas parameters. See if there's a better way we can handle this.
+    // TODO(Gas): 当前依赖此兜底来避免全零 gas parameters 下出现除零错误；后续应评估更清晰的处理方式。
     pub fn scaling_factor(&self) -> GasScalingFactor {
         match u64::from(self.gas_unit_scaling_factor) {
             0 => 1.into(),
@@ -313,7 +310,10 @@ impl TransactionGasParameters {
         }
     }
 
-    /// Calculate the intrinsic gas for the transaction based upon its size in bytes.
+    /// 根据 transaction byte size 计算 intrinsic execution gas。
+    ///
+    /// 该表达式只覆盖交易大小相关的固定成本和超额 byte 成本，不包含 signature/keyless/encrypted
+    /// 等额外认证成本，也不包含后续 instruction、IO、storage fee 或 dependency gas。
     pub fn calculate_intrinsic_gas(
         &self,
         transaction_size: NumBytes,
@@ -337,15 +337,13 @@ mod tests {
     use super::*;
     use crate::InitialGasSchedule;
 
-    /// Encrypted transactions must pay at least 2x the base minimum gas unit price
-    /// to reflect their block priority. If governance raises `min_price_per_gas_unit`
-    /// without bumping `encrypted_txn_min_price_per_gas_unit` proportionally, the
-    /// encrypted premium collapses.
+    /// encrypted transaction 必须至少支付基础 minimum gas unit price 的 2 倍，以反映 block
+    /// priority。如果治理提高 `min_price_per_gas_unit`，却没有同步提高
+    /// `encrypted_txn_min_price_per_gas_unit`，encrypted premium 会失效。
     ///
-    /// In test builds `aptos_global_constants::GAS_UNIT_PRICE` is `0`, so comparing against
-    /// `TransactionGasParameters::initial().min_price_per_gas_unit` directly would make this
-    /// check trivially pass. Instead we simulate mainnet by overriding `min_price_per_gas_unit`
-    /// with its prod value (100) and verify the invariant.
+    /// test build 中 `aptos_global_constants::GAS_UNIT_PRICE` 为 `0`，直接比较
+    /// `TransactionGasParameters::initial().min_price_per_gas_unit` 会让检查无意义通过。
+    /// 因此这里用生产值 100 覆盖 `min_price_per_gas_unit` 来模拟 mainnet 并验证不变量。
     #[test]
     fn encrypted_min_price_is_at_least_2x_base_min_price() {
         const MAINNET_MIN_PRICE_PER_GAS_UNIT: u64 = 100;

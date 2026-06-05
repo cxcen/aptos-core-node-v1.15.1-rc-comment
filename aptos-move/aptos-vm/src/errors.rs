@@ -9,68 +9,68 @@ use aptos_vm_types::output::VMOutput;
 use move_binary_format::errors::VMError;
 use move_core_types::vm_status::{StatusCode, VMStatus};
 
-/// Error codes that can be emitted by the prologue. These have special significance to the VM when
-/// they are raised during the prologue.
-/// These errors are only expected from the module that is registered as the account module for the system.
-/// The prologue should not emit any other error codes or fail for any reason, doing so will result
-/// in the VM throwing an invariant violation
-// Auth key in transaction is invalid.
+/// prologue 允许抛出的错误码。
+///
+/// 这些错误码在 VM 中有特殊含义，只应由系统注册的 account module 在 prologue 阶段抛出。
+/// prologue 如果抛出其他错误码或以其他方式失败，VM 会把它视为已知 Move 函数违反不变量，
+/// 并转换为 invariant violation，而不是继续生成正常交易输出。
+// 交易里的认证 key 无效。
 pub const EBAD_ACCOUNT_AUTHENTICATION_KEY: u64 = 1001;
-// Transaction sequence number is too old.
+// 交易序列号过旧。
 pub const ESEQUENCE_NUMBER_TOO_OLD: u64 = 1002;
-// Transaction sequence number is too new.
+// 交易序列号过新。
 pub const ESEQUENCE_NUMBER_TOO_NEW: u64 = 1003;
-// Transaction sender's account does not exist.
+// 交易发送方账户不存在。
 pub const EACCOUNT_DOES_NOT_EXIST: u64 = 1004;
-// Insufficient balance (to pay for gas deposit).
+// 余额不足，无法支付 gas 押金。
 pub const ECANT_PAY_GAS_DEPOSIT: u64 = 1005;
-// Transaction expiration time exceeds block time.
+// 交易过期时间早于或等于区块时间。
 pub const ETRANSACTION_EXPIRED: u64 = 1006;
-// chain_id in transaction doesn't match the one on-chain.
+// 交易中的 chain_id 与链上 chain_id 不匹配。
 pub const EBAD_CHAIN_ID: u64 = 1007;
-// Transaction sequence number exceeds u64 max.
+// 交易序列号超过 u64 上限。
 pub const ESEQUENCE_NUMBER_TOO_BIG: u64 = 1008;
-// Counts of secondary keys and addresses don't match.
+// secondary key 数量与地址数量不匹配。
 pub const ESECONDARY_KEYS_ADDRESSES_COUNT_MISMATCH: u64 = 1009;
-// Gas payer account missing in gas payer tx
+// gas payer 交易缺少 gas payer 账户。
 pub const EGAS_PAYER_ACCOUNT_MISSING: u64 = 1010;
-// Insufficient balance to cover the required deposit.
+// 余额不足，无法覆盖必需押金。
 pub const EINSUFFICIENT_BALANCE_FOR_REQUIRED_DEPOSIT: u64 = 1011;
-// Nonce is already in the nonce history
+// nonce 已存在于 nonce history。
 pub const ENONCE_ALREADY_USED: u64 = 1012;
-// Transaction expiration time is too far in the future.
+// 交易过期时间距离当前区块时间过远。
 pub const ETRANSACTION_EXPIRATION_TOO_FAR_IN_FUTURE: u64 = 1013;
 
-// Specified account is not a multisig account.
+// 指定账户不是 multisig 账户。
 const EACCOUNT_NOT_MULTISIG: u64 = 2002;
-// Account executing this operation is not an owner of the multisig account.
+// 执行该操作的账户不是 multisig 账户 owner。
 const ENOT_MULTISIG_OWNER: u64 = 2003;
-// Multisig transaction with specified id cannot be found.
+// 找不到指定 id 的 multisig transaction。
 const EMULTISIG_TRANSACTION_NOT_FOUND: u64 = 2006;
-// Provided target function does not match the hash stored in the on-chain multisig transaction.
+// 提供的目标函数与链上 multisig transaction 存储的 hash 不匹配。
 const EMULTISIG_PAYLOAD_DOES_NOT_MATCH_HASH: u64 = 2008;
-// Multisig transaction has not received enough approvals to be executed.
+// multisig transaction 尚未获得足够 approval。
 const EMULTISIG_NOT_ENOUGH_APPROVALS: u64 = 2009;
-// Provided target function does not match the payload stored in the on-chain transaction.
+// 提供的目标函数与链上 transaction 存储的 payload 不匹配。
 const EPAYLOAD_DOES_NOT_MATCH: u64 = 2010;
 
-// Module error codes for transaction_limits.move (must match Move constants).
+// `transaction_limits.move` 的模块错误码，必须与 Move 常量保持一致。
 
-// No stake pool exists at the specified address.
+// 指定地址不存在 stake pool。
 const ESTAKE_POOL_NOT_FOUND: u64 = 1;
-// Sender is not the owner of the specified stake pool.
+// 发送方不是指定 stake pool 的 owner。
 const ENOT_STAKE_POOL_OWNER: u64 = 2;
-// Sender is not the delegated voter of the specified stake pool.
+// 发送方不是指定 stake pool 的 delegated voter。
 const ENOT_DELEGATED_VOTER: u64 = 3;
-// No delegation pool exists at the specified address.
+// 指定地址不存在 delegation pool。
 const EDELEGATION_POOL_NOT_FOUND: u64 = 4;
-// Sender's committed stake is insufficient for the requested multiplier tier.
+// 发送方已锁定 stake 不足以满足请求的 multiplier tier。
 const EINSUFFICIENT_STAKE: u64 = 5;
-// Multiplier must be > 100 (> 1x).
+// multiplier 必须大于 100，即大于 1x。
 const EINVALID_MULTIPLIER: u64 = 7;
-// Requested multiplier is not available in any configured tier.
+// 请求的 multiplier 不存在于任何已配置 tier。
 const EMULTIPLIER_NOT_AVAILABLE: u64 = 8;
-// Stake pool is not in the current-epoch validator set.
+// stake pool 不在当前 epoch 的 validator set 中。
 const EPOOL_NOT_IN_VALIDATOR_SET: u64 = 9;
 
 const INVALID_ARGUMENT: u8 = 0x1;
@@ -85,9 +85,10 @@ fn error_split(code: u64) -> (u8, u64) {
     (category, reason)
 }
 
-/// Converts particular Move abort codes to specific validation error codes for the prologue
-/// Any non-abort non-execution code is considered an invariant violation, specifically
-/// `UNEXPECTED_ERROR_FROM_KNOWN_MOVE_FUNCTION`
+/// 将 prologue 中的特定 Move abort code 转换成交易校验状态码。
+///
+/// 非 abort 且非正常执行的状态都被视为已知 Move 函数违反不变量，并映射为
+/// `UNEXPECTED_ERROR_FROM_KNOWN_MOVE_FUNCTION`。这里仅做错误归类，不会提交或修改状态。
 pub fn convert_prologue_error(
     error: VMError,
     log_context: &AdapterLogSchema,
@@ -139,8 +140,7 @@ pub fn convert_prologue_error(
             message,
         } if !APTOS_TRANSACTION_VALIDATION.is_account_module_abort(&location) => {
             let new_major_status = match error_split(code) {
-                // TODO: Update these after adding the appropriate error codes into StatusCode
-                // in the Move repo.
+                // TODO：Move repo 增加对应 `StatusCode` 后更新这些映射。
                 (INVALID_STATE, EACCOUNT_NOT_MULTISIG) => StatusCode::ACCOUNT_NOT_MULTISIG,
                 (PERMISSION_DENIED, ENOT_MULTISIG_OWNER) => StatusCode::NOT_MULTISIG_OWNER,
                 (NOT_FOUND, EMULTISIG_TRANSACTION_NOT_FOUND) => {
@@ -179,23 +179,23 @@ pub fn convert_prologue_error(
             message,
         } => {
             let new_major_status = match error_split(code) {
-                // Invalid authentication key
+                // 认证 key 无效。
                 (INVALID_ARGUMENT, EBAD_ACCOUNT_AUTHENTICATION_KEY) => StatusCode::INVALID_AUTH_KEY,
-                // Sequence number too old
+                // 序列号过旧。
                 (INVALID_ARGUMENT, ESEQUENCE_NUMBER_TOO_OLD) => StatusCode::SEQUENCE_NUMBER_TOO_OLD,
-                // Sequence number too new
+                // 序列号过新。
                 (INVALID_ARGUMENT, ESEQUENCE_NUMBER_TOO_NEW) => StatusCode::SEQUENCE_NUMBER_TOO_NEW,
-                // Sequence number too new
+                // 发送方账户不存在。
                 (INVALID_ARGUMENT, EACCOUNT_DOES_NOT_EXIST) => {
                     StatusCode::SENDING_ACCOUNT_DOES_NOT_EXIST
                 },
-                // Can't pay for transaction gas deposit/fee
+                // 无法支付交易 gas 押金或费用。
                 (INVALID_ARGUMENT, ECANT_PAY_GAS_DEPOSIT) => {
                     StatusCode::INSUFFICIENT_BALANCE_FOR_TRANSACTION_FEE
                 },
                 (INVALID_ARGUMENT, ETRANSACTION_EXPIRED) => StatusCode::TRANSACTION_EXPIRED,
                 (INVALID_ARGUMENT, EBAD_CHAIN_ID) => StatusCode::BAD_CHAIN_ID,
-                // Sequence number will overflow
+                // 序列号递增会溢出。
                 (LIMIT_EXCEEDED, ESEQUENCE_NUMBER_TOO_BIG) => StatusCode::SEQUENCE_NUMBER_TOO_BIG,
                 (INVALID_ARGUMENT, ESECONDARY_KEYS_ADDRESSES_COUNT_MISMATCH) => {
                     StatusCode::SECONDARY_KEYS_ADDRESSES_COUNT_MISMATCH
@@ -229,7 +229,7 @@ pub fn convert_prologue_error(
             };
             VMStatus::error(new_major_status, None)
         },
-        // Speculative errors are returned for caller to handle.
+        // 推测执行错误返回给调用方处理；这里不能把它误归类为普通 prologue 失败。
         e @ VMStatus::Error {
             status_code:
                 StatusCode::SPECULATIVE_EXECUTION_ABORT_ERROR
@@ -248,9 +248,10 @@ pub fn convert_prologue_error(
     })
 }
 
-/// Checks for only Move aborts or successful execution.
-/// Any other errors are mapped to the invariant violation
-/// `UNEXPECTED_ERROR_FROM_KNOWN_MOVE_FUNCTION`
+/// 只接受 epilogue 的 Move abort 或成功执行。
+///
+/// 其他错误都会映射成 `UNEXPECTED_ERROR_FROM_KNOWN_MOVE_FUNCTION`，因为 epilogue 是 VM
+/// 已知入口，异常失败说明 Move/VM 边界不变量被破坏。转换结果仍只是交易输出状态。
 pub fn convert_epilogue_error(
     error: VMError,
     log_context: &AdapterLogSchema,
@@ -305,7 +306,7 @@ pub fn convert_epilogue_error(
                 )
             },
         },
-        // Speculative errors are returned for caller to handle.
+        // 推测执行错误返回给调用方处理。
         e @ VMStatus::Error {
             status_code:
                 StatusCode::SPECULATIVE_EXECUTION_ABORT_ERROR
@@ -324,9 +325,10 @@ pub fn convert_epilogue_error(
     })
 }
 
-/// Checks for only successful execution
-/// Any errors are mapped to the invariant violation
-/// `UNEXPECTED_ERROR_FROM_KNOWN_MOVE_FUNCTION`
+/// 只接受成功执行。
+///
+/// 任何错误都会映射成 `UNEXPECTED_ERROR_FROM_KNOWN_MOVE_FUNCTION` 这类不变量错误；
+/// 推测执行错误例外，会返回给调用方等待重试或最终输出处理。
 pub fn expect_only_successful_execution(
     error: VMError,
     function_name: &str,
@@ -335,7 +337,7 @@ pub fn expect_only_successful_execution(
     let status = error.into_vm_status();
     Err(match status {
         VMStatus::Executed => VMStatus::Executed,
-        // Speculative errors are returned for caller to handle.
+        // 推测执行错误返回给调用方处理。
         e @ VMStatus::Error {
             status_code:
                 StatusCode::SPECULATIVE_EXECUTION_ABORT_ERROR
@@ -343,8 +345,8 @@ pub fn expect_only_successful_execution(
             ..
         } => e,
         status => {
-            // Only trigger a warning here as some errors could be a result of the speculative parallel execution.
-            // We will report the errors after we obtained the final transaction output in update_counters_for_processed_chunk
+            // 这里只发 warning，因为部分错误可能来自推测并行执行。
+            // 获取最终交易输出后，`update_counters_for_processed_chunk` 会再上报错误。
             let err_msg = format!(
                 "[aptos_vm] Unexpected error from known Move function, '{}'. Error: {:?}",
                 function_name, status

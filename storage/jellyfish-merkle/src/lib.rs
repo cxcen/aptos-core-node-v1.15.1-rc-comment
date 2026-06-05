@@ -3,21 +3,17 @@
 
 #![forbid(unsafe_code)]
 
-//! This module implements [`JellyfishMerkleTree`] backed by storage module. The tree itself doesn't
-//! persist anything, but realizes the logic of R/W only. The write path will produce all the
-//! intermediate results in a batch for storage layer to commit and the read path will return
-//! results directly.
-//! The public APIs are only [`new`], [`batch_put_value_set_for_shard`], [`get_with_proof`], and
-//! [`get_shard_persisted_versions`]. After each put with a `value_set` based on a known version,
-//! the tree will return a new root hash with a [`TreeUpdateBatch`] containing all the new nodes
-//! and indices of stale nodes.
+//! 本模块实现由存储层支撑的 [`JellyfishMerkleTree`]。
 //!
-//! A Jellyfish Merkle Tree itself logically is a 256-bit sparse Merkle tree with an optimization
-//! that any subtree containing 0 or 1 leaf node will be replaced by that leaf node or a placeholder
-//! node with default hash value. With this optimization we can save CPU by avoiding hashing on
-//! many sparse levels in the tree. Physically, the tree is structurally similar to the modified
-//! Patricia Merkle tree of Ethereum but with some modifications. A standard Jellyfish Merkle tree
-//! will look like the following figure:
+//! JMT 本身只负责读写逻辑，不直接持久化数据。写路径基于某个已知版本和一批 value 更新，
+//! 计算新 root hash，并返回包含新节点和 stale node 索引的 [`TreeUpdateBatch`]；由 AptosDB
+//! 在同一提交批次中落盘。读路径通过 [`TreeReader`] 按 `NodeKey` 取节点，并返回 value
+//! 或 proof。
+//!
+//! 逻辑上，JMT 是 256-bit sparse Merkle tree；包含 0 或 1 个叶子的子树会被压缩为空占位符
+//! 或单个 leaf，避免在大量稀疏层级上重复哈希。物理结构接近 Patricia Merkle tree，但
+//! 没有 extension node；`InternalNode` 每层表示一个 nibble 分叉，最多 16 个 child。
+//! 一个标准 JMT 形态如下：
 //!
 //! ```text
 //!                                    .──────────────────────.
@@ -51,14 +47,12 @@
 //!  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )  )
 //! (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (  (
 //! ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■  ■
-//! ■: the [`Value`] type this tree stores.
+//! ■：此树存储的 [`Value`] 类型。
 //! ```
 //!
-//! A Jellyfish Merkle Tree consists of [`InternalNode`] and [`LeafNode`]. [`InternalNode`] is like
-//! branch node in ethereum patricia merkle with 16 children to represent a 4-level binary tree and
-//! [`LeafNode`] is similar to that in patricia merkle too. In the above figure, each `bell` in the
-//! jellyfish is an [`InternalNode`] while each tentacle is a [`LeafNode`]. It is noted that
-//! Jellyfish merkle doesn't have a counterpart for `extension` node of ethereum patricia merkle.
+//! JMT 由 [`InternalNode`] 和 [`LeafNode`] 组成。`InternalNode` 用 16 个 child 压缩四层
+//! 二叉分支；`LeafNode` 保存完整 key 和 value index。删除或覆盖旧节点时，写路径会把
+//! 被替换节点加入 stale index，后续由 pruner 在安全版本窗口外删除。
 //!
 //! [`JellyfishMerkleTree`]: struct.JellyfishMerkleTree.html
 //! [`new`]: struct.JellyfishMerkleTree.html#method.new
@@ -110,34 +104,33 @@ use std::{
 
 const MAX_PARALLELIZABLE_DEPTH: usize = 2;
 
-// Assumes 16 shards here.
+// 这里假定状态树按 16 个 shard 划分，shard id 对应 root 下第一层 nibble。
 const MIN_LEAF_DEPTH: usize = 1;
 
-/// `TreeReader` defines the interface between
-/// [`JellyfishMerkleTree`](struct.JellyfishMerkleTree.html)
-/// and underlying storage holding nodes.
+/// JMT 与底层节点存储之间的读取接口。
 pub trait TreeReader<K> {
-    /// Gets node given a node key. Returns error if the node does not exist.
+    /// 按 `NodeKey` 读取节点；节点不存在时返回错误。
     fn get_node(&self, node_key: &NodeKey) -> Result<Node<K>> {
         self.get_node_with_tag(node_key, "unknown")
     }
 
-    /// Gets node given a node key. Returns error if the node does not exist.
+    /// 按 `NodeKey` 读取节点，并把 `tag` 传给存储层用于观测和错误上下文。
     fn get_node_with_tag(&self, node_key: &NodeKey, tag: &str) -> Result<Node<K>> {
         self.get_node_option(node_key, tag)?
             .ok_or_else(|| AptosDbError::NotFound(format!("Missing node at {:?}.", node_key)))
     }
 
-    /// Gets node given a node key. Returns `None` if the node does not exist.
+    /// 按 `NodeKey` 读取节点；节点不存在时返回 `None`。
     fn get_node_option(&self, node_key: &NodeKey, tag: &str) -> Result<Option<Node<K>>>;
 
-    /// Gets the rightmost leaf at a version. Note that this assumes we are in the process of
-    /// restoring the tree and all nodes are at the same version.
+    /// 读取某版本的最右叶子。
+    ///
+    /// 该接口只用于 restore，前提是恢复中的节点都写在同一版本下。
     fn get_rightmost_leaf(&self, version: Version) -> Result<Option<(NodeKey, LeafNode<K>)>>;
 }
 
 pub trait TreeWriter<K>: Send + Sync {
-    /// Writes a node batch into storage.
+    /// 把一个节点批次写入底层存储。
     fn write_node_batch(&self, node_batch: &HashMap<NodeKey, Node<K>>) -> Result<()>;
 }
 
@@ -145,7 +138,7 @@ pub trait Key: Clone + Serialize + DeserializeOwned + Send + Sync + 'static {
     fn key_size(&self) -> usize;
 }
 
-/// `Value` defines the types of data that can be stored in a Jellyfish Merkle tree.
+/// `Value` 定义可存入 Jellyfish Merkle tree 的数据类型。
 pub trait Value: Clone + CryptoHash + Serialize + DeserializeOwned + Send + Sync {
     fn value_size(&self) -> usize;
 }
@@ -178,7 +171,7 @@ impl Value for StateValue {
 #[cfg(any(test, feature = "fuzzing"))]
 impl TestKey for StateKey {}
 
-/// Node batch that will be written into db atomically with other batches.
+/// 将与其他 DB batch 一起原子写入的 JMT 节点批次。
 pub type NodeBatch<K> = HashMap<NodeKey, Node<K>>;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -189,21 +182,20 @@ pub struct NodeStats {
     pub stale_leaves: usize,
 }
 
-/// Indicates a node becomes stale since `stale_since_version`.
+/// 表示某个节点从 `stale_since_version` 开始变为 stale。
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct StaleNodeIndex {
-    /// The version since when the node is overwritten and becomes stale.
+    /// 节点被覆盖并开始 stale 的版本。
     pub stale_since_version: Version,
-    /// The [`NodeKey`](node_type/struct.NodeKey.html) identifying the node associated with this
-    /// record.
+    /// 指向实际 stale 节点的 [`NodeKey`](node_type/struct.NodeKey.html)。
     pub node_key: NodeKey,
 }
 
-/// This is a wrapper of [`NodeBatch`](type.NodeBatch.html),
-/// [`StaleNodeIndexBatch`](type.StaleNodeIndexBatch.html) and some stats of nodes that represents
-/// the incremental updates of a tree and pruning indices after applying a write set,
-/// which is a vector of `hashed_account_address` and `new_value` pairs.
+/// 一次 JMT 更新产生的节点和 pruning 索引。
+///
+/// 写路径按 shard 组织新增节点和 stale node index；AptosDB 负责把这些内容与 state value、
+/// accumulator 等其他 schema 放进同一提交边界。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TreeUpdateBatch<K> {
     pub node_batch: Vec<Vec<(NodeKey, Node<K>)>>,
@@ -248,9 +240,9 @@ where
     }
 }
 
-/// An iterator that iterates the index range (inclusive) of each different nibble at given
-/// `nibble_idx` of all the keys in a sorted key-value pairs which have the identical HashValue
-/// prefix (up to nibble_idx).
+/// 对已排序 key-value pairs 中所有 keys，在给定 `nibble_idx` 处每个不同 nibble 的索引范围
+/// （含边界）进行迭代。
+/// 这些 keys 拥有相同的 HashValue 前缀（直到 nibble_idx）。
 struct NibbleRangeIterator<'a, K> {
     sorted_kvs: &'a [(HashValue, K)],
     nibble_idx: usize,
@@ -276,7 +268,7 @@ impl<K> std::iter::Iterator for NibbleRangeIterator<'_, K> {
         if self.pos < self.sorted_kvs.len() {
             let cur_nibble: u8 = self.sorted_kvs[left].0.nibble(self.nibble_idx);
             let (mut i, mut j) = (left, self.sorted_kvs.len() - 1);
-            // Find the last index of the cur_nibble.
+            // 查找 cur_nibble 的最后一个索引。
             while i < j {
                 let mid = j - (j - i) / 2;
                 if self.sorted_kvs[mid].0.nibble(self.nibble_idx) > cur_nibble {
@@ -293,7 +285,7 @@ impl<K> std::iter::Iterator for NibbleRangeIterator<'_, K> {
     }
 }
 
-/// The Jellyfish Merkle tree data structure. See [`crate`] for description.
+/// Jellyfish Merkle tree 数据结构。描述见 [`crate`]。
 pub struct JellyfishMerkleTree<'a, R, K> {
     reader: &'a R,
     phantom_value: PhantomData<K>,
@@ -304,7 +296,7 @@ where
     R: 'a + TreeReader<K> + Sync,
     K: Key,
 {
-    /// Creates a `JellyfishMerkleTree` backed by the given [`TreeReader`](trait.TreeReader.html).
+    /// 创建由给定 [`TreeReader`](trait.TreeReader.html) 支撑的 `JellyfishMerkleTree`。
     pub fn new(reader: &'a R) -> Self {
         Self {
             reader,
@@ -312,10 +304,9 @@ where
         }
     }
 
-    /// For each value set:
-    /// Returns the new nodes and values in a batch after applying `value_set`. For
-    /// example, if after transaction `T_i` the committed state of tree in the persistent storage
-    /// looks like the following structure:
+    /// 针对每个 value set：
+    /// 应用 `value_set` 后，返回一个批次中的新 nodes 和 values。例如，如果事务 `T_i` 之后，
+    /// 持久化存储中 tree 的已提交状态如下：
     ///
     /// ```text
     ///              S_i
@@ -326,13 +317,12 @@ where
     ///         o           x
     ///        / \
     ///       A   B
-    ///        storage (disk)
+    ///        storage（磁盘）
     /// ```
     ///
-    /// where `A` and `B` denote the states of two adjacent accounts, and `x` is a sibling subtree
-    /// of the path from root to A and B in the tree. Then a `value_set` produced by the next
-    /// transaction `T_{i+1}` modifies other accounts `C` and `D` exist in the subtree under `x`, a
-    /// new partial tree will be constructed in memory and the structure will be:
+    /// 其中 `A` 和 `B` 表示两个相邻账户的状态，`x` 是 tree 中从 root 到 A/B 路径的 sibling
+    /// subtree。随后，下一个事务 `T_{i+1}` 产生的 `value_set` 修改了 `x` 下 subtree 中存在的
+    /// 其他账户 `C` 和 `D`，此时会在内存中构造新的 partial tree，结构如下：
     ///
     /// ```text
     ///                 S_i      |      S_{i+1}
@@ -344,18 +334,17 @@ where
     ///           o<-------------+-               / \
     ///          / \             |               C   D
     ///         A   B            |
-    ///           storage (disk) |    cache (memory)
+    ///           storage（磁盘）|    cache（内存）
     /// ```
     ///
-    /// With this design, we are able to query the global state in persistent storage and
-    /// generate the proposed tree delta based on a specific root hash and `value_set`. For
-    /// example, if we want to execute another transaction `T_{i+1}'`, we can use the tree `S_i` in
-    /// storage and apply the `value_set` of transaction `T_{i+1}`. Then if the storage commits
-    /// the returned batch, the state `S_{i+1}` is ready to be read from the tree by calling
-    /// [`get_with_proof`](struct.JellyfishMerkleTree.html#method.get_with_proof). Anything inside
-    /// the batch is not reachable from public interfaces before being committed.
+    /// 有了这种设计，可以查询持久化存储中的全局状态，并基于指定 root hash 和 `value_set`
+    /// 生成提议的 tree delta。例如，如果要执行另一个事务 `T_{i+1}'`，可以使用 storage 中的
+    /// tree `S_i` 并应用事务 `T_{i+1}` 的 `value_set`。之后，如果 storage 提交返回的 batch，
+    /// 状态 `S_{i+1}` 就可通过调用
+    /// [`get_with_proof`](struct.JellyfishMerkleTree.html#method.get_with_proof) 从 tree 中读取。
+    /// batch 内的任何内容在提交前都无法通过 public interfaces 访问。
     ///
-    /// Assumes 16 shards in total here.
+    /// 这里假设总共有 16 个 shards。
     pub fn batch_put_value_set_for_shard(
         &self,
         shard_id: u8,
@@ -373,9 +362,9 @@ where
             .into_iter()
             .collect::<Vec<_>>();
 
-        // We currently assume 16 shards in total, therefore the nibble path for the shard root
-        // contains exact 1 nibble which is the shard id. `shard_id << 4` here is to put the shard
-        // id as the first nibble of the first byte.
+        // 当前假设总共有 16 个 shards，因此 shard root 的 nibble path 正好包含 1 个 nibble，
+        // 即 shard id。这里的 `shard_id << 4` 用于把 shard id 放到第一个 byte 的第一个
+        // nibble 中。
         let shard_root_nibble_path = NibblePath::new_odd(vec![shard_id << 4]);
         let shard_root_node_key = NodeKey::new(version, shard_root_nibble_path.clone());
 
@@ -412,7 +401,7 @@ where
         Ok((shard_root_node, shard_batch))
     }
 
-    /// Assumes 16 shards here, top levels only contain root node.
+    /// 这里假设有 16 个 shards，top levels 只包含 root node。
     pub fn put_top_levels_nodes(
         &self,
         shard_root_nodes: Vec<Node<K>>,
@@ -456,8 +445,8 @@ where
         Ok((root_hash, leaf_count, tree_update_batch))
     }
 
-    /// Returns the node versions of the root of each shard, or None if the shard is empty.
-    /// Assumes 16 shards here.
+    /// 返回每个 shard root 的 node versions；如果 shard 为空则返回 None。
+    /// 这里假设有 16 个 shards。
     pub fn get_shard_persisted_versions(
         &self,
         root_persisted_version: Option<Version>,
@@ -506,8 +495,8 @@ where
 
         match node_opt {
             Some(Node::Internal(internal_node)) => {
-                // There is a small possibility that the old internal node is intact.
-                // Traverse all the path touched by `kvs` from this internal node.
+                // 旧 internal node 有较小概率仍保持不变。
+                // 从这个 internal node 遍历所有被 `kvs` 触及的路径。
                 let range_iter = NibbleRangeIterator::new(kvs, depth);
                 let new_child_nodes_or_deletes: Vec<_> = if depth <= MAX_PARALLELIZABLE_DEPTH {
                     range_iter
@@ -567,17 +556,17 @@ where
                     .collect();
 
                 if children.is_empty() {
-                    // all children are deleted
+                    // 所有 children 都已删除。
                     return Ok(None);
                 }
 
                 if children.len() == 1 {
-                    // only one child left, could be a leaf node that we need to push up one level.
+                    // 只剩一个 child；它可能是需要上提一层的 leaf node。
                     let only_child = children.first().unwrap();
                     match only_child {
                         EitherOrBoth::Left((nibble, old_child)) => {
                             if old_child.is_leaf() {
-                                // it's an old leaf
+                                // 这是旧 leaf。
                                 let child_key =
                                     node_key.gen_child_node_key(old_child.version, **nibble);
                                 let node = self.reader.get_node_with_tag(&child_key, "commit")?;
@@ -590,7 +579,7 @@ where
                             let new_node =
                                 new_node.as_ref().expect("Deletion already filtered out.");
                             if new_node.is_leaf() {
-                                // it's a new leaf
+                                // 这是新 leaf。
                                 return Ok(Some(new_node.clone()));
                             }
                         },
@@ -599,9 +588,9 @@ where
 
                 let children = children.into_iter().map(|old_or_new| {
                     match old_or_new {
-                        // an old child
+                        // 旧 child。
                         EitherOrBoth::Left((nibble, old_child)) => (*nibble, old_child.clone()),
-                        // a new or updated child
+                        // 新增或已更新的 child。
                         EitherOrBoth::Right((nibble, new_node))
                         | EitherOrBoth::Both((_, _), (nibble, new_node)) => {
                             let new_node =
@@ -704,7 +693,7 @@ where
         Ok((root_hash, tree_update_batch))
     }
 
-    /// Returns the value (if applicable) and the corresponding merkle proof.
+    /// 返回 value（如果适用）及其对应的 merkle proof。
     pub fn get_with_proof(
         &self,
         key: HashValue,
@@ -720,14 +709,13 @@ where
         version: Version,
         target_root_depth: usize,
     ) -> Result<(Option<(HashValue, (K, Version))>, SparseMerkleProofExt)> {
-        // Empty tree just returns proof with no sibling hash.
+        // 空树只返回不含 sibling hash 的 proof。
         let mut next_node_key = NodeKey::new_empty_path(version);
         let mut out_siblings = Vec::with_capacity(8); // reduces reallocation
         let nibble_path = NibblePath::new_even(key.to_vec());
         let mut nibble_iter = nibble_path.nibbles();
 
-        // We limit the number of loops here deliberately to avoid potential cyclic graph bugs
-        // in the tree structure.
+        // 这里有意限制循环次数，避免树结构中潜在的循环图 bug。
         for nibble_depth in 0..=ROOT_NIBBLE_HEIGHT {
             let next_node = self
                 .reader
@@ -742,8 +730,8 @@ where
             match next_node {
                 Node::Internal(internal_node) => {
                     if internal_node.leaf_count() == 1 {
-                        // Logically this node should be a leaf node, it got pushed down for
-                        // sharding, skip the siblings.
+                        // 逻辑上这个节点应是 leaf node；它因 sharding 被下推，
+                        // 因此跳过 siblings。
                         let (only_child_nibble, Child { version, .. }) =
                             internal_node.children_sorted().next().unwrap();
                         next_node_key =
@@ -797,7 +785,7 @@ where
         db_other_bail!("Jellyfish Merkle tree has cyclic graph inside.");
     }
 
-    /// Gets the proof that shows a list of keys up to `rightmost_key_to_prove` exist at `version`.
+    /// 获取证明：直到 `rightmost_key_to_prove` 为止的一组 keys 在 `version` 存在。
     pub fn get_range_proof(
         &self,
         rightmost_key_to_prove: HashValue,
@@ -811,7 +799,7 @@ where
             .iter()
             .zip(rightmost_key_to_prove.iter_bits())
             .filter_map(|(sibling, bit)| {
-                // We only need to keep the siblings on the right.
+                // 只需要保留右侧 siblings。
                 if !bit {
                     Some(*sibling)
                 } else {
@@ -879,7 +867,7 @@ where
     }
 }
 
-/// Get the node hash from the cache if cache is provided, otherwise (for test only) compute it.
+/// 如果提供了 cache，就从 cache 取 node hash；否则（仅测试用）现场计算。
 fn get_hash<K>(
     node_key: &NodeKey,
     node: &Node<K>,
@@ -915,12 +903,12 @@ where
     if kvs.len() == 1 {
         if let (key, Some((value_hash, state_key))) = kvs[0] {
             if depth >= MIN_LEAF_DEPTH {
-                // Only create leaf node when it is in the shard.
+                // 仅当节点位于 shard 中时才创建 leaf node。
                 let new_leaf_node = Node::new_leaf(key, *value_hash, (state_key.clone(), version));
                 return Ok(Some(new_leaf_node));
             }
         } else {
-            // Deletion, returns empty tree.
+            // 删除操作返回空树。
             return Ok(None);
         }
     }
@@ -1055,7 +1043,7 @@ trait NibbleExt {
 }
 
 impl NibbleExt for HashValue {
-    /// Returns the `index`-th nibble.
+    /// 返回第 `index` 个 nibble。
     fn get_nibble(&self, index: usize) -> Nibble {
         Nibble::from(
             if index.is_multiple_of(2) {
@@ -1066,7 +1054,7 @@ impl NibbleExt for HashValue {
         )
     }
 
-    /// Returns the length of common prefix of `self` and `other` in nibbles.
+    /// 返回 `self` 与 `other` 的公共前缀长度，单位为 nibbles。
     fn common_prefix_nibbles_len(&self, other: HashValue) -> usize {
         self.common_prefix_bits_len(other) / 4
     }

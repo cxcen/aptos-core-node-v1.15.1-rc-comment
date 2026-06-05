@@ -9,6 +9,11 @@ use dashmap::DashSet;
 use rayon::prelude::*;
 use std::collections::HashMap;
 
+/// secret share 入站校验器。
+///
+/// optimistic 模式下，未进入 pessimistic set 的 author 只做结构校验，完整密码学校验延后到聚合失败
+/// 或 `evict_bad_shares`；pessimistic 模式或已作恶 author 会在入站时完整验证。
+/// 结构校验始终执行，因为 player id 和 share vector 长度直接影响重构索引安全。
 pub struct SecretShareVerifier {
     config: SecretShareConfig,
     optimistic: bool,
@@ -39,9 +44,8 @@ impl SecretShareVerifier {
     fn verify_structural(&self, share: &SecretShare) -> anyhow::Result<()> {
         let author = share.author();
         let index = self.config.get_id(author)?;
-        // The Player id embedded in the share must match the author's validator index.
-        // Without this check a malicious validator could declare any player id, leading
-        // to incorrect reconstruction or out-of-bounds access during aggregation.
+        // share 内嵌的 Player id 必须等于 author 的 validator index；否则恶意 validator 可声明
+        // 任意 player id，导致重构错误或聚合阶段越界。
         ensure!(
             share.share.0.id == index,
             "Player id {} does not match expected index {} for author {}",
@@ -49,9 +53,7 @@ impl SecretShareVerifier {
             index,
             author
         );
-        // The number of sub-shares must equal the author's weight. Without this check a
-        // malicious validator could cause `get_virtual_player` to be called with an
-        // out-of-range index during reconstruction and crash the node.
+        // 子 share 数量必须等于 author 权重；否则重构时可能用越界 virtual player 索引导致节点崩溃。
         let expected_weight = self.config.get_peer_weight(author)? as usize;
         ensure!(
             share.share.1.len() == expected_weight,
@@ -70,10 +72,8 @@ impl SecretShareVerifier {
             share.author(),
             sender
         );
-        // Structural validation runs on both branches: the pessimistic crypto
-        // verify does not bind share.share.0.id to the author's validator
-        // index, so an author could otherwise smuggle a mismatched player id
-        // past verification and poison Lagrange interpolation downstream.
+        // 两条路径都执行结构校验：完整密码学校验并不绑定 share.share.0.id 与 author 的 validator
+        // index，否则 author 可夹带不匹配 player id 污染后续 Lagrange 插值。
         self.verify_structural(share)?;
         if self.should_verify_optimistically(share.author()) {
             Ok(())
@@ -82,12 +82,10 @@ impl SecretShareVerifier {
         }
     }
 
-    /// Individually verify all shares and remove any that fail cryptographic
-    /// verification.  Bad authors are added to the pessimistic set so future
-    /// shares from them are fully verified on ingress.
+    /// 对聚合候选 share 逐个执行完整密码学校验，并移除失败项。
     ///
-    /// When `optimistic` is false, all shares were already fully verified on
-    /// ingress, so this is a no-op.
+    /// 被移除 author 会进入 pessimistic set，之后入站 share 必须完整验证。若 optimistic 关闭，
+    /// 入站阶段已经完整验证，本函数无额外工作。
     pub fn evict_bad_shares(&self, shares: &mut HashMap<Author, SecretShare>) {
         if !self.optimistic {
             return;

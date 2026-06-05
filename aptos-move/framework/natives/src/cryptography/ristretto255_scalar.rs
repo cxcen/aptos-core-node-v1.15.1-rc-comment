@@ -25,7 +25,7 @@ use std::{
 };
 
 #[cfg(feature = "testing")]
-/// This is a test-only native that charges zero gas. It is only exported in testing mode.
+/// 仅测试模式导出的 native，不收取 gas。
 pub(crate) fn native_scalar_random(
     _context: &mut SafeNativeContext,
     _ty_args: &[Type],
@@ -36,8 +36,8 @@ pub(crate) fn native_scalar_random(
 
     let mut rng = thread_rng();
 
-    // We do this manually due to curve25519-dalek-ng's `Scalar::random` being incompatible with our
-    // `rand-0.7.3` dependency
+    // 手动生成 64 字节随机数，因为 curve25519-dalek-ng 的 `Scalar::random`
+    // 与本 crate 使用的 `rand-0.7.3` 依赖不兼容。
     let mut scalar_bytes = [0u8; 64];
     rng.fill_bytes(&mut scalar_bytes);
 
@@ -54,6 +54,7 @@ pub(crate) fn native_scalar_is_canonical(
     safely_assert_eq!(_ty_args.len(), 0);
     safely_assert_eq!(arguments.len(), 1);
 
+    // 参数顺序：Move 传入一个 `vector<u8>`；先按固定成本计费，再检查是否为 32 字节规范标量编码。
     context.charge(RISTRETTO255_SCALAR_IS_CANONICAL * NumArgs::one())?;
 
     let bytes = safely_pop_arg!(arguments, Vec<u8>);
@@ -70,7 +71,7 @@ pub(crate) fn native_scalar_is_canonical(
 
     let s = Scalar::from_canonical_bytes(bytes_slice);
 
-    // TODO: Speed up this implementation using bit testing on 'bytes'?
+    // TODO：可以直接在 `bytes` 上做 bit 检查来加速吗？
     Ok(smallvec![Value::bool(s.is_some())])
 }
 
@@ -82,15 +83,16 @@ pub(crate) fn native_scalar_invert(
     safely_assert_eq!(_ty_args.len(), 0);
     safely_assert_eq!(arguments.len(), 1);
 
+    // 输入必须是 Move 层已经确认过的规范标量字节；解析失败属于 invariant violation。
     context.charge(RISTRETTO255_SCALAR_INVERT * NumArgs::one())?;
 
     let s = pop_scalar_from_bytes(&mut arguments)?;
 
-    // Invert and return
+    // 求逆并返回规范 32 字节编码；零标量的求逆语义沿用 curve25519-dalek。
     Ok(smallvec![Value::vector_u8(s.invert().to_bytes().to_vec())])
 }
 
-// NOTE: This was supposed to be more clearly named with *_sha2_512_*.
+// 注意：这个 native 名称本应更明确地带上 *_sha2_512_*。
 pub(crate) fn native_scalar_from_sha512(
     context: &mut SafeNativeContext,
     _ty_args: &[Type],
@@ -101,6 +103,7 @@ pub(crate) fn native_scalar_from_sha512(
 
     let bytes = safely_pop_arg!(arguments, Vec<u8>);
 
+    // 先弹出任意长度消息，以消息长度计 SHA-512 per-byte gas，再从 hash 输出归约到标量。
     context.charge(
         RISTRETTO255_SCALAR_UNIFORM_FROM_64_BYTES * NumArgs::one()
             + RISTRETTO255_SHA512_PER_HASH * NumArgs::one()
@@ -120,6 +123,7 @@ pub(crate) fn native_scalar_mul(
     safely_assert_eq!(_ty_args.len(), 0);
     safely_assert_eq!(arguments.len(), 2);
 
+    // `VecDeque` 弹栈顺序与 Move 实参相反：先弹右操作数 b，再弹左操作数 a。
     context.charge(RISTRETTO255_SCALAR_MUL * NumArgs::one())?;
 
     let b = pop_scalar_from_bytes(&mut arguments)?;
@@ -138,6 +142,7 @@ pub(crate) fn native_scalar_add(
     safely_assert_eq!(_ty_args.len(), 0);
     safely_assert_eq!(arguments.len(), 2);
 
+    // `VecDeque` 弹栈顺序与 Move 实参相反：先弹 b，再弹 a，返回 a + b。
     context.charge(RISTRETTO255_SCALAR_ADD * NumArgs::one())?;
 
     let b = pop_scalar_from_bytes(&mut arguments)?;
@@ -156,6 +161,7 @@ pub(crate) fn native_scalar_sub(
     safely_assert_eq!(_ty_args.len(), 0);
     safely_assert_eq!(arguments.len(), 2);
 
+    // `VecDeque` 弹栈顺序与 Move 实参相反：先弹 b，再弹 a，返回 a - b。
     context.charge(RISTRETTO255_SCALAR_SUB * NumArgs::one())?;
 
     let b = pop_scalar_from_bytes(&mut arguments)?;
@@ -174,6 +180,7 @@ pub(crate) fn native_scalar_neg(
     safely_assert_eq!(_ty_args.len(), 0);
     safely_assert_eq!(arguments.len(), 1);
 
+    // 单参数 native：先解析规范标量字节，再按固定成本计费并返回 -a。
     let a = pop_scalar_from_bytes(&mut arguments)?;
 
     context.charge(RISTRETTO255_SCALAR_NEG * NumArgs::one())?;
@@ -191,6 +198,7 @@ pub(crate) fn native_scalar_from_u64(
     safely_assert_eq!(_ty_args.len(), 0);
     safely_assert_eq!(arguments.len(), 1);
 
+    // u64 到标量的转换总是合法，结果按群阶取规范编码。
     let num = safely_pop_arg!(arguments, u64);
 
     context.charge(RISTRETTO255_SCALAR_FROM_U64 * NumArgs::one())?;
@@ -208,6 +216,7 @@ pub(crate) fn native_scalar_from_u128(
     safely_assert_eq!(_ty_args.len(), 0);
     safely_assert_eq!(arguments.len(), 1);
 
+    // u128 到标量的转换总是合法，结果按群阶取规范编码。
     let num = safely_pop_arg!(arguments, u128);
 
     context.charge(RISTRETTO255_SCALAR_FROM_U128 * NumArgs::one())?;
@@ -225,6 +234,7 @@ pub(crate) fn native_scalar_reduced_from_32_bytes(
     safely_assert_eq!(_ty_args.len(), 0);
     safely_assert_eq!(arguments.len(), 1);
 
+    // 输入必须恰好 32 字节；长度错误表示 Move 包装层违反 native 前置条件。
     let bytes_slice = pop_32_byte_slice(&mut arguments)?;
 
     context.charge(RISTRETTO255_SCALAR_REDUCED_FROM_32_BYTES * NumArgs::one())?;
@@ -242,6 +252,7 @@ pub(crate) fn native_scalar_uniform_from_64_bytes(
     safely_assert_eq!(_ty_args.len(), 0);
     safely_assert_eq!(args.len(), 1);
 
+    // 输入必须恰好 64 字节均匀字节串；长度错误按 invariant violation 处理。
     let bytes_slice = pop_64_byte_slice(&mut args)?;
 
     context.charge(RISTRETTO255_SCALAR_UNIFORM_FROM_64_BYTES * NumArgs::one())?;

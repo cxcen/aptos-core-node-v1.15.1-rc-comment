@@ -1,8 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module implements the functionality to restore a `JellyfishMerkleTree` from small chunks
-//! of states.
+//! 本模块实现按小批 state chunk 恢复 `JellyfishMerkleTree` 的流程。
+//!
+//! restore 要求输入 state key hash 严格递增，并用 range proof 与期望 root hash 验证已经
+//! 接收的前缀。恢复过程中只把已经“冻结”的左侧子树写入存储，最右侧路径保留在
+//! `partial_nodes` 中等待后续 chunk。崩溃重启时可通过同版本最右叶子重建这些 partial
+//! node，继续从上次边界恢复。
 
 use crate::{
     node_type::{
@@ -46,15 +50,15 @@ static IO_POOL: Lazy<rayon::ThreadPool> = Lazy::new(|| {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ChildInfo<K> {
-    /// This child is an internal node. The hash of the internal node is stored here if it is
-    /// known, otherwise it is `None`. In the process of restoring a tree, we will only know the
-    /// hash of an internal node after we see all the keys that share the same prefix.
+    /// internal child；如果该子树已经冻结则记录 hash，否则为 `None`。
+    ///
+    /// restore 只有在看到同一前缀下所有 key 后，才能确定 internal node 的最终 hash。
     Internal {
         hash: Option<HashValue>,
         leaf_count: Option<usize>,
     },
 
-    /// This child is a leaf node.
+    /// leaf child，包含完整 key hash 和 value index。
     Leaf(LeafNode<K>),
 }
 
@@ -62,7 +66,7 @@ impl<K> ChildInfo<K>
 where
     K: crate::Key + CryptoHash,
 {
-    /// Converts `self` to a child, assuming the hash is known if it's an internal node.
+    /// 转为可写入 internal node 的 child，要求 internal child 的 hash 和 leaf_count 已确定。
     fn into_child(self, version: Version) -> Child {
         match self {
             Self::Internal { hash, leaf_count } => Child::new(
@@ -79,11 +83,10 @@ where
 
 #[derive(Clone, Debug)]
 struct InternalInfo<K> {
-    /// The node key of this internal node.
+    /// 该 partial internal node 的 `NodeKey`。
     node_key: NodeKey,
 
-    /// The existing children. Every time a child appears, the corresponding position will be set
-    /// to `Some`.
+    /// 已知 child 集合；某个 nibble 出现后，对应位置会设为 `Some`。
     children: [Option<ChildInfo<K>>; 16],
 }
 
@@ -91,7 +94,7 @@ impl<K> InternalInfo<K>
 where
     K: crate::Key + CryptoHash,
 {
-    /// Creates an empty internal node with no children.
+    /// 创建没有任何 child 的 partial internal node。
     fn new_empty(node_key: NodeKey) -> Self {
         Self {
             node_key,
@@ -103,8 +106,7 @@ where
         self.children[index] = Some(child_info);
     }
 
-    /// Converts `self` to an internal node, assuming all of its children are already known and
-    /// fully initialized.
+    /// 转为完整 `InternalNode`，前提是所有 child 都已冻结并填好 hash/leaf_count。
     fn into_internal_node(mut self, version: Version) -> (NodeKey, InternalNode) {
         let mut children = Vec::with_capacity(self.children.len());
 
@@ -124,16 +126,16 @@ where
 }
 
 pub struct JellyfishMerkleRestore<K> {
-    /// The underlying storage.
+    /// 写入恢复节点的底层存储。
     store: Arc<dyn TreeWriter<K>>,
 
-    /// The version of the tree we are restoring.
+    /// 正在恢复的目标版本；本次 restore 写入的所有节点都使用该版本。
     version: Version,
 
-    /// The nodes we have partially restored. Each `partial_nodes[i-1]` is the parent of
-    /// `partial_nodes[i]`. If a node `partial_nodes[i-1]` has multiple children, only the
-    /// rightmost known child will appear here as `partial_nodes[i]`, because any other children on
-    /// the left would have been frozen.
+    /// 尚未冻结的最右路径 partial node。
+    ///
+    /// `partial_nodes[i-1]` 是 `partial_nodes[i]` 的父节点。由于输入 key 从左到右递增，
+    /// 父节点中除最右已知 child 外的左侧 child 都可以冻结并写入 `frozen_nodes`。
     ///
     /// At any point in time, the structure looks like the following:
     ///
@@ -162,20 +164,19 @@ pub struct JellyfishMerkleRestore<K> {
     /// be removed from `partial_nodes`.
     partial_nodes: Vec<InternalInfo<K>>,
 
-    /// The nodes that have been fully restored and are ready to be written to storage.
+    /// 已完整恢复、可写入存储的节点集合。
     frozen_nodes: HashMap<NodeKey, Node<K>>,
 
-    /// The most recently added leaf. This is used to ensure the keys come in increasing
-    /// order and do proof verification.
+    /// 最近加入的 leaf，用于保证 chunk 之间 key 严格递增，并参与 proof 验证。
     previous_leaf: Option<LeafNode<K>>,
 
-    /// The number of keys we have received since the most recent restart.
+    /// 最近一次启动后已接收的 key 数量。
     num_keys_received: u64,
 
-    /// When the restoration process finishes, we expect the tree to have this root hash.
+    /// restore 完成时期望得到的 root hash。
     expected_root_hash: HashValue,
 
-    /// Already finished, deem all chunks overlap.
+    /// restore 已完成；后续 chunk 都会被视为重叠输入并忽略。
     finished: bool,
 
     async_commit: bool,
@@ -205,8 +206,7 @@ where
             );
             (true, vec![], None)
         } else if let Some((node_key, leaf_node)) = tree_reader.get_rightmost_leaf(version)? {
-            // If the system crashed in the middle of the previous restoration attempt, we need
-            // to recover the partial nodes to the state right before the crash.
+            // 上次 restore 中途崩溃时，通过最右叶子恢复崩溃前的 partial node 边界。
             (
                 false,
                 Self::recover_partial_nodes(tree_reader.as_ref(), version, node_key)?,
@@ -262,8 +262,10 @@ where
         }
     }
 
-    /// Recovers partial nodes from storage. We do this by looking at all the ancestors of the
-    /// rightmost leaf. The ones do not exist in storage are the partial nodes.
+    /// 从存储中恢复 partial node。
+    ///
+    /// restore 只会写入已经冻结的左侧子树；最右叶子的祖先中，尚未落盘的部分就是需要重建的
+    /// partial node。
     fn recover_partial_nodes(
         store: &dyn TreeReader<K>,
         version: Version,
@@ -275,21 +277,15 @@ where
              successfully.",
         );
 
-        // Start from the parent of the rightmost leaf. If this internal node exists in storage, it
-        // is not a partial node. Go to the parent node and repeat until we see a node that does
-        // not exist. This node and all its ancestors will be the partial nodes.
+        // 从最右叶子的父节点向上查找；已存在于存储的节点说明已经冻结，不属于 partial。
         let mut node_key = rightmost_leaf_node_key.gen_parent_node_key();
         while store.get_node_option(&node_key, "restore")?.is_some() {
             node_key = node_key.gen_parent_node_key();
         }
 
-        // Next we reconstruct all the partial nodes up to the root node, starting from the bottom.
-        // For all of them, we scan all its possible child positions and see if there is one at
-        // each position. If the node is not the bottom one, there is additionally a partial node
-        // child at the position `previous_child_index`.
+        // 从底向上重建 partial node，并扫描每个可能 child 位置恢复已冻结 child。
         let mut partial_nodes = vec![];
-        // Initialize `previous_child_index` to `None` for the first iteration of the loop so the
-        // code below treats it differently.
+        // 第一轮没有更低层 partial child，因此用 `None` 区分底层节点。
         let mut previous_child_index = None;
 
         loop {
@@ -310,10 +306,8 @@ where
                 }
             }
 
-            // If this is not the lowest partial node, it will have a partial node child at
-            // `previous_child_index`. Set the hash of this child to `None` because it is a
-            // partial node and we do not know its hash yet. For the lowest partial node, we just
-            // find all its known children from storage in the loop above.
+            // 非底层 partial node 在 `previous_child_index` 处还有一个未冻结 child，
+            // 其 hash/leaf_count 只有后续冻结时才能确定。
             if let Some(index) = previous_child_index {
                 internal_info.set_child(index, ChildInfo::Internal {
                     hash: None,
@@ -333,9 +327,10 @@ where
         Ok(partial_nodes)
     }
 
-    /// Restores a chunk of states. This function will verify that the given chunk is correct
-    /// using the proof and root hash, then write things to storage. If the chunk is invalid, an
-    /// error will be returned and nothing will be written to storage.
+    /// 恢复一个 state chunk。
+    ///
+    /// 先用 range proof 和期望 root hash 校验 chunk，再把冻结节点写入存储。chunk 无效时返回
+    /// 错误，并且不会提交本 chunk 生成的冻结节点。
     pub fn add_chunk_impl(
         &mut self,
         chunk: Vec<(&K, HashValue)>,
@@ -345,9 +340,10 @@ where
         self.commit_chunk()
     }
 
-    /// Verifies a chunk and stages frozen nodes in memory; call [`Self::commit_chunk`] to
-    /// flush. On error, in-memory state is partially updated — abort the restore rather
-    /// than calling again.
+    /// 校验一个 chunk 并把冻结节点暂存在内存中。
+    ///
+    /// 调用方随后必须调用 [`Self::commit_chunk`] 写入。若这里返回错误，内存状态可能已经
+    /// 部分推进，应该放弃本次 restore，而不是继续追加 chunk。
     pub fn verify_chunk(
         &mut self,
         mut chunk: Vec<(&K, HashValue)>,
@@ -399,13 +395,14 @@ where
             self.num_keys_received += 1;
         }
 
-        // Verify what we have added so far is all correct.
+        // 校验目前已添加的内容是否都正确。
         self.verify(proof)?;
         Ok(())
     }
 
-    /// Flushes frozen nodes staged by [`Self::verify_chunk`]. With async commit, awaits the
-    /// previous write before spawning the new one.
+    /// 写入 [`Self::verify_chunk`] 暂存的冻结节点。
+    ///
+    /// 异步提交模式下，会先等待上一批写入完成，再把当前批次交给后台线程池。
     pub fn commit_chunk(&mut self) -> Result<()> {
         if self.finished || self.frozen_nodes.is_empty() {
             return Ok(());
@@ -432,7 +429,7 @@ where
         Ok(())
     }
 
-    /// Restores one state.
+    /// 将一个 state 插入当前 partial path。
     fn add_one(&mut self, new_key: &K, new_value_hash: HashValue) {
         let new_hashed_key = new_key.hash();
         let nibble_path = NibblePath::new_even(new_hashed_key.to_vec());
@@ -444,8 +441,8 @@ where
             assert!(i < self.partial_nodes.len());
             match self.partial_nodes[i].children[child_index] {
                 Some(ref child_info) => {
-                    // If there exists an internal node at this position, we just continue the loop
-                    // with the next nibble. Here we deal with the leaf case.
+                    // 如果该位置存在 internal node，则继续处理下一个 nibble。
+                    // 这里处理 leaf 情况。
                     if let ChildInfo::Leaf(node) = child_info {
                         assert_eq!(
                             i,
@@ -466,11 +463,10 @@ where
                     }
                 },
                 None => {
-                    // This means that we are going to put a leaf in this position. For all the
-                    // descendants on the left, they are now frozen.
+                    // 这表示即将在该位置放入一个 leaf；其左侧的所有 descendants 现在都被冻结。
                     self.freeze(i + 1);
 
-                    // Mark this position as a leaf child.
+                    // 将该位置标记为 leaf child。
                     self.partial_nodes[i].set_child(
                         child_index,
                         ChildInfo::Leaf(LeafNode::new(
@@ -501,8 +497,8 @@ where
     ) {
         let num_existing_partial_nodes = self.partial_nodes.len();
 
-        // The node at this position becomes an internal node. Since we may insert more nodes at
-        // this position in the future, we do not know its hash yet.
+        // 该位置的节点变成 internal node。由于未来可能继续在这里插入更多节点，
+        // 现在还不知道它的 hash。
         self.partial_nodes[num_existing_partial_nodes - 1].set_child(
             child_index,
             ChildInfo::Internal {
@@ -511,8 +507,8 @@ where
             },
         );
 
-        // Next we build the new internal nodes from top to bottom. All these internal node except
-        // the bottom one will now have a single internal node child.
+        // 接下来从上到下构造新的 internal nodes。除最底层节点外，
+        // 这些 internal node 目前都只有一个 internal node child。
         let new_hashed_key = CryptoHash::hash(new_key);
         let common_prefix_len = existing_leaf
             .account_key()
@@ -530,12 +526,12 @@ where
             self.partial_nodes.push(internal_info);
         }
 
-        // The last internal node will have two leaf node children.
+        // 最后一个 internal node 会有两个 leaf node children。
         let visited_nibbles = remaining_nibbles.visited_nibbles().collect();
         let new_node_key = NodeKey::new(self.version, visited_nibbles);
         let mut internal_info = InternalInfo::new_empty(new_node_key);
 
-        // Next we put the existing leaf as a child of this internal node.
+        // 接下来把已有 leaf 作为该 internal node 的 child。
         let existing_child_index = existing_leaf.account_key().get_nibble(common_prefix_len);
         internal_info.set_child(
             u8::from(existing_child_index) as usize,
@@ -573,10 +569,10 @@ where
         self.freeze_internal_nodes(num_remaining_partial_nodes);
     }
 
-    /// Freezes the previously added leaf node. It should always be the rightmost leaf node on the
-    /// lowest level, inserted in the previous `add_one` call.
+    /// 冻结先前添加的 leaf node。
+    /// 它应始终是最低层最右侧的 leaf node，由上一次 `add_one` 调用插入。
     fn freeze_previous_leaf(&mut self) {
-        // If this is the very first key, there is no previous leaf to freeze.
+        // 如果这是第一个 key，则没有先前 leaf 需要冻结。
         if self.num_keys_received == 0 {
             return;
         }
@@ -603,22 +599,20 @@ where
         }
     }
 
-    /// Freeze extra internal nodes. Only `num_remaining_nodes` partial internal nodes will be kept
-    /// and the ones on the lower level will be frozen.
+    /// 冻结额外的 internal nodes。
+    /// 只保留 `num_remaining_nodes` 个 partial internal nodes，更低层的节点会被冻结。
     fn freeze_internal_nodes(&mut self, num_remaining_nodes: usize) {
         while self.partial_nodes.len() > num_remaining_nodes {
             let last_node = self.partial_nodes.pop().expect("This node must exist.");
             let (node_key, internal_node) = last_node.into_internal_node(self.version);
-            // Keep the hash of this node before moving it into `frozen_nodes`, so we can update
-            // its parent later.
+            // 在把该节点移入 `frozen_nodes` 前保留它的 hash，以便后续更新其 parent。
             let node_hash = internal_node.hash();
             let node_leaf_count = internal_node.leaf_count();
             self.frozen_nodes.insert(node_key, internal_node.into());
 
-            // Now that we have computed the hash of the internal node above, we will also update
-            // its parent unless it is root node.
+            // 既然已经计算出上面 internal node 的 hash，也更新它的 parent，除非它是 root node。
             if let Some(parent_node) = self.partial_nodes.last_mut() {
-                // This internal node must be the rightmost child of its parent at the moment.
+                // 该 internal node 目前必须是其 parent 最右侧的 child。
                 let rightmost_child_index = parent_node
                     .children
                     .iter()
@@ -641,9 +635,8 @@ where
         }
     }
 
-    /// Verifies that all states that have been added so far (from the leftmost one to
-    /// `self.previous_leaf`) are correct, i.e., we are able to construct `self.expected_root_hash`
-    /// by combining all existing states and `proof`.
+    /// 校验目前已添加的所有状态（从最左侧状态到 `self.previous_leaf`）是否正确。
+    /// 换言之，应能组合所有已有状态和 `proof` 构造出 `self.expected_root_hash`。
     #[allow(clippy::collapsible_if)]
     fn verify(&self, proof: SparseMerkleRangeProof) -> Result<()> {
         let previous_leaf = self
@@ -652,19 +645,16 @@ where
             .expect("The previous leaf must exist.");
 
         let previous_key = previous_leaf.account_key();
-        // If we have all siblings on the path from root to `previous_key`, we should be able to
-        // compute the root hash. The siblings on the right are already in the proof. Now we
-        // compute the siblings on the left side, which represent all the states that have ever
-        // been added.
+        // 如果拥有从 root 到 `previous_key` 路径上的所有 siblings，就应能计算 root hash。
+        // 右侧 siblings 已经在 proof 中；这里计算左侧 siblings，它们表示所有已添加过的状态。
         let mut left_siblings = vec![];
 
-        // The following process might add some extra placeholder siblings on the left, but it is
-        // nontrivial to determine when the loop should stop. So instead we just add these
-        // siblings for now and get rid of them in the next step.
+        // 下面的过程可能在左侧加入一些额外 placeholder siblings，但判断循环何时停止并不简单。
+        // 因此先加入这些 siblings，再在下一步移除它们。
         let mut num_visited_right_siblings = 0;
         for (i, bit) in previous_key.iter_bits().enumerate() {
             if bit {
-                // This node is a right child and there should be a sibling on the left.
+                // 该节点是右 child，左侧应存在一个 sibling。
                 let sibling = if i >= self.partial_nodes.len() * 4 {
                     *SPARSE_MERKLE_PLACEHOLDER_HASH
                 } else {
@@ -676,7 +666,7 @@ where
                 };
                 left_siblings.push(sibling);
             } else {
-                // This node is a left child and there should be a sibling on the right.
+                // 该节点是左 child，右侧应存在一个 sibling。
                 num_visited_right_siblings += 1;
             }
         }
@@ -685,8 +675,8 @@ where
             "Too many right siblings in the proof.",
         );
 
-        // Now we remove any extra placeholder siblings at the bottom. We keep removing the last
-        // sibling if 1) it's a placeholder 2) it's a sibling on the left.
+        // 现在移除底部额外的 placeholder siblings。
+        // 如果最后一个 sibling 既是 placeholder，又位于左侧，就持续移除。
         for bit in previous_key.iter_bits().rev() {
             if bit {
                 if *left_siblings.last().expect("This sibling must exist.")
@@ -703,10 +693,10 @@ where
             }
         }
 
-        // Left siblings must use the same ordering as the right siblings in the proof
+        // left siblings 必须使用与 proof 中 right siblings 相同的顺序。
         left_siblings.reverse();
 
-        // Verify the proof now that we have all the siblings
+        // 已经拥有全部 siblings，现在校验 proof。
         proof
             .verify(
                 self.expected_root_hash,
@@ -716,7 +706,7 @@ where
             .map_err(Into::into)
     }
 
-    /// Computes the sibling on the left for the `n`-th child.
+    /// 计算第 `n` 个 child 左侧的 sibling。
     fn compute_left_sibling(partial_node: &InternalInfo<K>, n: Nibble, height: u8) -> HashValue {
         assert!(height < 4);
         let width = 1usize << height;
@@ -724,7 +714,7 @@ where
         Self::compute_left_sibling_impl(&partial_node.children[start..start + width]).0
     }
 
-    /// Returns the hash for given portion of the subtree and whether this part is a leaf node.
+    /// 返回 subtree 指定部分的 hash，以及该部分是否为 leaf node。
     fn compute_left_sibling_impl(children: &[Option<ChildInfo<K>>]) -> (HashValue, bool) {
         assert!(!children.is_empty());
 

@@ -19,15 +19,15 @@ use std::{
     fmt::{Display, Formatter},
 };
 
-/// This structure contains all the information necessary to construct a signature
-/// on the equivalent of a AptosBFT v4 timeout message.
+/// 构造 AptosBFT v4 等价 timeout 签名所需的数据。
+/// 签名覆盖 epoch、timeout round 和投票者看到的最高 QC round。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TwoChainTimeout {
-    /// Epoch number corresponds to the set of validators that are active for this round.
+    /// 当前 round 所属 epoch，对应活跃 validator set。
     epoch: u64,
-    /// The consensus protocol executes proposals (blocks) in rounds, which monotonically increase per epoch.
+    /// 共识 round，在单个 epoch 内单调递增。
     round: Round,
-    /// The highest quorum cert the signer has seen.
+    /// 签名者在 timeout 时看到的最高 QC。
     quorum_cert: QuorumCert,
 }
 
@@ -93,8 +93,8 @@ impl Display for TwoChainTimeout {
     }
 }
 
-/// Validators sign this structure that allows the TwoChainTimeoutCertificate to store a round number
-/// instead of a quorum cert per validator in the signatures field.
+/// 验证者实际签名的 timeout 表示。
+/// 证书只需为每个签名者记录其 `hqc_round`，而不必在签名集合里重复存储完整 QC。
 #[derive(Serialize, Deserialize, Debug, CryptoHasher, BCSCryptoHash)]
 pub struct TimeoutSigningRepr {
     pub epoch: u64,
@@ -102,9 +102,9 @@ pub struct TimeoutSigningRepr {
     pub hqc_round: Round,
 }
 
-/// TimeoutCertificate is a proof that 2f+1 participants in epoch i
-/// have voted in round r and we can now move to round r+1. AptosBFT v4 requires signature to sign on
-/// the TimeoutSigningRepr and carry the TimeoutWithHighestQC with highest quorum cert among 2f+1.
+/// `TwoChainTimeoutCertificate` 证明 epoch i 中至少 2f+1 投票权的验证者在 round r 超时，
+/// 因而协议可以推进到 r+1。
+/// AptosBFT v4 要求签名覆盖 `TimeoutSigningRepr`，证书本体携带这些签名者中最高的 QC。
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub struct TwoChainTimeoutCertificate {
     timeout: TwoChainTimeout,
@@ -124,7 +124,7 @@ impl Display for TwoChainTimeoutCertificate {
 }
 
 impl TwoChainTimeoutCertificate {
-    /// Creates new TimeoutCertificate
+    /// 创建空的 timeout certificate，随后通过聚合部分签名填充签名集合。
     pub fn new(timeout: TwoChainTimeout) -> Self {
         Self {
             timeout,
@@ -132,15 +132,15 @@ impl TwoChainTimeoutCertificate {
         }
     }
 
-    /// Verifies the signatures for each validator, the signature is on the TimeoutSigningRepr where the
-    /// hqc_round is in the signature map.
-    /// We verify the following:
-    /// 1. the highest quorum cert is valid
-    /// 2. all signatures are properly formed (timeout.epoch, timeout.round, round)
-    /// 3. timeout.hqc_round == max(signed round)
+    /// 校验每个验证者在 `TimeoutSigningRepr` 上的签名。
+    /// `hqc_round` 从签名集合旁路保存的 round map 中恢复。
+    /// 校验内容包括：
+    /// 1. 证书携带的最高 QC 有效。
+    /// 2. 所有签名都覆盖一致的 `(timeout.epoch, timeout.round, hqc_round)` 结构。
+    /// 3. `timeout.hqc_round == max(signed hqc_round)`。
     pub fn verify(&self, validators: &ValidatorVerifier) -> anyhow::Result<()> {
         let hqc_round = self.timeout.hqc_round();
-        // Verify the highest timeout validity.
+        // 校验证书携带的最高 timeout/QC 本身有效。
         let (timeout_result, sig_result) = rayon::join(
             || self.timeout.verify(validators),
             || {
@@ -182,17 +182,17 @@ impl TwoChainTimeoutCertificate {
         Ok(())
     }
 
-    /// The epoch of the timeout.
+    /// timeout 所属 epoch。
     pub fn epoch(&self) -> u64 {
         self.timeout.epoch()
     }
 
-    /// The round of the timeout.
+    /// timeout 所属 round。
     pub fn round(&self) -> Round {
         self.timeout.round()
     }
 
-    /// The highest hqc round of the 2f+1 participants
+    /// 2f+1 参与者中最高的 HQC round。
     pub fn highest_hqc_round(&self) -> Round {
         self.timeout.hqc_round()
     }
@@ -202,8 +202,8 @@ impl TwoChainTimeoutCertificate {
     }
 }
 
-/// Contains two chain timeout with partial signatures from the validators. This is only used during
-/// signature aggregation and does not go through the wire.
+/// 携带验证者部分签名的 2-chain timeout 聚合状态。
+/// 该结构只在本地聚合签名时使用，不通过网络发送。
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct TwoChainTimeoutWithPartialSignatures {
     timeout: TwoChainTimeout,
@@ -218,27 +218,27 @@ impl TwoChainTimeoutWithPartialSignatures {
         }
     }
 
-    /// The epoch of the timeout.
+    /// timeout 所属 epoch。
     pub fn epoch(&self) -> u64 {
         self.timeout.epoch()
     }
 
-    /// The round of the timeout.
+    /// timeout 所属 round。
     pub fn round(&self) -> Round {
         self.timeout.round()
     }
 
-    /// The highest hqc round of the 2f+1 participants
+    /// 当前已收集签名中最高的 HQC round。
     pub fn highest_hqc_round(&self) -> Round {
         self.timeout.hqc_round()
     }
 
-    /// Returns the signatures certifying the round
+    /// 返回已为该 timeout round 提供签名的作者集合。
     pub fn signers(&self) -> impl Iterator<Item = &Author> {
         self.signatures.signatures().keys()
     }
 
-    /// Add a new timeout message from author, the timeout should already be verified in upper layer.
+    /// 加入某个作者的新 timeout 签名；上层应已完成该 timeout 的基础校验。
     pub fn add(
         &mut self,
         author: Author,
@@ -262,8 +262,7 @@ impl TwoChainTimeoutWithPartialSignatures {
         self.signatures.add_signature(author, hqc_round, signature);
     }
 
-    /// Aggregates the partial signature into `TwoChainTimeoutCertificate`. This is done when we
-    /// have quorum voting power in the partial signature.
+    /// 在部分签名达到 quorum 投票权后，将其聚合为 `TwoChainTimeoutCertificate`。
     pub fn aggregate_signatures(
         &self,
         verifier: &ValidatorVerifier,
@@ -282,8 +281,7 @@ impl TwoChainTimeoutWithPartialSignatures {
     }
 }
 
-/// This struct represents partial signatures along with corresponding rounds collected during
-/// timeout aggregation.
+/// timeout 聚合过程中收集的部分签名及其对应 HQC round。
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PartialSignaturesWithRound {
     signatures: BTreeMap<AccountAddress, (Round, bls12381::Signature)>,
@@ -328,8 +326,7 @@ impl PartialSignaturesWithRound {
             .or_insert((round, signature));
     }
 
-    /// Returns partial signature and a vector of rounds ordered by validator index in the validator
-    /// verifier.
+    /// 返回部分签名，以及按 validator verifier 索引顺序排列的 HQC round 列表。
     pub fn get_partial_sig_with_rounds(
         &self,
         address_to_validator_index: &HashMap<AccountAddress, usize>,
@@ -346,10 +343,10 @@ impl PartialSignaturesWithRound {
     }
 }
 
-/// This struct stores the aggregated signatures and corresponding rounds for timeout messages. Please
-/// note that the order of the round is same as the bitmask in the aggregated signature i.e.,
-/// first entry in the rounds corresponds to validator address with the first bitmask set in the
-/// aggregated signature and so on. The ordering is crucial for verification of the timeout messages.
+/// 保存 timeout 消息的聚合签名及对应 HQC round。
+/// `rounds` 的顺序必须与聚合签名 bitmask 中置位的 validator 顺序一致：
+/// 第一个 round 对应 bitmask 中第一个置位的 validator，依此类推。
+/// 该顺序是后续还原每个签名消息并验证聚合签名的关键不变量。
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub struct AggregateSignatureWithRounds {
     sig: AggregateSignature,
@@ -440,7 +437,7 @@ mod tests {
         let timeouts: Vec<_> = (1..=3)
             .map(|qc_round| generate_timeout(4, qc_round))
             .collect();
-        // timeout cert with (round, hqc round) = (4, 1), (4, 2), (4, 3)
+        // 构造 (round, hqc round) = (4, 1), (4, 2), (4, 3) 的 timeout cert。
         let mut tc_with_partial_sig =
             TwoChainTimeoutWithPartialSignatures::new(timeouts[0].clone());
         for (timeout, signer) in timeouts.iter().zip(&signers) {
@@ -456,7 +453,7 @@ mod tests {
             .unwrap();
         tc_with_sig.verify(&validators).unwrap();
 
-        // timeout round < hqc round
+        // timeout round 小于 hqc round。
         let mut invalid_tc_with_partial_sig = tc_with_partial_sig.clone();
         invalid_tc_with_partial_sig.timeout.round = 1;
 
@@ -465,7 +462,7 @@ mod tests {
             .unwrap();
         invalid_tc_with_sig.verify(&validators).unwrap_err();
 
-        // invalid signature
+        // 无效签名。
         let mut invalid_timeout_cert = invalid_tc_with_partial_sig.clone();
         invalid_timeout_cert.signatures.replace_signature(
             signers[0].author(),
@@ -478,7 +475,7 @@ mod tests {
             .unwrap();
         invalid_tc_with_sig.verify(&validators).unwrap_err();
 
-        // not enough signatures
+        // 签名数量不足。
         let mut invalid_timeout_cert = invalid_tc_with_partial_sig.clone();
         invalid_timeout_cert
             .signatures
@@ -489,7 +486,7 @@ mod tests {
 
         invalid_tc_with_sig.verify(&validators).unwrap_err();
 
-        // hqc round does not match signed round
+        // 证书 hqc round 与签名中的 hqc round 不匹配。
         let mut invalid_timeout_cert = invalid_tc_with_partial_sig.clone();
         invalid_timeout_cert.timeout.quorum_cert = generate_quorum(2, quorum_size);
 
@@ -498,7 +495,7 @@ mod tests {
             .unwrap();
         invalid_tc_with_sig.verify(&validators).unwrap_err();
 
-        // invalid quorum cert
+        // 无效 QC。
         let mut invalid_timeout_cert = invalid_tc_with_partial_sig;
         invalid_timeout_cert.timeout.quorum_cert = generate_quorum(3, quorum_size - 1);
         let invalid_tc_with_sig = invalid_timeout_cert

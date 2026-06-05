@@ -5,7 +5,11 @@
 // Copyright (c) The Move Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Implementation of native functions (non-bytecode instructions) for vector.
+//! vector native 实现。
+//!
+//! `move_range<T>` 从参数尾部逆序弹出 insert_position、to、length、removal_position、
+//! from，先做边界检查并按移动元素估算量扣 gas，再调用 `VectorRef::move_range`。边界
+//! 不合法返回 Move invalid-argument abort；VM vector 引用内部错误按底层 VM 错误传播。
 
 use aptos_gas_schedule::gas_params::natives::move_stdlib::{
     VECTOR_MOVE_RANGE_BASE, VECTOR_MOVE_RANGE_PER_INDEX_MOVED,
@@ -24,10 +28,10 @@ use move_vm_types::{
 use smallvec::{smallvec, SmallVec};
 use std::collections::VecDeque;
 
-/// Given input positions/lengths are outside of vector boundaries.
+/// 输入位置或长度超出 vector 边界。
 pub const EINDEX_OUT_OF_BOUNDS: u64 = 1;
 
-/// The feature is not enabled.
+/// feature 未启用。
 pub const EFEATURE_NOT_ENABLED: u64 = 2;
 
 /***************************************************************************************************
@@ -50,9 +54,8 @@ fn native_move_range(
     let removal_position = usize::try_from(safely_pop_arg!(args, u64)).map_err(map_err)?;
     let from = safely_pop_arg!(args, VectorRef);
 
-    // We need to charge before executing, so fetching and checking sizes here.
-    // We repeat fetching and checking of the sizes inside VectorRef::move_range call as well.
-    // Not sure if possible to combine (as we are never doing charging there).
+    // 需要在真正移动前扣 gas，因此先读取并检查长度；`VectorRef::move_range` 内部还会
+    // 再检查一次，因为底层实现本身不负责计费。
     let to_len = to.length_as_usize()?;
     let from_len = from.length_as_usize()?;
 
@@ -64,9 +67,8 @@ fn native_move_range(
         return Err(SafeNativeError::abort(EINDEX_OUT_OF_BOUNDS));
     }
 
-    // We are moving all elements in the range, all elements after range, and all elements after insertion point.
-    // We are counting "length" of moving block twice, as it both gets moved out and moved in.
-    // From calibration testing, this seems to be a reasonable approximation of the cost of the operation.
+    // 成本估算包含被移出的区间、from 中区间后的元素、to 中插入点后的元素。
+    // `length` 计两次，因为元素既被移出又被插入；校准测试显示这是合理近似。
     context.charge(
         VECTOR_MOVE_RANGE_PER_INDEX_MOVED
             * NumArgs::new(

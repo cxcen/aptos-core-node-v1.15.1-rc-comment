@@ -14,6 +14,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize, Serialize)]
+/// token_event_store 模块 `DefaultPropertyMutate` 事件的 Rust 表示。
 pub struct DefaultPropertyMutate {
     creator: AccountAddress,
     collection: String,
@@ -24,11 +25,13 @@ pub struct DefaultPropertyMutate {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+/// Move `Option<T>` 编码的 Rust 辅助表示。
 pub struct OptionType<T> {
     vec: Vec<T>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+/// token property value 的 Rust 表示。
 pub struct PropertyValue {
     value: Vec<u8>,
     typ: String,

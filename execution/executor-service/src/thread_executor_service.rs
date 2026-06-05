@@ -4,8 +4,11 @@ use crate::remote_executor_service::ExecutorService;
 use aptos_types::block_executor::partitioner::ShardId;
 use std::net::SocketAddr;
 
-/// This is a simple implementation of RemoteExecutorService that runs the executor service in a
-/// separate thread. This should be used for testing only.
+/// 在线程中运行远程执行服务的测试封装。
+///
+/// 它与进程版使用同一个 `ExecutorService`，但不负责进程信号和 metrics pusher。
+/// 测试持有该对象即可保持网络 controller 和执行线程存活，调用 `shutdown()`
+/// 会关闭 controller，让后台接收循环停止。
 pub struct ThreadExecutorService {
     _self_address: SocketAddr,
     executor_service: ExecutorService,

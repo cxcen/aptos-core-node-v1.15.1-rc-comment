@@ -8,8 +8,9 @@ use aptos_types::validator_verifier::ValidatorVerifier;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// ProposalMsg contains the required information for the proposer election protocol to make its
-/// choice (typically depends on round and proposer info).
+/// `ProposalMsg` 是提案者通过共识网络广播的区块提案。
+/// 它把待排序的 `Block` 和发送方看到的 `SyncInfo` 放在一起，接收方可据此校验父 QC、
+/// timeout 证明和本地同步需求；payload 的可用性证明与区块签名单独校验。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProposalMsg {
     proposal: Block,
@@ -17,7 +18,7 @@ pub struct ProposalMsg {
 }
 
 impl ProposalMsg {
-    /// Creates a new proposal.
+    /// 创建新的提案消息。
     pub fn new(proposal: Block, sync_info: SyncInfo) -> Self {
         Self {
             proposal,
@@ -29,7 +30,7 @@ impl ProposalMsg {
         self.proposal.epoch()
     }
 
-    /// Verifies that the ProposalMsg is well-formed.
+    /// 校验提案消息的静态格式，不验证 payload 证明和签名集合。
     pub fn verify_well_formed(&self) -> Result<()> {
         ensure!(
             !self.proposal.is_nil_block(),
@@ -119,11 +120,11 @@ impl ProposalMsg {
         payload_result?;
         sig_result?;
 
-        // if there is a timeout certificate, verify its signatures
+        // 若 SyncInfo 携带 timeout certificate，需要先验证其签名集合。
         if let Some(tc) = self.sync_info.highest_2chain_timeout_cert() {
             tc.verify(validator).map_err(|e| format_err!("{:?}", e))?;
         }
-        // Note that we postpone the verification of SyncInfo until it's being used.
+        // SyncInfo 的完整校验延迟到真正用于同步/推进 round 时执行。
         self.verify_well_formed()
     }
 

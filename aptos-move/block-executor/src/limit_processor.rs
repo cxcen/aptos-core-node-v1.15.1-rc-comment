@@ -54,7 +54,7 @@ impl<T: Transaction> BlockGasLimitProcessor<T> {
             txn_fee_statements: Vec::with_capacity(init_size),
             txn_read_write_summaries: Vec::with_capacity(init_size),
             start_time: Instant::now(),
-            // TODO: have a configuration for it.
+            // TODO: 后续改为配置项。
             print_conflicts_info: *PRINT_CONFLICTS_INFO,
             hot_state_op_accumulator,
         }
@@ -97,9 +97,8 @@ impl<T: Transaction> BlockGasLimitProcessor<T> {
             1
         };
 
-        // When the accumulated execution and io gas of the committed txns exceeds
-        // PER_BLOCK_GAS_LIMIT, early halt BlockSTM. Storage fee does not count towards
-        // the per block gas limit, as we measure execution related cost here.
+        // 已提交交易的 execution gas 和 io gas 累计超过 PER_BLOCK_GAS_LIMIT 时，提前 halt
+        // Block-STM。storage fee 不计入该 per-block gas limit，因为这里衡量的是执行相关成本。
         let raw_gas_used = fee_statement.execution_gas_used()
             * self
                 .block_gas_limit_type
@@ -126,8 +125,7 @@ impl<T: Transaction> BlockGasLimitProcessor<T> {
 
     fn should_end_block(&mut self, mode: &str) -> bool {
         if let Some(per_block_gas_limit) = self.block_gas_limit() {
-            // When the accumulated block gas of the committed txns exceeds
-            // PER_BLOCK_GAS_LIMIT, early halt BlockSTM.
+            // 已提交交易累计 block gas 超过 PER_BLOCK_GAS_LIMIT 时，提前 halt Block-STM。
             let accumulated_block_gas = self.get_effective_accumulated_block_gas();
             if accumulated_block_gas >= per_block_gas_limit {
                 counters::EXCEED_PER_BLOCK_GAS_LIMIT_COUNT.inc_with(&[mode]);
@@ -301,7 +299,8 @@ mod test {
         types::InputOutputKey,
     };
     use std::collections::HashSet;
-    // TODO: add tests for accumulate_fee_statement / compute_conflict_multiplier for different BlockGasLimitType configs
+    // TODO: 为不同 BlockGasLimitType 配置补充 accumulate_fee_statement /
+    // compute_conflict_multiplier 测试。
 
     const DEFAULT_COMPLEX_LIMIT: BlockGasLimitType = BlockGasLimitType::ComplexLimitV1 {
         effective_block_gas_limit: 1000000,
@@ -322,7 +321,7 @@ mod test {
     #[test]
     fn test_output_limit_not_used() {
         let mut processor = TestProcessor::new(DEFAULT_COMPLEX_LIMIT, None, 10);
-        // Assert passing none here doesn't panic.
+        // 断言这里传入 None 不会 panic。
         processor.accumulate_fee_statement(FeeStatement::zero(), None, None);
         assert!(!processor.should_end_block_parallel());
     }

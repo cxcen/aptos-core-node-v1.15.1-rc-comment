@@ -10,6 +10,7 @@ use move_core_types::{
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// `0x1::collection::UnlimitedSupply` Move 资源的 Rust 表示。
 pub struct UnlimitedSupplyResource {
     current_supply: u64,
     total_minted: u64,

@@ -13,7 +13,7 @@ use proptest_derive::Arbitrary;
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 
-/// The balance resource held under an account.
+/// 账户下保存的余额资源，不绑定具体 `CoinType`。
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct CoinStoreResourceUntyped {
@@ -41,9 +41,12 @@ impl CoinStoreResourceUntyped {
     }
 }
 
-// Separate out typed info that goes with "key", to not require CoinInfoResource to be typed when not needed
+// 将和 "key" 相关的类型信息拆出，避免在不需要时要求 CoinInfoResource 带类型。
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// `0x1::coin::CoinStore<C>` Move 资源的 Rust 表示。
+///
+/// 类型参数 `C` 决定 Move type tag；字段布局保持与链上 BCS、API 和 indexer 读取兼容。
 pub struct CoinStoreResource<C: CoinType> {
     coin: u64,
     frozen: bool,

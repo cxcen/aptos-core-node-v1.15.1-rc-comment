@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+/// 通过序列化边界传递给 SafetyRules 的请求枚举。
+///
+/// 该枚举只携带调用参数；真正的安全判断和签名仍在服务端 SafetyRules 中执行。
 pub enum SafetyRulesInput {
     ConsensusState,
     Initialize(Box<EpochChangeProof>),
@@ -34,6 +37,7 @@ pub enum SafetyRulesInput {
 }
 
 pub struct SerializerService {
+    // 服务端持有真实 SafetyRules 实例，因此也持有签名能力和持久化状态访问权。
     internal: SafetyRules,
 }
 
@@ -83,6 +87,7 @@ impl SerializerService {
 }
 
 pub struct SerializerClient {
+    // client 只依赖请求/响应接口，可以连接本地服务、线程服务或远程进程服务。
     service: Box<dyn TSerializerClient>,
 }
 
@@ -175,10 +180,12 @@ impl TSafetyRules for SerializerClient {
 }
 
 pub trait TSerializerClient: Send + Sync {
+    /// 发送一个已结构化的 SafetyRules 请求，并返回序列化后的响应 bytes。
     fn request(&mut self, input: SafetyRulesInput) -> Result<Vec<u8>, Error>;
 }
 
 struct LocalService {
+    // 本地序列化服务共享同一个 SerializerService，用于测试或内存内隔离请求路径。
     pub serializer_service: Arc<RwLock<SerializerService>>,
 }
 

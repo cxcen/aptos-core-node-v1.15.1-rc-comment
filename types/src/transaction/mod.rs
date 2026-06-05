@@ -95,9 +95,13 @@ use std::{
     sync::{atomic::AtomicU64, Arc},
 };
 
-pub type Version = u64; // Height - also used for MVCC in StateDB
+pub type Version = u64; // 账本高度，也被 StateDB 的 MVCC 版本使用。
 pub type AtomicVersion = AtomicU64;
 
+/// 测试和构造交易时使用的签名材料抽象。
+///
+/// 真实交易最终会落到 `TransactionAuthenticator`；这里保留不同认证方式的私钥或签名函数，
+/// 用于生成 `RawTransaction` 的签名消息。
 #[derive(Clone)]
 pub enum Auth<'a> {
     Ed25519(&'a Ed25519PrivateKey),
@@ -109,6 +113,10 @@ pub enum Auth<'a> {
     },
 }
 
+/// 防重放字段。
+///
+/// 普通有序交易使用 `SequenceNumber`；orderless 交易使用 `Nonce`。该值会进入签名消息和
+/// Move prologue 校验，调用方不能把两种模式互换。
 #[derive(Debug, Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ReplayProtector {
     Nonce(u64),
@@ -127,6 +135,7 @@ impl Display for ReplayProtector {
 }
 
 impl ReplayProtector {
+    /// 若防重放模式为 orderless nonce，则返回 nonce。
     pub fn get_nonce(&self) -> Option<u64> {
         match self {
             ReplayProtector::Nonce(nonce) => Some(*nonce),
@@ -134,6 +143,7 @@ impl ReplayProtector {
         }
     }
 
+    /// 若防重放模式为账户 sequence number，则返回 sequence number。
     pub fn get_sequence_number(&self) -> Option<u64> {
         match self {
             ReplayProtector::Nonce(_) => None,
@@ -141,6 +151,7 @@ impl ReplayProtector {
         }
     }
 
+    /// 转换为 prologue 使用的 Move 运行时枚举值。
     pub fn to_move_value(&self) -> MoveValue {
         match self {
             ReplayProtector::Nonce(nonce) => {
@@ -175,12 +186,11 @@ mod tests {
 
     #[test]
     fn test_committed_hash_matches_crypto_hash() {
-        // In test mode, Transaction derives BCSCryptoHash, so we can compare
-        // committed_hash() against CryptoHash::hash() to ensure they match.
-        // This test will fail if the manual implementation in compute_transaction_hash()
-        // ever diverges from the CryptoHash trait implementation.
+        // 测试模式下 `Transaction` 派生 `BCSCryptoHash`，因此可以比较 `committed_hash()`
+        // 与 `CryptoHash::hash()` 是否一致。如果 `compute_transaction_hash()` 的手写实现
+        // 与 trait 实现发生偏离，该测试会失败。
 
-        // Test StateCheckpoint variant
+        // 测试 `StateCheckpoint` 变体。
         let state_checkpoint = Transaction::StateCheckpoint(HashValue::random());
         assert_eq!(
             state_checkpoint.committed_hash(),
@@ -188,7 +198,7 @@ mod tests {
             "StateCheckpoint committed_hash should match CryptoHash::hash()"
         );
 
-        // Test BlockMetadata variant
+        // 测试 `BlockMetadata` 变体。
         let block_metadata = Transaction::BlockMetadata(BlockMetadata::new(
             HashValue::random(),
             1,                        // epoch
@@ -204,7 +214,7 @@ mod tests {
             "BlockMetadata committed_hash should match CryptoHash::hash()"
         );
 
-        // Test UserTransaction variant - this also tests the caching in SignedTransaction
+        // 测试 `UserTransaction` 变体，同时覆盖 `SignedTransaction` 的缓存。
         let sender = AccountAddress::random();
         let raw_txn = RawTransaction::new_script(
             sender,
@@ -229,7 +239,7 @@ mod tests {
 
     #[test]
     fn test_user_transaction_committed_hash_is_cached() {
-        // Verify that SignedTransaction caches the committed_hash
+        // 验证 `SignedTransaction` 会缓存 committed hash。
         let sender = AccountAddress::random();
         let raw_txn = RawTransaction::new_script(
             sender,
@@ -245,14 +255,14 @@ mod tests {
             AccountAuthenticator::NoAccountAuthenticator,
         );
 
-        // First call computes and caches the hash
+        // 第一次调用会计算并缓存哈希。
         let hash1 = signed_txn.committed_hash();
-        // Second call should return the cached value
+        // 第二次调用应返回缓存值。
         let hash2 = signed_txn.committed_hash();
 
         assert_eq!(hash1, hash2, "Cached hash should be consistent");
 
-        // Verify it matches the CryptoHash::hash() (available in test mode via BCSCryptoHash derive)
+        // 验证缓存哈希与测试模式下 `BCSCryptoHash` 派生出的 `CryptoHash::hash()` 一致。
         let user_txn = Transaction::UserTransaction(signed_txn.clone());
         assert_eq!(
             hash1,
@@ -262,43 +272,46 @@ mod tests {
     }
 }
 
-/// RawTransaction is the portion of a transaction that a client signs.
+/// 客户端签名的交易主体。
+///
+/// `RawTransaction` 不包含签名，只承诺 sender、payload、gas、过期时间、chain id 和防重放字段。
+/// 一旦被签名，这些字段都成为签名消息的一部分，验证器和 VM prologue 会基于它们执行验签、
+/// chain id、gas 和 replay protection 检查。
 #[derive(
     Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize, CryptoHasher, BCSCryptoHash,
 )]
 pub struct RawTransaction {
-    /// Sender's address.
+    /// 发起交易的账户地址。
     sender: AccountAddress,
 
-    /// Sequence number of this transaction. This must match the sequence number
-    /// stored in the sender's account at the time the transaction executes.
+    /// 该交易的账户序列号。
+    ///
+    /// 对 sequence-number 交易，执行时必须与 sender 账户中存储的序列号一致。
     sequence_number: u64,
 
-    /// The transaction payload, e.g., a script to execute.
+    /// 交易载荷，例如要执行的脚本、entry function 或新版 payload 包装。
     payload: TransactionPayload,
 
-    /// Maximal total gas to spend for this transaction.
+    /// 该交易最多可消耗的 gas 总量。
     max_gas_amount: u64,
 
-    /// Price to be paid per gas unit.
+    /// 每个 gas unit 支付的价格。
     gas_unit_price: u64,
 
-    /// Expiration timestamp for this transaction, represented
-    /// as seconds from the Unix Epoch. If the current blockchain timestamp
-    /// is greater than or equal to this time, then the transaction has
-    /// expired and will be discarded. This can be set to a large value far
-    /// in the future to indicate that a transaction does not expire.
+    /// 交易过期时间，单位为 Unix epoch 秒。
+    ///
+    /// 若当前链上时间大于等于该值，交易会被丢弃。可设置为很远的未来时间来表达近似不过期。
     expiration_timestamp_secs: u64,
 
-    /// Chain ID of the Aptos network this transaction is intended for.
+    /// 该交易目标 Aptos 网络的 chain id。
     chain_id: ChainId,
 }
 
 impl RawTransaction {
-    /// Create a new `RawTransaction` with a payload.
+    /// 使用任意 payload 构造新的 `RawTransaction`。
     ///
-    /// It can be either to publish a module, to execute a script, or to issue a writeset
-    /// transaction.
+    /// payload 可以是脚本、entry function、multisig、writeset 或新版 payload 包装；调用方随后
+    /// 必须使用相匹配的 authenticator 对该 raw transaction 签名。
     pub fn new(
         sender: AccountAddress,
         sequence_number: u64,
@@ -319,10 +332,10 @@ impl RawTransaction {
         }
     }
 
-    // TODO[Orderless]: Deprecate this
-    /// Create a new `RawTransaction` with a script.
+    // TODO[Orderless]: 废弃该旧构造函数。
+    /// 使用脚本构造新的 `RawTransaction`。
     ///
-    /// A script transaction contains only code to execute. No publishing is allowed in scripts.
+    /// 脚本交易只包含要执行的代码，不允许通过该载荷发布模块。
     pub fn new_script(
         sender: AccountAddress,
         sequence_number: u64,
@@ -343,8 +356,8 @@ impl RawTransaction {
         }
     }
 
-    // TODO[Orderless]: Deprecate this
-    /// Create a new `RawTransaction` with an entry function.
+    // TODO[Orderless]: 废弃该旧构造函数。
+    /// 使用 entry function 构造新的 `RawTransaction`。
     pub fn new_entry_function(
         sender: AccountAddress,
         sequence_number: u64,
@@ -365,8 +378,8 @@ impl RawTransaction {
         }
     }
 
-    // TODO[Orderless]: Deprecate this
-    /// Create a new `RawTransaction` of multisig type.
+    // TODO[Orderless]: 废弃该旧构造函数。
+    /// 使用 multisig payload 构造新的 `RawTransaction`。
     pub fn new_multisig(
         sender: AccountAddress,
         sequence_number: u64,
@@ -387,8 +400,8 @@ impl RawTransaction {
         }
     }
 
-    // TODO[Orderless]: After the new transaction format is fully adopted, make `new_txn` as the default
-    // function to create new RawTransaction, and remove other `new_..` variants.
+    // TODO[Orderless]: 新交易格式完全采用后，将 `new_txn` 作为默认构造函数，
+    // 并移除其它 `new_..` 变体。
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn new_txn(
         sender: AccountAddress,
@@ -434,10 +447,9 @@ impl RawTransaction {
         }
     }
 
-    /// Signs the given `RawTransaction`. Note that this consumes the `RawTransaction` and turns it
-    /// into a `SignatureCheckedTransaction`.
+    /// 对给定 `RawTransaction` 签名，并消耗它生成 `SignatureCheckedTransaction`。
     ///
-    /// For a transaction that has just been signed, its signature is expected to be valid.
+    /// 刚由该函数签出的交易预期签名有效，因此返回已验签包装。
     pub fn sign(
         self,
         private_key: &Ed25519PrivateKey,
@@ -449,12 +461,11 @@ impl RawTransaction {
         )))
     }
 
-    /// Signs the given multi-agent `RawTransaction`, which is a transaction with secondary
-    /// signers in addition to a sender. The private keys of the sender and the
-    /// secondary signers are used to sign the transaction.
+    /// 对 multi-agent `RawTransaction` 签名。
     ///
-    /// The order and length of the secondary keys provided here have to match the order and
-    /// length of the `secondary_signers`.
+    /// multi-agent 交易除 sender 外还包含 secondary signers。sender 私钥和各 secondary signer
+    /// 私钥都会对同一 `RawTransactionWithData` 消息签名；传入的 secondary 私钥顺序和数量必须与
+    /// `secondary_signers` 完全一致。
     pub fn sign_multi_agent(
         self,
         sender_private_key: &Ed25519PrivateKey,
@@ -493,12 +504,11 @@ impl RawTransaction {
         ))
     }
 
-    /// Signs the given fee-payer `RawTransaction`, which is a transaction with secondary
-    /// signers and a gas payer in addition to a sender. The private keys of the sender, the
-    /// secondary signers, and gas payer signer are used to sign the transaction.
+    /// 对 fee-payer `RawTransaction` 签名。
     ///
-    /// The order and length of the secondary keys provided here have to match the order and
-    /// length of the `secondary_signers`.
+    /// fee-payer 交易除 sender 和 secondary signers 外还包含 gas payer。sender、secondary
+    /// signers 和 fee payer 都会对包含 fee payer 地址的消息签名；secondary 私钥顺序和数量必须与
+    /// `secondary_signers` 完全一致。
     pub fn sign_fee_payer(
         self,
         sender_private_key: &Ed25519PrivateKey,
@@ -608,10 +618,9 @@ impl RawTransaction {
         }
     }
 
-    /// Signs the given `RawTransaction`. Note that this consumes the `RawTransaction` and turns it
-    /// into a `SignatureCheckedTransaction`.
+    /// 使用 secp256k1 ECDSA 对给定 `RawTransaction` 签名，并返回已验签包装。
     ///
-    /// For a transaction that has just been signed, its signature is expected to be valid.
+    /// 刚由该函数签出的交易预期签名有效。
     pub fn sign_secp256k1_ecdsa(
         self,
         private_key: &secp256k1_ecdsa::PrivateKey,
@@ -623,10 +632,9 @@ impl RawTransaction {
         ))
     }
 
-    /// Signs the given `RawTransaction` using SLH-DSA-SHA2-128s. Note that this consumes the `RawTransaction` and turns it
-    /// into a `SignatureCheckedTransaction`.
+    /// 使用 SLH-DSA-SHA2-128s 对给定 `RawTransaction` 签名，并返回已验签包装。
     ///
-    /// For a transaction that has just been signed, its signature is expected to be valid.
+    /// 刚由该函数签出的交易预期签名有效。
     pub fn sign_slh_dsa_sha2_128s(
         self,
         private_key: &slh_dsa_sha2_128s::PrivateKey,
@@ -678,19 +686,20 @@ impl RawTransaction {
         self.gas_unit_price = gas_unit_price;
     }
 
-    /// Return the sender of this transaction.
+    /// 返回该交易的 sender。
     pub fn sender(&self) -> AccountAddress {
         self.sender
     }
 
-    /// Return the signing message for creating transaction signature.
+    /// 返回用于生成交易签名的 signing message。
     pub fn signing_message(&self) -> Result<Vec<u8>, CryptoMaterialError> {
         signing_message(self)
     }
 
-    /// Converts a RawTransaction with an EncryptedPayload into a variant that uses
-    /// TransactionExecutable::Encrypted for signature verification.
-    /// This is needed because signatures are verified over the executable, not the encrypted ciphertext.
+    /// 将带 `EncryptedPayload` 的 `RawTransaction` 转回验签所需的加密变体。
+    ///
+    /// 加密交易的签名边界是 `TransactionExecutable::Encrypted` 表达的可执行占位，而不是解密后的
+    /// payload；已经解密或解密失败的交易在验签时必须重建为原始加密形态。
     pub fn as_encrypted_variant(&self) -> Cow<'_, Self> {
         match &self.payload {
             TransactionPayload::EncryptedPayload(EncryptedPayload::Decrypted {
@@ -793,34 +802,35 @@ impl RawTransactionWithData {
     }
 }
 
-/// Marks payload as deprecated. We need to use it to ensure serialization or
-/// deserialization is not broken.
+/// 已废弃 payload 的占位包装。
+///
+/// 该类型用于保持旧序列化/反序列化格式可识别，避免历史数据或 serde 格式分析被破坏。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DeprecatedPayload {
-    // Used because 'analyze_serde_formats' complains with "Please avoid 0-sized containers".
+    // 避免 `analyze_serde_formats` 报告 0-sized container。
     dummy_value: u64,
 }
 
-/// Different kinds of transactions.
+/// 用户交易可携带的不同 payload 形态。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TransactionPayload {
-    /// A transaction that executes code.
+    /// 执行脚本代码的交易。
     Script(Script),
-    /// Deprecated.
+    /// 已废弃的模块包载荷，仅为兼容历史序列化保留。
     ModuleBundle(DeprecatedPayload),
-    /// A transaction that executes an existing entry function published on-chain.
+    /// 执行链上已发布 entry function 的交易。
     EntryFunction(EntryFunction),
-    /// A multisig transaction that allows an owner of a multisig account to execute a pre-approved
-    /// transaction as the multisig account.
+    /// multisig 交易，允许 multisig 账户所有者以该账户身份执行预先批准的交易。
     Multisig(Multisig),
-    /// A new transaction payload format with support for versioning.
-    /// Contains an executable (script/entry function) along with extra configuration.
-    /// Once this new format is fully rolled out, above payload variants will be deprecated.
+    /// 支持版本化的新 payload 格式。
+    ///
+    /// 该格式同时携带可执行内容和额外配置；完全迁移后，上面的旧 payload 变体会继续作为兼容层存在。
     Payload(TransactionPayloadInner),
-    /// Represents an encrypted transaction payload
+    /// 加密交易 payload；验签时必须使用加密形态重建签名消息。
     EncryptedPayload(EncryptedPayload),
 }
 
+/// 版本化交易 payload 的内部表示。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TransactionPayloadInner {
     V1 {
@@ -829,6 +839,10 @@ pub enum TransactionPayloadInner {
     },
 }
 
+/// 交易 payload 中真正可执行的部分。
+///
+/// `Empty` 和 `Encrypted` 是新版 payload 路径中的占位/状态表达，调用方需要结合
+/// `TransactionExtraConfig` 或 `EncryptedPayload` 判断是否可直接交给 VM 执行。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TransactionExecutable {
     Script(Script),
@@ -862,6 +876,7 @@ impl TransactionExecutable {
     }
 }
 
+/// `TransactionExecutable` 的借用形态，避免只读路径克隆脚本或 entry function。
 #[derive(Debug, Hash, Eq, PartialEq)]
 pub enum TransactionExecutableRef<'a> {
     Script(&'a Script),
@@ -884,22 +899,23 @@ impl TransactionExecutableRef<'_> {
     }
 }
 
-/// Multipliers for higher transaction limits, expressed as percent of the base
-/// limit (100 = 1x, 200 = 2x, 250 = 2.5x).
+/// 更高交易限制的倍率，以基础限制的百分比表达。
 ///
-/// INVARIANT: must match Move representation for BCS serialization.
+/// `100` 表示 `1x`，`200` 表示 `2x`，`250` 表示 `2.5x`。
+///
+/// 不变量：该枚举的 BCS 表示必须与 Move 端表示保持一致。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RequestedMultipliers {
     V1 {
-        /// Execution-gas multiplier as percent of the base limit where 100 is 1x.
+        /// execution gas 倍率，以基础限制百分比表达，`100` 为 `1x`。
         execution_multiplier_percent: u64,
-        /// IO-gas multiplier as percent of the base limit where 100 is 1x.
+        /// IO gas 倍率，以基础限制百分比表达，`100` 为 `1x`。
         io_multiplier_percent: u64,
     },
 }
 
 impl RequestedMultipliers {
-    /// Returns the execution-gas multiplier as percent (100 is 1x).
+    /// 返回 execution gas 倍率百分比，`100` 为 `1x`。
     pub fn execution_multiplier_percent(&self) -> u64 {
         match self {
             Self::V1 {
@@ -909,7 +925,7 @@ impl RequestedMultipliers {
         }
     }
 
-    /// Returns the IO-gas multiplier as percent (100 is 1x).
+    /// 返回 IO gas 倍率百分比，`100` 为 `1x`。
     pub fn io_multiplier_percent(&self) -> u64 {
         match self {
             Self::V1 {
@@ -920,22 +936,22 @@ impl RequestedMultipliers {
     }
 }
 
-/// Request for higher transaction execution limits, carried in the transaction
-/// payload. Backed by staking proof (pool ownership, delegated voter, or
-/// delegation pool delegator). BCS-serialized and deserialized by the Move
-/// prologue.
+/// 携带在交易 payload 中的高交易限制请求。
 ///
-/// INVARIANT: must match Move representation for BCS serialization.
+/// 该请求由 staking 证明支持，包括 stake pool owner、delegated voter 或 delegation pool
+/// delegator。Move prologue 会对它进行 BCS 反序列化并校验证明。
+///
+/// 不变量：该枚举的 BCS 表示必须与 Move 端表示保持一致。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub enum UserTxnLimitsRequest {
-    /// Fee payer owns a stake pool.
+    /// fee payer 拥有 stake pool。
     StakePoolOwner { multipliers: RequestedMultipliers },
-    /// Fee payer is the delegated voter of the specified stake pool.
+    /// fee payer 是指定 stake pool 的 delegated voter。
     DelegatedVoter {
         pool_address: AccountAddress,
         multipliers: RequestedMultipliers,
     },
-    /// Fee payer is a delegator in the specified delegation pool.
+    /// fee payer 是指定 delegation pool 中的 delegator。
     DelegationPoolDelegator {
         pool_address: AccountAddress,
         multipliers: RequestedMultipliers,
@@ -952,29 +968,31 @@ impl UserTxnLimitsRequest {
     }
 }
 
-/// VM-internal higher-limit request.
-/// This is NOT serialized in the transaction payload.
+/// VM 内部使用的高限制请求。
+///
+/// 该类型不会序列化进交易 payload。
 #[derive(Clone, Debug)]
 pub enum TxnLimitsRequest {
-    /// An approved governance proposal script.
+    /// 已批准的治理 proposal script。
     ApprovedGovernanceScript,
-    /// A user-submitted staking-backed request.
+    /// 用户随交易提交、由 staking 证明支撑的请求。
     Staking(UserTxnLimitsRequest),
 }
 
+/// 新版 payload 附带的额外配置。
+///
+/// 这里承载 multisig 地址、orderless nonce 和高交易限制请求等不属于可执行代码本体的参数。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TransactionExtraConfig {
     V1 {
         multisig_address: Option<AccountAddress>,
-        // None for regular transactions
-        // Some(nonce) for orderless transactions
+        // 普通交易为 `None`；orderless 交易为 `Some(nonce)`。
         replay_protection_nonce: Option<u64>,
     },
     V2 {
         multisig_address: Option<AccountAddress>,
         replay_protection_nonce: Option<u64>,
-        /// If set, the transaction requests increased gas limits backed by
-        /// staking proof.
+        /// 若设置，则表示该交易请求由 staking 证明支撑的更高 gas 限制。
         txn_limits_request: Option<UserTxnLimitsRequest>,
     },
 }
@@ -1072,7 +1090,7 @@ impl TransactionPayload {
         }
     }
 
-    // Used in transaction emitter when printing errors.
+    // transaction emitter 打印错误时使用。
     pub fn payload_type(&self) -> Cow<'static, str> {
         if self.is_multisig() {
             return "multisig".into();
@@ -1091,7 +1109,7 @@ impl TransactionPayload {
         }
     }
 
-    // Used in sdk and a lot of tests when upgrading current payload format to the new format.
+    // SDK 和大量测试在把当前 payload 格式升级为新格式时使用。
     pub fn upgrade_payload_with_rng(
         self,
         rng: &mut impl Rng,
@@ -1250,16 +1268,16 @@ impl TransactionExtraConfig {
     }
 }
 
-/// Two different kinds of WriteSet transactions.
+/// writeset 交易的两种来源。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum WriteSetPayload {
-    /// Directly passing in the WriteSet.
+    /// 直接携带执行后要应用的 `ChangeSet`。
     Direct(ChangeSet),
-    /// Generate the WriteSet by running a script.
+    /// 通过运行脚本生成 `ChangeSet`。
     Script {
-        /// Execute the script as the designated signer.
+        /// 以指定 signer 身份执行脚本。
         execute_as: AccountAddress,
-        /// Script body that gets executed.
+        /// 被执行的脚本体。
         script: Script,
     },
 }
@@ -1273,56 +1291,57 @@ impl WriteSetPayload {
     }
 }
 
-/// A transaction that has been signed.
+/// 已附带 authenticator 的交易。
 ///
-/// A `SignedTransaction` is a single transaction that can be atomically executed. Clients submit
-/// these to validator nodes, and the validator and executor submits these to the VM.
+/// `SignedTransaction` 是客户端提交给验证器的用户交易形态，验证器、mempool、executor 和 VM
+/// 会在不同阶段传递它。
 ///
-/// **IMPORTANT:** The signature of a `SignedTransaction` is not guaranteed to be verified. For a
-/// transaction whose signature is statically guaranteed to be verified, see
-/// [`SignatureCheckedTransaction`].
+/// 重要：`SignedTransaction` 只表示“携带签名材料”，并不保证签名已经验证。需要静态表达
+/// “签名已通过检查”的路径应使用 [`SignatureCheckedTransaction`] 或
+/// `SignatureVerifiedTransaction::Valid`。
 #[derive(Clone, Eq, Serialize, Deserialize)]
 pub struct SignedTransaction {
-    /// The raw transaction
+    /// 被签名的 raw transaction。
     raw_txn: RawTransaction,
 
-    /// Public key and signature to authenticate
+    /// 用于认证交易的公钥、签名和多签/抽象认证信息。
     authenticator: TransactionAuthenticator,
 
-    /// A cached size of the raw transaction bytes.
-    /// Prevents serializing the same transaction multiple times to determine size.
+    /// raw transaction 序列化大小缓存，避免重复序列化计算大小。
     #[serde(skip)]
     raw_txn_size: OnceCell<usize>,
 
-    /// A cached size of the authenticator.
-    /// Prevents serializing the same authenticator multiple times to determine size.
+    /// authenticator 序列化大小缓存，避免重复序列化计算大小。
     #[serde(skip)]
     authenticator_size: OnceCell<usize>,
 
-    /// A cached hash of the transaction.
+    /// 提交哈希缓存；缓存值不参与 serde，也不影响交易相等性。
     #[serde(skip)]
     committed_hash: OnceCell<HashValue>,
 }
 
-/// PartialEq ignores the cached OnceCell fields that may or may not be initialized.
+/// `PartialEq` 忽略可能已初始化或尚未初始化的 `OnceCell` 缓存字段。
 impl PartialEq for SignedTransaction {
     fn eq(&self, other: &Self) -> bool {
         self.raw_txn == other.raw_txn && self.authenticator == other.authenticator
     }
 }
 
-/// A transaction for which the signature has been verified. Created by
-/// [`SignedTransaction::check_signature`] and [`RawTransaction::sign`].
+/// 签名已经验证过的用户交易包装。
+///
+/// 该类型只能通过 [`SignedTransaction::check_signature`] 和 [`RawTransaction::sign`] 等路径创建。
+/// 它的信任边界是静态类型包装：解包回 `SignedTransaction` 后，后续代码若丢失该包装就不再能从
+/// 类型上区分是否已验签。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignatureCheckedTransaction(SignedTransaction);
 
 impl SignatureCheckedTransaction {
-    /// Returns the `SignedTransaction` within.
+    /// 返回内部 `SignedTransaction`，调用方需自行保留“已验签”这一上下文。
     pub fn into_inner(self) -> SignedTransaction {
         self.0
     }
 
-    /// Returns the `RawTransaction` within.
+    /// 返回内部 `RawTransaction`。
     pub fn into_raw_transaction(self) -> RawTransaction {
         self.0.into_raw_transaction()
     }
@@ -1558,13 +1577,15 @@ impl SignedTransaction {
         self.raw_txn_bytes_len() + authenticator_size
     }
 
-    /// Checks that the signature of given transaction. Returns `Ok(SignatureCheckedTransaction)` if
-    /// the signature is valid.
+    /// 检查该交易签名，签名有效时返回 `SignatureCheckedTransaction`。
+    ///
+    /// 该方法会消耗 `SignedTransaction` 并把“已验签”状态编码进返回类型。
     pub fn check_signature(self) -> Result<SignatureCheckedTransaction> {
         self.authenticator.verify(&self.raw_txn)?;
         Ok(SignatureCheckedTransaction(self))
     }
 
+    /// 只检查签名是否有效，不改变该值的静态类型。
     pub fn verify_signature(&self) -> Result<()> {
         self.authenticator.verify(&self.raw_txn)?;
         Ok(())
@@ -1584,7 +1605,9 @@ impl SignedTransaction {
         )
     }
 
-    /// Returns the hash when the transaction is committed onchain.
+    /// 返回该用户交易提交到链上时使用的哈希。
+    ///
+    /// 加密交易会先恢复为签名边界要求的加密变体再计算哈希。
     pub fn committed_hash(&self) -> HashValue {
         *self.committed_hash.get_or_init(|| {
             if self.is_encrypted_txn() {
@@ -1609,9 +1632,9 @@ impl SignedTransaction {
         &mut self.raw_txn.payload
     }
 
-    /// Converts a SignedTransaction with an EncryptedPayload into a variant that uses
-    /// TransactionExecutable::Encrypted for signature verification.
-    /// This is needed because signatures are verified over the executable, not the encrypted ciphertext.
+    /// 将带 `EncryptedPayload` 的 `SignedTransaction` 转回验签所需的加密变体。
+    ///
+    /// 加密交易的签名检查基于 `TransactionExecutable::Encrypted`，而不是解密后的 payload。
     pub fn into_encrypted_variant(self) -> Self {
         SignedTransaction {
             raw_txn: self.raw_txn.as_encrypted_variant().into_owned(),
@@ -1662,6 +1685,10 @@ impl IndexedTransactionSummary {
         }
     }
 }
+/// 携带交易本体、可选事件和 `TransactionInfo` 证明的账本版本记录。
+///
+/// 同步和 API 路径可用它证明某个版本的交易被指定 `LedgerInfo` 承诺；证明验证前，调用方必须
+/// 已信任该 `LedgerInfo`。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct TransactionWithProof {
@@ -1672,6 +1699,7 @@ pub struct TransactionWithProof {
 }
 
 impl TransactionWithProof {
+    /// 构造带证明的交易记录。
     pub fn new(
         version: Version,
         transaction: Transaction,
@@ -1686,6 +1714,7 @@ impl TransactionWithProof {
         }
     }
 
+    /// 使用给定 `LedgerInfo` 验证交易哈希、事件根和交易 accumulator 证明。
     pub fn verify(&self, ledger_info: &LedgerInfo) -> Result<()> {
         let txn_hash = self.transaction.committed_hash();
         ensure!(
@@ -1710,15 +1739,14 @@ impl TransactionWithProof {
         self.proof.verify(ledger_info, self.version)
     }
 
-    /// Verifies the transaction with the proof, both carried by `self`.
+    /// 验证 `self` 携带的交易和证明，并要求它匹配指定用户交易参数。
     ///
-    /// A few things are ensured if no error is raised:
-    ///   1. This transaction exists in the ledger represented by `ledger_info`.
-    ///   2. This transaction is a `UserTransaction`.
-    ///   3. And this user transaction has the same `version`, `sender`, and `sequence_number` as
-    ///      indicated by the parameter list. If any of these parameter is unknown to the call site
-    ///      that is supposed to be informed via this struct, get it from the struct itself, such
-    ///      as version and sender.
+    /// 若没有返回错误，则保证：
+    /// 1. 该交易存在于 `ledger_info` 表示的账本中。
+    /// 2. 该交易是 `UserTransaction`。
+    /// 3. 该用户交易的 `version`、`sender` 和 `replay_protector` 与参数一致。
+    ///
+    /// 如果调用点本来就需要从该结构获知这些参数，应直接读取结构内字段后再传入。
     pub fn verify_user_txn(
         &self,
         ledger_info: &LedgerInfo,
@@ -1754,7 +1782,7 @@ impl TransactionWithProof {
     }
 }
 
-/// The status of VM execution, which contains more detailed failure info
+/// VM 执行结果的保留状态，包含比 `VMStatus` 更适合持久化的失败分类。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 #[cfg_attr(any(test, feature = "fuzzing"), proptest(no_params))]
@@ -1777,6 +1805,7 @@ pub enum ExecutionStatus {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 #[cfg_attr(any(test, feature = "fuzzing"), proptest(no_params))]
+/// Move abort 的可读补充信息。
 pub struct AbortInfo {
     pub reason_name: String,
     pub description: String,
@@ -1795,7 +1824,7 @@ impl From<KeptVMStatus> for ExecutionStatus {
                 location,
                 code,
                 info: message.map(|message| AbortInfo {
-                    reason_name: "".to_string(), // will be populated later
+                    reason_name: "".to_string(), // 后续由状态解释层补充。
                     description: message,
                 }),
             },
@@ -1830,7 +1859,7 @@ impl ExecutionStatus {
         self
     }
 
-    // Used by simulation API for showing detail error message. Should not be used by production code.
+    // 仅供 simulation API 展示详细错误信息；生产执行路径不应依赖该合并逻辑。
     pub fn conmbine_vm_status_for_simulation(
         aux_data: &TransactionAuxiliaryData,
         partial_status: TransactionStatus,
@@ -1843,18 +1872,20 @@ impl ExecutionStatus {
     }
 }
 
-/// The status of executing a transaction. The VM decides whether or not we should `Keep` the
-/// transaction output or `Discard` it based upon the execution of the transaction. We wrap these
-/// decisions around a `VMStatus` that provides more detail on the final execution state of the VM.
+/// 交易执行后的提交决策。
+///
+/// VM 根据执行结果决定输出应被 `Keep` 还是 `Discard`：`Keep` 表示写集、事件和 gas 会进入
+/// `TransactionOutput`/`TransactionInfo`；`Discard` 表示交易不应提交其输出；`Retry` 用于
+/// reconfiguration 等需要重新执行的场景。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum TransactionStatus {
-    /// Discard the transaction output
+    /// 丢弃交易输出，不提交写集和事件。
     Discard(DiscardedVMStatus),
 
-    /// Keep the transaction output
+    /// 保留交易输出，并把执行状态写入 `TransactionInfo`。
     Keep(ExecutionStatus),
 
-    /// Retry the transaction, e.g., after a reconfiguration
+    /// 需要重试该交易，例如 reconfiguration 后重新执行。
     Retry,
 }
 
@@ -1895,14 +1926,14 @@ impl TransactionStatus {
         memory_limit_exceeded_as_miscellaneous_error: bool,
     ) -> Self {
         let status_code = vm_status.status_code();
-        // TODO: keep_or_discard logic should be deprecated from Move repo and refactored into here.
+        // TODO: Move 仓库中的 keep_or_discard 逻辑应废弃，并重构到这里。
         match vm_status.keep_or_discard(
             features.is_enabled(FeatureFlag::ENABLE_FUNCTION_VALUES),
             memory_limit_exceeded_as_miscellaneous_error,
             features.is_enabled(FeatureFlag::VM_BINARY_FORMAT_V10),
         ) {
             Ok(recorded) => match recorded {
-                // TODO(bowu):status code should be removed from transaction status
+                // TODO(bowu): status code 应从 transaction status 中移除。
                 KeptVMStatus::MiscellaneousError => {
                     Self::Keep(ExecutionStatus::MiscellaneousError(Some(status_code)))
                 },
@@ -1935,15 +1966,15 @@ impl From<ExecutionStatus> for TransactionStatus {
     }
 }
 
-/// The result of running the transaction through the VM validator.
+/// VM validator 对交易做静态/准入检查后的结果。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VMValidatorResult {
-    /// Result of the validation: `None` if the transaction was successfully validated
-    /// or `Some(DiscardedVMStatus)` if the transaction should be discarded.
+    /// 校验结果：`None` 表示通过校验，`Some(DiscardedVMStatus)` 表示应丢弃该交易。
     status: Option<DiscardedVMStatus>,
 
-    /// Score for ranking the transaction priority (e.g., based on the gas price).
-    /// Only used when the status is `None`. Higher values indicate a higher priority.
+    /// 交易优先级分数，例如基于 gas price。
+    ///
+    /// 仅当 `status` 为 `None` 时使用，值越大优先级越高。
     score: u64,
 }
 
@@ -1985,6 +2016,7 @@ impl VMValidatorResult {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// VM 错误的可持久化补充信息。
 pub struct VMErrorDetail {
     pub status_code: StatusCode,
     pub message: Option<String>,
@@ -2008,12 +2040,16 @@ impl VMErrorDetail {
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// `TransactionOutput` 之外的辅助执行数据。
+///
+/// 这些数据不参与 `TransactionInfo` 哈希，主要用于返回更详细的模拟或调试错误信息。
 pub struct TransactionAuxiliaryDataV1 {
     pub detail_error_message: Option<VMErrorDetail>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// 交易辅助数据的版本化容器。
 pub enum TransactionAuxiliaryData {
     #[default]
     None,
@@ -2029,27 +2065,33 @@ impl TransactionAuxiliaryData {
     }
 }
 
-/// The output of executing a transaction.
+/// VM 执行一笔交易后产生的输出。
+///
+/// 该结构描述执行后的状态变更、事件、gas 和提交状态。只有 `TransactionStatus::Keep` 的输出
+/// 才会作为提交结果进入存储；`auxiliary_data` 不参与 `TransactionInfo` 哈希，只承载额外错误信息。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TransactionOutput {
-    /// The list of writes this transaction intends to do.
+    /// 该交易执行后要应用到状态存储的写集。
     write_set: WriteSet,
 
-    /// The list of events emitted during this transaction.
+    /// 该交易执行过程中产生的事件列表。
     events: Vec<ContractEvent>,
 
-    /// The amount of gas used during execution.
+    /// 执行消耗的 gas 数量。
     gas_used: u64,
 
-    /// The execution status. The detailed error info will not be stored here instead will be stored in the auxiliary data.
+    /// 执行状态；详细错误信息不存放在这里，而是放入 `auxiliary_data`。
     status: TransactionStatus,
 
-    /// The transaction auxiliary data that includes detail error info that is not used for calculating the hash
+    /// 交易辅助数据，包含不参与哈希计算的详细错误信息。
     #[serde(skip)]
     auxiliary_data: TransactionAuxiliaryData,
 }
 
 impl TransactionOutput {
+    /// 构造交易执行输出。
+    ///
+    /// 调用方负责保证 `write_set`、`events`、`gas_used` 和 `status` 与 VM 执行结果一致。
     pub fn new(
         write_set: WriteSet,
         events: Vec<ContractEvent>,
@@ -2057,7 +2099,7 @@ impl TransactionOutput {
         status: TransactionStatus,
         auxiliary_data: TransactionAuxiliaryData,
     ) -> Self {
-        // TODO: add feature flag to enable
+        // TODO: 增加 feature flag 后再启用。
         TransactionOutput {
             write_set,
             events,
@@ -2067,6 +2109,7 @@ impl TransactionOutput {
         }
     }
 
+    /// 构造带写集的成功输出，常用于测试或系统路径。
     pub fn new_success_with_write_set(write_set: WriteSet) -> Self {
         Self {
             write_set,
@@ -2077,43 +2120,51 @@ impl TransactionOutput {
         }
     }
 
+    /// 构造没有写入和事件的成功输出。
     pub fn new_empty_success() -> Self {
         Self::new_success_with_write_set(WriteSet::default())
     }
 
+    /// 拆出写集和事件；gas、状态和辅助数据会被丢弃。
+    ///
+    /// 仅应在调用方明确只需要状态变更和事件的兼容路径使用。
     pub fn into(self) -> (WriteSet, Vec<ContractEvent>) {
         (self.write_set, self.events)
     }
 
+    /// 查看执行后要应用的写集。
     pub fn write_set(&self) -> &WriteSet {
         &self.write_set
     }
 
-    // This is a special function to update the total supply in the write set. 'TransactionOutput'
-    // already has materialized write set, but in case of sharding support for total_supply, we
-    // want to update the total supply in the write set by aggregating the total supply deltas from
-    // each shard. However, is costly to materialize the entire write set again, hence we have this
-    // inplace update hack.
+    // total_supply 分片聚合路径使用的特殊更新函数。`TransactionOutput` 已经物化写集；
+    // 为了把各分片的 total_supply delta 聚合回写集，重新物化整份写集成本较高，因此这里保留
+    // 原地更新的兼容路径。
     pub fn update_total_supply(&mut self, value: u128) {
         self.write_set.update_total_supply(value);
     }
 
+    /// 查看执行产生的事件。
     pub fn events(&self) -> &[ContractEvent] {
         &self.events
     }
 
+    /// 返回执行消耗的 gas。
     pub fn gas_used(&self) -> u64 {
         self.gas_used
     }
 
+    /// 返回交易输出的提交状态。
     pub fn status(&self) -> &TransactionStatus {
         &self.status
     }
 
+    /// 返回不参与提交哈希的辅助数据。
     pub fn auxiliary_data(&self) -> &TransactionAuxiliaryData {
         &self.auxiliary_data
     }
 
+    /// 完整拆出交易输出的所有组成部分。
     pub fn unpack(
         self,
     ) -> (
@@ -2133,6 +2184,10 @@ impl TransactionOutput {
         (write_set, events, gas_used, status, auxiliary_data)
     }
 
+    /// 校验该输出是否与已提交的 `TransactionInfo` 摘要一致。
+    ///
+    /// 该函数重新计算写集哈希和事件 accumulator 根，并比较 gas、状态等字段。调用方可传入
+    /// 期望写集/事件用于错误信息展示；它们不参与额外逻辑。
     pub fn ensure_match_transaction_info(
         &self,
         version: Version,
@@ -2194,8 +2249,9 @@ impl TransactionOutput {
         Ok(())
     }
 
+    /// 从事件列表末尾向前查找 fee statement。
     pub fn try_extract_fee_statement(&self) -> Result<Option<FeeStatement>> {
-        // Look backwards since the fee statement is expected to be the last event.
+        // fee statement 预期是最后一个事件，因此从后向前查找。
         for event in self.events.iter().rev() {
             if let Some(fee_statement) = event.try_v2_typed(&FEE_STATEMENT_EVENT_TYPE)? {
                 return Ok(Some(fee_statement));
@@ -2204,21 +2260,27 @@ impl TransactionOutput {
         Ok(None)
     }
 
+    /// 判断该输出是否包含 new epoch 事件。
     pub fn has_new_epoch_event(&self) -> bool {
         self.events.iter().any(ContractEvent::is_new_epoch_event)
     }
 
+    /// 以状态存储可应用的 `(StateKey, Option<StateValue>)` 形态查看写集。
     pub fn state_update_refs(&self) -> impl Iterator<Item = (&StateKey, Option<&StateValue>)> + '_ {
         self.write_set.state_update_refs()
     }
 
+    /// 附加热状态提升信息；该信息当前不参与 `TransactionInfo` 哈希。
     pub fn add_hotness(&mut self, hotness: BTreeMap<StateKey, HotStateOp>) {
         self.write_set.add_hotness(hotness);
     }
 }
 
-/// `TransactionInfo` is the object we store in the transaction accumulator. It consists of the
-/// transaction as well as the execution result of this transaction.
+/// 存入交易 accumulator 的提交摘要。
+///
+/// `TransactionInfo` 将交易哈希、写集哈希、事件根、状态 checkpoint、gas 和执行状态绑定在一起。
+/// 轻客户端和同步证明通过它验证某个版本的交易及执行结果是否被 `LedgerInfo` 中的 accumulator
+/// 根承诺。
 #[derive(Clone, CryptoHasher, BCSCryptoHash, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub enum TransactionInfo {
@@ -2226,6 +2288,7 @@ pub enum TransactionInfo {
 }
 
 impl TransactionInfo {
+    /// 构造当前版本的交易提交摘要。
     pub fn new(
         transaction_hash: HashValue,
         state_change_hash: HashValue,
@@ -2289,35 +2352,37 @@ impl Deref for TransactionInfo {
 
 #[derive(Clone, CryptoHasher, BCSCryptoHash, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
+/// `TransactionInfo` 的 V0 持久化形态。
 pub struct TransactionInfoV0 {
-    /// The amount of gas used.
+    /// 执行消耗的 gas 数量。
     gas_used: u64,
 
-    /// The vm status. If it is not `Executed`, this will provide the general error class. Execution
-    /// failures and Move abort's receive more detailed information. But other errors are generally
-    /// categorized with no status code or other information
+    /// VM 执行状态。
+    ///
+    /// 对非成功执行，该字段记录总体错误类别；execution failure 和 Move abort 可携带更详细信息，
+    /// 其它错误通常只保留粗粒度分类。
     status: ExecutionStatus,
 
-    /// The hash of this transaction.
+    /// 交易本身的提交哈希。
     transaction_hash: HashValue,
 
-    /// The root hash of Merkle Accumulator storing all events emitted during this transaction.
+    /// 该交易所有事件组成的 Merkle accumulator 根哈希。
     event_root_hash: HashValue,
 
-    /// The hash value summarizing all changes caused to the world state by this transaction.
-    /// i.e. hash of the output write set.
+    /// 该交易对全局状态造成的全部变更摘要，即输出写集哈希。
     state_change_hash: HashValue,
 
-    /// The root hash of the Sparse Merkle Tree describing the world state at the end of this
-    /// transaction. Depending on the protocol configuration, this can be generated periodical
-    /// only, like per block.
+    /// 该交易结束后全局状态 Sparse Merkle Tree 的根哈希。
+    ///
+    /// 具体协议配置可能只周期性生成该值，例如按区块生成。
     state_checkpoint_hash: Option<HashValue>,
 
-    /// The hash value summarizing PersistedAuxiliaryInfo.
+    /// `PersistedAuxiliaryInfo` 的摘要哈希。
     auxiliary_info_hash: Option<HashValue>,
 }
 
 impl TransactionInfoV0 {
+    /// 构造 V0 交易提交摘要。
     pub fn new(
         transaction_hash: HashValue,
         state_change_hash: HashValue,
@@ -2508,6 +2573,10 @@ impl TransactionToCommit {
     }
 }
 
+/// 连续交易列表及其 `TransactionInfo` 证明。
+///
+/// 该结构用于状态同步/API 返回一段连续交易，可选携带每笔交易事件。验证时需要一个已信任的
+/// `LedgerInfo` 作为根。
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct TransactionListWithProof {
     pub transactions: Vec<Transaction>,
@@ -2517,7 +2586,7 @@ pub struct TransactionListWithProof {
 }
 
 impl TransactionListWithProof {
-    /// Constructor.
+    /// 构造带证明的交易列表。
     pub fn new(
         transactions: Vec<Transaction>,
         events: Option<Vec<Vec<ContractEvent>>>,
@@ -2532,7 +2601,7 @@ impl TransactionListWithProof {
         }
     }
 
-    /// A convenience function to create an empty proof. Mostly used for tests.
+    /// 构造空证明，主要供测试和空响应使用。
     pub fn new_empty() -> Self {
         Self::new(
             vec![],
@@ -2542,29 +2611,29 @@ impl TransactionListWithProof {
         )
     }
 
-    /// Returns the first version in the transaction list
+    /// 返回交易列表中的首个版本。
     pub fn get_first_transaction_version(&self) -> Option<Version> {
         self.first_transaction_version
     }
 
-    /// Returns the number of transactions in the transaction list
+    /// 返回交易列表中的交易数量。
     pub fn get_num_transactions(&self) -> usize {
         self.transactions.len()
     }
 
-    /// Verifies the transaction list with proof using the given `ledger_info`.
-    /// This method will ensure:
-    /// 1. All transactions exist on the given `ledger_info`.
-    /// 2. All transactions in the list have consecutive versions.
-    /// 3. If `first_transaction_version` is None, the transaction list is empty.
-    ///    Otherwise, the transaction list starts at `first_transaction_version`.
-    /// 4. If events exist, they match the expected event root hashes in the proof.
+    /// 使用给定 `ledger_info` 验证交易列表和证明。
+    ///
+    /// 成功返回时保证：
+    /// 1. 所有交易都存在于 `ledger_info` 承诺的交易 accumulator 中。
+    /// 2. 列表中的交易版本连续。
+    /// 3. 如果 `first_transaction_version` 为 `None`，列表为空；否则列表从该版本开始。
+    /// 4. 如果携带事件，事件列表与证明中的事件根哈希一致。
     pub fn verify(
         &self,
         ledger_info: &LedgerInfo,
         first_transaction_version: Option<Version>,
     ) -> Result<()> {
-        // Verify the first transaction versions match
+        // 校验首个交易版本与调用方期望一致。
         ensure!(
             self.get_first_transaction_version() == first_transaction_version,
             "First transaction version ({:?}) doesn't match given version ({:?}).",
@@ -2572,7 +2641,7 @@ impl TransactionListWithProof {
             first_transaction_version,
         );
 
-        // Verify the lengths of the transactions and transaction infos match
+        // 校验交易数量与 `TransactionInfo` 数量一致。
         ensure!(
             self.proof.transaction_infos.len() == self.get_num_transactions(),
             "The number of TransactionInfo objects ({}) does not match the number of \
@@ -2581,7 +2650,7 @@ impl TransactionListWithProof {
             self.get_num_transactions(),
         );
 
-        // Verify the transaction hashes match those of the transaction infos
+        // 校验交易哈希与对应 `TransactionInfo` 中记录的哈希一致。
         self.transactions
             .par_iter()
             .zip_eq(self.proof.transaction_infos.par_iter())
@@ -2598,11 +2667,11 @@ impl TransactionListWithProof {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        // Verify the transaction infos are proven by the ledger info.
+        // 校验这些 `TransactionInfo` 被 `ledger_info` 的 accumulator 根证明。
         self.proof
             .verify(ledger_info, self.get_first_transaction_version())?;
 
-        // Verify the events if they exist.
+        // 如果响应携带事件，则校验事件根。
         if let Some(event_lists) = &self.events {
             ensure!(
                 event_lists.len() == self.get_num_transactions(),
@@ -2621,7 +2690,7 @@ impl TransactionListWithProof {
     }
 }
 
-// Note: this type must remain an enum to accommodate future changes/extensions
+// 为兼容未来变更/扩展，该类型必须保持 enum 形态。
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum TransactionListWithProofV2 {
     TransactionListWithAuxiliaryInfos(TransactionListWithAuxiliaryInfos),
@@ -2632,19 +2701,19 @@ impl TransactionListWithProofV2 {
         Self::TransactionListWithAuxiliaryInfos(transaction_list_with_auxiliary_infos)
     }
 
-    /// A convenience function to create an empty proof. Mostly used for tests.
+    /// 构造空证明，主要供测试和空响应使用。
     pub fn new_empty() -> Self {
         Self::TransactionListWithAuxiliaryInfos(TransactionListWithAuxiliaryInfos::new_empty())
     }
 
-    /// A convenience function to create a v2 list from a v1 list
+    /// 从 V1 交易列表构造 V2 列表。
     pub fn new_from_v1(transaction_list_with_proof: TransactionListWithProof) -> Self {
         Self::TransactionListWithAuxiliaryInfos(TransactionListWithAuxiliaryInfos::new_from_v1(
             transaction_list_with_proof,
         ))
     }
 
-    /// Consumes and returns the inner transaction list with proof
+    /// 消耗自身并返回内部 V1 交易列表证明。
     pub fn consume_transaction_list_with_proof(self) -> TransactionListWithProof {
         match self {
             Self::TransactionListWithAuxiliaryInfos(transaction_list_with_auxiliary_infos) => {
@@ -2653,7 +2722,7 @@ impl TransactionListWithProofV2 {
         }
     }
 
-    /// Returns the first version in the transaction list
+    /// 返回交易列表中的首个版本。
     pub fn get_first_transaction_version(&self) -> Option<Version> {
         match self {
             Self::TransactionListWithAuxiliaryInfos(transaction_list_with_auxiliary_infos) => {
@@ -2664,7 +2733,7 @@ impl TransactionListWithProofV2 {
         }
     }
 
-    /// Returns the number of transactions in the transaction list
+    /// 返回交易列表中的交易数量。
     pub fn get_num_transactions(&self) -> usize {
         match self {
             Self::TransactionListWithAuxiliaryInfos(transaction_list_with_auxiliary_infos) => {
@@ -2675,7 +2744,7 @@ impl TransactionListWithProofV2 {
         }
     }
 
-    /// Returns a reference to the inner transaction list with proof
+    /// 返回内部 V1 交易列表证明引用。
     pub fn get_transaction_list_with_proof(&self) -> &TransactionListWithProof {
         match self {
             Self::TransactionListWithAuxiliaryInfos(transaction_list_with_auxiliary_infos) => {
@@ -2684,7 +2753,7 @@ impl TransactionListWithProofV2 {
         }
     }
 
-    /// Returns a reference to the inner persisted auxiliary infos
+    /// 返回内部持久化辅助信息引用。
     pub fn get_persisted_auxiliary_infos(&self) -> &Vec<PersistedAuxiliaryInfo> {
         match self {
             Self::TransactionListWithAuxiliaryInfos(transaction_list_with_auxiliary_infos) => {
@@ -2693,7 +2762,7 @@ impl TransactionListWithProofV2 {
         }
     }
 
-    /// Splits the transaction list with proof v2 into its components
+    /// 将 V2 交易列表证明拆成 V1 列表证明和持久化辅助信息。
     pub fn into_parts(self) -> (TransactionListWithProof, Vec<PersistedAuxiliaryInfo>) {
         match self {
             Self::TransactionListWithAuxiliaryInfos(txn_list_with_auxiliary_infos) => (
@@ -2703,7 +2772,7 @@ impl TransactionListWithProofV2 {
         }
     }
 
-    /// Verifies the transaction list with proof v2 against the given ledger info
+    /// 使用给定 `ledger_info` 验证 V2 交易列表证明。
     pub fn verify(
         &self,
         ledger_info: &LedgerInfo,
@@ -2717,6 +2786,7 @@ impl TransactionListWithProofV2 {
     }
 }
 
+/// 带持久化辅助信息的交易列表证明。
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct TransactionListWithAuxiliaryInfos {
     pub transaction_list_with_proof: TransactionListWithProof,
@@ -2734,13 +2804,14 @@ impl TransactionListWithAuxiliaryInfos {
         }
     }
 
-    /// A convenience function to create an empty list. Mostly used for tests.
+    /// 构造空列表，主要供测试和空响应使用。
     pub fn new_empty() -> Self {
         Self::new(TransactionListWithProof::new_empty(), vec![])
     }
 
-    /// A convenience function to create a v2 transaction list from
-    /// a v1 list. In this case, all auxiliary infos are set to None.
+    /// 从 V1 交易列表构造带辅助信息的列表。
+    ///
+    /// 该兼容路径会把所有 auxiliary info 设为 `None`。
     pub fn new_from_v1(transaction_list_with_proof: TransactionListWithProof) -> Self {
         let num_transaction_infos = transaction_list_with_proof.proof.transaction_infos.len();
         let persisted_auxiliary_infos = vec![PersistedAuxiliaryInfo::None; num_transaction_infos];
@@ -2751,19 +2822,19 @@ impl TransactionListWithAuxiliaryInfos {
         }
     }
 
-    /// Verifies the transaction list with auxiliary infos using the given ledger
-    /// info. This method verifies the inner transaction list first, before ensuring
-    /// that the auxiliary infos are valid using the transaction infos in the proof.
+    /// 使用给定 `ledger_info` 验证交易列表及辅助信息。
+    ///
+    /// 先验证内部交易列表证明，再用证明中的 `TransactionInfo` 校验辅助信息哈希。
     pub fn verify(
         &self,
         ledger_info: &LedgerInfo,
         first_transaction_version: Option<Version>,
     ) -> Result<()> {
-        // Verify the inner transaction list with proof
+        // 先验证内部交易列表证明。
         self.transaction_list_with_proof
             .verify(ledger_info, first_transaction_version)?;
 
-        // Verify the auxiliary infos against the transaction infos
+        // 再对照 `TransactionInfo` 校验辅助信息。
         verify_auxiliary_infos_against_transaction_infos(
             &self.persisted_auxiliary_infos,
             &self.transaction_list_with_proof.proof.transaction_infos,
@@ -2771,6 +2842,9 @@ impl TransactionListWithAuxiliaryInfos {
     }
 }
 
+/// 连续交易输出列表及其 `TransactionInfo` 证明。
+///
+/// 该结构同时携带交易本体和执行输出，用于验证某段版本的提交结果是否与 `LedgerInfo` 承诺一致。
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct TransactionOutputListWithProof {
     pub transactions_and_outputs: Vec<(Transaction, TransactionOutput)>,
@@ -2779,6 +2853,7 @@ pub struct TransactionOutputListWithProof {
 }
 
 impl TransactionOutputListWithProof {
+    /// 构造带证明的交易输出列表。
     pub fn new(
         transactions_and_outputs: Vec<(Transaction, TransactionOutput)>,
         first_transaction_output_version: Option<Version>,
@@ -2791,35 +2866,34 @@ impl TransactionOutputListWithProof {
         }
     }
 
-    /// A convenience function to create an empty proof. Mostly used for tests.
+    /// 构造空证明，主要供测试和空响应使用。
     pub fn new_empty() -> Self {
         Self::new(vec![], None, TransactionInfoListWithProof::new_empty())
     }
 
-    /// Returns the first version in the transaction output list
+    /// 返回交易输出列表中的首个版本。
     pub fn get_first_output_version(&self) -> Option<Version> {
         self.first_transaction_output_version
     }
 
-    /// Returns the number of outputs in the transaction output list
+    /// 返回交易输出数量。
     pub fn get_num_outputs(&self) -> usize {
         self.transactions_and_outputs.len()
     }
 
-    /// Verifies the transaction output list with proof using the given `ledger_info`.
-    /// This method will ensure:
-    /// 1. All transaction infos exist on the given `ledger_info`.
-    /// 2. If `first_transaction_output_version` is None, the transaction output list is empty.
-    ///    Otherwise, the list starts at `first_transaction_output_version`.
-    /// 3. Events, gas, write set, status in each transaction output match the expected event root hashes,
-    ///    the gas used and the transaction execution status in the proof, respectively.
-    /// 4. The transaction hashes match those of the transaction infos.
+    /// 使用给定 `ledger_info` 验证交易输出列表和证明。
+    ///
+    /// 成功返回时保证：
+    /// 1. 所有 `TransactionInfo` 都存在于 `ledger_info` 承诺的 accumulator 中。
+    /// 2. 如果 `first_transaction_output_version` 为 `None`，列表为空；否则列表从该版本开始。
+    /// 3. 每个输出的事件、gas、写集和状态分别匹配证明中的事件根、gas used、状态变更哈希和执行状态。
+    /// 4. 每笔交易哈希与对应 `TransactionInfo` 记录一致。
     pub fn verify(
         &self,
         ledger_info: &LedgerInfo,
         first_transaction_output_version: Option<Version>,
     ) -> Result<()> {
-        // Verify the first transaction output versions match
+        // 校验首个交易输出版本与调用方期望一致。
         ensure!(
             self.get_first_output_version() == first_transaction_output_version,
             "First transaction and output version ({:?}) doesn't match given version ({:?}).",
@@ -2827,7 +2901,7 @@ impl TransactionOutputListWithProof {
             first_transaction_output_version,
         );
 
-        // Verify the lengths of the transactions and outputs match the transaction infos
+        // 校验交易输出数量与 `TransactionInfo` 数量一致。
         ensure!(
             self.proof.transaction_infos.len() == self.get_num_outputs(),
             "The number of TransactionInfo objects ({}) does not match the number of \
@@ -2836,13 +2910,13 @@ impl TransactionOutputListWithProof {
             self.get_num_outputs(),
         );
 
-        // Verify the events, write set, status, gas used and transaction hashes.
+        // 校验事件、写集、状态、gas 和交易哈希。
         self.transactions_and_outputs.par_iter().zip_eq(self.proof.transaction_infos.par_iter())
         .map(|((txn, txn_output), txn_info)| {
-            // Check the events against the expected events root hash
+            // 按期望事件根校验事件列表。
             verify_events_against_root_hash(&txn_output.events, txn_info)?;
 
-            // Verify the write set matches for both the transaction info and output
+            // 校验输出写集哈希与 `TransactionInfo` 中的状态变更哈希一致。
             let write_set_hash = CryptoHash::hash(&txn_output.write_set);
             ensure!(
                 txn_info.state_change_hash() == write_set_hash,
@@ -2852,7 +2926,7 @@ impl TransactionOutputListWithProof {
                 txn_info.state_change_hash(),
             );
 
-            // Verify the gas matches for both the transaction info and output
+            // 校验输出记录的 gas 与 `TransactionInfo` 一致。
             ensure!(
                 txn_output.gas_used() == txn_info.gas_used(),
                 "The gas used in transaction output does not match the transaction info \
@@ -2861,7 +2935,7 @@ impl TransactionOutputListWithProof {
                 txn_info.gas_used(),
             );
 
-            // Verify the execution status matches for both the transaction info and output.
+            // 校验输出执行状态与 `TransactionInfo` 一致。
             ensure!(
                 *txn_output.status() == TransactionStatus::Keep(txn_info.status().clone()),
                 "The execution status of transaction output does not match the transaction \
@@ -2870,7 +2944,7 @@ impl TransactionOutputListWithProof {
                 txn_info.status(),
             );
 
-            // Verify the transaction hashes match those of the transaction infos
+            // 校验交易哈希与对应 `TransactionInfo` 一致。
             let txn_hash = txn.committed_hash();
             ensure!(
                 txn_hash == txn_info.transaction_hash(),
@@ -2883,7 +2957,7 @@ impl TransactionOutputListWithProof {
         })
         .collect::<Result<Vec<_>>>()?;
 
-        // Verify the transaction infos are proven by the ledger info.
+        // 校验这些 `TransactionInfo` 被 `ledger_info` 的 accumulator 根证明。
         self.proof
             .verify(ledger_info, self.get_first_output_version())?;
 
@@ -2891,8 +2965,7 @@ impl TransactionOutputListWithProof {
     }
 }
 
-/// Verifies a list of events against an expected event root hash. This is done
-/// by calculating the hash of the events using an event accumulator hasher.
+/// 通过事件 accumulator hasher 重新计算根哈希，校验事件列表是否匹配 `TransactionInfo`。
 fn verify_events_against_root_hash(
     events: &[ContractEvent],
     transaction_info: &TransactionInfo,
@@ -2909,7 +2982,7 @@ fn verify_events_against_root_hash(
     Ok(())
 }
 
-// Note: this type must remain an enum to accommodate future changes/extensions
+// 为兼容未来变更/扩展，该类型必须保持 enum 形态。
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum TransactionOutputListWithProofV2 {
     TransactionOutputListWithAuxiliaryInfos(TransactionOutputListWithAuxiliaryInfos),
@@ -2922,14 +2995,14 @@ impl TransactionOutputListWithProofV2 {
         Self::TransactionOutputListWithAuxiliaryInfos(transaction_output_list_with_auxiliary_infos)
     }
 
-    /// A convenience function to create an empty proof. Mostly used for tests.
+    /// 构造空证明，主要供测试和空响应使用。
     pub fn new_empty() -> Self {
         Self::TransactionOutputListWithAuxiliaryInfos(
             TransactionOutputListWithAuxiliaryInfos::new_empty(),
         )
     }
 
-    /// A convenience function to create a v2 output list from a v1 list
+    /// 从 V1 输出列表构造 V2 输出列表。
     pub fn new_from_v1(transaction_output_list_with_proof: TransactionOutputListWithProof) -> Self {
         Self::TransactionOutputListWithAuxiliaryInfos(
             TransactionOutputListWithAuxiliaryInfos::new_from_v1(
@@ -2938,7 +3011,7 @@ impl TransactionOutputListWithProofV2 {
         )
     }
 
-    /// Consumes and returns the inner transaction output list
+    /// 消耗自身并返回内部 V1 输出列表证明。
     pub fn consume_output_list_with_proof(self) -> TransactionOutputListWithProof {
         match self {
             Self::TransactionOutputListWithAuxiliaryInfos(output_list_with_auxiliary_infos) => {
@@ -2947,7 +3020,7 @@ impl TransactionOutputListWithProofV2 {
         }
     }
 
-    /// Returns the first version in the transaction output list
+    /// 返回交易输出列表中的首个版本。
     pub fn get_first_output_version(&self) -> Option<Version> {
         match self {
             Self::TransactionOutputListWithAuxiliaryInfos(output_list_with_auxiliary_infos) => {
@@ -2958,7 +3031,7 @@ impl TransactionOutputListWithProofV2 {
         }
     }
 
-    /// Returns the number of outputs in the transaction output list
+    /// 返回交易输出数量。
     pub fn get_num_outputs(&self) -> usize {
         match self {
             Self::TransactionOutputListWithAuxiliaryInfos(output_list_with_auxiliary_infos) => {
@@ -2969,7 +3042,7 @@ impl TransactionOutputListWithProofV2 {
         }
     }
 
-    /// Returns a reference to the inner transaction output list with proof
+    /// 返回内部 V1 输出列表证明引用。
     pub fn get_output_list_with_proof(&self) -> &TransactionOutputListWithProof {
         match self {
             Self::TransactionOutputListWithAuxiliaryInfos(output_list_with_auxiliary_infos) => {
@@ -2978,7 +3051,7 @@ impl TransactionOutputListWithProofV2 {
         }
     }
 
-    /// Returns a reference to the inner persisted auxiliary infos
+    /// 返回内部持久化辅助信息引用。
     pub fn get_persisted_auxiliary_infos(&self) -> &Vec<PersistedAuxiliaryInfo> {
         match self {
             Self::TransactionOutputListWithAuxiliaryInfos(output_list_with_auxiliary_infos) => {
@@ -2987,7 +3060,7 @@ impl TransactionOutputListWithProofV2 {
         }
     }
 
-    /// Splits the transaction output list with proof v2 into its components
+    /// 将 V2 输出列表证明拆成 V1 输出列表证明和持久化辅助信息。
     pub fn into_parts(self) -> (TransactionOutputListWithProof, Vec<PersistedAuxiliaryInfo>) {
         match self {
             Self::TransactionOutputListWithAuxiliaryInfos(output_list_with_auxiliary_infos) => (
@@ -2997,7 +3070,7 @@ impl TransactionOutputListWithProofV2 {
         }
     }
 
-    /// Verifies the transaction output list with proof v2 against the given ledger info
+    /// 使用给定 `ledger_info` 验证 V2 输出列表证明。
     pub fn verify(
         &self,
         ledger_info: &LedgerInfo,
@@ -3011,6 +3084,7 @@ impl TransactionOutputListWithProofV2 {
     }
 }
 
+/// 带持久化辅助信息的交易输出列表证明。
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct TransactionOutputListWithAuxiliaryInfos {
     pub transaction_output_list_with_proof: TransactionOutputListWithProof,
@@ -3028,13 +3102,14 @@ impl TransactionOutputListWithAuxiliaryInfos {
         }
     }
 
-    /// A convenience function to create an empty list. Mostly used for tests.
+    /// 构造空列表，主要供测试和空响应使用。
     pub fn new_empty() -> Self {
         Self::new(TransactionOutputListWithProof::new_empty(), vec![])
     }
 
-    /// A convenience function to create a v2 output list from a
-    /// v1 list. In this case, all auxiliary infos are set to None.
+    /// 从 V1 输出列表构造带辅助信息的输出列表。
+    ///
+    /// 该兼容路径会把所有 auxiliary info 设为 `None`。
     fn new_from_v1(transaction_output_list_with_proof: TransactionOutputListWithProof) -> Self {
         let num_transaction_infos = transaction_output_list_with_proof
             .proof
@@ -3048,19 +3123,19 @@ impl TransactionOutputListWithAuxiliaryInfos {
         }
     }
 
-    /// Verifies the transaction output list with auxiliary infos using the given ledger
-    /// info. This method verifies the inner transaction output list first, before ensuring
-    /// that the auxiliary infos are valid using the transaction infos in the proof.
+    /// 使用给定 `ledger_info` 验证交易输出列表及辅助信息。
+    ///
+    /// 先验证内部交易输出列表证明，再用证明中的 `TransactionInfo` 校验辅助信息哈希。
     pub fn verify(
         &self,
         ledger_info: &LedgerInfo,
         first_transaction_output_version: Option<Version>,
     ) -> Result<()> {
-        // Verify the inner transaction output list with proof
+        // 先验证内部交易输出列表证明。
         self.transaction_output_list_with_proof
             .verify(ledger_info, first_transaction_output_version)?;
 
-        // Verify the auxiliary infos against the transaction infos
+        // 再对照 `TransactionInfo` 校验辅助信息。
         verify_auxiliary_infos_against_transaction_infos(
             &self.persisted_auxiliary_infos,
             &self
@@ -3071,16 +3146,15 @@ impl TransactionOutputListWithAuxiliaryInfos {
     }
 }
 
-/// Verifies the auxiliary infos against the given transaction infos.
+/// 对照给定 `TransactionInfo` 校验辅助信息。
 ///
-/// Note: this function assumes that the transaction infos have already
-/// been verified against a ledger info proof, so it only checks the
-/// consistency between auxiliary infos and transaction infos.
+/// 注意：调用方应先通过 ledger info proof 验证 `TransactionInfo`；本函数只检查 auxiliary info
+/// 与 `TransactionInfo` 中辅助信息哈希的一致性。
 fn verify_auxiliary_infos_against_transaction_infos(
     auxiliary_infos: &[PersistedAuxiliaryInfo],
     transaction_infos: &[TransactionInfo],
 ) -> Result<()> {
-    // Verify the lengths of the auxiliary infos and transaction infos match
+    // 校验辅助信息数量与 `TransactionInfo` 数量一致。
     ensure!(
         auxiliary_infos.len() == transaction_infos.len(),
         "The number of auxiliary infos ({}) does not match the number of transaction infos ({})",
@@ -3088,7 +3162,7 @@ fn verify_auxiliary_infos_against_transaction_infos(
         transaction_infos.len(),
     );
 
-    // Verify the auxiliary info hashes match those of the transaction infos
+    // 校验辅助信息哈希与 `TransactionInfo` 中记录的一致。
     auxiliary_infos
         .par_iter()
         .zip_eq(transaction_infos.par_iter())
@@ -3121,8 +3195,9 @@ fn verify_auxiliary_infos_against_transaction_infos(
     Ok(())
 }
 
-/// A list of ordered transactions (seq number based transactions) under an account
-/// that are contiguous by sequence number and include proofs.
+/// 某账户下按 sequence number 连续排列且携带证明的有序交易列表。
+///
+/// 该类型只适用于 sequence-number 交易，不适用于 orderless nonce 交易。
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub struct AccountOrderedTransactionsWithProof(pub Vec<TransactionWithProof>);
@@ -3152,12 +3227,15 @@ impl AccountOrderedTransactionsWithProof {
         self.0
     }
 
-    /// 1. Verify all transactions are consistent with the given ledger info.
-    /// 2. All transactions were sent by `account`.
-    /// 3. The transactions are contiguous by sequence number, starting at `start_seq_num`.
-    /// 4. No more transactions than limit.
-    /// 5. Events are present when requested (and not present when not requested).
-    /// 6. Transactions are not newer than requested ledger version.
+    /// 验证该账户下的有序交易列表。
+    ///
+    /// 成功返回时保证：
+    /// 1. 所有交易都与给定 `ledger_info` 一致。
+    /// 2. 所有交易都由 `account` 发送。
+    /// 3. 交易按 sequence number 连续排列，并从 `start_seq_num` 开始。
+    /// 4. 返回交易数量不超过 `limit`。
+    /// 5. 事件是否存在与 `events_expected` 一致。
+    /// 6. 交易版本不新于请求的 ledger version。
     pub fn verify(
         &self,
         ledger_info: &LedgerInfo,
@@ -3202,8 +3280,9 @@ impl AccountOrderedTransactionsWithProof {
     }
 }
 
-/// Computes the hash of a Transaction using BCS serialization.
-/// This is the single source of truth for Transaction hash computation.
+/// 使用 BCS 序列化计算 `Transaction` 提交哈希。
+///
+/// 这是非用户交易哈希计算的单一来源；用户交易优先使用 `SignedTransaction` 内部缓存。
 fn compute_transaction_hash(txn: &Transaction) -> HashValue {
     use aptos_crypto::hash::CryptoHasher;
     let bytes = bcs::to_bytes(txn).expect("Transaction serialization should not fail");
@@ -3212,45 +3291,39 @@ fn compute_transaction_hash(txn: &Transaction) -> HashValue {
     hasher.finish()
 }
 
-/// `Transaction` will be the transaction type used internally in the aptos node to represent the
-/// transaction to be processed and persisted.
+/// Aptos 节点内部处理和持久化的交易枚举。
 ///
-/// We suppress the clippy warning here as we would expect most of the transaction to be user
-/// transaction.
+/// 大多数交易是用户交易，因此这里接受较大的枚举变体以避免在主路径增加额外装箱。
 #[allow(clippy::large_enum_variant)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(BCSCryptoHash))]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, CryptoHasher)]
 pub enum Transaction {
-    /// Transaction submitted by the user. e.g: P2P payment transaction, publishing module
-    /// transaction, etc.
-    /// TODO: We need to rename SignedTransaction to SignedUserTransaction, as well as all the other
-    ///       transaction types we had in our codebase.
+    /// 用户提交的交易，例如转账或发布模块等。
+    ///
+    /// TODO: 后续应将 `SignedTransaction` 及相关类型重命名为更明确的 signed user transaction。
     UserTransaction(SignedTransaction),
 
-    /// Transaction that applies a WriteSet to the current storage, it's applied manually via aptos-db-bootstrapper.
+    /// 将 `WriteSet` 直接应用到当前存储的交易，通常由 `aptos-db-bootstrapper` 手动应用。
     GenesisTransaction(WriteSetPayload),
 
-    /// Transaction to update the block metadata resource at the beginning of a block,
-    /// when on-chain randomness is disabled.
+    /// 区块开始时更新 block metadata 资源的系统交易，用于未启用链上随机数的路径。
     BlockMetadata(BlockMetadata),
 
-    /// Transaction to let the executor update the global state tree and record the root hash
-    /// in the TransactionInfo
-    /// The hash value inside is unique block id which can generate unique hash of state checkpoint transaction
+    /// 让 executor 更新全局状态树并在 `TransactionInfo` 中记录根哈希的系统交易。
+    ///
+    /// 内部哈希是唯一 block id，用于生成唯一的 state checkpoint 交易哈希。
     StateCheckpoint(HashValue),
 
-    /// Transaction that only proposed by a validator mainly to update on-chain configs.
+    /// 仅由 validator 提议的交易，主要用于更新链上配置。
     ValidatorTransaction(ValidatorTransaction),
 
-    /// Transaction to update the block metadata resource at the beginning of a block,
-    /// when on-chain randomness is enabled.
+    /// 区块开始时更新 block metadata 资源的系统交易，用于启用链上随机数的路径。
     BlockMetadataExt(BlockMetadataExt),
 
-    /// Transaction to let the executor update the global state tree and record the root hash
-    /// in the TransactionInfo
-    /// The hash value inside is unique block id which can generate unique hash of state checkpoint transaction
-    /// Replaces StateCheckpoint, with optionally having more data.
+    /// 区块结束时的系统交易，用于更新全局状态树并在 `TransactionInfo` 中记录根哈希。
+    ///
+    /// 内部 block id 保证交易哈希唯一。该变体替代 `StateCheckpoint`，并可携带更多区块结束数据。
     BlockEpilogue(BlockEpiloguePayload),
 }
 
@@ -3350,8 +3423,9 @@ impl Transaction {
         }
     }
 
-    /// Returns the hash used when the transaction is committed to the ledger.
-    /// For user transactions, this leverages the cached hash in SignedTransaction.
+    /// 返回交易提交到账本时使用的哈希。
+    ///
+    /// 用户交易使用 `SignedTransaction` 中的缓存哈希；系统交易使用本文件中的 BCS 哈希计算。
     pub fn committed_hash(&self) -> HashValue {
         match self {
             Transaction::UserTransaction(txn) => txn.committed_hash(),
@@ -3371,14 +3445,16 @@ impl TryFrom<Transaction> for SignedTransaction {
     }
 }
 
-/// Trait that defines a transaction type that can be executed by the block executor. A transaction
-/// transaction will write to a key value storage as their side effect.
+/// 区块执行器可执行交易类型的抽象。
+///
+/// 实现该 trait 的交易会在执行后通过 `Value` 表达对 key-value 状态存储的副作用。executor 使用
+/// 这些关联类型在真实交易和 mock/test 交易之间复用调度与提交逻辑。
 pub trait BlockExecutableTransaction: Sync + Send + Clone + 'static {
     type Key: PartialOrd + Ord + Send + Sync + Clone + Hash + Eq + ModulePath + Debug;
-    /// Some keys contain multiple "resources" distinguished by a tag. Reading these keys requires
-    /// specifying a tag, and output requires merging all resources together (Note: this may change
-    /// in the future if write-set format changes to be per-resource, could be more performant).
-    /// Is generic primarily to provide easy plug-in replacement for mock tests and be extensible.
+    /// 某些 key 内包含多个由 tag 区分的 resources。
+    ///
+    /// 读取这些 key 时需要指定 tag，输出时则需要合并同一 key 下的资源。该关联类型保持泛型，
+    /// 主要是为了测试替换和未来按 resource 细分 write-set 格式。
     type Tag: PartialOrd
         + Ord
         + Send
@@ -3392,10 +3468,10 @@ pub trait BlockExecutableTransaction: Sync + Send + Clone + 'static {
     type Value: Send + Sync + Debug + Clone + Eq + PartialEq + TransactionWrite;
     type Event: Send + Sync + Debug + Clone + TransactionEvent;
 
-    /// Size of the user transaction in bytes, 0 otherwise
+    /// 用户交易的字节大小；非用户交易返回 0。
     fn user_txn_bytes_len(&self) -> usize;
 
-    /// None if it is not a user transaction.
+    /// 若不是用户交易则返回 `None`。
     fn try_as_signed_user_txn(&self) -> Option<&SignedTransaction> {
         None
     }
@@ -3423,10 +3499,10 @@ pub trait BlockExecutableTransaction: Sync + Send + Clone + 'static {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ViewFunctionError {
-    // This is to represent errors are from a MoveAbort and has error info from the module metadata to display.
-    // The ExecutionStatus is used to construct the error message in the same way as MoveAborts for entry functions.
+    // 表示来自 `MoveAbort` 的错误，并携带可从模块 metadata 展示的错误信息。
+    // `ExecutionStatus` 用于按 entry function 的 MoveAbort 相同方式构造错误消息。
     MoveAbort(ExecutionStatus, Option<StatusCode>),
-    // This is a generic error message that takes in a string and display it in the error response.
+    // 通用错误消息，直接把字符串展示在错误响应中。
     ErrorMessage(String, Option<StatusCode>),
 }
 
@@ -3597,14 +3673,11 @@ impl AuxiliaryInfoTrait for AuxiliaryInfo {
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Arbitrary))]
 pub enum PersistedAuxiliaryInfo {
     None,
-    // The index of the transaction in a block (after shuffler, before execution).
-    // Note that this would be slightly different from the index of transactions that get committed
-    // onchain, as this considers transactions that may get discarded.
+    // 交易在区块中的索引（shuffler 之后、执行之前）。
+    // 该索引可能与最终上链提交的交易索引略有不同，因为这里也会计算之后可能被丢弃的交易。
     V1 { transaction_index: u32 },
-    // When we are doing a simulation or validation of transactions, the transaction is not executed
-    // within the context of a block. The timestamp is not yet assigned, but we still track the
-    // transaction index for multi-transaction simulations. For single transaction simulation or
-    // validation, the transaction index is set to 0.
+    // 模拟或验证交易时，交易不在真实区块上下文中执行，timestamp 尚未分配。
+    // 多交易模拟仍需要跟踪交易索引；单交易模拟或验证时索引固定为 0。
     TimestampNotYetAssignedV1 { transaction_index: u32 },
 }
 
@@ -3617,7 +3690,6 @@ pub trait AuxiliaryInfoTrait: Clone {
 
 #[derive(Debug, Clone, Copy)]
 pub struct EphemeralAuxiliaryInfo {
-    // TODO(grao): After execution pool is implemented we might want this information be persisted
-    // onchain?
+    // TODO(grao): execution pool 实现后，可能需要把该信息持久化到链上。
     pub proposer_index: u64,
 }

@@ -1,6 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! DAG RPC 网络抽象和带 fallback 的请求流。
+//!
+//! `send_rpc_with_fallbacks` 会从候选 responders 中逐步扩大并发请求，直到获得响应或超时。
+//! 该层只负责网络重试策略，具体响应内容仍由调用方验证。
+
 use super::{types::DAGMessage, DAGRpcResult};
 use aptos_consensus_types::common::Author;
 use aptos_reliable_broadcast::RBNetworkSender;
@@ -35,8 +40,7 @@ pub trait TDAGNetworkSender: Send + Sync + RBNetworkSender<DAGMessage, DAGRpcRes
         timeout: Duration,
     ) -> anyhow::Result<DAGRpcResult>;
 
-    /// Given a list of potential responders, sending rpc to get response from any of them and could
-    /// fallback to more in case of failures.
+    /// 向一组候选 responders 发送 RPC，失败或超时时逐步向更多 peers fallback。
     async fn send_rpc_with_fallbacks(
         self: Arc<Self>,
         responders: Vec<Author>,
@@ -63,8 +67,7 @@ impl Responders {
     }
 
     fn next_to_request(&mut self) -> Option<Vec<Author>> {
-        // We want to immediately stop if the number generator is not returning any value.
-        // expect will panic if the generator is not returning any value.
+        // 生成器必须每次返回请求数量；如果返回 None，说明 fallback 参数配置违反不变量。
         #[allow(clippy::unwrap_in_result)]
         let count = self.generator.next().expect("should return a number");
 
@@ -140,13 +143,13 @@ impl Stream for RpcWithFallback {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if !self.futures.is_empty() {
-            // Check if any of the futures is ready
+            // 检查是否有 future 已就绪。
             if let Poll::Ready(result) = self.futures.as_mut().poll_next(cx) {
                 return Poll::Ready(result);
             }
         }
 
-        // Check if the timeout has happened
+        // 检查是否已经超时。
         let timeout = matches!(self.interval.as_mut().poll_next(cx), Poll::Ready(_));
 
         if self.futures.is_empty() || timeout {

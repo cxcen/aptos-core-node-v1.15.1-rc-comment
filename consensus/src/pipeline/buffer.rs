@@ -6,17 +6,20 @@ use aptos_crypto::HashValue;
 use std::collections::HashMap;
 
 pub struct LinkedItem<T: Hashable> {
-    // use option so we don't need T to be cloneable
+    // 用 Option 暂存元素，`take()` 时无需 T: Clone；cursor 仍留在 map 中直到 pop/remove 路径处理。
     elem: Option<T>,
-    // index is for find_element_by_key to have a starting position (similar to find_element)
+    // 单调递增序号用于判断 key 是否位于给定 cursor 之后，避免从头扫描。
     index: u64,
     next: Option<HashValue>,
 }
 
 pub type Cursor = Option<HashValue>;
 
-/// Buffer implementes an ordered dictionary
-/// It supports push_back, pop_front, and lookup by HashValue
+/// Buffer 实现了有序字典。
+///
+/// 它同时维护 FIFO 链和 HashValue 索引：链决定 pipeline 顺序，map 允许阶段响应按 block id
+/// 找回对应 item。cursor 只是 key，不拥有元素；调用方必须确认 cursor 仍存在，reset 或 head 推进后旧
+/// cursor 可能失效。
 pub struct Buffer<T: Hashable> {
     map: HashMap<HashValue, LinkedItem<T>>,
     count: u64,
@@ -51,6 +54,7 @@ impl<T: Hashable> Buffer<T> {
     pub fn push_back(&mut self, elem: T) {
         self.count = self.count.checked_add(1).unwrap();
         let t_hash = elem.hash();
+        // 不支持同一 hash 重复入队；重复插入会覆盖 map 项并破坏链表不变量，调用方需保证 block id 唯一。
         self.map.insert(t_hash, LinkedItem {
             elem: Some(elem),
             index: self.count,
@@ -70,14 +74,14 @@ impl<T: Hashable> Buffer<T> {
             let elem = item.elem.take();
             self.head = item.next;
             if self.head.is_none() {
-                // empty
+                // 队列清空时必须同时清 tail，否则下一次 push_back 会把新节点接到旧 tail 上。
                 self.tail = None;
             }
             elem.unwrap()
         })
     }
 
-    // utils - assuming item is not None
+    // 工具函数假设 cursor 非空且仍存在于 map 中；这是 buffer manager 在 reset/head 推进后要维护的前置条件。
     #[allow(clippy::unwrap_used)]
     pub fn get_next(&self, cursor: &Cursor) -> Cursor {
         self.map.get(cursor.as_ref().unwrap()).unwrap().next
@@ -116,8 +120,10 @@ impl<T: Hashable> Buffer<T> {
         cursor.is_some_and(|key| self.map.contains_key(&key))
     }
 
-    /// find_elem returns the first item non-prior to `cursor` that compare(item) is true
-    /// if no such item exists, the function returns None
+    /// 返回从 `cursor` 开始第一个满足 `compare(item)` 的 item。
+    ///
+    /// 搜索从 cursor 开始而不是从 head 开始，用于限制阶段推进只能影响当前 root 之后的 item。
+    /// 如果 cursor 已因 reset 或 pop 失效，直接返回 None。
     pub fn find_elem_from<F: Fn(&T) -> bool>(&self, cursor: Cursor, compare: F) -> Cursor {
         let mut current = cursor;
         if !self.exist(&cursor) {
@@ -132,8 +138,10 @@ impl<T: Hashable> Buffer<T> {
         None
     }
 
-    /// we make sure that the element found by the key is after `cursor`
-    /// if `cursor` is None, this function returns None (same as find_elem)
+    /// 确保通过 key 找到的元素位于 `cursor` 之后。
+    ///
+    /// `index` 检查保证旧阶段响应不会匹配到 root 之前已经完成/丢弃的 item。
+    /// 如果 `cursor` 为 None，该函数返回 None，语义与 `find_elem` 一致。
     pub fn find_elem_by_key(&self, cursor: Cursor, key: HashValue) -> Cursor {
         let cursor_order = self.map.get(cursor.as_ref()?)?.index;
         let item = self.map.get(&key)?;

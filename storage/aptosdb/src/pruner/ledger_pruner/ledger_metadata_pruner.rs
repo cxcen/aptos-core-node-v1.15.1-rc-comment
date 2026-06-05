@@ -22,8 +22,8 @@ impl LedgerMetadataPruner {
         {
             v.expect_version();
         } else {
-            // NOTE: I **think** all db should have the LedgerPrunerProgress. Have a fallback path
-            // here in case the database was super old before we introducing this progress counter.
+            // 旧数据库可能没有 `LedgerPrunerProgress`。这里用最早存在的 `VersionDataSchema`
+            // 版本作为保守起点，并立即写回 progress，使后续重启走统一路径。
             let mut iter = ledger_metadata_db.iter::<VersionDataSchema>()?;
             iter.seek_to_first();
             let version = match iter.next().transpose()? {

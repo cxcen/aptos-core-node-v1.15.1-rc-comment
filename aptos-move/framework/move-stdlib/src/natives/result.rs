@@ -1,7 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Helpers for working with the Move `Result` type.
+//! Move `Result` 类型的 VM value helper。
+//!
+//! 这里不是 native 注册文件，而是供 reflection 等 native 打包/解包 `Result` variant。
+//! variant tag 或字段不符合预期时返回 invariant violation，表示 VM 构造出的值不满足
+//! Move 类型布局。
 
 use move_vm_types::{
     natives::function::{PartialVMError, PartialVMResult},

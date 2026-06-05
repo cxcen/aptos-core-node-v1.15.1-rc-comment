@@ -28,7 +28,7 @@ pub struct Command {
     #[clap(long, value_parser)]
     pub db_dir: PathBuf,
 
-    // If None, will dump all blocks.
+    // 为 None 时导出所有 blocks。
     #[clap(long)]
     pub block_id: Option<HashValue>,
 }

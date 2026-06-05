@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-#![allow(clippy::match_result_ok)] // Required to overcome the limitations of deriving Union
+#![allow(clippy::match_result_ok)] // deriving Union 的限制要求保留该 allow。
 
 mod account;
 mod address;
@@ -73,12 +73,12 @@ where
     s.parse::<T>().map_err(D::Error::custom)
 }
 
-/// For verifying a given struct
+/// 校验给定 API 输入结构。
 pub trait VerifyInput {
     fn verify(&self) -> anyhow::Result<()>;
 }
 
-/// For verifying a given struct that needs to limit recursion
+/// 校验需要限制递归深度的 API 输入结构。
 pub trait VerifyInputWithRecursion {
     fn verify(&self, recursion_count: u8) -> anyhow::Result<()>;
 }

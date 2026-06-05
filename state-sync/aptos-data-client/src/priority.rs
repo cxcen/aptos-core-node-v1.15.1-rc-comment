@@ -10,20 +10,24 @@ use aptos_network::application::storage::PeersAndMetadata;
 use itertools::Itertools;
 use std::sync::Arc;
 
-/// A simple enum containing the different categories for peer prioritization.
+/// peer 请求优先级分类。
 ///
-/// Note: If another priority is added to this enum, it should also be added
-/// to `get_all_ordered_priorities`, below.
+/// # 维护约束
+///
+/// 如果新增优先级枚举值，必须同步更新 `get_all_ordered_priorities()`，否则请求选择逻辑不会按预期扫描
+/// 新优先级桶。
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PeerPriority {
-    HighPriority,   // Peers to highly prioritize when requesting data
-    MediumPriority, // Peers to prioritize iff high priority peers are unavailable
-    LowPriority, // Peers to use iff no other peers are available (these are generally unreliable)
+    /// 请求数据时优先使用的 peer。
+    HighPriority,
+    /// 只有高优先级 peer 不可用时才使用的 peer。
+    MediumPriority,
+    /// 仅在没有其它 peer 可用时使用，通常可靠性较低。
+    LowPriority,
 }
 
 impl PeerPriority {
-    /// Returns a list of all peer priorities, ordered from
-    /// highest to lowest priority.
+    /// 返回从高到低排序的所有 peer priority。
     pub fn get_all_ordered_priorities() -> Vec<PeerPriority> {
         vec![
             PeerPriority::HighPriority,
@@ -32,7 +36,7 @@ impl PeerPriority {
         ]
     }
 
-    /// Returns the label for the peer priority
+    /// 返回 peer priority 的指标和日志 label。
     pub fn get_label(&self) -> String {
         let label = match self {
             Self::HighPriority => "high_priority",
@@ -42,28 +46,30 @@ impl PeerPriority {
         label.into()
     }
 
-    /// Returns true iff the priority is high priority
+    /// 判断当前 priority 是否为最高优先级。
     pub fn is_high_priority(&self) -> bool {
         matches!(self, Self::HighPriority)
     }
 }
 
-/// Returns the priority for the specified peer, according
-/// to the node's config and the peer metadata.
+/// 根据本节点配置和 peer metadata 计算指定 peer 的请求优先级。
+///
+/// 优先级是本地策略，不是远端声明。validator、VFN、PFN 角色会使用不同规则；缺少 connection
+/// metadata 时保守降为低优先级，避免把不可判断连接方向的 peer 当成稳定上游。
 pub fn get_peer_priority(
     base_config: Arc<BaseConfig>,
     peers_and_metadata: Arc<PeersAndMetadata>,
     peer: &PeerNetworkId,
 ) -> PeerPriority {
-    // Handle the case that this node is a validator
+    // 本节点是 validator：validator network peer 最高优先级，VFN 次之，public peer 最低。
     let peer_network_id = peer.network_id();
     if base_config.role.is_validator() {
-        // Validators should highly prioritize other validators
+        // validator 同伴通常最接近共识数据源，应最高优先级。
         if peer_network_id.is_validator_network() {
             return PeerPriority::HighPriority;
         }
 
-        // VFNs should be prioritized over PFNs
+        // VFN 比 public fullnode 更可信、更接近 validator。
         return if peer_network_id.is_vfn_network() {
             PeerPriority::MediumPriority
         } else {
@@ -71,22 +77,22 @@ pub fn get_peer_priority(
         };
     }
 
-    // Handle the case that this node is a VFN
+    // 本节点是 VFN：优先 validator/VFN 网络，其次可信或主动连接的 public peer。
     if peers_and_metadata
         .get_registered_networks()
         .contains(&NetworkId::Vfn)
     {
-        // VFNs should highly prioritize validators
+        // VFN network 上的 peer 对 VFN 来说是最高优先级。
         if peer_network_id.is_vfn_network() {
             return PeerPriority::HighPriority;
         }
 
-        // Trusted peers should be prioritized over untrusted peers
+        // trusted peer 即使是 inbound，也比未知 public peer 更可靠。
         if is_trusted_peer(peers_and_metadata.clone(), peer) {
             return PeerPriority::MediumPriority;
         }
 
-        // Outbound connections should be prioritized (medium priority) over inbound connections (low priority)
+        // outbound 连接通常是本节点主动选择的上游，优先级高于 inbound public peer。
         return if let Some(metadata) = utils::get_metadata_for_peer(&peers_and_metadata, *peer) {
             if metadata.get_connection_metadata().is_outbound_connection() {
                 PeerPriority::MediumPriority
@@ -94,17 +100,16 @@ pub fn get_peer_priority(
                 PeerPriority::LowPriority
             }
         } else {
-            PeerPriority::LowPriority // We don't have connection metadata
+            PeerPriority::LowPriority // 缺少 connection metadata 时保守降级。
         };
     }
 
-    // Otherwise, this node is a PFN. PFNs should highly prioritize
-    // trusted peers (i.e., validators, VFNs, and seed peers).
+    // 其它情况视为 PFN。PFN 应优先使用 trusted peers，如 validators、VFNs 和 seed peers。
     if is_trusted_peer(peers_and_metadata.clone(), peer) {
         return PeerPriority::HighPriority;
     }
 
-    // Outbound connections should be prioritized (high priority) over inbound connections (low priority)
+    // PFN 的 outbound 连接一般是主动挑选的上游，可作为高优先级；inbound public peer 只低优先级使用。
     if let Some(metadata) = utils::get_metadata_for_peer(&peers_and_metadata, *peer) {
         if metadata.get_connection_metadata().is_outbound_connection() {
             PeerPriority::HighPriority
@@ -112,18 +117,18 @@ pub fn get_peer_priority(
             PeerPriority::LowPriority
         }
     } else {
-        PeerPriority::LowPriority // We don't have connection metadata
+        PeerPriority::LowPriority // 缺少 connection metadata 时保守降级。
     }
 }
 
-/// Returns true iff the given peer is a trusted peer
+/// 判断给定 peer 是否在网络层 trusted peer set 中。
 fn is_trusted_peer(peers_and_metadata: Arc<PeersAndMetadata>, peer: &PeerNetworkId) -> bool {
     peers_and_metadata
         .get_trusted_peer_state(peer)
         .is_ok_and(|peer_state| peer_state.is_some())
 }
 
-/// Returns true iff the specified peer is a high priority peer
+/// 判断指定 peer 是否应作为高优先级 peer 使用。
 pub fn is_high_priority_peer(
     base_config: Arc<BaseConfig>,
     peers_and_metadata: Arc<PeersAndMetadata>,
@@ -148,17 +153,17 @@ mod tests {
 
     #[test]
     fn test_is_high_priority_peer_validator() {
-        // Create a base config for a validator
+        // 构造 validator 节点配置。
         let base_config = Arc::new(BaseConfig {
             role: RoleType::Validator,
             ..Default::default()
         });
 
-        // Create a peers and metadata struct with all networks registered
+        // 注册 validator、VFN 和 public 三类网络 metadata。
         let peers_and_metadata =
             PeersAndMetadata::new(&[NetworkId::Validator, NetworkId::Vfn, NetworkId::Public]);
 
-        // Create a VFN peer and verify it is not high priority
+        // validator 本节点不会把 VFN peer 视为高优先级。
         let vfn_peer = PeerNetworkId::new(NetworkId::Vfn, PeerId::random());
         assert!(!is_high_priority_peer(
             base_config.clone(),
@@ -166,7 +171,7 @@ mod tests {
             &vfn_peer
         ));
 
-        // Create a PFN peer and verify it is not high priority
+        // validator 本节点不会把 PFN peer 视为高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         assert!(!is_high_priority_peer(
             base_config.clone(),
@@ -174,7 +179,7 @@ mod tests {
             &pfn_peer
         ));
 
-        // Create a validator peer and verify it is high priority
+        // validator peer 应被 validator 本节点视为高优先级。
         let validator_peer = PeerNetworkId::new(NetworkId::Validator, PeerId::random());
         assert!(is_high_priority_peer(
             base_config.clone(),
@@ -185,16 +190,16 @@ mod tests {
 
     #[test]
     fn test_is_priority_peer_vfn() {
-        // Create a base config for a VFN
+        // 构造 VFN 节点配置。
         let base_config = Arc::new(BaseConfig {
             role: RoleType::FullNode,
             ..Default::default()
         });
 
-        // Create a peers and metadata struct with VFN and public networks registered
+        // 注册 VFN 和 public 网络 metadata。
         let peers_and_metadata = PeersAndMetadata::new(&[NetworkId::Vfn, NetworkId::Public]);
 
-        // Create a validator peer and verify it is high priority
+        // VFN 网络中的 validator peer 应被视为高优先级。
         let validator_peer = PeerNetworkId::new(NetworkId::Vfn, PeerId::random());
         assert!(is_high_priority_peer(
             base_config.clone(),
@@ -202,7 +207,7 @@ mod tests {
             &validator_peer
         ));
 
-        // Create a VFN peer (with an outbound connection) and verify it is not high priority
+        // outbound public/VFN peer 对 VFN 本节点不是高优先级。
         let vfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, vfn_peer, ConnectionOrigin::Outbound);
         assert!(!is_high_priority_peer(
@@ -211,7 +216,7 @@ mod tests {
             &vfn_peer
         ));
 
-        // Create a trusted VFN peer (with an inbound connection) and verify it is not high priority
+        // trusted inbound public/VFN peer 对 VFN 本节点仍不是高优先级。
         let vfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, vfn_peer, ConnectionOrigin::Inbound);
         add_to_trusted_peers(&peers_and_metadata, vfn_peer);
@@ -221,7 +226,7 @@ mod tests {
             &vfn_peer
         ));
 
-        // Create a PFN peer (with an outbound connection) and verify it is not high priority
+        // outbound PFN peer 对 VFN 本节点不是高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Outbound);
         assert!(!is_high_priority_peer(
@@ -230,7 +235,7 @@ mod tests {
             &vfn_peer
         ));
 
-        // Create a trusted PFN peer (with an inbound connection) and verify it is not high priority
+        // trusted inbound PFN peer 对 VFN 本节点不是高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Inbound);
         add_to_trusted_peers(&peers_and_metadata, pfn_peer);
@@ -240,7 +245,7 @@ mod tests {
             &vfn_peer
         ));
 
-        // Create a PFN peer (with an inbound connection) and verify it is not high priority
+        // 普通 inbound PFN peer 对 VFN 本节点不是高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Inbound);
         assert!(!is_high_priority_peer(
@@ -249,7 +254,7 @@ mod tests {
             &vfn_peer
         ));
 
-        // Create a PFN peer (with missing connection metadata) and verify it is not high priority
+        // 缺少 connection metadata 的 PFN peer 不应被提升为高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         assert!(!is_high_priority_peer(
             base_config.clone(),
@@ -260,16 +265,16 @@ mod tests {
 
     #[test]
     fn test_is_priority_peer_pfn() {
-        // Create a base config for a PFN
+        // 构造 PFN 节点配置。
         let base_config = Arc::new(BaseConfig {
             role: RoleType::FullNode,
             ..Default::default()
         });
 
-        // Create a peers and metadata struct with the public networks registered
+        // 只注册 public 网络 metadata。
         let peers_and_metadata = PeersAndMetadata::new(&[NetworkId::Public]);
 
-        // Create a PFN peer (with an outbound connection) and verify it is high priority
+        // PFN 主动连接的 outbound peer 应被视为高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Outbound);
         assert!(is_high_priority_peer(
@@ -278,7 +283,7 @@ mod tests {
             &pfn_peer
         ));
 
-        // Create a trusted PFN peer (with an inbound connection) and verify it is high priority
+        // trusted inbound PFN peer 应被视为高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Inbound);
         add_to_trusted_peers(&peers_and_metadata, pfn_peer);
@@ -288,7 +293,7 @@ mod tests {
             &pfn_peer
         ));
 
-        // Create a PFN peer (with an inbound connection) and verify it is not high priority
+        // 普通 inbound PFN peer 不应被视为高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Inbound);
         assert!(!is_high_priority_peer(
@@ -297,7 +302,7 @@ mod tests {
             &pfn_peer
         ));
 
-        // Create a PFN peer (with missing connection metadata) and verify it is not high priority
+        // 缺少 connection metadata 的 PFN peer 不应被视为高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         assert!(!is_high_priority_peer(
             base_config.clone(),
@@ -308,17 +313,17 @@ mod tests {
 
     #[test]
     fn test_validator_priorities() {
-        // Create a base config for a validator
+        // 构造 validator 节点配置。
         let base_config = Arc::new(BaseConfig {
             role: RoleType::Validator,
             ..Default::default()
         });
 
-        // Create a peers and metadata struct with all networks registered
+        // 注册所有网络，验证 validator 角色下的完整优先级排序。
         let peers_and_metadata =
             PeersAndMetadata::new(&[NetworkId::Validator, NetworkId::Vfn, NetworkId::Public]);
 
-        // Create a validator peer and verify it is highly prioritized
+        // validator peer 应为高优先级。
         let validator_peer = PeerNetworkId::new(NetworkId::Validator, PeerId::random());
         assert_eq!(
             get_peer_priority(
@@ -329,14 +334,14 @@ mod tests {
             PeerPriority::HighPriority
         );
 
-        // Create a VFN peer and verify it is medium prioritized
+        // VFN peer 应为中优先级。
         let vfn_peer = PeerNetworkId::new(NetworkId::Vfn, PeerId::random());
         assert_eq!(
             get_peer_priority(base_config.clone(), peers_and_metadata.clone(), &vfn_peer),
             PeerPriority::MediumPriority
         );
 
-        // Create a PFN peer and verify it is low prioritized
+        // PFN peer 应为低优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         assert_eq!(
             get_peer_priority(base_config.clone(), peers_and_metadata.clone(), &pfn_peer),
@@ -346,16 +351,16 @@ mod tests {
 
     #[test]
     fn test_vfn_priorities() {
-        // Create a base config for a VFN
+        // 构造 VFN 节点配置。
         let base_config = Arc::new(BaseConfig {
             role: RoleType::FullNode,
             ..Default::default()
         });
 
-        // Create a peers and metadata struct with VFN and public networks registered
+        // 注册 VFN 和 public 网络，验证 VFN 角色下的优先级排序。
         let peers_and_metadata = PeersAndMetadata::new(&[NetworkId::Vfn, NetworkId::Public]);
 
-        // Create a validator peer and verify it is highly prioritized
+        // VFN 网络 peer 应为高优先级。
         let validator_peer = PeerNetworkId::new(NetworkId::Vfn, PeerId::random());
         assert_eq!(
             get_peer_priority(
@@ -366,7 +371,7 @@ mod tests {
             PeerPriority::HighPriority
         );
 
-        // Create a VFN peer (with an outbound connection) and verify it is medium prioritized
+        // outbound public peer 对 VFN 应为中优先级。
         let vfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, vfn_peer, ConnectionOrigin::Outbound);
         assert_eq!(
@@ -374,7 +379,7 @@ mod tests {
             PeerPriority::MediumPriority
         );
 
-        // Create a trusted VFN peer (with an inbound connection) and verify it is medium prioritized
+        // trusted inbound public peer 对 VFN 应为中优先级。
         let vfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, vfn_peer, ConnectionOrigin::Inbound);
         add_to_trusted_peers(&peers_and_metadata, vfn_peer);
@@ -383,7 +388,7 @@ mod tests {
             PeerPriority::MediumPriority
         );
 
-        // Create a PFN peer (with an outbound connection) and verify it is medium prioritized
+        // outbound PFN peer 对 VFN 应为中优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Outbound);
         assert_eq!(
@@ -391,7 +396,7 @@ mod tests {
             PeerPriority::MediumPriority
         );
 
-        // Create a trusted PFN peer (with an inbound connection) and verify it is medium prioritized
+        // trusted inbound PFN peer 对 VFN 应为中优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Inbound);
         add_to_trusted_peers(&peers_and_metadata, pfn_peer);
@@ -400,7 +405,7 @@ mod tests {
             PeerPriority::MediumPriority
         );
 
-        // Create a PFN peer (with an inbound connection) and verify it is low prioritized
+        // 普通 inbound PFN peer 对 VFN 应为低优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Inbound);
         assert_eq!(
@@ -408,7 +413,7 @@ mod tests {
             PeerPriority::LowPriority
         );
 
-        // Create a PFN peer (with missing connection metadata) and verify it is low prioritized
+        // 缺少 connection metadata 的 PFN peer 对 VFN 应为低优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         assert_eq!(
             get_peer_priority(base_config.clone(), peers_and_metadata.clone(), &pfn_peer),
@@ -418,16 +423,16 @@ mod tests {
 
     #[test]
     fn test_pfn_priorities() {
-        // Create a base config for a PFN
+        // 构造 PFN 节点配置。
         let base_config = Arc::new(BaseConfig {
             role: RoleType::FullNode,
             ..Default::default()
         });
 
-        // Create a peers and metadata struct with the public networks registered
+        // 只注册 public 网络，验证 PFN 角色下的优先级排序。
         let peers_and_metadata = PeersAndMetadata::new(&[NetworkId::Public]);
 
-        // Create a PFN peer (with an outbound connection) and verify it is highly prioritized
+        // outbound PFN peer 应为高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Outbound);
         assert_eq!(
@@ -435,7 +440,7 @@ mod tests {
             PeerPriority::HighPriority
         );
 
-        // Create a trusted PFN peer (with an inbound connection) and verify it is highly prioritized
+        // trusted inbound PFN peer 应为高优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Inbound);
         add_to_trusted_peers(&peers_and_metadata, pfn_peer);
@@ -444,7 +449,7 @@ mod tests {
             PeerPriority::HighPriority
         );
 
-        // Create a PFN peer (with an inbound connection) and verify it is low prioritized
+        // 普通 inbound PFN peer 应为低优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         create_connection_metadata(&peers_and_metadata, pfn_peer, ConnectionOrigin::Inbound);
         assert_eq!(
@@ -452,7 +457,7 @@ mod tests {
             PeerPriority::LowPriority
         );
 
-        // Create a PFN peer (with missing connection metadata) and verify it is low prioritized
+        // 缺少 connection metadata 的 PFN peer 应为低优先级。
         let pfn_peer = PeerNetworkId::new(NetworkId::Public, PeerId::random());
         assert_eq!(
             get_peer_priority(base_config.clone(), peers_and_metadata.clone(), &pfn_peer),
@@ -460,7 +465,7 @@ mod tests {
         );
     }
 
-    /// Adds the given peer to the trusted peers set
+    /// 将给定 peer 加入 trusted peers 集合。
     fn add_to_trusted_peers(peers_and_metadata: &Arc<PeersAndMetadata>, peer: PeerNetworkId) {
         peers_and_metadata
             .set_trusted_peers(
@@ -470,20 +475,20 @@ mod tests {
             .unwrap();
     }
 
-    /// Creates the connection metadata for the specified peer based on the given origin
+    /// 根据连接来源为指定 peer 创建 connection metadata。
     fn create_connection_metadata(
         peers_and_metadata: &Arc<PeersAndMetadata>,
         peer: PeerNetworkId,
         origin: ConnectionOrigin,
     ) {
-        // Determine the peer role
+        // outbound 连接视为 upstream，inbound 连接保持 unknown。
         let peer_role = if origin == ConnectionOrigin::Outbound {
             PeerRole::Upstream
         } else {
             PeerRole::Unknown
         };
 
-        // Update the connection metadata for the peer
+        // 将 connection metadata 写入网络层共享表。
         peers_and_metadata
             .insert_connection_metadata(
                 peer,

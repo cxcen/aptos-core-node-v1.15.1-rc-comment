@@ -1,80 +1,79 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-/// Integer representing the latest gas feature version.
-/// The general rule is that this should bumped exactly once after each release, provided there
-/// exists some gas related changes. Such changes include:
-///   - New gas parameters being added, removed or renamed
-///   - Changing how gas is calculated in any way
+/// 最新 gas feature version。
 ///
-/// Change log:
+/// 只要某个 release 改变 gas 语义，就应精确 bump 一次。典型变更包括：
+///   - 新增、删除或重命名 gas parameter；
+///   - 改变 transaction、instruction、native、storage 或 dependency gas 的计算方式。
+///
+/// 变更记录：
 /// - V45:
-///    - New minimum price per gas unit parameter for higher-limit transactions
-///    - Gas charging for encrypted transaction decryption
-///    - Minimum gas unit price for encrypted transactions
+///    - 为 higher-limit transaction 增加新的 minimum price per gas unit 参数
+///    - 为 encrypted transaction decryption 扣 gas
+///    - 增加 encrypted transaction 的 minimum gas unit price
 /// - V41:
-///    - Gas charging for SLH-DSA-SHA2-128s signature verification
+///    - 为 SLH-DSA-SHA2-128s signature verification 扣 gas
 /// - V31:
-///    - Gas charging for modules used in type tags
+///    - 为 type tag 中使用的 module 扣 dependency gas
 /// - V22
-///    - Gas parameters for enums
-///    - Gas parameters for new native function `bcs::serialized_size`
+///    - 增加 enum 相关 gas parameter
+///    - 增加 native function `bcs::serialized_size` 的 gas parameter
 /// - V21
-///   - Fix type to type tag conversion in MoveVM
+///   - 修复 MoveVM 中 type 到 type tag 的转换
 /// - V20
-///   - Limits for bounding MoveVM type sizes
+///   - 增加 MoveVM type size 上界
 /// - V19
-///   - Gas for aggregator_v2::is_at_least native function
+///   - 增加 `aggregator_v2::is_at_least` native function gas
 /// - V18
-///   - Separate limits for governance scripts
-///   - Function info & dispatchable token gas params
+///   - 为 governance script 使用独立 limit
+///   - 增加 function info 与 dispatchable token gas parameter
 /// - V17
-///   - Gas for keyless
+///   - 增加 keyless gas
 /// - V16
-///   - IO Gas for the transaction itself and events in the transaction output
+///   - 为 transaction 本身和 transaction output 中的 event 增加 IO gas
 /// - V15
-///   - Gas & limits for dependencies
+///   - 增加 dependency gas 和 dependency limit
 /// - V14
-///   - Gas for type creation
-///   - Storage Fee: Make state bytes refundable and remove the per slot free quota, gated by flag REFUNDABLE_BYTES
+///   - 增加 type creation gas
+///   - Storage Fee：在 `REFUNDABLE_BYTES` feature gate 下让 state bytes 可退款，并移除 per slot free quota
 /// - V13
-///   (skipped due to testnet mis-operation)
+///   （因 testnet 误操作跳过）
 /// - V12
-///   - Added BN254 operations.
-///   - IO gas change: 1. read bytes charged at 4KB intervals; 2. ignore free_write_bytes_quota
-///   - aggregator v2 gas charges
+///   - 增加 BN254 operation
+///   - IO gas 变更：1. read bytes 按 4KB 区间计费；2. 忽略 `free_write_bytes_quota`
+///   - 增加 aggregator v2 gas
 /// - V11
-///   - Ristretto255 natives (point cloning & double-scalar multiplication) and Bulletproofs natives
-///   - Hard limit on the number of write ops per transaction
+///   - 增加 Ristretto255 natives（point cloning 与 double-scalar multiplication）和 Bulletproofs natives
+///   - 为每笔 transaction 的 write op 数量增加硬限制
 /// - V10
-///   - Added generate_unique_address and get_txn_hash native functions
-///   - Storage gas charges (excluding "storage fees") stop respecting the storage gas curves
+///   - 增加 `generate_unique_address` 和 `get_txn_hash` native function
+///   - storage gas charge（不含 storage fee）不再遵循 storage gas curve
 /// - V9
-///   - Accurate tracking of the cost of loading resource groups
+///   - 更准确跟踪加载 resource group 的成本
 /// - V8
-///   - Added BLS12-381 operations.
+///   - 增加 BLS12-381 operation
 /// - V7
-///   - Native support for `exists<T>`
-///   - New formulae for storage fees based on fixed APT costs
-///   - Lower gas price (other than the newly introduced storage fees) by upping the scaling factor
+///   - native 层支持 `exists<T>`
+///   - 基于固定 APT 成本引入新的 storage fee 公式
+///   - 通过提高 scaling factor 降低除新增 storage fee 外的 gas price
 /// - V6
-///   - Added a new native function - blake2b_256.
+///   - 增加 native function `blake2b_256`
 /// - V5
 ///   - u16, u32, u256
 ///   - free_write_bytes_quota
-///   - configurable ChangeSetConfigs
+///   - 可配置 `ChangeSetConfigs`
 /// - V4
-///   - Consider memory leaked for event natives
+///   - event native 的内存按 leaked memory 计量
 /// - V3
-///   - Add memory quota
-///   - Storage charges:
-///     - Distinguish between new and existing resources
-///     - One item write comes with 1K free bytes
-///     - abort with STORAGE_WRITE_LIMIT_REACHED if WriteOps or Events are too large
+///   - 增加 memory quota
+///   - Storage charge：
+///     - 区分新建 resource 和已有 resource
+///     - 单个 item write 带 1K free bytes
+///     - WriteOp 或 Event 过大时以 `STORAGE_WRITE_LIMIT_REACHED` abort
 /// - V2
 ///   - Table
-///     - Fix the gas formula for loading resources so that they are consistent with other
-///       global operations.
+///     - 修复 resource loading gas 公式，使其与其他 global operation 保持一致
 /// - V1
 ///   - TBA
 pub const LATEST_GAS_FEATURE_VERSION: u64 = gas_feature_versions::RELEASE_V1_45;
