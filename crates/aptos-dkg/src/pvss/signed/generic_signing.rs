@@ -14,11 +14,12 @@ use aptos_crypto_derive::{BCSCryptoHash, CryptoHasher};
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 
-/// A generic transformation from a non-malleable PVSS to a signed and non-malleable PVSS.
+/// 从 non-malleable PVSS 到 signed non-malleable PVSS 的通用转换。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 
-/// The transcript after applying this transform, will consist of the original transcript plus a BLS12-381 signature
-/// of its dealt pub key and session id
+/// 应用该转换后的 transcript。
+/// 它由原始 transcript 加上 BLS12-381 签名组成，签名覆盖 dealt public key 和 session id。
+/// 调用方必须保证 `sid` 包含上层 DKG/PVSS session 的 replay protection 信息。
 pub struct GenericSigning<T> {
     trs: T,
     sig: bls12381::Signature,
@@ -28,7 +29,8 @@ impl<T: Transcript> ValidCryptoMaterial for GenericSigning<T> {
     const AIP_80_PREFIX: &'static str = "";
 
     fn to_bytes(&self) -> Vec<u8> {
-        // TODO: using `Result<Vec<u8>>` and `.map_err(|_| CryptoMaterialError::DeserializationError)` would be more consistent here?
+        // TODO: 返回 `Result<Vec<u8>>` 并映射到 `CryptoMaterialError::DeserializationError`
+        // 可能更一致。
         bcs::to_bytes(&self).expect("Unexpected error during PVSS transcript serialization")
     }
 }
@@ -44,8 +46,8 @@ impl<T: Transcript> TryFrom<&[u8]> for GenericSigning<T> {
 
 #[derive(Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 pub struct SessionContribution<C, S> {
-    pub contrib: C, // the transcript's contribution (the dealt pub key), to be signed
-    pub sid: S,     // the session id
+    pub contrib: C, // 待签名的 transcript contribution，即 dealt public key。
+    pub sid: S,     // session id，由上层协议定义。
 }
 
 impl<
@@ -84,8 +86,8 @@ impl<
     }
 }
 
-/// Currently has requirements on the `SigningPubKey` and `SigningSecretKey`, in order
-/// to get a signature of type `bls12381::Signature`; this can be relaxed
+/// 当前要求 `SigningPubKey` 和 `SigningSecretKey` 固定为 BLS12-381 类型，以便得到
+/// `bls12381::Signature`；后续可以放宽该约束。
 impl<
         T: Transcript<SigningPubKey = bls12381::PublicKey, SigningSecretKey = bls12381::PrivateKey>,
     > Transcript for GenericSigning<T>
@@ -117,7 +119,7 @@ impl<
     ) -> Self {
         let trs = T::deal(sc, pp, ssk, spk, eks, s, sid, dealer, rng);
 
-        // Sign the contribution
+        // 签名 dealt public key 和 session id，绑定 dealer 的 contribution。
         let sig = ssk
             .sign(&SessionContribution {
                 contrib: trs.get_dealt_public_key(),
@@ -151,7 +153,7 @@ impl<
     }
 }
 
-// Following the requirements of `Transcript` here
+// 这里沿用 `Transcript` 的约束。
 impl<
         T: HasAggregatableSubtranscript<
             SigningPubKey = bls12381::PublicKey,

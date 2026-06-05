@@ -36,38 +36,37 @@ use group::{Curve, Group};
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, Mul, Neg, Sub};
 
-/// Scheme name
+/// scheme name。
 pub const WEIGHTED_DAS_SK_IN_G1: &'static str = "provable_weighted_das_sk_in_g1";
 
-/// A weighted transcript where the max player weight is $M$.
-/// Each player has weight $w_i$ and the threshold weight is $w$.
-/// The total weight is $W = \sum_{i=1}^n w_i$.
-/// Let $s_i = \sum_{j = 1}^{i-1} w_i$.
-/// Player $i$ will own shares $p(s_i), p(s_i + 1), \ldots, p(s_i + j - 1)$ in the degree-$w$
-/// polynomial $p(X)$.
+/// weighted transcript，其中最大 player weight 为 $M$。
+/// 每个 player 的权重为 $w_i$，threshold weight 为 $w$，总权重为
+/// $W = \sum_{i=1}^n w_i$。令 $s_i = \sum_{j = 1}^{i-1} w_i$，
+/// 则 player $i$ 持有 degree-$w$ polynomial $p(X)$ 上的
+/// $p(s_i), p(s_i + 1), \ldots, p(s_i + j - 1)$ shares。
+/// 调用方必须保证权重向量和 player index 顺序在 dealing、verify 和 decrypt 中一致。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, BCSCryptoHash, CryptoHasher)]
 #[allow(non_snake_case)]
 pub struct Transcript {
-    /// Proofs-of-knowledge (PoKs) for the dealt secret committed in $c = g_2^{p(0)}$.
-    /// Since the transcript could have been aggregated from other transcripts with their own
-    /// committed secrets in $c_i = g_2^{p_i(0)}$, this is a vector of PoKs for all these $c_i$'s
-    /// such that $\prod_i c_i = c$.
+    /// dealt secret commitment $c = g_2^{p(0)}$ 的 proof-of-knowledge (PoK) 集合。
+    /// transcript 可能由多个 transcript 聚合而来，每个输入 transcript 有自己的
+    /// $c_i = g_2^{p_i(0)}$；这里保存所有 $c_i$ 的 PoK，且要求 $\prod_i c_i = c$。
     ///
-    /// Also contains BLS signatures from each player $i$ on that player's contribution $c_i$, the
-    /// player ID $i$ and auxiliary information `aux[i]` provided during dealing.
+    /// 同时包含每个 player $i$ 对其 contribution $c_i$、player ID 和 dealing 时传入的
+    /// auxiliary information `aux[i]` 的 BLS signature。
     soks: Vec<SoK<G1Projective>>,
-    /// Commitment to encryption randomness $g_1^{r_j} \in G_1, \forall j \in [W]$
+    /// encryption randomness commitment $g_1^{r_j} \in G_1, \forall j \in [W]$。
     R: Vec<G1Projective>,
-    /// Same as $R$ except uses $g_2$.
+    /// 与 $R$ 相同，但使用 $g_2$。
     R_hat: Vec<G2Projective>,
-    /// First $W$ elements are commitments to the evaluations of $p(X)$: $g_1^{p(\omega^i)}$,
-    /// where $i \in [W]$. Last element is $g_1^{p(0)}$ (i.e., the dealt public key).
+    /// 前 $W$ 个元素是 polynomial evaluation commitment: $g_1^{p(\omega^i)}$，
+    /// 其中 $i \in [W]$。最后一个元素是 $g_1^{p(0)}$，即 dealt public key。
     V: Vec<G1Projective>,
-    /// Same as $V$ except uses $g_2$.
+    /// 与 $V$ 相同，但使用 $g_2$。
     V_hat: Vec<G2Projective>,
-    /// ElGamal encryption of the $j$th share of player $i$:
-    /// i.e., $C[s_i+j-1] = h_1^{p(\omega^{s_i + j - 1})} ek_i^{r_j}, \forall i \in [n], j \in [w_i]$.
-    /// We sometimes denote $C[s_i+j-1]$ by C_{i, j}.
+    /// player $i$ 的第 $j$ 个 share 的 ElGamal encryption：
+    /// $C[s_i+j-1] = h_1^{p(\omega^{s_i + j - 1})} ek_i^{r_j}$，
+    /// 其中 $i \in [n], j \in [w_i]$。有时记 $C[s_i+j-1]$ 为 C_{i,j}。
     C: Vec<G1Projective>,
 }
 
@@ -83,8 +82,8 @@ impl TryFrom<&[u8]> for Transcript {
     type Error = CryptoMaterialError;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        // NOTE: The `serde` implementation in `blstrs` already performs the necessary point validation
-        // by ultimately calling `GroupEncoding::from_bytes`.
+        // NOTE: `blstrs` 的 serde 实现最终会调用 `GroupEncoding::from_bytes`，
+        // 已执行必要的 point validation。
         bcs::from_bytes::<Transcript>(bytes).map_err(|_| CryptoMaterialError::DeserializationError)
     }
 }
@@ -140,8 +139,8 @@ impl traits::TranscriptCore for Transcript {
         for j in 0..weight {
             let k = sc.get_share_index(player.id, j).unwrap();
 
-            let ctxt = self.C[k]; // h_1^{f(s_i + j - 1)} \ek_i^{r_{s_i + j}}
-            let ephemeral_key = self.R[k].mul(dk.dk); // (g_1^{r_{s_i + j}})
+            let ctxt = self.C[k]; // h_1^{f(s_i + j - 1)} ek_i^{r_{s_i + j}}。
+            let ephemeral_key = self.R[k].mul(dk.dk); // (g_1^{r_{s_i + j}})^{dk}。
             let dealt_secret_key_share = ctxt.sub(ephemeral_key);
 
             sk_shares.push(pvss::dealt_secret_key_share::g1::DealtSecretKeyShare::new(
@@ -181,20 +180,20 @@ impl traits::Transcript for Transcript {
         let n = sc.get_total_num_players();
         assert_eq!(eks.len(), n);
 
-        // f_evals[k] = f(\omega^k), \forall k \in [0, W-1]
+        // f_evals[k] = f(\omega^k), \forall k \in [0, W-1]。
         let W = sc.get_total_weight();
         let (f_coeff, f_evals) = shamir_secret_share(sc.get_threshold_config(), s, rng);
         assert_eq!(f_coeff.len(), sc.get_threshold_weight());
         assert_eq!(f_evals.len(), W);
 
-        // Pick ElGamal randomness r_j, \forall j \in [W]
-        // r[j] = r_{j+1}, \forall j \in [0, W-1]
+        // 采样 ElGamal randomness r_j, \forall j \in [W]。
+        // r[j] = r_{j+1}, \forall j \in [0, W-1]。
         let r = random_scalars(W, &mut rng);
         let g_1 = pp.get_encryption_public_params().pubkey_base();
         let g_2 = pp.get_commitment_base();
         let h = *pp.get_encryption_public_params().message_base();
 
-        // NOTE: Recall s_i is the starting index of player i in the vector of shares
+        // NOTE: s_i 是 player i 在 share 向量中的起始 index：
         //  - V[s_i + j - 1] = g_2^{f(s_i + j - 1)}
         //  - V[W] = g_2^{f(0)}
         let V = (0..W)
@@ -206,7 +205,7 @@ impl traits::Transcript for Transcript {
             .chain([g_2.mul(f_coeff[0])])
             .collect::<Vec<G2Projective>>();
 
-        // R[j] = g_1^{r_{j + 1}},  \forall j \in [0, W-1]
+        // R[j] = g_1^{r_{j + 1}},  \forall j \in [0, W-1]。
         let R = (0..W).map(|j| g_1.mul(r[j])).collect::<Vec<G1Projective>>();
         let R_hat = (0..W).map(|j| g_2.mul(r[j])).collect::<Vec<G2Projective>>();
 
@@ -227,10 +226,10 @@ impl traits::Transcript for Transcript {
             }
         }
 
-        // Compute PoK of input secret committed in V[n]
+        // 计算 V[W] 中 input secret commitment 的 PoK。
         let pok = schnorr::pok_prove(&f_coeff[0], g_1, &V[W], rng);
 
-        // Sign the secret commitment, player ID and `aux`
+        // 签名 secret commitment、player ID 和 `aux`。
         let sig = Self::sign_contribution(ssk, dealer, aux, &V[W]);
 
         let t = Transcript {
@@ -301,7 +300,8 @@ impl AggregatableTranscript for Transcript {
         }
         let W = sc.get_total_weight();
 
-        // Deriving challenges by flipping coins: less complex to implement & less likely to get wrong. Creates bad RNG risks but we deem that acceptable.
+        // 当前通过本地 RNG 生成 batching challenges，未完整实现 Fiat-Shamir transcript 绑定。
+        // 该路径实现较简单但带来 RNG 风险；调用方不能把它解释为完整 transcript 安全边界。
         let mut rng = rand::thread_rng();
         let extra = random_scalars(2 + W * 3, &mut rng);
 
@@ -327,7 +327,7 @@ impl AggregatableTranscript for Transcript {
         ldt.low_degree_test_on_g1(&self.V)?;
 
         //
-        // Correctness of encryptions check
+        // encryption correctness check。
         //
 
         let alphas_betas_and_gammas = &extra[0..W * 3 + 1];
@@ -365,9 +365,9 @@ impl AggregatableTranscript for Transcript {
             .iter()
             .map(Into::<G1Projective>::into)
             .collect::<Vec<G1Projective>>();
-        // The vector of left-hand-side ($\mathbb{G}_2$) inputs to each pairing in the multi-pairing.
+        // multi-pairing 中每一项的 left-hand-side 输入。
         let lhs = [g_1, &lc_VRC, h].into_iter().chain(&eks);
-        // The vector of right-hand-side ($\mathbb{G}_2$) inputs to each pairing in the multi-pairing.
+        // multi-pairing 中每一项的 right-hand-side 输入。
         let rhs = [&lc_VR_hat, &g_2_neg, &lc_V_hat]
             .into_iter()
             .chain(&lc_R_hat);
@@ -474,7 +474,7 @@ impl Transcript {
         Ok(())
     }
 
-    /// For testing.
+    /// 仅用于测试的慢速验证路径。
     #[allow(non_snake_case, unused)]
     fn slow_verify(
         &self,

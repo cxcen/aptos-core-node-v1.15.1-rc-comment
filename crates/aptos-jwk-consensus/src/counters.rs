@@ -4,7 +4,7 @@
 use aptos_metrics_core::{register_histogram_vec, register_int_gauge, HistogramVec, IntGauge};
 use once_cell::sync::Lazy;
 
-/// Count of the pending messages sent to itself in the channel
+/// self-RPC 通道中待处理的 JWK consensus 消息数量。
 pub static PENDING_SELF_MESSAGES: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_jwk_consensus_pending_self_messages",

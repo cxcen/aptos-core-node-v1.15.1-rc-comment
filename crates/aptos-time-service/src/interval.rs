@@ -14,9 +14,10 @@ use std::{
     time::Duration,
 };
 
-/// Stream returned by [`TimeServiceTrait::interval`](crate::TimeServiceTrait::interval).
+/// [`TimeServiceTrait::interval`](crate::TimeServiceTrait::interval) 返回的 stream。
 ///
-/// Mostly taken from [`tokio::time::Interval`] but uses our `Sleep` future.
+/// 结构主要参考 [`tokio::time::Interval`]，但使用本 crate 的 `Sleep` future，因此能在
+/// mock time 中被测试控制。
 #[pin_project]
 #[must_use = "streams do nothing unless you `.await` or poll them"]
 #[derive(Debug)]
@@ -40,10 +41,10 @@ impl Stream for Interval {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
 
-        // Wait for the delay to be done
+        // 等待当前 delay 完成。
         ready!(this.delay.as_mut().poll(cx));
 
-        // Reset the delay before next round
+        // 在返回本次 tick 前重置 delay，为下一轮 tick 做准备。
         this.delay.reset(*this.period);
 
         Poll::Ready(Some(()))
@@ -51,11 +52,9 @@ impl Stream for Interval {
 }
 
 impl FusedStream for Interval {
-    /// We implement [`FusedStream`] here to make it more convenient for API
-    /// consumers when using an [`Interval`] inside a `futures::select!`.
+    /// 这里实现 [`FusedStream`]，方便调用方在 `futures::select!` 中使用 [`Interval`]。
     ///
-    /// Note: an [`Interval`] stream never ends, so this function always returns
-    /// `false`.
+    /// 注意：[`Interval`] stream 不会自然结束，因此该函数总是返回 `false`。
     fn is_terminated(&self) -> bool {
         false
     }

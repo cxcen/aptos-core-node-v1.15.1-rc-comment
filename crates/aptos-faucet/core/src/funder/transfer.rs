@@ -38,21 +38,20 @@ pub struct TransferFunderConfig {
     #[serde(flatten)]
     pub transaction_submission_config: TransactionSubmissionConfig,
 
-    /// The minimum amount of coins the funder account should have. If it
-    /// doesn't have this many, or if it gets to this point, the funder will
-    /// intentionally fail to build, resulting in a failure on startup.
+    /// funder 账户必须持有的最低余额。低于该值时服务会在健康检查中报告
+    /// 不可服务，避免继续接受会失败的真实转账请求。
     pub minimum_funds: MinimumFunds,
 
-    /// The amount of coins to fund the receiver account.
+    /// 每次向接收账户转出的默认数量。
     pub amount_to_fund: AmountToFund,
 
-    /// The assets to transfer.
+    /// 可转出的 asset 配置；当前 TransferFunder 要求包含默认 `apt` asset。
     pub assets: HashMap<String, AssetConfig>,
 }
 
 impl TransferFunderConfig {
     pub async fn build_funder(&self) -> Result<TransferFunder> {
-        // Read in private key.
+        // 读取预注资账户私钥。
         let apt_asset_config = self.assets.get(DEFAULT_ASSET_NAME).ok_or_else(|| {
             anyhow::anyhow!(
                 "TransferFunder requires an '{}' asset configuration. Please add it to the assets map.",
@@ -61,10 +60,10 @@ impl TransferFunderConfig {
         })?;
         let key = apt_asset_config.get_key()?;
 
-        // Build account address from private key.
+        // 根据私钥推导预注资账户地址。
         let account_address = account_address_from_private_key(&key);
 
-        // Build local representation of account.
+        // 构造本地账户表示，用于签名后续真实转账。
         let faucet_account = LocalAccount::new(account_address, key, 0);
 
         let funder = TransferFunder::new(
@@ -93,25 +92,24 @@ pub struct TransferFunder {
 
     transaction_factory: TransactionFactory,
 
-    /// URL of an Aptos node API.
+    /// Aptos 节点 REST API URL。
     node_url: Url,
     node_api_key: Option<String>,
     node_additional_headers: Option<HashMap<String, String>>,
 
-    /// The minimum amount of funds the Funder should have to operate.
+    /// Funder 可继续服务请求所需的最低余额。
     minimum_funds: MinimumFunds,
 
-    /// Maximum amount we'll fund an account.
+    /// 单次请求最多转出的数量。
     amount_to_fund: AmountToFund,
 
-    /// See comment of gas_unit_price.
+    /// gas 单价缓存管理器，用于周期性读取节点估算值。
     gas_unit_price_manager: GasUnitPriceManager,
 
-    /// If this is Some, we'll use this. If not, we'll get the gas_unit_price
-    /// from the gas_unit_price_manager.
+    /// 配置了固定 gas 单价时使用该值；否则从 `gas_unit_price_manager` 读取。
     gas_unit_price_override: Option<u64>,
 
-    /// If set, we won't return responses until the transaction is processed.
+    /// 为 true 时等待交易执行完成后再返回响应；否则提交成功即返回。
     wait_for_transactions: bool,
 }
 
@@ -154,9 +152,8 @@ impl TransferFunder {
         }
     }
 
-    /// Within a single request we should just call this once and use this client
-    /// the entire time because it uses cookies, ensuring we're talking to the same
-    /// node behind the LB every time.
+    /// 单个请求内应只创建一次 client 并复用到底。该 client 使用 cookie，能让
+    /// 负载均衡后的多次 REST 调用尽量落到同一个节点。
     pub fn get_api_client(&self) -> Client {
         let mut builder = Client::builder(AptosBaseUrl::Custom(self.node_url.clone()));
 
@@ -186,18 +183,17 @@ impl TransferFunder {
         }
     }
 
-    /// This function builds, signs, submits, waits for, and checks the result
-    /// of a transaction.
+    /// 构造、签名并提交一笔转账交易；是否等待执行结果由
+    /// `wait_for_transactions` 决定。
     async fn execute_transaction(
         &self,
         client: &Client,
         payload: TransactionPayload,
-        // Only used for logging.
+        // 仅用于日志记录。
         receiver_address: &AccountAddress,
     ) -> Result<SignedTransaction, AptosTapError> {
-        // Build a transaction factory using the gas unit price from the
-        // GasUnitPriceManager. This mostly ensures that we will build a
-        // transaction with a gas unit price that will be accepted.
+        // 使用 GasUnitPriceManager 给出的 gas 单价构造交易，降低因 gas 价格
+        // 过低导致提交失败的概率。
         let transaction_factory = self
             .transaction_factory
             .clone()
@@ -244,16 +240,10 @@ impl TransferFunder {
 
 #[async_trait]
 impl FunderTrait for TransferFunder {
-    /// Before actually initiating the fund transaction, we do a set of checks,
-    /// such as ensuring that the funder has sufficient funds and that the
-    /// receiver account does not yet exist. These are not meant to completely
-    /// verify these preconditions, as there could be races between the checks
-    /// and the transaction submission between requests, but it reduces the
-    /// prevalence of transaction failure. The transaction we submit ensures
-    /// that the account doesn't exist already, so that's our real guarantee,
-    /// the prior checks are just to avoid paying gas if we don't need to.
-    /// If check_only is set, we only do the initial checks without actually
-    /// submitting any transactions.
+    /// 在提交真实转账前先做前置检查，包括 funder 余额是否足够、接收账户是否
+    /// 已存在。这些检查不能完全消除竞态，真正保证来自提交的 Move 转账逻辑；
+    /// 前置检查主要用于减少无意义的 gas 消耗。`check_only` 为 true 时只做
+    /// 检查，不提交交易。
     async fn fund(
         &self,
         amount: Option<u64>,
@@ -262,18 +252,16 @@ impl FunderTrait for TransferFunder {
         check_only: bool,
         _did_bypass_checkers: bool,
     ) -> Result<Vec<SignedTransaction>, AptosTapError> {
-        // Confirm the funder has sufficient balance, return a 500 if not. This
-        // will only happen briefly, soon after we get into this state the LB
-        // will deregister this instance based on the health check responses
-        // being returned from `/`.
+        // 确认 funder 余额充足；余额不足是服务侧问题，会很快通过 `/` 健康
+        // 检查让负载均衡摘除该实例。
         self.is_healthy_as_result().await?;
 
         let client = self.get_api_client();
 
-        // Determine amount to fund.
+        // 计算本次实际转账数量。
         let amount = self.get_amount(amount);
 
-        // Check if the receiver account already exists.
+        // 读取链上状态，提前拒绝已存在的接收账户。
         let receiver_exists = client.get_account(receiver_address).await.is_ok();
 
         if receiver_exists {
@@ -287,9 +275,8 @@ impl FunderTrait for TransferFunder {
             )]));
         }
 
-        // This Move function checks if the account exists, and if it does,
-        // returns an error. If not, it creates the account and transfers the
-        // requested amount of coins to it.
+        // `aptos_account::transfer` 会在链上执行账户存在性与转账逻辑；
+        // `check_only` 为 false 时才提交这笔真实交易。
         let transactions = if check_only {
             vec![]
         } else {
@@ -312,7 +299,7 @@ impl FunderTrait for TransferFunder {
         Ok(transactions)
     }
 
-    /// Assert funder account actually exists and has the minimum funds.
+    /// 健康检查：确认预注资账户存在且余额不低于配置下限。
     async fn is_healthy(&self) -> FunderHealthMessage {
         let account_address = self.faucet_account.address();
         let funder_balance = match self
@@ -355,7 +342,7 @@ fn account_address_from_private_key(private_key: &Ed25519PrivateKey) -> AccountA
     AccountAddress::new(*auth_key.account_address())
 }
 
-// Use newtypes so we don't accidentally mix these up.
+// 使用 newtype 避免把最低余额和单次注资数量混用。
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MinimumFunds(pub u64);

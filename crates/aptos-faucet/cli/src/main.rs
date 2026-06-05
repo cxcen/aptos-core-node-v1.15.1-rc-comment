@@ -36,41 +36,38 @@ pub struct FaucetCliArgs {
     #[clap(flatten)]
     api_connection_args: ApiConnectionConfig,
 
-    /// Amount of coins to mint in OCTA.
+    /// 要 mint 的数量，单位为 OCTA。
     #[clap(long)]
     pub amount: u64,
 
-    /// Addresses of accounts to mint coins to, split by commas.
+    /// 接收 mint 的账户地址列表，用逗号分隔。
     #[clap(long)]
     pub accounts: String,
 
-    /// Address of the account to send transactions from. On testnet, for
-    /// example, this is a550c18. If not given, we use the account address
-    /// corresponding to the given private key. If you forget to set this
-    /// while still using a root key, it will fail.
+    /// 发送 mint 交易的账户地址。例如 testnet 上可能是 `a550c18`；未设置时
+    /// 使用私钥对应的账户地址。如果仍使用 root key 但未正确设置，会导致失败。
     #[clap(long)]
     pub mint_account_address: Option<AccountAddress>,
 
-    /// Path to the private key file for minting coins.
-    /// To manually generate a keypair, use generate-key:
+    /// mint 私钥文件路径。手动生成 keypair 可使用 generate-key：
     /// `cargo run -p generate-keypair -- -o <output_file_path>`
     #[clap(long, default_value = "/opt/aptos/etc/mint.key")]
     pub key_file_path: PathBuf,
 
-    /// The maximum amount of gas in OCTA to spend on a single transaction.
+    /// 单笔交易允许消耗的最大 gas，单位为 OCTA。
     #[clap(long, default_value_t = 500_000)]
     pub max_gas_amount: u64,
 }
 
 impl FaucetCliArgs {
     async fn run(&self) -> Result<()> {
-        // Create an AssetConfig to get the key
+        // 构造 AssetConfig 以读取 mint 私钥。
         let asset_config = AssetConfig::new(None, self.key_file_path.clone());
 
-        // Get network root key from the asset config.
+        // 从 asset 配置读取网络 root/mint key。
         let key = asset_config.get_key().context("Failed to build root key")?;
 
-        // Build the account that the MintFunder will use.
+        // 构造 MintFunder 启动时使用的本地账户。
         let faucet_account = LocalAccount::new(
             self.mint_account_address.unwrap_or_else(|| {
                 AuthenticationKey::ed25519(&Ed25519PublicKey::from(&key)).account_address()
@@ -79,7 +76,7 @@ impl FaucetCliArgs {
             0,
         );
 
-        // Build the txn submission config for the funder.
+        // 构造 Funder 的交易提交配置。
         let transaction_submission_config = TransactionSubmissionConfig::new(
             30,   // gas_unit_price_ttl_secs
             None, // gas_unit_price_override
@@ -89,22 +86,22 @@ impl FaucetCliArgs {
             true, // wait_for_transactions
         );
 
-        // Create asset configuration for the default asset
+        // 为默认 asset 创建 mint 配置。
         let base_asset_config = AssetConfig::new(None, self.key_file_path.clone());
         let mint_asset_config = MintAssetConfig::new(
             base_asset_config,
             self.mint_account_address,
-            false, // do_not_delegate is set to false - CLI uses delegation
+            false, // do_not_delegate 为 false，CLI 路径会使用委托账户。
         );
 
-        // Build assets map with the default asset
+        // 构造只包含默认 asset 的 assets map。
         let mut assets = HashMap::new();
         assets.insert(
             DEFAULT_ASSET_NAME.to_string(),
             (mint_asset_config, RwLock::new(faucet_account)),
         );
 
-        // Build the MintFunder service.
+        // 构造 MintFunder；后续调用会提交真实 mint 交易。
         let mint_funder = MintFunder::new(
             self.api_connection_args.node_url.clone(),
             self.api_connection_args.api_key.clone(),
@@ -116,13 +113,13 @@ impl FaucetCliArgs {
             self.amount,
         );
 
-        // Create an account that we'll delegate mint functionality to, then use it.
+        // 创建并使用委托账户来持有 mint capability。
         let delegated_account = mint_funder
             .use_delegated_account(DEFAULT_ASSET_NAME)
             .await
             .context("Failed to make MintFunder use delegated account")?;
 
-        // Update the assets map with the delegated account that has mint capabilities
+        // 用持有 mint capability 的委托账户更新默认 asset 账户。
         mint_funder
             .update_asset_account(DEFAULT_ASSET_NAME, delegated_account)
             .await
@@ -135,7 +132,7 @@ impl FaucetCliArgs {
             .map(process_account_address)
             .collect();
 
-        // Mint coins to each of the accounts.
+        // 对每个目标账户提交 mint 交易。
         for account in accounts {
             let response = mint_funder
                 .fund(Some(self.amount), account, None, false, false)
@@ -157,7 +154,7 @@ impl FaucetCliArgs {
     }
 }
 
-/// Allow 0x to be in front of addresses.
+/// 允许账户地址带 `0x` 前缀。
 fn process_account_address(str: &str) -> AccountAddress {
     let str = str.trim();
     if let Ok(address) = AccountAddress::from_str(str) {

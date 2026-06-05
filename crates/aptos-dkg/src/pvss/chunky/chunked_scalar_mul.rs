@@ -22,19 +22,18 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 pub const DST: &[u8; 34] = b"APTOS_CHUNKED_COMMIT_HOM_SIGMA_DST";
 
-/// In this file we set up the following "commitment" homomorphism:
-/// Commit to scalars, which are input as chunks, by unchunking them
-/// and multiplying a base group element (in affine representation)
-/// with each unchunked scalar.
+/// 本文件定义一个 "commitment" homomorphism：
+/// 输入是 scalar 的 chunk 表示，先 unchunk 回 scalar，再用 affine 表示的 base group element
+/// 逐个相乘。
 ///
-/// Equivalent to `[base * unchunk(chunks) for chunks in chunked_scalars]`.
+/// 等价于 `[base * unchunk(chunks) for chunks in chunked_scalars]`。
 ///
-/// This is the only file where we decided against organising things by player, but
-/// went with a more flat approach. (Older player version is in the repo.) Doesn't make
-/// much of a difference, just slightly less nesting...
+/// 这里没有按 player 组织数据，而采用更扁平的 layout；旧的按 player 版本仍在仓库历史中。
+/// 这主要减少嵌套层级，不改变证明语义。调用方必须保证 chunk 顺序、`ell` 和 public parameters
+/// 与 transcript 中的 range proof/SoK 一致。
 pub struct Homomorphism<'a, C: CurveGroup> {
     pub base: C::Affine,
-    pub table: &'a BatchMulPreprocessing<C>, // TODO: use Arc instead?
+    pub table: &'a BatchMulPreprocessing<C>, // TODO: 是否改用 Arc。
     pub ell: usize,
 }
 
@@ -42,7 +41,7 @@ impl<'a, C: CurveGroup> Clone for Homomorphism<'a, C> {
     fn clone(&self) -> Self {
         Self {
             base: self.base.clone(),
-            table: self.table, // Just copy the reference
+            table: self.table, // 只复制引用。
             ell: self.ell,
         }
     }
@@ -51,7 +50,7 @@ impl<'a, C: CurveGroup> Clone for Homomorphism<'a, C> {
 impl<'a, C: CurveGroup> PartialEq for Homomorphism<'a, C> {
     fn eq(&self, other: &Self) -> bool {
         self.base == other.base && self.ell == other.ell
-        // table is ignored
+        // equality 忽略可重建的预处理表。
     }
 }
 
@@ -119,7 +118,7 @@ where
     }
 }
 
-// A vector over the list of scalars, and for each scalar a vector of chunks
+// scalar 列表上的向量；每个 scalar 又对应一个 chunk 向量。
 #[derive(
     SigmaProtocolWitness, CanonicalSerialize, CanonicalDeserialize, Clone, Debug, PartialEq, Eq,
 )]
@@ -133,14 +132,14 @@ impl<'a, C: CurveGroup> homomorphism::Trait for Homomorphism<'a, C> {
     type Domain = Witness<C::ScalarField>;
 
     fn apply(&self, input: &Self::Domain) -> Result<Self::Codomain> {
-        // Convert each chunked value to a scalar entrywise
+        // 逐项将 chunked value 转回 scalar。
         let scalars: Vec<C::ScalarField> = input
             .chunked_values
             .iter()
             .map(|chunks| le_chunks_to_scalar(self.ell, &Scalar::slice_as_inner(chunks)))
             .collect();
 
-        // Batch multiply using the base element
+        // 使用 base element 执行 batch multiplication。
         let outputs = arkworks::batch_mul(&self.table, &scalars);
 
         Ok(CodomainShape(outputs))
@@ -213,17 +212,17 @@ mod tests {
     fn test_chunked_homomorphism_ell_16() {
         let mut rng = thread_rng();
 
-        // Parameters
+        // 参数。
         let ell = 16;
         let num_scalars = 8;
 
-        // Random base
+        // 随机 base。
         let base = unsafe_random_point::<G1Affine, _>(&mut rng);
 
-        // Create random scalars
+        // 创建随机 scalars。
         let scalars = sample_field_elements(num_scalars, &mut rng);
 
-        // Chunk each scalar into little-endian chunks of size `ell`
+        // 将每个 scalar 拆成 `ell` bit 的 little-endian chunks。
         let chunked_values: Vec<Vec<Scalar<_>>> = scalars
             .iter()
             .map(|s| {
@@ -238,7 +237,7 @@ mod tests {
             chunked_values: chunked_values.clone(),
         };
 
-        // Create table from projective base (same pattern as chunked_elgamal_pp.rs)
+        // 从 projective base 创建预处理表，模式与 `chunked_elgamal_pp.rs` 相同。
         let table = BatchMulPreprocessing::new(base.into(), num_scalars);
         let hom = Homomorphism::<G1Projective> {
             base,
@@ -246,11 +245,11 @@ mod tests {
             ell,
         };
 
-        // Apply the homomorphism
+        // 应用 homomorphism。
         let CodomainShape(outputs) = hom.apply(&witness).expect("apply");
 
-        // Check correctness:
-        // base * unchunk(chunks) == output
+        // 检查正确性：
+        // base * unchunk(chunks) == output。
         let mut output_iter = outputs.iter();
         for scalar_chunks in chunked_values.iter() {
             let V = output_iter.next().expect("Mismatch in output length");

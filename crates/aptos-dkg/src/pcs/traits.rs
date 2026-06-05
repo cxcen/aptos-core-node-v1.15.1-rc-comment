@@ -1,9 +1,13 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// Some of this is derived from: https://www.ietf.org/archive/id/draft-zkproof-polycommit-00.html
+//! PCS trait 抽象 KZG、hiding KZG、SHPLONKed 和 Zeromorph 等 polynomial commitment
+//! scheme 的 commit/open/verify 边界。该模块只维护类型级接口和测试 helper，不保存线上状态。
+//! 调用方必须保证 commitment key、verification key、degree bound、evaluation point、
+//! Fiat-Shamir transcript 和 public parameters 属于同一协议实例。
 
-// TODO: This trait is still very much a work in progress
+// 部分接口参考 https://www.ietf.org/archive/id/draft-zkproof-polycommit-00.html。
+// TODO: 该 trait 仍处于演进中，当前签名偏向本 crate 的证明组合需求。
 
 use crate::fiat_shamir::PolynomialCommitmentScheme as _;
 use rand_core::{CryptoRng, RngCore};
@@ -13,17 +17,17 @@ pub trait PolynomialCommitmentScheme {
     type CommitmentKey: Clone;
     type VerificationKey: Clone;
     type Polynomial: Clone;
-    type WitnessField: Copy + From<u64> + Debug + Eq; // So the domain of a polynomial is a Vec<WitnessField>
-                                                      // For small fields, add ChallengeField here, which should probably have a from-WitnessField-property
-    /// Commitment produced by the prover (e.g. a group element).
+    type WitnessField: Copy + From<u64> + Debug + Eq; // polynomial domain 表示为 `Vec<WitnessField>`。
+                                                      // 小域场景可能需要增加 ChallengeField 并定义从 WitnessField 的转换。
+    /// prover 生成的 commitment，例如一个 group element。
     type Commitment: Clone + Into<Self::CommitmentNormalised>;
-    /// Commitment representation accepted by the verifier (e.g. `MsmInput` so it can be merged into one MSM).
+    /// verifier 接受的 commitment 表示，例如可合并进单个 MSM 的 `MsmInput`。
     type CommitmentNormalised: Clone;
     type OpeningProofProjective: Clone + Into<Self::OpeningProof>;
     type OpeningProof: Clone;
 
     fn setup<R: RngCore + CryptoRng>(
-        // security_bits: usize, // make this an Option<usize> ??
+        // security_bits: usize, // 是否应改成 Option<usize> 需要后续设计。
         degree_bounds: Vec<usize>,
         rng: &mut R,
     ) -> (Self::CommitmentKey, Self::VerificationKey);
@@ -40,7 +44,7 @@ pub trait PolynomialCommitmentScheme {
         // com: Self::Commitment,
         //com_state: CommitmentState,
         challenge: Vec<Self::WitnessField>,
-        // Might want to put `eval` here
+        // 未来可能把 `eval` 放入参数，避免重复计算。
         r: Option<Self::WitnessField>,
         rng: &mut R,
         trs: &mut merlin::Transcript,
@@ -77,26 +81,27 @@ pub trait PolynomialCommitmentScheme {
 
     fn scheme_name() -> &'static [u8];
 
-    /// Transcript domain separator for single open/verify. Used when `verify(..., batch: false)`.
-    /// Prover and verifier must use the same DST so the verifier can reconstruct the same
-    /// Fiat–Shamir challenges from the proof.
+    /// single open/verify 使用的 transcript domain separator。
+    /// `verify(..., batch: false)` 时 prover 与 verifier 必须使用相同 DST，才能从 proof
+    /// 和 statement 重建相同的 Fiat-Shamir challenge。
     fn transcript_dst_for_single_open() -> &'static [u8] {
         b"pcs_single_open_test"
     }
 
-    /// Transcript domain separator for batch open/verify. Used when `verify(..., batch: true)`.
+    /// batch open/verify 使用的 transcript domain separator。
     fn transcript_dst_for_batch_open() -> &'static [u8] {
         b"pcs_batch_open_test"
     }
 }
 
-/// Generate a random polynomial from a set of size `len` consisting of values of bit-length `ell`.
+/// 生成一个随机 polynomial，系数数量为 `len`，每个值可选限制到 `ell` bit。
 ///
-/// - `len` controls the number of values used to generate the polynomial.
-/// - `ell`: if `Some(ell)`, each value is masked to `ell` bits (should be at most 64); if `None`, each coefficient is a full random element in the witness field via `random_witness`.
+/// - `len` 控制生成 polynomial 的值数量。
+/// - `ell`: `Some(ell)` 时每个值只取 `ell` bit，通常不应超过 64；`None` 时通过
+///   `random_witness` 采样完整 witness field 元素。
 pub fn random_poly<PCS: PolynomialCommitmentScheme, R: RngCore + CryptoRng>(
     rng: &mut R,
-    len: u32, // limited to u32 only because higher wouldn't be too slow for most commitment schemes
+    len: u32, // 限制为 u32 是为了避免大多数 commitment scheme 上不现实的规模。
     ell: Option<u8>,
 ) -> PCS::Polynomial {
     let coeffs: Vec<PCS::WitnessField> = (0..len)
@@ -112,23 +117,22 @@ pub fn random_poly<PCS: PolynomialCommitmentScheme, R: RngCore + CryptoRng>(
     PCS::polynomial_from_vec(coeffs)
 }
 
-/// Generate a random evaluation point in FF^n.
+/// 在 FF^n 中生成随机 evaluation point。
 ///
-/// This corresponds to sampling a point at which the polynomial will be opened.
-/// The dimension `num_vars` should be log2 of the polynomial length.
+/// 这对应 polynomial opening 的 evaluation point；`num_vars` 通常应等于 polynomial
+/// 长度的 log2。调用方必须确保该维度与具体 PCS 的输入约束一致。
 pub fn random_point<CS: PolynomialCommitmentScheme, R: RngCore + CryptoRng>(
     rng: &mut R,
-    num_vars: u32, // i.e. this is `n` if the point lies in `FF^n`
+    num_vars: u32, // 如果 point 位于 `FF^n`，这里就是 `n`。
 ) -> Vec<CS::WitnessField> {
     (0..num_vars).map(|_| CS::random_witness(rng)).collect()
 }
 
-/// Returns the first Fiat–Shamir challenge from a fresh transcript with the given DST.
+/// 从带给定 DST 的新 transcript 中返回第一个 Fiat-Shamir challenge。
 ///
-/// **Test / batch tests only.** In a real protocol the verifier’s challenge depends on
-/// the prover’s first message (and other transcript contents), not just the DST.
-/// This helper does not model that; it is only for tests that need a deterministic
-/// scalar from a transcript (e.g. batch tests that reconstruct the combined commitment).
+/// **仅用于测试和 batch 测试。**真实协议中的 verifier challenge 依赖 prover 的第一条消息
+/// 以及其他 transcript 内容，而不只依赖 DST。该 helper 只提供确定性 scalar，不能模拟完整
+/// Fiat-Shamir transcript 绑定。
 pub fn first_transcript_challenge<F: ark_ff::PrimeField>(dst: &[u8]) -> F {
     let mut t = merlin::Transcript::new(dst);
     t.challenge_scalar()

@@ -24,7 +24,7 @@ pub static LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Collector for collector latency stats
+/// 用于观测 collector 采集延迟的 Collector。
 #[derive(Default)]
 pub(crate) struct CollectorLatencyCollector;
 
@@ -38,7 +38,7 @@ impl Collector for CollectorLatencyCollector {
     }
 }
 
-/// Provides ability to measure latency and observe it in an histogram
+/// 提供采集延迟测量能力，并在 drop 时写入 histogram。
 pub(crate) struct MeasureLatency {
     start: Instant,
     name: String,

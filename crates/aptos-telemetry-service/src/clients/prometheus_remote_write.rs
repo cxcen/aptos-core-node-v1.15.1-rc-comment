@@ -1,29 +1,30 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Prometheus Remote Write client.
+//! Prometheus Remote Write 客户端。
 //!
-//! Implements the Prometheus Remote Write protocol for pushing metrics to Prometheus-compatible
-//! backends. This uses the standard protobuf + snappy compression format.
+//! 该模块把 Prometheus text format 指标转换成 Remote Write protobuf，并使用 snappy 压缩后
+//! 推送到 Prometheus-compatible backend。HTTP 非成功状态会返回给上层处理，本客户端不自行
+//! 认定该批指标已持久化。
 //!
-//! ## Protocol
+//! ## 协议
 //!
 //! - Endpoint: `/api/v1/write`
 //! - Content-Type: `application/x-protobuf`
 //! - Content-Encoding: `snappy`
 //! - Protocol version: `0.1.0`
 //!
-//! ## Reference
+//! ## 参考
 //!
 //! - Spec: <https://prometheus.io/docs/specs/remote_write_spec/>
 //! - Proto: <https://github.com/prometheus/prometheus/blob/main/prompb/remote.proto>
 //!
-//! ## Example Usage
+//! ## 示例
 //!
 //! ```ignore
 //! let client = PrometheusRemoteWriteClient::new(url, auth_token);
 //!
-//! // Parse Prometheus text format metrics and push via Remote Write
+//! // 解析 Prometheus text format 指标并通过 Remote Write 推送。
 //! client.push_metrics(metrics_text, extra_labels).await?;
 //! ```
 
@@ -41,12 +42,11 @@ use url::Url;
 use warp::hyper::body::Bytes;
 
 // ============================================================================
-// Prometheus Remote Write Protobuf Messages
+// Prometheus Remote Write protobuf 消息。
 // ============================================================================
-// These match the proto definitions from prometheus/prometheus/prompb/types.proto
-// and prompb/remote.proto
+// 下列结构与 prometheus/prometheus 的 prompb/types.proto 和 prompb/remote.proto 对齐。
 
-/// A label name-value pair.
+/// label name-value 对。
 #[derive(Clone, PartialEq, Message)]
 pub struct Label {
     #[prost(string, tag = "1")]
@@ -55,29 +55,29 @@ pub struct Label {
     pub value: String,
 }
 
-/// A single metric sample: timestamp + value.
+/// 单个 metric sample，包含 timestamp 和 value。
 #[derive(Clone, PartialEq, Message)]
 pub struct Sample {
-    /// Value of the sample.
+    /// sample 数值。
     #[prost(double, tag = "1")]
     pub value: f64,
-    /// Timestamp in milliseconds since epoch.
+    /// Unix epoch 毫秒时间戳。
     #[prost(int64, tag = "2")]
     pub timestamp: i64,
 }
 
-/// A time series: metric name + labels + samples.
+/// time series，由 metric name、labels 和 samples 组成。
 #[derive(Clone, PartialEq, Message)]
 pub struct TimeSeries {
-    /// Labels (including __name__ for metric name).
+    /// labels，其中 `__name__` 保存 metric name。
     #[prost(message, repeated, tag = "1")]
     pub labels: Vec<Label>,
-    /// Samples for this time series.
+    /// 该 time series 的 samples。
     #[prost(message, repeated, tag = "2")]
     pub samples: Vec<Sample>,
 }
 
-/// The Remote Write request containing multiple time series.
+/// 包含多个 time series 的 Remote Write 请求。
 #[derive(Clone, PartialEq, Message)]
 pub struct WriteRequest {
     #[prost(message, repeated, tag = "1")]
@@ -85,29 +85,29 @@ pub struct WriteRequest {
 }
 
 // ============================================================================
-// Constants (compatible with prometheus-reqwest-remote-write crate)
+// 与 prometheus-reqwest-remote-write crate 兼容的常量。
 // ============================================================================
 
-/// Content-Type header value for Remote Write requests.
+/// Remote Write 请求使用的 Content-Type header 值。
 pub const CONTENT_TYPE: &str = "application/x-protobuf";
 
-/// Remote Write version header name.
+/// Remote Write version header 名。
 pub const HEADER_NAME_REMOTE_WRITE_VERSION: &str = "X-Prometheus-Remote-Write-Version";
 
-/// Remote Write protocol version 0.1.0.
+/// Remote Write protocol version 0.1.0。
 pub const REMOTE_WRITE_VERSION_01: &str = "0.1.0";
 
-/// Special label name for the metric name.
+/// 保存 metric name 的特殊 label 名。
 pub const LABEL_NAME: &str = "__name__";
 
 // ============================================================================
-// Prometheus Remote Write Client
+// Prometheus Remote Write 客户端。
 // ============================================================================
 
-/// Client for Prometheus Remote Write protocol.
+/// Prometheus Remote Write protocol 客户端。
 ///
-/// Sends metrics using protobuf encoding with snappy compression to
-/// Prometheus-compatible endpoints (`/api/v1/write`).
+/// 发送前会先解析 Prometheus text format，再编码为 protobuf 并 snappy 压缩。
+/// client 内部配置 3 次指数退避重试；上层仍需处理超时、非 2xx 和最终失败后的丢弃语义。
 #[derive(Clone, Debug)]
 pub struct PrometheusRemoteWriteClient {
     inner: DebugIgnore<ClientWithMiddleware>,
@@ -116,7 +116,7 @@ pub struct PrometheusRemoteWriteClient {
 }
 
 impl PrometheusRemoteWriteClient {
-    /// Creates a new Remote Write client.
+    /// 创建 Remote Write client。
     pub fn new(base_url: Url, auth_token: AuthToken) -> Self {
         let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
         let inner = ClientBuilder::new(ReqwestClient::new())
@@ -129,7 +129,7 @@ impl PrometheusRemoteWriteClient {
         }
     }
 
-    /// Returns true if the hostname contains "prometheus".
+    /// 判断 host 是否看起来是 self-hosted Prometheus。
     pub fn is_selfhosted_prometheus_client(&self) -> bool {
         self.base_url
             .host_str()
@@ -137,27 +137,25 @@ impl PrometheusRemoteWriteClient {
             .contains("prometheus")
     }
 
-    /// Alias for interface parity with VictoriaMetrics client.
+    /// 为了与 VictoriaMetrics client 接口一致保留的别名。
     pub fn is_selfhosted_vm_client(&self) -> bool {
         self.is_selfhosted_prometheus_client()
     }
 
-    /// Push metrics using Prometheus Remote Write protocol.
+    /// 使用 Prometheus Remote Write protocol 推送指标。
     ///
-    /// Parses Prometheus text format metrics, converts to protobuf, compresses with snappy,
-    /// and sends to the remote write endpoint.
+    /// 函数会按需 gzip 解压、解析 text format、添加 extra labels、protobuf 编码并 snappy 压缩。
+    /// 解析失败会返回错误；单条 metric value 非数字时会跳过该行。
     ///
-    /// # Arguments
-    /// * `raw_metrics_body` - Prometheus text format metrics (may be gzip compressed)
-    /// * `extra_labels` - Additional labels to add to all metrics (format: "name=value")
-    /// * `encoding` - Content encoding ("gzip" or "identity")
+    /// `raw_metrics_body` 是 Prometheus text format；`encoding` 为 "gzip" 时先解压；
+    /// `extra_labels` 使用 "name=value" 格式并附加到所有 time series。
     pub async fn post_prometheus_metrics(
         &self,
         raw_metrics_body: Bytes,
         extra_labels: Vec<String>,
         encoding: String,
     ) -> Result<reqwest::Response, anyhow::Error> {
-        // Decompress if gzip encoded
+        // content encoding 为 gzip 时先解压，否则按原始字节解析。
         let decompressed = if encoding == "gzip" {
             let mut decoder = GzDecoder::new(&raw_metrics_body[..]);
             let mut decompressed = Vec::new();
@@ -169,7 +167,7 @@ impl PrometheusRemoteWriteClient {
             raw_metrics_body.to_vec()
         };
 
-        // Parse Prometheus text format to WriteRequest
+        // 将 Prometheus text format 解析为 WriteRequest。
         let text = std::str::from_utf8(&decompressed)
             .map_err(|e| anyhow!("invalid UTF-8 in metrics body: {}", e))?;
 
@@ -181,7 +179,7 @@ impl PrometheusRemoteWriteClient {
 
         let write_request = self.parse_prometheus_text(text, &extra_labels)?;
 
-        // Log what we're sending for debugging
+        // 记录即将发送的 time series，便于诊断 label 转换问题。
         tracing::debug!(
             "Remote Write: sending {} timeseries to {}",
             write_request.timeseries.len(),
@@ -196,19 +194,19 @@ impl PrometheusRemoteWriteClient {
             tracing::debug!("  TimeSeries labels: [{}]", labels.join(", "));
         }
 
-        // Encode to protobuf
+        // 编码为 Remote Write protobuf。
         let mut proto_buf = Vec::with_capacity(write_request.encoded_len());
         write_request
             .encode(&mut proto_buf)
             .map_err(|e| anyhow!("protobuf encoding failed: {}", e))?;
 
-        // Compress with snappy
+        // Remote Write 要求 snappy 压缩。
         let mut snappy_encoder = SnappyEncoder::new();
         let compressed = snappy_encoder
             .compress_vec(&proto_buf)
             .map_err(|e| anyhow!("snappy compression failed: {}", e))?;
 
-        // Build and send request - use base_url directly (config should include full path)
+        // 直接使用 base_url；配置应包含完整 remote write endpoint path。
         let req = self.inner.0.post(self.base_url.as_str());
         let req = match &self.auth_token {
             AuthToken::None => req,
@@ -227,10 +225,10 @@ impl PrometheusRemoteWriteClient {
             .map_err(|e| anyhow!("failed to post metrics: {}", e))
     }
 
-    /// Parse Prometheus text format metrics into a WriteRequest.
+    /// 将 Prometheus text format 指标解析为 WriteRequest。
     ///
-    /// Handles HELP, TYPE comments and metric lines.
-    /// Adds extra labels to all time series.
+    /// HELP/TYPE 等 `#` 开头行会被忽略，metric 行按 label set 聚合为 time series。
+    /// extra labels 会追加到所有 time series。
     pub fn parse_prometheus_text(
         &self,
         text: &str,
@@ -241,7 +239,7 @@ impl PrometheusRemoteWriteClient {
 
         let timestamp = chrono::Utc::now().timestamp_millis();
 
-        // Parse extra labels (format: "name=value")
+        // 解析 extra labels，格式为 "name=value"；格式不合法的条目直接忽略。
         let extra_label_pairs: Vec<(String, String)> = extra_labels
             .iter()
             .filter_map(|s| {
@@ -256,23 +254,22 @@ impl PrometheusRemoteWriteClient {
         for line in text.lines() {
             let line = line.trim();
 
-            // Skip empty lines and comments
+            // 跳过空行和 Prometheus 注释行。
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
 
-            // Parse metric line: metric_name{labels} value [timestamp]
-            // or: metric_name value [timestamp]
+            // 解析 metric 行：metric_name{labels} value [timestamp] 或 metric_name value [timestamp]。
             if let Some((metric_part, value_part)) = Self::split_metric_line(line) {
                 let (metric_name, labels) = Self::parse_metric_name_and_labels(metric_part);
-                // Value part may be "value" or "value timestamp" - just take the first number
+                // value 部分可能带 timestamp；这里只取第一个数值，时间戳统一使用接收时刻。
                 let value_str = value_part.split_whitespace().next().unwrap_or("");
                 let value: f64 = match value_str.parse() {
                     Ok(v) => v,
-                    Err(_) => continue, // Skip invalid values
+                    Err(_) => continue, // 非数字 value 跳过该 metric 行。
                 };
 
-                // Build labels including __name__ and extra labels
+                // 构造 labels，包含 __name__ 和所有 extra labels。
                 let mut all_labels = vec![Label {
                     name: LABEL_NAME.to_string(),
                     value: metric_name.clone(),
@@ -285,17 +282,17 @@ impl PrometheusRemoteWriteClient {
                     });
                 }
 
-                // Sort labels by name (required by Prometheus)
+                // Prometheus Remote Write 要求 labels 按 name 排序。
                 all_labels.sort_by(|a, b| a.name.cmp(&b.name));
 
-                // Create a unique key for this label set
+                // 使用完整 label set 构造聚合 key。
                 let key = all_labels
                     .iter()
                     .map(|l| format!("{}={}", l.name, l.value))
                     .collect::<Vec<_>>()
                     .join(",");
 
-                // Add sample to existing or new time series
+                // 相同 label set 追加到同一个 time series。
                 let ts = timeseries_map.entry(key).or_insert_with(|| TimeSeries {
                     labels: all_labels,
                     samples: Vec::new(),
@@ -309,14 +306,14 @@ impl PrometheusRemoteWriteClient {
         })
     }
 
-    /// Split a metric line into metric part and value part.
+    /// 将 metric 行拆成 metric 部分和 value 部分。
     fn split_metric_line(line: &str) -> Option<(&str, &str)> {
-        // Find where the value starts (after } or after metric name)
+        // 带 labels 时 value 从最后一个 `}` 后开始。
         if let Some(brace_end) = line.rfind('}') {
             let rest = &line[brace_end + 1..];
             Some((&line[..=brace_end], rest))
         } else {
-            // No labels: "metric_name value"
+            // 无 labels 格式："metric_name value"。
             let mut parts = line.splitn(2, char::is_whitespace);
             match (parts.next(), parts.next()) {
                 (Some(name), Some(value)) => Some((name, value)),
@@ -325,7 +322,7 @@ impl PrometheusRemoteWriteClient {
         }
     }
 
-    /// Parse metric name and labels from the metric part.
+    /// 从 metric 部分解析 metric name 和 labels。
     fn parse_metric_name_and_labels(metric_part: &str) -> (String, Vec<Label>) {
         if let Some(brace_start) = metric_part.find('{') {
             let name = metric_part[..brace_start].to_string();
@@ -338,10 +335,11 @@ impl PrometheusRemoteWriteClient {
         }
     }
 
-    /// Parse label string into Label structs.
-    /// Format: name="value",name2="value2"
+    /// 将 label 字符串解析为 Label 结构。
     ///
-    /// Handles Prometheus text format escape sequences in label values:
+    /// 格式：name="value",name2="value2"。
+    ///
+    /// 支持 Prometheus text format label value 转义序列：
     /// - `\"` -> `"`  (escaped double quote)
     /// - `\\` -> `\`  (escaped backslash)
     /// - `\n` -> newline
@@ -350,16 +348,16 @@ impl PrometheusRemoteWriteClient {
         let mut remaining = labels_str;
 
         while !remaining.is_empty() {
-            // Find name=
+            // 查找 name=。
             if let Some(eq_pos) = remaining.find('=') {
                 let name = remaining[..eq_pos].trim().to_string();
                 remaining = &remaining[eq_pos + 1..];
 
-                // Find quoted value
+                // 查找带引号的 value。
                 if remaining.starts_with('"') {
                     remaining = &remaining[1..];
 
-                    // Find the closing quote, handling escaped quotes
+                    // 查找结束引号，并处理内部转义。
                     if let Some((value, rest)) = Self::extract_quoted_value(remaining) {
                         labels.push(Label { name, value });
                         remaining = rest.trim_start_matches(',').trim();
@@ -377,8 +375,9 @@ impl PrometheusRemoteWriteClient {
         labels
     }
 
-    /// Extract a quoted value from the input, handling escape sequences.
-    /// Returns (unescaped_value, remaining_input_after_closing_quote).
+    /// 从输入中抽取一个带引号的 value，并处理转义序列。
+    ///
+    /// 返回 `(unescaped_value, remaining_input_after_closing_quote)`。
     fn extract_quoted_value(input: &str) -> Option<(String, &str)> {
         let mut value = String::new();
         let mut chars = input.char_indices().peekable();
@@ -386,24 +385,24 @@ impl PrometheusRemoteWriteClient {
         while let Some((idx, ch)) = chars.next() {
             match ch {
                 '"' => {
-                    // Found unescaped closing quote
+                    // 找到未转义的结束引号。
                     return Some((value, &input[idx + 1..]));
                 },
                 '\\' => {
-                    // Handle escape sequence
+                    // 处理 Prometheus label value 的转义序列。
                     if let Some((_, next_ch)) = chars.next() {
                         match next_ch {
                             '"' => value.push('"'),   // \" -> "
                             '\\' => value.push('\\'), // \\ -> \
                             'n' => value.push('\n'),  // \n -> newline
                             _ => {
-                                // Unknown escape - preserve as-is
+                                // 未知转义保留原始反斜杠和字符，避免静默改写 label value。
                                 value.push('\\');
                                 value.push(next_ch);
                             },
                         }
                     } else {
-                        // Backslash at end of string - preserve it
+                        // 末尾反斜杠没有后续字符时按原样保留。
                         value.push('\\');
                     }
                 },
@@ -411,7 +410,7 @@ impl PrometheusRemoteWriteClient {
             }
         }
 
-        // No closing quote found
+        // 没有找到结束引号，表示该 label value 无法解析。
         None
     }
 
@@ -456,7 +455,7 @@ test_metric_with_labels{label1="value1",label2="value2"} 123.45
         assert_eq!(result.timeseries.len(), 1);
 
         let ts = &result.timeseries[0];
-        // Should have __name__, chain_id, peer_id (sorted)
+        // 应包含 __name__、chain_id、peer_id，且解析函数会按名称排序。
         assert!(ts.labels.iter().any(|l| l.name == LABEL_NAME));
         assert!(ts
             .labels
@@ -481,18 +480,18 @@ test_metric_with_labels{label1="value1",label2="value2"} 123.45
 
     #[test]
     fn test_parse_labels_with_escaped_quotes() {
-        // Prometheus text format uses \" for escaped quotes in label values
+        // Prometheus text format 使用 \" 表示 label value 中的引号。
         let labels =
             PrometheusRemoteWriteClient::parse_labels(r#"msg="value with \"quotes\" inside""#);
         assert_eq!(labels.len(), 1);
         assert_eq!(labels[0].name, "msg");
-        // The value should be unescaped: value with "quotes" inside
+        // 解析结果应还原成包含普通引号的 value。
         assert_eq!(labels[0].value, r#"value with "quotes" inside"#);
     }
 
     #[test]
     fn test_parse_labels_with_escaped_backslash() {
-        // Prometheus text format uses \\ for escaped backslash
+        // Prometheus text format 使用 \\ 表示反斜杠。
         let labels = PrometheusRemoteWriteClient::parse_labels(r#"path="C:\\Users\\test""#);
         assert_eq!(labels.len(), 1);
         assert_eq!(labels[0].name, "path");
@@ -501,7 +500,7 @@ test_metric_with_labels{label1="value1",label2="value2"} 123.45
 
     #[test]
     fn test_parse_labels_with_escaped_newline() {
-        // Prometheus text format uses \n for newline
+        // Prometheus text format 使用 \n 表示换行。
         let labels = PrometheusRemoteWriteClient::parse_labels(r#"msg="line1\nline2""#);
         assert_eq!(labels.len(), 1);
         assert_eq!(labels[0].name, "msg");

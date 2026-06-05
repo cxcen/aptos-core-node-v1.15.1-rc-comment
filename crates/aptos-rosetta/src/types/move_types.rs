@@ -1,7 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Types and identifiers for parsing Move pub structs and types
+//! 用于解析 Move public struct、resource 和 event 的镜像类型与常量。
+//! 这些类型服务于 Rosetta 表示层转换，不是 VM 或 storage 的权威内部定义。
 
 use crate::AccountAddress;
 use aptos_types::event::EventHandle;
@@ -44,19 +45,19 @@ pub const TRANSFER_COINS_FUNCTION: &str = "transfer_coins";
 pub const TRANSFER_FUNGIBLE_ASSETS_FUNCTION: &str = "transfer_fungible_assets";
 pub const BALANCE_FUNCTION: &str = "balance";
 
-// Staking Contract
+// Staking Contract 函数名。
 pub const RESET_LOCKUP_FUNCTION: &str = "reset_lockup";
 pub const CREATE_STAKING_CONTRACT_FUNCTION: &str = "create_staking_contract";
 pub const SWITCH_OPERATOR_WITH_SAME_COMMISSION_FUNCTION: &str =
     "switch_operator_with_same_commission";
 pub const UPDATE_VOTER_FUNCTION: &str = "update_voter";
 pub const UNLOCK_STAKE_FUNCTION: &str = "unlock_stake";
-// TODO fix the typo in function name. commision -> commission (this has to be done on-chain first)
-// TODO: Handle update_commission and update_commision
+// TODO: 修正链上函数名 typo：commision -> commission；这需要先改链上实现。
+// TODO: 同时处理 update_commission 和 update_commision。
 pub const UPDATE_COMMISSION_FUNCTION: &str = "update_commision";
 pub const DISTRIBUTE_STAKING_REWARDS_FUNCTION: &str = "distribute";
 
-// Delegation Pool Contract
+// Delegation Pool Contract 函数名。
 pub const DELEGATION_POOL_ADD_STAKE_FUNCTION: &str = "add_stake";
 pub const DELEGATION_POOL_UNLOCK_FUNCTION: &str = "unlock";
 pub const DELEGATION_POOL_WITHDRAW_FUNCTION: &str = "withdraw";
@@ -68,7 +69,7 @@ pub const SET_OPERATOR_EVENTS_FIELD: &str = "set_operator_events";
 pub const SEQUENCE_NUMBER_FIELD: &str = "sequence_number";
 pub const SYMBOL_FIELD: &str = "symbol";
 
-// Staking Contract
+// Staking Contract 相关 Move resource/event 镜像。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StakingContract {
     pub principal: u64,
@@ -204,7 +205,7 @@ pub struct Capability {
     pub pool_address: AccountAddress,
 }
 
-// Delegation Pool Contract
+// Delegation Pool Contract 相关 Move resource/event 镜像。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SharesPool {
     pub shareholders_limit: u64,

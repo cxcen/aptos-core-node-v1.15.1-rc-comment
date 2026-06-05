@@ -11,10 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The real production tokio [`TimeService`](crate::TimeService).
+/// 生产环境使用的真实 [`TimeService`](crate::TimeService) 实现。
 ///
-/// Note: `RealTimeService` is just a zero-sized type whose methods only delegate
-/// to the respective [`tokio::time`] functions.
+/// `RealTimeService` 本身是 zero-sized type；它的方法只委托给对应的系统时间或
+/// [`tokio::time`] 函数，不引入额外状态。
 #[derive(Copy, Clone, Debug, Default)]
 pub struct RealTimeService;
 

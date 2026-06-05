@@ -59,7 +59,7 @@ impl Profiler for MemProfiler {
             return Err(anyhow!("Failed to deactivate jemalloc profiling"));
         }
 
-        // TODO: Run jeprof commands from within Rust, current tries give unresolved errors
+        // 待办：在 Rust 内运行 jeprof 命令；当前尝试会出现 unresolved error
         Command::new("python3")
             .arg("./crates/aptos-profiler/src/jeprof.py")
             .arg(self.txt_result_path.to_string_lossy().as_ref())
@@ -76,7 +76,7 @@ impl Profiler for MemProfiler {
         Ok(())
     }
 
-    /// Enable memory profiling until it is disabled
+    /// 启用 memory profiling，直到被禁用
     #[cfg(unix)]
     fn start_profiling(&mut self) -> Result<()> {
         let mut prof_active: bool = true;
@@ -103,7 +103,7 @@ impl Profiler for MemProfiler {
         Ok(())
     }
 
-    /// Disable profiling and run jeprof to obtain results
+    /// 禁用 profiling 并运行 jeprof 获取结果
     #[cfg(unix)]
     fn end_profiling(&mut self, binary_path: &str) -> Result<()> {
         let mut prof_active: bool = false;
@@ -121,7 +121,7 @@ impl Profiler for MemProfiler {
             return Err(anyhow!("Failed to deactivate jemalloc profiling"));
         }
 
-        // TODO: Run jeprof commands from within Rust, current tries give unresolved errors
+        // 待办：在 Rust 内运行 jeprof 命令；当前尝试会出现 unresolved error
         Command::new("python3")
             .arg("./crates/aptos-profiler/src/jeprof.py")
             .arg(self.txt_result_path.to_string_lossy().as_ref())
@@ -138,12 +138,12 @@ impl Profiler for MemProfiler {
         Ok(())
     }
 
-    /// Expose the results in TXT format
+    /// 以 TXT format 暴露结果
     fn expose_text_results(&self) -> Result<String> {
         convert_svg_to_string(self.txt_result_path.as_path())
     }
 
-    /// Expose the results in SVG format
+    /// 以 SVG format 暴露结果
     fn expose_svg_results(&self) -> Result<String> {
         convert_svg_to_string(self.svg_result_path.as_path())
     }

@@ -54,11 +54,11 @@ const CVC5_EXE_ENV: &str = "CVC5_EXE";
 #[cfg(not(target_os = "windows"))]
 const CVC5_EXE: &str = "cvc5";
 
-/// Install dependencies (boogie, z3 and cvc5) for Move prover
+/// 为 Move prover 安装依赖（boogie、z3 和 cvc5）
 #[derive(Debug, Parser)]
 pub struct ProverDependencyInstaller {
-    /// Where to install binaries of boogie, z3 and cvc5. If not
-    /// given we will put it in a standard location for your OS.
+    /// 这些 boogie、z3 和 cvc5 binary 的安装位置。
+    /// 若未提供，则放入适合当前 OS 的标准位置。
     #[clap(long)]
     install_dir: Option<PathBuf>,
 
@@ -106,7 +106,7 @@ impl ProverDependencyInstaller {
             Some(dir) => dir,
             None => {
                 let dir = get_additional_binaries_dir();
-                // Make the directory if it doesn't already exist.
+                // 如果目录不存在则创建。
                 std::fs::create_dir_all(&dir)
                     .with_context(|| format!("Failed to create directory: {:?}", dir))?;
                 dir

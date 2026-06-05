@@ -6,7 +6,7 @@ use crate::{
     elgamal,
     elgamal::{curve25519::Curve25519, ElGamalFriendlyGroup},
 };
-//TODO: see if we can reuse crate `ring`.
+// TODO: 看看是否可以复用 crate `ring`。
 use aes_gcm::{
     aead::{
         rand_core::{CryptoRng as AeadCryptoRng, RngCore as AeadRngCore},
@@ -22,9 +22,12 @@ use curve25519_dalek::{
 use rand_core::{CryptoRng, RngCore};
 use sha3::{Digest, Sha3_256};
 
-/// An asymmetric encryption which:
-/// - uses AES-256-GCM to encrypt the original variable-length input, where the symmetric key is freshly sampled;
-/// - uses ElGamal over the group that supports ED25519 signatures to encrypt the symmetric key.
+/// 一个 asymmetric encryption 方案：
+/// - 使用 AES-256-GCM 加密原始可变长度输入，其中 symmetric key 每次新采样；
+/// - 使用支持 ED25519 signatures 的群上的 ElGamal 加密该 symmetric key。
+///
+/// ciphertext 序列化为 `c0 || c1 || nonce || aes_ciphertext`。解密边界会检查长度、
+/// curve point 是否可解压以及是否为 prime-order，避免把无效点送入 ElGamal 解密。
 pub struct ElGamalCurve25519Aes256Gcm {}
 
 impl ElGamalCurve25519Aes256Gcm {
@@ -85,10 +88,10 @@ impl AsymmetricEncryption for ElGamalCurve25519Aes256Gcm {
         let elgamal_ciphertext_1_bytes = elgamal_ciphertext_1.compress().to_bytes().to_vec();
 
         let serialized = [
-            elgamal_ciphertext_0_bytes, // 32 bytes
-            elgamal_ciphertext_1_bytes, // 32 bytes
-            nonce_bytes,                // 12 bytes
-            aes_ciphertext,             // variable length
+            elgamal_ciphertext_0_bytes, // 32 字节
+            elgamal_ciphertext_1_bytes, // 32 字节
+            nonce_bytes,                // 12 字节
+            aes_ciphertext,             // 可变长度
         ]
         .concat();
 
@@ -155,7 +158,7 @@ mod tests {
             ElGamalCurve25519Aes256Gcm::dec(&sk, ciphertext.as_slice()).unwrap()
         );
 
-        // Empty message should also work.
+        // 空消息也应该可用。
         let msg = b"".to_vec();
         let ciphertext =
             ElGamalCurve25519Aes256Gcm::enc(&mut main_rng, &mut aead_rng, &pk, msg.as_slice())

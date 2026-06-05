@@ -24,35 +24,35 @@ use clap::Parser;
 use reqwest::Url;
 use std::{collections::BTreeMap, str::FromStr};
 
-/// 1 APT (might not actually get that much, depending on the faucet)
+/// 默认请求 1 APT；实际到账数量可能受 faucet 策略限制。
 const NUM_DEFAULT_OCTAS: u64 = 100000000;
 
-/// Tool to initialize current directory for the aptos tool
+/// 初始化当前目录的 Aptos CLI 配置。
 ///
-/// Configuration will be pushed into .aptos/config.yaml
+/// 配置会写入 `.aptos/config.yaml`；该命令只创建/更新本地 profile，并按需调用 faucet。
 #[derive(Debug, Parser)]
 pub struct InitTool {
-    /// Network to use for default settings
+    /// 用于填充默认设置的网络。
     ///
-    /// If custom `rest_url` and `faucet_url` are wanted, use `custom`
+    /// 如果要自定义 `rest_url` 和 `faucet_url`，使用 `custom`。
     #[clap(long)]
     pub network: Option<Network>,
 
-    /// URL to a fullnode on the network
+    /// 网络中 fullnode 的 REST URL。
     #[clap(long)]
     pub rest_url: Option<Url>,
 
     #[clap(flatten)]
     pub faucet_options: FaucetOptions,
 
-    /// Whether to skip the faucet for a non-faucet endpoint
+    /// 对无 faucet 或不希望使用 faucet 的 endpoint 跳过 faucet 配置。
     #[clap(long)]
     pub skip_faucet: bool,
 
-    /// Whether you want to create a profile from your ledger account
+    /// 是否从 Ledger 账号创建 profile。
     ///
-    /// Make sure that you have your Ledger device connected and unlocked, with the Aptos app installed and opened.
-    /// You must also enable "Blind Signing" on your device to sign transactions from the CLI.
+    /// 请确保 Ledger 设备已连接并解锁，已安装并打开 Aptos app。
+    /// 还必须在设备上启用 "Blind Signing"，CLI 才能请求设备签名交易。
     #[clap(long)]
     pub ledger: bool,
 
@@ -90,7 +90,7 @@ impl CliCommand<()> for InitTool {
             .profile_name()
             .unwrap_or(DEFAULT_PROFILE);
 
-        // Select profile we're using
+        // 选择并准备要写入的 profile。
         let mut profile_config = if let Some(profile_config) = config.remove_profile(profile_name) {
             prompt_yes_with_override(&format!("Aptos already initialized for profile {}, do you want to overwrite the existing config?", profile_name), self.prompt_options)?;
             profile_config
@@ -99,7 +99,7 @@ impl CliCommand<()> for InitTool {
         };
         eprintln!("Configuring for profile {}", profile_name);
 
-        // Choose a network
+        // 选择网络；非 custom 网络会使用内置 REST/faucet endpoint。
         let network = if let Some(network) = self.network {
             eprintln!("Configuring for network {:?}", network);
             network
@@ -130,10 +130,10 @@ impl CliCommand<()> for InitTool {
             }
         }
 
-        // Ensure the config contains the network used
+        // 在 profile 中记录当前使用的网络。
         profile_config.network = Some(network);
 
-        // Ensure that there is at least a REST URL set for the network
+        // 每个 profile 至少需要 REST URL；faucet URL 只有支持时才写入。
         match network {
             Network::Mainnet => {
                 profile_config.rest_url =
@@ -143,11 +143,9 @@ impl CliCommand<()> for InitTool {
             Network::Testnet => {
                 profile_config.rest_url =
                     Some("https://fullnode.testnet.aptoslabs.com".to_string());
-                // The faucet in testnet is only accessible with some kind of bypass.
-                // For regular users this can only really mean an auth token. So if
-                // there is no auth token set, we don't set the faucet URL. If the user
-                // is confident they want to use the testnet faucet without a token
-                // they can set it manually with `--network custom` and `--faucet-url`.
+                // testnet faucet 需要某种 bypass，普通用户通常意味着 auth token。
+                // 未配置 token 时不写入 faucet URL；如果用户确认要程序化使用 testnet faucet，
+                // 可以通过 `--network custom` 和 `--faucet-url` 手动设置。
                 profile_config.faucet_url = None;
             },
             Network::Devnet => {
@@ -161,20 +159,20 @@ impl CliCommand<()> for InitTool {
             Network::Custom => self.custom_network(&mut profile_config)?,
         }
 
-        // Check if any ledger flag is set
+        // 检查是否启用 Ledger，并解析最终派生路径。
         let derivation_path = if let Some(deri_path) =
             self.hardware_wallet_options.extract_derivation_path()?
         {
             Some(deri_path)
         } else if self.ledger {
-            // Fetch the top 5 (index 0-4) accounts from Ledger
+            // 从 Ledger 读取前 5 个账号（index 0-4）供用户选择。
             let account_map = aptos_ledger::fetch_batch_accounts(Some(0..5))?;
             eprintln!(
                 "Please choose an index from the following {} ledger accounts, or choose an arbitrary index that you want to use:",
                 account_map.len()
             );
 
-            // Iterate through the accounts and print them out
+            // 打印候选派生路径和地址。
             for (index, (derivation_path, account)) in account_map.iter().enumerate() {
                 eprintln!(
                     "[{}] Derivation path: {} (Address: {})",
@@ -185,7 +183,7 @@ impl CliCommand<()> for InitTool {
             let input_index = input_index.trim();
             let path = aptos_ledger::DERIVATION_PATH.replace("{index}", input_index);
 
-            // Validate the path
+            // 校验用户选择得到的派生路径。
             if !aptos_ledger::validate_derivation_path(&path) {
                 return Err(CliError::UnexpectedError(
                     "Invalid index input. Please make sure the input is a valid number index"
@@ -197,12 +195,12 @@ impl CliCommand<()> for InitTool {
             None
         };
 
-        // Set the derivation_path to the one user chose
+        // 将用户选择的派生路径写入 profile。
         profile_config.derivation_path.clone_from(&derivation_path);
 
-        // Private key
+        // 解析私钥；Ledger 模式下私钥始终留在设备中。
         let private_key = if self.is_hardware_wallet() {
-            // Private key stays in ledger
+            // 私钥保留在 Ledger 中，本地 profile 只保存公钥和派生路径。
             None
         } else {
             let ed25519_private_key = if let Some(key) = self
@@ -237,7 +235,7 @@ impl CliCommand<()> for InitTool {
             Some(ed25519_private_key)
         };
 
-        // Public key
+        // 解析公钥；Ledger 模式下从设备读取，本地私钥模式下由私钥派生。
         let public_key = if self.is_hardware_wallet() {
             match aptos_ledger::get_public_key(
                 derivation_path
@@ -268,8 +266,7 @@ impl CliCommand<()> for InitTool {
         .map_err(|err| CliError::UnableToParse("rest_url", err.to_string()))?;
         let client = aptos_rest_client::Client::new(rest_url);
 
-        // lookup the address from onchain instead of deriving it
-        // if this is the rotated key, deriving it will outputs an incorrect address
+        // 从链上 lookup 地址而不是直接派生；如果 key 已 rotation，直接派生会得到错误地址。
         let derived_address = account_address_from_public_key(&public_key);
         let address = lookup_address(&client, derived_address, false).await?;
 
@@ -277,13 +274,12 @@ impl CliCommand<()> for InitTool {
         profile_config.public_key = Some(public_key);
         profile_config.account = Some(address);
 
-        // Create account if it doesn't exist (and there's a faucet)
-        // Check if account exists
+        // 如果配置了 faucet 且账号未有余额，尝试通过 faucet 创建/充值账号。
         let funded = matches!(client
             .get_account_balance(address, "0x1::AptosCoin::AptosCoin")
             .await, Ok(res) if *res.inner() > 0);
 
-        // If you want to create a private key, but not fund the account, skipping the faucet is still possible
+        // 用户可能只想创建本地私钥/profile，不希望 faucet 充值；此时允许跳过 faucet。
         let maybe_faucet_url = if self.skip_faucet {
             None
         } else {
@@ -312,12 +308,12 @@ impl CliCommand<()> for InitTool {
         } else if funded {
             eprintln!("Account {} has been already funded onchain", address);
         } else if network == Network::Mainnet || network == Network::Testnet {
-            // Do nothing, we print information later.
+            // 暂不处理，后面会按网络打印充值指引。
         } else {
             eprintln!("Account {} has been initialized locally, but you must transfer coins to it to send transactions", address);
         }
 
-        // Ensure the loaded config has profiles setup for a possible empty file
+        // 空配置文件可能没有 profiles 字段，这里补齐后再写入当前 profile。
         if config.profiles.is_none() {
             config.profiles = Some(BTreeMap::new());
         }
@@ -346,8 +342,7 @@ impl CliCommand<()> for InitTool {
                 Network::Testnet => {
                     let mint_site_url = get_mint_site_url(Some(address));
                     eprintln!("The account has not been funded on chain yet. To fund the account and get APT on testnet you must visit {}", mint_site_url);
-                    // We don't use `prompt_yes_with_override` here because we only want to
-                    // automatically open the minting site if they're in an interactive setting.
+                    // 这里不用 `prompt_yes_with_override`，因为只有交互式场景才自动打开 minting site。
                     if !self.prompt_options.assume_yes {
                         eprint!("Press [Enter] to go there now > ");
                         read_line("Confirmation")?;
@@ -373,9 +368,9 @@ impl CliCommand<()> for InitTool {
 }
 
 impl InitTool {
-    /// Custom network created, which requires a REST URL
+    /// 配置 custom 网络；custom 网络必须提供 REST URL。
     fn custom_network(&self, profile_config: &mut ProfileConfig) -> CliTypedResult<()> {
-        // Rest Endpoint
+        // REST endpoint 优先使用命令行参数，其次交互式读取或保留旧值。
         let rest_url = if let Some(ref rest_url) = self.rest_url {
             eprintln!("Using command line argument for rest URL {}", rest_url);
             Some(rest_url.to_string())
@@ -405,7 +400,7 @@ impl InitTool {
         };
         profile_config.rest_url = rest_url;
 
-        // Faucet Endpoint
+        // Faucet endpoint 可显式跳过、从命令行读取、交互式读取或保留旧值。
         let faucet_url = if self.skip_faucet {
             eprintln!("Not configuring a faucet because --skip-faucet was provided");
             None
@@ -449,5 +444,5 @@ impl InitTool {
     }
 }
 
-// Re-export from aptos-cli-common so existing `use crate::common::init::Network` paths work.
+// 从 aptos-cli-common 重导出，保持现有 `use crate::common::init::Network` 路径可用。
 pub use aptos_cli_common::Network;

@@ -44,14 +44,15 @@ impl CaptchaChecker {
     }
 }
 
-/// Request payload for captcha verify API. See https://developers.google.com/recaptcha/docs/verify#api_request
+/// Google captcha verify API 的请求体；字段名保持 Google API 约定。
+/// 参考：https://developers.google.com/recaptcha/docs/verify#api_request
 #[derive(Serialize)]
 struct VerifyRequest {
-    // The shared key between tap and reCAPTCHA.
+    // tap 与 reCAPTCHA 之间共享的服务端密钥。
     secret: String,
-    // The user response token provided by the reCAPTCHA client-side
+    // reCAPTCHA 客户端返回给用户请求的响应 token。
     response: String,
-    // The user's IP address.
+    // 用户请求的源 IP 地址。
     remoteip: String,
 }
 
@@ -76,7 +77,7 @@ impl CheckerTrait for CaptchaChecker {
 
         let verify_result = reqwest::Client::new()
             .post(GOOGLE_CAPTCHA_ENDPOINT)
-            // Google captcha API only accepts form encoded payload, lol
+            // Google captcha API 只接受 form encoded payload。
             .form::<VerifyRequest>(&VerifyRequest {
                 secret: self.config.google_captcha_api_key.0.clone(),
                 response: captcha_token.to_string(),
@@ -98,7 +99,7 @@ impl CheckerTrait for CaptchaChecker {
                 resp = resp
             );
         } else {
-            // Rather than `verify_result.json`, we parse the result with serde_json to have more flexibilities
+            // 直接用 serde_json 解析响应，便于容忍 Google 返回体里的额外字段。
             let resp: serde_json::Value = serde_json::from_str(resp.as_str()).map_err(|e| {
                 AptosTapError::new_with_error_code(e, AptosTapErrorCode::CheckerError)
             })?;

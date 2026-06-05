@@ -19,8 +19,11 @@ use aptos_types::{
 use move_core_types::account_address::AccountAddress;
 use std::{collections::BTreeSet, marker::PhantomData, sync::Arc};
 
-/// The aggregation state of reliable broadcast where a validator broadcast JWK observation requests
-/// and produce quorum-certified JWK updates.
+/// reliable broadcast 中聚合 JWK observation response 的状态。
+///
+/// 本状态只接受同 epoch、同 author、同本地 view 且签名有效的 peer observation。达到 quorum
+/// voting power 后生成 `QuorumCertifiedUpdate`；它认证的是 validator 对同一 JWK update 的
+/// 签名集合，不认证外部 issuer 身份或 HTTP 响应来源。
 pub struct ObservationAggregationState<ConsensusMode> {
     epoch_state: Arc<EpochState>,
     local_view: ProviderJWKs,
@@ -83,12 +86,12 @@ impl<ConsensusMode: TConsensusMode> BroadcastStatus<JWKConsensusMsg>
             "adding peer observation failed with mismatched view"
         );
 
-        // Verify peer signature.
+        // 验证 peer 对其 observation view 的签名。
         self.epoch_state
             .verifier
             .verify(sender, &peer_view, &signature)?;
 
-        // All checks passed. Aggregating.
+        // 所有局部检查通过后，把该 peer 的 partial signature 纳入聚合。
         partial_sigs.add_signature(sender, signature);
         let voters: BTreeSet<AccountAddress> = partial_sigs.signatures().keys().copied().collect();
         let power_check_result = self

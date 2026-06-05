@@ -6,19 +6,19 @@ use aptos_types::{chain_id::ChainId, PeerId};
 use once_cell::sync::OnceCell;
 use std::sync::Arc;
 
-/// The global [AptosNodeIdentity]
+/// 全局 [AptosNodeIdentity]
 static APTOS_NODE_IDENTITY: OnceCell<Arc<AptosNodeIdentity>> = OnceCell::new();
 
-/// Structure that holds information related to a node's identity
+/// 保存 node identity 相关信息的结构
 pub struct AptosNodeIdentity {
     pub chain_id: OnceCell<ChainId>,
     pub peer_id: Option<PeerId>,
-    // Holds Peer ID as String to reduce overhead for frequent lookups.
+    // 以 String 保存 Peer ID，降低频繁查询的开销。
     pub peer_id_str: Option<String>,
 }
 
-/// Initializes the [AptosNodeIdentity] using the provided [PeerId] and
-/// sets it globally exactly once.
+/// 使用提供的 [PeerId] 初始化 [AptosNodeIdentity]，
+/// 并只全局设置一次。
 pub fn init(peer_id: Option<PeerId>) -> Result<()> {
     let identity = AptosNodeIdentity {
         chain_id: OnceCell::new(),
@@ -31,8 +31,8 @@ pub fn init(peer_id: Option<PeerId>) -> Result<()> {
         .map_err(|_| format_err!("APTOS_NODE_IDENTITY was already set"))
 }
 
-/// Sets the [ChainId] in the global [AptosNodeIdentity], returning an error
-/// if [init] was not called already.
+/// 在全局 [AptosNodeIdentity] 中设置 [ChainId]；
+/// 如果尚未调用 [init]，则返回错误。
 pub fn set_chain_id(chain_id: ChainId) -> Result<()> {
     match APTOS_NODE_IDENTITY.get() {
         Some(identity) => identity
@@ -43,21 +43,21 @@ pub fn set_chain_id(chain_id: ChainId) -> Result<()> {
     }
 }
 
-/// Returns the [PeerId] from the global `APTOS_NODE_IDENTITY`
+/// 从全局 `APTOS_NODE_IDENTITY` 返回 [PeerId]
 pub fn peer_id() -> Option<PeerId> {
     APTOS_NODE_IDENTITY
         .get()
         .and_then(|identity| identity.peer_id)
 }
 
-/// Returns the [PeerId] as [str] from the global `APTOS_NODE_IDENTITY`
+/// 从全局 `APTOS_NODE_IDENTITY` 以 [str] 形式返回 [PeerId]
 pub fn peer_id_as_str() -> Option<&'static str> {
     APTOS_NODE_IDENTITY
         .get()
         .and_then(|identity| identity.peer_id_str.as_deref())
 }
 
-/// Returns the [ChainId] from the global `APTOS_NODE_IDENTITY`
+/// 从全局 `APTOS_NODE_IDENTITY` 返回 [ChainId]
 pub fn chain_id() -> Option<ChainId> {
     APTOS_NODE_IDENTITY
         .get()
@@ -71,11 +71,11 @@ mod tests {
 
     #[test]
     fn test_aptos_node_identity() {
-        // Should return None before init is called
+        // 调用 init 前应返回 None
         assert_eq!(super::peer_id(), None);
         assert_eq!(super::chain_id(), None);
 
-        // Init with peer_id
+        // 使用 peer_id 初始化
         let peer_id = PeerId::random();
         assert_ok!(super::init(Some(peer_id)));
 
@@ -85,15 +85,15 @@ mod tests {
             Some(peer_id.to_string()).as_deref()
         );
 
-        // Calling init again should error
+        // 再次调用 init 应返回错误
         assert_err!(super::init(None));
 
-        // Init chain_id
+        // 初始化 chain_id
         let chain_id = ChainId::test();
         assert_ok!(super::set_chain_id(chain_id));
         assert_eq!(super::chain_id(), Some(chain_id));
 
-        // Calling set chain ID again should error
+        // 再次设置 chain ID 应返回错误
         assert_err!(super::set_chain_id(chain_id));
     }
 }

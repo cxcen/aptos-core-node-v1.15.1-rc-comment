@@ -5,7 +5,10 @@ use crate::types::JWKConsensusMsg;
 use aptos_types::jwks::{ProviderJWKs, QuorumCertifiedUpdate};
 use std::hash::Hash;
 
-/// This trait captures the differences between per-issuer mode and per-key mode.
+/// 抽象 per-issuer mode 与 per-key mode 的差异。
+///
+/// 两种模式共享 `UpdateCertifier` 和 observation aggregation，但 reliable broadcast request、
+/// consensus session key 以及 QC 完成后的日志/路由方式不同。
 pub trait TConsensusMode: Send + Sync + 'static {
     type ReliableBroadcastRequest: Clone
         + Sync

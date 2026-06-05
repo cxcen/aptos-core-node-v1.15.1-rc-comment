@@ -9,8 +9,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// A simple wrapper for creating a temporary directory that is automatically deleted when it's
-/// dropped. Used in lieu of tempfile due to the large number of dependencies.
+/// 自动清理临时路径的轻量封装。
+///
+/// `TempPath` 只生成一个随机路径名，默认不会立即创建文件或目录；调用方需要显式调用
+/// `create_as_file` 或 `create_as_dir`。Drop 时会尝试删除该路径对应的目录或文件，失败会被忽略，
+/// 因此它适合测试和临时工作目录，不适合承载必须可靠清理的生产状态。调用 `persist` 后不会清理。
 #[derive(Debug, PartialEq, Eq)]
 pub struct TempPath {
     path_buf: PathBuf,
@@ -28,12 +31,14 @@ impl Drop for TempPath {
 }
 
 impl TempPath {
-    /// Create new, uninitialized temporary path in the system temp directory.
+    /// 在系统临时目录中创建一个尚未初始化的随机路径。
     pub fn new() -> Self {
         Self::new_with_temp_dir(std::env::temp_dir())
     }
 
-    /// Create new, uninitialized temporary path in the specified directory.
+    /// 在指定目录下创建一个尚未初始化的随机路径。
+    ///
+    /// 该函数只拼接路径，不创建父目录，也不检查是否已存在；实际创建由后续 `create_as_*` 完成。
     pub fn new_with_temp_dir(temp_dir: PathBuf) -> Self {
         let mut temppath = temp_dir;
         let mut rng = rand::thread_rng();
@@ -47,16 +52,17 @@ impl TempPath {
         }
     }
 
-    /// Return the underlying path to this temporary directory.
+    /// 返回底层临时路径。
     pub fn path(&self) -> &Path {
         &self.path_buf
     }
 
-    /// Keep the temp path
+    /// 保留临时路径，阻止 Drop 阶段删除文件或目录。
     pub fn persist(&mut self) {
         self.persist = true;
     }
 
+    /// 以文件形式创建该路径，要求路径此前不存在。
     pub fn create_as_file(&self) -> io::Result<()> {
         let mut builder = fs::OpenOptions::new();
         builder.write(true).create_new(true);
@@ -64,6 +70,7 @@ impl TempPath {
         Ok(())
     }
 
+    /// 以目录形式创建该路径，要求路径此前不存在且父目录可写。
     pub fn create_as_dir(&self) -> io::Result<()> {
         let builder = fs::DirBuilder::new();
         builder.create(self.path())?;

@@ -7,11 +7,10 @@ use iprange::IpRange;
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::BufRead, net::IpAddr, path::PathBuf};
 
-/// Generic list checker, for either an allowlist or blocklist.
+/// 通用 IP 段列表管理器，可被 allowlist 和 blocklist 复用。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IpRangeManagerConfig {
-    /// Path to a file containing one IP range per line, where an IP range is
-    /// something like 32.143.133.32/24.
+    /// IP 段文件路径，每行一个 CIDR，例如 `32.143.133.32/24`。
     pub file: PathBuf,
 }
 

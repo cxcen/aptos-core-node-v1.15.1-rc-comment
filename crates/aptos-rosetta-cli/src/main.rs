@@ -1,19 +1,17 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Aptos Rosetta CLI
+//! Aptos Rosetta CLI。
 //!
-//! Why have an Aptos version of the Rosetta CLI?
+//! 为什么需要 Aptos 版本的 Rosetta CLI？
 //!
-//! The Rosetta CLI doesn't build on my Mac easily and I just wanted something simple to test out
-//! the POST requests
+//! 这个工具提供一个轻量客户端，用于直接测试 Rosetta POST 请求。
 //!
-//! Why have a separate CLI?
+//! 为什么单独拆成一个 CLI？
 //!
-//! We want users to use the Aptos CLI over the Rosetta CLI because of the added complexity of a
-//! proxy server.  So, we split it out so general users aren't confused.
+//! 常规用户应优先使用 Aptos CLI；Rosetta 需要额外 proxy server，单独拆出可避免混淆。
 //!
-//! TODO: Make Aptos CLI framework common among multiple CLIs
+//! TODO: 在多个 CLI 之间复用 Aptos CLI framework。
 
 #![forbid(unsafe_code)]
 

@@ -58,12 +58,11 @@ pub enum OutputFormat {
 
 #[derive(Clone, Debug, Parser)]
 pub struct OutputConfig {
-    /// By default, the spec is written to stdout. If this is provided, the
-    /// tool will instead write the spec to the provided path.
+    /// 默认把 spec 写到 stdout；设置后写入给定路径。
     #[clap(short, long, value_parser)]
     pub output_path: Option<PathBuf>,
 
-    /// What format to output the spec in.
+    /// 输出 spec 的格式。
     #[clap(short, long, value_enum, ignore_case = true, default_value_t = OutputFormat::Yaml)]
     pub format: OutputFormat,
 }

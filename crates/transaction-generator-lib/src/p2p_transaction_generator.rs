@@ -18,13 +18,13 @@ use std::{
 };
 
 pub enum SamplingMode {
-    /// See `BasicSampler`.
+    /// 使用 `BasicSampler`，每次从地址池随机抽样，样本立即可再次被选中。
     Basic,
-    /// See `BurnAndRecycleSampler`.
+    /// 使用 `BurnAndRecycleSampler`，按子池分批消耗后再洗牌回收，降低同区块冲突。
     BurnAndRecycle(usize),
 }
 
-/// Specifies how to get a given number of samples from an item pool.
+/// 定义如何从共享池中抽取指定数量样本。
 pub trait Sampler<T>: Send + Sync {
     fn sample_from_pool(
         &mut self,
@@ -34,7 +34,9 @@ pub trait Sampler<T>: Send + Sync {
     ) -> Vec<T>;
 }
 
-/// A sampler that samples a random subset of the pool. Samples are replaced immediately.
+/// 立即放回样本的随机采样器。
+///
+/// 该模式适合普通 P2P transfer 压测，但可能在同一区块内多次命中同一地址，产生资源冲突。
 pub struct BasicSampler {}
 
 impl BasicSampler {
@@ -60,20 +62,17 @@ impl<T: Clone + Send + Sync> Sampler<T> for BasicSampler {
     }
 }
 
-/// A samplers that samples from a pool but do not replace items until the pool is depleted.
-/// The pool is divided into sub-pools. Replacement is done with with each sub-pool shuffled internally.
+/// 分批消耗后再回收的采样器。
 ///
-/// Here is an example. Say the initial pool is `[I, J, K, X, Y, Z]`.
-/// A `BurnAndRecycleSampler` is created with `replace_batch_size=3` to sample from the pool.
-/// The first 6 samples are guaranteed to be `Z`, `Y`, `X`, `K`, `J`, `I`.
-/// Then at the beginning of the 7-th sampling,
-/// sub-pools `{I, J, K}`, `{X, Y, Z}` are shuffled and replaced.
-/// A possible state of the pool is `[K, I, J, Y, X, Z]`.
+/// 地址池被划分为若干子池；样本在当前轮被消耗后先进入 `to_be_replaced`，直到池被取空，
+/// 再按子池内部洗牌并回填。例如初始池为 `[I, J, K, X, Y, Z]` 且
+/// `replace_batch_size=3` 时，前 6 次采样会消耗两个子池；第 7 次采样前分别洗牌
+/// `{I, J, K}` 与 `{X, Y, Z}` 并重新放回。
 ///
-/// This behavior helps generate a block of non-conflicting coin transfer transactions,
-/// when there are 2+ sub-pools of size larger than or equal to the block size.
+/// 当存在至少两个不小于 block size 的子池时，该行为有助于生成不冲突的 coin transfer 批次。
 pub struct BurnAndRecycleSampler<T> {
-    /// We store all sub-pools together in 1 Vec: `item_pool[segment_size * x..segment_size * (x+1)]` being the x-th sub-pool.
+    /// 所有子池连续存放在同一个 Vec 中：
+    /// `item_pool[segment_size * x..segment_size * (x+1)]` 表示第 x 个子池。
     to_be_replaced: Vec<T>,
     sub_pool_size: usize,
 }
@@ -125,17 +124,17 @@ fn test_burn_and_recycle_sampler() {
     let samples = (0..16)
         .map(|_| sampler.sample_one_from_pool(&mut rng, &mut pool))
         .collect::<Vec<_>>();
-    // `samples[0..3]` and `samples[8..11]` are 2 permutations of sub-pool 0.
+    // `samples[0..3]` 和 `samples[8..11]` 是子池 0 的两次排列。
     assert_eq!(
         samples[0..3].iter().collect::<HashSet<_>>(),
         samples[8..11].iter().collect::<HashSet<_>>()
     );
-    // `samples[3..6]` and `samples[11..14]` are 2 permutations of sub-pool 1.
+    // `samples[3..6]` 和 `samples[11..14]` 是子池 1 的两次排列。
     assert_eq!(
         samples[3..6].iter().collect::<HashSet<_>>(),
         samples[11..14].iter().collect::<HashSet<_>>()
     );
-    // `samples[6..8]` and `samples[14..16]` are 2 permutations of sub-pool 1.
+    // `samples[6..8]` 和 `samples[14..16]` 是尾部不足一个完整子池的两次排列。
     assert_eq!(
         samples[6..8].iter().collect::<HashSet<_>>(),
         samples[14..16].iter().collect::<HashSet<_>>()
@@ -253,8 +252,8 @@ impl P2PTransactionGenerator {
                 false,
             ),
             InvalidTransactionType::Duplication => {
-                // if this is the first tx, default to generate invalid tx with wrong chain id
-                // otherwise, make a duplication of an exist valid tx
+                // 如果这是批次内第一笔交易，则退回生成错误 chain id 的无效交易；
+                // 否则直接复制一笔已有有效交易，制造重复提交。
                 if reqs.is_empty() {
                     let txn_factory = &self.txn_factory.clone().with_chain_id(ChainId::new(255));
                     self.gen_single_txn(
@@ -277,13 +276,13 @@ impl P2PTransactionGenerator {
 
 #[derive(Debug)]
 enum InvalidTransactionType {
-    /// invalid tx with wrong chain id
+    /// 使用错误 chain id 的无效交易。
     ChainId,
-    /// invalid tx with sender not on chain
+    /// sender 未上链的无效交易。
     Sender,
-    /// invalid tx with receiver not on chain
+    /// receiver 未上链的无效交易。
     Receiver,
-    /// duplicate an exist tx
+    /// 复制批次中已有交易形成重复交易。
     Duplication,
 }
 
@@ -306,7 +305,7 @@ impl TransactionGenerator for P2PTransactionGenerator {
     ) -> Vec<SignedTransaction> {
         let mut requests = Vec::with_capacity(num_to_create);
         let invalid_size = if self.invalid_transaction_ratio != 0 {
-            // if enable mix invalid tx, at least 1 invalid tx per batch
+            // 启用无效交易混合时，每个批次至少放入 1 笔无效交易。
             max(1, self.invalid_transaction_ratio / 100)
         } else {
             0

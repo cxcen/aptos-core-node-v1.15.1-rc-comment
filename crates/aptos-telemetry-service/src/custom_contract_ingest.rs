@@ -1,11 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-/// Storage Provider Data Ingestion
+/// custom contract 数据写入入口。
 ///
-/// This module handles data ingestion from authenticated storage providers.
-/// The data flows to separate sinks configured specifically for storage providers
-/// to avoid mixing with node telemetry data.
+/// 模块接收已经通过 custom contract JWT 鉴权的客户端数据，并按 contract 配置写入独立 sinks。
+/// 这些 sinks 与标准节点 telemetry 分离，避免 trusted/untrusted 或不同 contract 的数据混入。
 use crate::{
     clients::humio::{PEER_ID_FIELD_NAME, PEER_ROLE_TAG_NAME},
     constants::MAX_DECOMPRESSED_LENGTH,
@@ -29,7 +28,7 @@ use std::{
 use uuid::Uuid;
 use warp::{filters::BoxedFilter, hyper::body::Bytes, reject, reply, Filter, Rejection, Reply};
 
-/// Custom contract metrics ingest endpoint
+/// custom contract metrics ingest HTTP 端点。
 pub fn metrics_ingest(context: Context) -> BoxedFilter<(impl Reply,)> {
     warp::path!("custom-contract" / String / "ingest" / "metrics")
         .and(warp::post())
@@ -41,7 +40,7 @@ pub fn metrics_ingest(context: Context) -> BoxedFilter<(impl Reply,)> {
         .boxed()
 }
 
-/// Handle custom contract metrics ingestion
+/// 处理 custom contract metrics ingest。
 async fn handle_metrics_ingest(
     contract_name: String,
     context: Context,
@@ -49,7 +48,7 @@ async fn handle_metrics_ingest(
     content_encoding: Option<String>,
     body: Bytes,
 ) -> Result<impl Reply, Rejection> {
-    // Verify the JWT was issued for this specific contract (prevents cross-contract token reuse)
+    // JWT 必须由同一个 contract 签发，防止跨 contract token 复用。
     if jwt_contract_name != contract_name {
         error!(
             "contract name mismatch: JWT issued for '{}', request for '{}'",
@@ -71,7 +70,7 @@ async fn handle_metrics_ingest(
         )));
     }
 
-    // Check if the peer is blacklisted for this contract
+    // contract 维度 blacklist 优先于 trusted/untrusted sink 路由。
     if let Some(instance) = context.get_custom_contract(&contract_name) {
         if instance.is_peer_blacklisted(&peer_id) {
             debug!(
@@ -92,15 +91,14 @@ async fn handle_metrics_ingest(
         }
     }
 
-    // Apply rate limiting for untrusted nodes (metrics)
-    // Check per-contract metrics rate limiter first, then fall back to global metrics rate limiter
+    // untrusted metrics 先检查 per-contract limiter；没有专属 limiter 时回退到全局 metrics limiter。
     if !is_trusted {
         let contract_rate_limited = !context
             .contract_metrics_rate_limiters()
             .check_rate_limit(&contract_name)
             .await;
 
-        // If no per-contract limiter exists, use global metrics rate limiter
+        // 没有 per-contract limiter 时才使用全局 limiter，避免重复扣 token。
         let use_global = !context
             .contract_metrics_rate_limiters()
             .has_limiter(&contract_name)
@@ -139,7 +137,7 @@ async fn handle_metrics_ingest(
         body.len()
     );
 
-    // Get the custom contract instance
+    // 获取 custom contract 配置；缺失时说明路由配置与鉴权配置不一致。
     let instance = context.get_custom_contract(&contract_name).ok_or_else(|| {
         error!("custom contract '{}' not configured", contract_name);
         record_custom_contract_error(
@@ -152,18 +150,18 @@ async fn handle_metrics_ingest(
         ))
     })?;
 
-    // Get the appropriate metrics clients based on whether node is trusted (allowlisted)
-    // Unknown/untrusted nodes go to untrusted_metrics_sinks if configured, else regular sinks
+    // 根据 allowlist 结果选择 metrics sinks。unknown/untrusted 节点优先写入
+    // untrusted_metrics_sinks；未配置时按 instance 的 fallback 规则使用常规 sinks。
     let metrics_clients = instance.get_metrics_clients(is_trusted);
 
-    // Prepare extra labels for metrics - include contract name, node_type_name, and trust status
-    // Format: name=value (no quotes - Victoria Metrics extra_label format)
+    // 构造 VictoriaMetrics extra_label 格式：name=value，不加引号。
+    // label 中包含 contract、node_type_name 和 trust_status，便于下游隔离查询。
     let node_type = &instance.node_type_name;
     let trust_label = if is_trusted { "trusted" } else { "untrusted" };
 
-    // Build kubernetes_pod_name label matching standard telemetry behavior:
-    // - If peer_identity is configured: "peer_id:{identity}//{peer_id_hex}"
-    // - Otherwise: "peer_id:{peer_id_hex}"
+    // 构造与标准 telemetry 一致的 kubernetes_pod_name label：
+    // - 配置 peer_identity 时为 "peer_id:{identity}//{peer_id_hex}"；
+    // - 否则为 "peer_id:{peer_id_hex}"。
     let pod_name = if let Some(identity) = instance.get_peer_identity(&chain_id, &peer_id) {
         format!(
             "kubernetes_pod_name=peer_id:{}//{}",
@@ -188,10 +186,11 @@ async fn handle_metrics_ingest(
             .map(|(k, v)| format!("{}={}", k, v)),
     );
 
-    // Determine encoding
+    // 未声明 content-encoding 时按 identity 透传。
     let encoding = content_encoding.unwrap_or_else(|| "identity".to_string());
 
-    // Send metrics to all configured sinks for this custom contract
+    // 将同一批 metrics best-effort 转发到该 contract 的所有 sinks。
+    // 单个 sink 失败只记录 warn，不会让整个请求失败；失败 sink 的该批数据在本层丢弃。
     for (name, client) in metrics_clients {
         debug!(
             "forwarding custom contract '{}' metrics to {} sink '{}' (url: {})",
@@ -228,7 +227,7 @@ async fn handle_metrics_ingest(
     Ok(reply::reply())
 }
 
-/// Custom contract logs ingest endpoint
+/// custom contract logs ingest HTTP 端点。
 pub fn log_ingest(context: Context) -> BoxedFilter<(impl Reply,)> {
     warp::path!("custom-contract" / String / "ingest" / "logs")
         .and(warp::post())
@@ -240,7 +239,7 @@ pub fn log_ingest(context: Context) -> BoxedFilter<(impl Reply,)> {
         .boxed()
 }
 
-/// Handle custom contract log ingestion
+/// 处理 custom contract logs ingest。
 async fn handle_log_ingest(
     contract_name: String,
     context: Context,
@@ -248,7 +247,7 @@ async fn handle_log_ingest(
     content_encoding: Option<String>,
     body: Bytes,
 ) -> Result<impl Reply, Rejection> {
-    // Verify the JWT was issued for this specific contract (prevents cross-contract token reuse)
+    // JWT 必须由同一个 contract 签发，防止跨 contract token 复用。
     if jwt_contract_name != contract_name {
         error!(
             "contract name mismatch: JWT issued for '{}', request for '{}'",
@@ -270,7 +269,7 @@ async fn handle_log_ingest(
         )));
     }
 
-    // Check if the peer is blacklisted for this contract
+    // contract 维度 blacklist 优先于 trusted/untrusted sink 路由。
     if let Some(instance) = context.get_custom_contract(&contract_name) {
         if instance.is_peer_blacklisted(&peer_id) {
             debug!(
@@ -291,8 +290,7 @@ async fn handle_log_ingest(
         }
     }
 
-    // Apply rate limiting for untrusted nodes (logs)
-    // Check per-contract logs rate limiter first, then fall back to global logs rate limiter
+    // untrusted logs 先检查 per-contract limiter；没有专属 limiter 时回退到全局 logs limiter。
     if !is_trusted {
         let contract_rate_limited = !context
             .contract_logs_rate_limiters()
@@ -334,10 +332,10 @@ async fn handle_log_ingest(
         body.len()
     );
 
-    // Decode the body if gzip encoded (with size limit to prevent decompression bombs)
+    // gzip 编码时先解压，并限制解压后大小以防止 decompression bomb。
     let log_data = if content_encoding.as_deref() == Some("gzip") {
         let decoder = GzDecoder::new(&body[..]);
-        // Limit decompressed size to prevent decompression bomb attacks
+        // take 限制读取上限，超过部分不会进入内存。
         let mut limited_decoder = decoder.take(MAX_DECOMPRESSED_LENGTH as u64);
         let mut decompressed = Vec::new();
         limited_decoder
@@ -357,7 +355,7 @@ async fn handle_log_ingest(
         body.to_vec()
     };
 
-    // Parse the log batch
+    // 请求体必须是 JSON 字符串数组，每个元素是一条日志文本。
     let log_batch: Vec<String> = serde_json::from_slice(&log_data).map_err(|_| {
         record_custom_contract_error(
             &contract_name,
@@ -377,7 +375,7 @@ async fn handle_log_ingest(
         is_trusted
     );
 
-    // Get the custom contract instance
+    // 获取 custom contract 配置；缺失时说明路由配置与鉴权配置不一致。
     let instance = context.get_custom_contract(&contract_name).ok_or_else(|| {
         error!("custom contract '{}' not configured", contract_name);
         record_custom_contract_error(
@@ -390,8 +388,8 @@ async fn handle_log_ingest(
         ))
     })?;
 
-    // Get the appropriate log client based on whether node is trusted (allowlisted)
-    // Unknown/untrusted nodes go to untrusted_logs_sink if configured, else regular sink
+    // 根据 allowlist 结果选择 log sink。unknown/untrusted 节点优先写入
+    // untrusted_logs_sink；未配置时按 instance 的 fallback 规则使用常规 sink。
     let log_client = instance.get_logs_client(is_trusted).ok_or_else(|| {
         debug!(
             "custom contract '{}' log client not configured",
@@ -407,11 +405,11 @@ async fn handle_log_ingest(
         ))
     })?;
 
-    // Prepare unstructured log with custom contract metadata
+    // 构造带 custom contract metadata 的 UnstructuredLog。
     let mut fields = HashMap::new();
     fields.insert(PEER_ID_FIELD_NAME.into(), peer_id.to_string());
 
-    // Get the node type from the contract instance config, marked as unknown if not trusted
+    // 根据 trust 状态选择 Custom 或 CustomUnknown，供下游日志标签区分。
     let node_type = if is_trusted {
         NodeType::Custom(instance.node_type_name.clone())
     } else {
@@ -434,7 +432,7 @@ async fn handle_log_ingest(
         messages: log_batch,
     };
 
-    // Forward logs to the appropriate custom contract sink
+    // 写入所选 sink；失败时该批日志不会在本层重试。
     log_client
         .ingest_unstructured_log(unstructured_log)
         .await
@@ -456,7 +454,7 @@ async fn handle_log_ingest(
     Ok(reply::reply())
 }
 
-/// Custom contract custom event ingest endpoint
+/// custom contract custom event ingest HTTP 端点。
 pub fn custom_event_ingest(context: Context) -> BoxedFilter<(impl Reply,)> {
     warp::path!("custom-contract" / String / "ingest" / "custom-event")
         .and(warp::post())
@@ -467,14 +465,14 @@ pub fn custom_event_ingest(context: Context) -> BoxedFilter<(impl Reply,)> {
         .boxed()
 }
 
-/// Handle custom contract custom event ingestion
+/// 处理 custom contract custom event ingest。
 async fn handle_custom_event_ingest(
     contract_name: String,
     context: Context,
     (jwt_contract_name, peer_id, chain_id, is_trusted): (String, PeerId, ChainId, bool),
     body: TelemetryDump,
 ) -> Result<impl Reply, Rejection> {
-    // Verify the JWT was issued for this specific contract (prevents cross-contract token reuse)
+    // JWT 必须由同一个 contract 签发，防止跨 contract token 复用。
     if jwt_contract_name != contract_name {
         error!(
             "contract name mismatch: JWT issued for '{}', request for '{}'",
@@ -496,7 +494,7 @@ async fn handle_custom_event_ingest(
         )));
     }
 
-    // Check if the peer is blacklisted for this contract
+    // contract 维度 blacklist 优先于 trusted/untrusted sink 路由。
     if let Some(instance) = context.get_custom_contract(&contract_name) {
         if instance.is_peer_blacklisted(&peer_id) {
             debug!(
@@ -517,8 +515,8 @@ async fn handle_custom_event_ingest(
         }
     }
 
-    // Apply rate limiting for untrusted nodes (events use logs rate limiter)
-    // Check per-contract logs rate limiter first, then fall back to global logs rate limiter
+    // custom event 按 logs 类流量限流：先检查 per-contract logs limiter，
+    // 没有专属 limiter 时回退到全局 logs limiter。
     if !is_trusted {
         let contract_rate_limited = !context
             .contract_logs_rate_limiters()
@@ -560,7 +558,7 @@ async fn handle_custom_event_ingest(
         body.events.len()
     );
 
-    // Validate the user_id matches the peer_id (parse to handle different string formats)
+    // user_id 必须能解析为 peer_id，并与 JWT claims 中的 peer_id 一致。
     let body_peer_id = PeerId::from_hex_literal(&body.user_id).map_err(|_| {
         record_custom_contract_error(
             &contract_name,
@@ -582,7 +580,7 @@ async fn handle_custom_event_ingest(
         )));
     }
 
-    // Validate there are events
+    // payload 至少要包含一个 event。
     if body.events.is_empty() {
         record_custom_contract_error(
             &contract_name,
@@ -594,7 +592,7 @@ async fn handle_custom_event_ingest(
         )));
     }
 
-    // Parse timestamp
+    // timestamp_micros 必须是可解析的 u64。
     let event_timestamp: u64 = body.timestamp_micros.parse().map_err(|_| {
         record_custom_contract_error(
             &contract_name,
@@ -606,7 +604,7 @@ async fn handle_custom_event_ingest(
         ))
     })?;
 
-    // Get the custom contract instance
+    // 获取 custom contract 配置；缺失时说明路由配置与鉴权配置不一致。
     let instance = context.get_custom_contract(&contract_name).ok_or_else(|| {
         error!("custom contract '{}' not configured", contract_name);
         record_custom_contract_error(
@@ -619,13 +617,12 @@ async fn handle_custom_event_ingest(
         ))
     })?;
 
-    // Get the BigQuery client for this custom contract
-    // Note: BigQuery events don't have separate trusted/untrusted sinks yet
-    // but we include trust_status as an event parameter for filtering
+    // 获取该 custom contract 的 BigQuery client。
+    // 当前 BigQuery events 尚未拆分 trusted/untrusted sinks，因此通过 trust_status 参数区分。
     if let Some(bq_client) = &instance.bigquery_client {
         use crate::types::telemetry::BigQueryRow;
 
-        // Get the node type from the contract instance config, marked as unknown if not trusted
+        // 根据 trust 状态选择 Custom 或 CustomUnknown，写入 event identity。
         let node_type = if is_trusted {
             NodeType::Custom(instance.node_type_name.clone())
         } else {
@@ -634,7 +631,7 @@ async fn handle_custom_event_ingest(
 
         let trust_label = if is_trusted { "trusted" } else { "untrusted" };
 
-        // Create event identity for custom contract client using chain_id from JWT claims
+        // 使用 JWT claims 中的 chain_id 构造 custom contract event identity。
         let event_identity = EventIdentity {
             peer_id,
             chain_id,
@@ -643,18 +640,17 @@ async fn handle_custom_event_ingest(
             uuid: Uuid::new_v4(),
         };
 
-        // Convert events to BigQuery rows and build insert request
+        // 将 events 转成 BigQuery rows，并构造批量 insert request。
         let mut insert_request = TableDataInsertAllRequest::new();
 
-        // Collect server-side reserved keys so client params with the same
-        // names are dropped (server-side labels take precedence).
+        // 收集服务端保留 key。客户端同名参数会被丢弃，由服务端标签优先生效。
         let mut reserved_keys: HashSet<&str> = HashSet::from(["contract_name", "trust_status"]);
         for key in instance.extra_labels.keys() {
             reserved_keys.insert(key.as_str());
         }
 
         for event in body.events {
-            // Add client event params, filtering out any that conflict with server-side labels
+            // 添加客户端 event params，同时过滤与服务端标签冲突的 key。
             let mut event_params: Vec<serde_json::Value> = event
                 .params
                 .into_iter()
@@ -666,7 +662,7 @@ async fn handle_custom_event_ingest(
                     })
                 })
                 .collect();
-            // Append server-side parameters (these take precedence)
+            // 追加服务端参数，这些参数在语义上优先于客户端输入。
             event_params.push(serde_json::json!({
                 "key": "contract_name",
                 "value": {"string_value": contract_name.clone()}
@@ -702,7 +698,7 @@ async fn handle_custom_event_ingest(
             })?;
         }
 
-        // Insert into BigQuery
+        // 批量写入 BigQuery；失败时整个 custom event ingest 返回错误。
         bq_client.insert_all(insert_request).await.map_err(|e| {
             error!("BigQuery insert failed: {}", e);
             record_custom_contract_error(

@@ -9,14 +9,13 @@ use prometheus::{
 };
 use std::{collections::HashMap, io::Write};
 
-// TODO: figure out if we really need all metric endpoints...
+// 待办：确认是否真的需要所有 metric endpoint...
 
-/// An implementation of an [`Encoder`](::Encoder) that converts a `MetricFamily` proto message
-/// into `fbagent` json.
+/// [`Encoder`](::Encoder) 的实现，将 `MetricFamily` proto message 转换为 `fbagent` json。
 ///
-/// This implementation converts metric{dimensions,...} -> value to a flat string with a value.
-/// e.g., `"requests{method="GET", service="accounts"} -> 8` into `requests.GET.account -> 8`.
-/// For now, it ignores timestamps (if set on the metric).
+/// 此实现会把 metric{dimensions,...} -> value 转换为带 value 的扁平 string。
+/// 例如，将 `"requests{method="GET", service="accounts"} -> 8` 转为
+/// `requests.GET.account -> 8`。目前会忽略 timestamp（如果 metric 上设置了它）。
 #[derive(Debug, Default)]
 pub struct JsonEncoder;
 
@@ -24,7 +23,7 @@ impl Encoder for JsonEncoder {
     fn encode<W: Write>(&self, metric_families: &[MetricFamily], writer: &mut W) -> Result<()> {
         let mut encoded_metrics: HashMap<String, f64> = HashMap::new();
 
-        // Go through each metric family and encode it
+        // 遍历每个 metric family 并进行编码
         for metric_family in metric_families {
             let name = metric_family.get_name();
             let metric_type = metric_family.get_field_type();
@@ -43,7 +42,7 @@ impl Encoder for JsonEncoder {
                         );
                     },
                     MetricType::HISTOGRAM => {
-                        // write the sum and counts
+                        // 写入 sum 和 count
                         let h = metric.get_histogram();
                         encoded_metrics.insert(
                             flatten_metric_with_labels(&format!("{}_count", name), metric),
@@ -55,13 +54,13 @@ impl Encoder for JsonEncoder {
                         );
                     },
                     _ => {
-                        // Do nothing (not supported)
+                        // 不执行任何操作（不支持）
                     },
                 }
             }
         }
 
-        // Write the encoded metrics to the writer
+        // 将编码后的 metrics 写入 writer
         match serde_json::to_string(&encoded_metrics) {
             Ok(json_encoded_metrics) => {
                 writer.write_all(json_encoded_metrics.as_bytes())?;
@@ -80,28 +79,28 @@ impl Encoder for JsonEncoder {
 }
 
 /**
-This method takes Prometheus metrics with dimensions (represented as label:value tags)
-and converts it into a dot-separated string.
+此方法接收带 dimension 的 Prometheus metrics（表示为 label:value tag），
+并将其转换为点号分隔的 string。
 
-Example:
+示例：
 Prometheus metric: error_count{method: "get_account", error="connection_error"}
-Result: error_count.get_account.connection_error
+结果：error_count.get_account.connection_error
 
-If the set of labels is empty, only the name is returned
-Example:
+如果 label 集为空，则只返回名称。
+示例：
 Prometheus metric: errors
-Result: errors
+结果：errors
 
-This is useful when exporting metric data to flat time series.
+导出 metric data 到扁平 time series 时，这会很有用。
 */
 fn flatten_metric_with_labels(name: &str, metric: &Metric) -> String {
-    // If the metric has no labels, return the name
+    // 如果 metric 没有 label，则返回名称
     let name_string = String::from(name);
     if metric.get_label().is_empty() {
         return name_string;
     }
 
-    // Join the values of the labels with "."
+    // 用 "." 拼接 label 的值
     let values: Vec<&str> = metric
         .get_label()
         .iter()
@@ -110,12 +109,12 @@ fn flatten_metric_with_labels(name: &str, metric: &Metric) -> String {
         .collect();
     let values = values.join(".");
 
-    // If the values are empty, return the name
+    // 如果 value 为空，则返回名称
     if values.is_empty() {
         return name_string;
     }
 
-    // Otherwise, return the name with the values
+    // 否则，返回带 value 的名称
     format!("{}.{}", name_string, values)
 }
 
@@ -130,34 +129,34 @@ mod tests {
 
     #[test]
     fn test_flatten_labels() {
-        // Generate a counter for testing
+        // 生成用于测试的 counter
         let counter_name_1 = "counter_1";
         let counter_1 = IntCounter::new(counter_name_1, "Test counter 1").unwrap();
 
-        // Flatten the metric and check the result
+        // 展开 metric 并检查结果
         let flattened_metric = flatten_metric_with_labels(counter_name_1, &counter_1.metric());
         assert_eq!(flattened_metric, counter_name_1.to_string());
 
-        // Generate another counter for testing
+        // 再生成一个用于测试的 counter
         let counter_name_2 = "counter_2";
         let counter_2 =
             IntCounterVec::new(Opts::new(counter_name_2, "Test counter 2"), &["label_me"]).unwrap();
 
-        // Flatten the metric (without a label) and check the result
+        // 展开 metric（不带 label）并检查结果
         let flattened_metric = flatten_metric_with_labels(
             counter_name_2,
             &counter_2.with_label_values(&[""]).metric(),
         );
         assert_eq!(flattened_metric, counter_name_2.to_string());
 
-        // Flatten the metric (with a label) and check the result
+        // 展开 metric（带 label）并检查结果
         let flattened_metric = flatten_metric_with_labels(
             counter_name_2,
             &counter_2.with_label_values(&["hello"]).metric(),
         );
         assert_eq!(flattened_metric, "counter_2.hello".to_string());
 
-        // Generate another counter for testing
+        // 再生成一个用于测试的 counter
         let another_counter_2 =
             IntCounterVec::new(Opts::new(counter_name_2, "Example counter for testing"), &[
                 "label_me",
@@ -165,7 +164,7 @@ mod tests {
             ])
             .unwrap();
 
-        // Flatten a mismatched metric (without a label) and check the result
+        // 展开不匹配的 metric（不带 label）并检查结果
         let counter_name_3 = "counter_3";
         let flattened_metric = flatten_metric_with_labels(
             counter_name_3,
@@ -173,7 +172,7 @@ mod tests {
         );
         assert_eq!(flattened_metric, counter_name_3.to_string());
 
-        // Flatten a mismatched metric (with a label) and check the result
+        // 展开不匹配的 metric（带 label）并检查结果
         let flattened_metric = flatten_metric_with_labels(
             counter_name_3,
             &another_counter_2
@@ -185,25 +184,25 @@ mod tests {
 
     #[test]
     fn test_encoder() {
-        // Generate a counter for testing
+        // 生成用于测试的 counter
         let counter = IntCounterVec::new(Opts::new("testing_count", "Test Counter"), &[
             "method", "result",
         ])
         .unwrap();
 
-        // Add test data to the counter
+        // 向 counter 添加测试数据
         counter.with_label_values(&["get", "302"]).inc();
         counter.with_label_values(&["get", "302"]).inc();
         counter.with_label_values(&["get", "404"]).inc();
         counter.with_label_values(&["put", ""]).inc();
 
-        // Get the counter data and JSON encode it
+        // 获取 counter 数据并将其 JSON 编码
         let metric_family = counter.collect();
         let mut data_writer = Vec::<u8>::new();
         let res = JsonEncoder.encode(&metric_family, &mut data_writer);
         assert!(res.is_ok());
 
-        // Decode the JSON and check the result
+        // 解码 JSON 并检查结果
         let decoded_value: Value = serde_json::from_slice(&data_writer).unwrap();
         let expected_json: &str = r#"
         {

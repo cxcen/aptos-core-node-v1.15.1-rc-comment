@@ -1,8 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Utility functions for file I/O, prompting, account queries, explorer links,
-//! and other common CLI operations.
+//! 文件 I/O、prompt、账号查询、explorer 链接和其它 CLI 公共操作。
+//!
+//! 本模块中的 REST 与 faucet 辅助函数只是客户端包装：它们读取 fullnode 或 faucet
+//! 响应并等待交易结果，不替代节点执行、faucet 限流或链上验证。
 
 use crate::{CliError, CliResult, CliTypedResult, GlobalConfig, Network, PromptOptions};
 use aptos_crypto::{ValidCryptoMaterial, ValidCryptoMaterialStringExt};
@@ -24,11 +26,11 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// Prompts for confirmation until a yes or no is given explicitly
+/// 反复提示用户确认，直到显式输入 yes 或 no。
 pub fn prompt_yes(prompt: &str) -> bool {
     let mut result: Result<bool, ()> = Err(());
 
-    // Read input until a yes or a no is given
+    // 持续读取输入，直到用户给出明确 yes/no。
     while result.is_err() {
         println!("{} [yes/no] >", prompt);
         let mut input = String::new();
@@ -44,7 +46,7 @@ pub fn prompt_yes(prompt: &str) -> bool {
     result.unwrap()
 }
 
-/// Reads a line from input
+/// 从标准输入读取一行。
 pub fn read_line(input_name: &str) -> CliTypedResult<String> {
     let mut input_buf = String::new();
     let _ = std::io::stdin()
@@ -54,9 +56,9 @@ pub fn read_line(input_name: &str) -> CliTypedResult<String> {
     Ok(input_buf)
 }
 
-/// A result wrapper for displaying either a correct execution result or an error.
+/// 统一展示成功执行结果或错误的包装类型。
 ///
-/// The purpose of this is to have a pretty easy to recognize JSON output format e.g.
+/// 目的在于让 CLI 输出保持容易识别的 JSON 格式，例如：
 ///
 /// {
 ///   "Result":{
@@ -83,11 +85,10 @@ impl<T> From<CliTypedResult<T>> for ResultWrapper<T> {
     }
 }
 
-/// For pretty printing outputs in JSON. You can opt out of printing the error as
-/// JSON by setting `jsonify_error` to false.
+/// 将输出格式化为 JSON；当 `jsonify_error` 为 false 时，错误会直接以字符串返回。
 ///
-/// If a telemetry callback has been registered via [`crate::register_telemetry`],
-/// it will be invoked to report the command latency and outcome.
+/// 如果已经通过 [`crate::register_telemetry`] 注册 telemetry callback，
+/// 这里会报告命令延迟和执行结果。
 pub async fn to_common_result<T: Serialize>(
     command: &str,
     start_time: Instant,
@@ -96,14 +97,14 @@ pub async fn to_common_result<T: Serialize>(
 ) -> CliResult {
     let latency = start_time.elapsed();
 
-    // Report telemetry if a callback has been registered.
+    // 已注册 telemetry callback 时上报命令耗时与成功/失败状态。
     if let Some(telemetry) = crate::telemetry_callback() {
         if !telemetry.is_disabled() {
             telemetry.send_event(command, latency.as_secs_f64(), result.is_ok());
         }
     }
 
-    // Return early with a non JSON error if requested.
+    // 调用方要求非 JSON 错误时，提前返回字符串错误。
     if let Err(err) = &result {
         if !jsonify_error {
             return Err(format!("{:#}", err));
@@ -120,8 +121,7 @@ pub async fn to_common_result<T: Serialize>(
     }
 }
 
-/// Convert any successful response to Success. If there is an error, show it as JSON
-/// unless `jsonify_error` is false.
+/// 将任意成功响应压缩为 Success；错误默认仍按 JSON 输出，除非 `jsonify_error` 为 false。
 pub async fn to_common_success_result<T>(
     command: &str,
     start_time: Instant,
@@ -137,7 +137,7 @@ pub async fn to_common_success_result<T>(
     .await
 }
 
-/// Checks if a file exists, being overridden by `PromptOptions`
+/// 检查文件是否存在，并允许 `PromptOptions` 覆盖交互确认。
 pub fn check_if_file_exists(file: &Path, prompt_options: PromptOptions) -> CliTypedResult<()> {
     if file.exists() {
         prompt_yes_with_override(
@@ -172,12 +172,12 @@ pub fn prompt_yes_with_override(prompt: &str, prompt_options: PromptOptions) -> 
     }
 }
 
-/// Write a `&[u8]` to a file
+/// 将 `&[u8]` 写入文件。
 pub fn write_to_file(path: &Path, name: &str, bytes: &[u8]) -> CliTypedResult<()> {
     write_to_file_with_opts(path, name, bytes, &mut OpenOptions::new())
 }
 
-/// Write a `&[u8]` to a file with the given options
+/// 使用指定 `OpenOptions` 将 `&[u8]` 写入文件。
 pub fn write_to_file_with_opts(
     path: &Path,
     name: &str,
@@ -194,7 +194,7 @@ pub fn write_to_file_with_opts(
         .map_err(|e| CliError::IO(name.to_string(), e))
 }
 
-/// Write a User only read / write file
+/// 写入只有当前用户可读写的文件。
 pub fn write_to_user_only_file(path: &Path, name: &str, bytes: &[u8]) -> CliTypedResult<()> {
     let mut opts = OpenOptions::new();
     #[cfg(unix)]
@@ -207,7 +207,7 @@ pub fn read_from_file(path: &Path) -> CliTypedResult<Vec<u8>> {
         .map_err(|e| CliError::UnableToReadFile(format!("{}", path.display()), e.to_string()))
 }
 
-/// Lists the content of a directory
+/// 列出目录中满足谓词条件的文件。
 pub fn read_dir_files(
     path: &Path,
     predicate: impl Fn(&Path) -> bool,
@@ -224,7 +224,7 @@ pub fn read_dir_files(
 }
 
 pub fn create_dir_if_not_exist(dir: &Path) -> CliTypedResult<()> {
-    // Check if the directory exists, if it's not a dir, it will also fail here
+    // 目录不存在或路径不是目录时，统一走创建目录路径并暴露 I/O 错误。
     if !dir.exists() || !dir.is_dir() {
         std::fs::create_dir_all(dir).map_err(|e| CliError::IO(dir.display().to_string(), e))?;
         debug!("Created {} folder", dir.display());
@@ -248,7 +248,7 @@ pub fn dir_default_to_current(maybe_dir: Option<PathBuf>) -> CliTypedResult<Path
     }
 }
 
-/// Appends a file extension to a `Path` without overwriting the original extension.
+/// 追加文件扩展名，同时保留原始扩展名。
 pub fn append_file_extension(
     file: &Path,
     appended_extension: &'static str,
@@ -269,12 +269,12 @@ pub fn start_logger(level: Level) {
     logger.build();
 }
 
-/// Error message for parsing a map
+/// 解析 map 参数时使用的固定错误消息。
 const PARSE_MAP_SYNTAX_MSG: &str = "Invalid syntax for map. Example: Name=Value,Name2=Value";
 
-/// Parses an inline map of values
+/// 解析内联 map 参数。
 ///
-/// Example: Name=Value,Name2=Value
+/// 示例：Name=Value,Name2=Value
 pub fn parse_map<K: FromStr + Ord, V: FromStr>(str: &str) -> anyhow::Result<BTreeMap<K, V>>
 where
     K::Err: 'static + std::error::Error + Send + Sync,
@@ -282,9 +282,9 @@ where
 {
     let mut map = BTreeMap::new();
 
-    // Split pairs by commas
+    // 先按逗号拆分键值对。
     for pair in str.split_terminator(',') {
-        // Split pairs by = then trim off any spacing
+        // 再按等号拆分 key/value，并去除空白。
         let (first, second): (&str, &str) = pair
             .split_terminator('=')
             .collect_tuple()
@@ -295,7 +295,7 @@ where
             return Err(anyhow::Error::msg(PARSE_MAP_SYNTAX_MSG));
         }
 
-        // At this point, we just give error messages appropriate to parsing
+        // 结构合法后，把具体类型解析错误原样交给调用方。
         let key: K = K::from_str(first)?;
         let value: V = V::from_str(second)?;
         map.insert(key, value);
@@ -303,7 +303,7 @@ where
     Ok(map)
 }
 
-/// Retrieves account resource from the rest client
+/// 通过 REST client 读取账号资源。
 pub async fn get_account(client: &Client, address: AccountAddress) -> CliTypedResult<Account> {
     let account_response = client
         .get_account(address)
@@ -312,7 +312,7 @@ pub async fn get_account(client: &Client, address: AccountAddress) -> CliTypedRe
     Ok(account_response.into_inner())
 }
 
-/// Retrieves account resource from the rest client
+/// 通过 REST client 读取账号资源，并保留响应附带的 ledger state。
 pub async fn get_account_with_state(
     client: &Client,
     address: AccountAddress,
@@ -324,12 +324,12 @@ pub async fn get_account_with_state(
     Ok(account_response.into_parts())
 }
 
-/// Retrieves sequence number from the rest client
+/// 通过 REST client 读取账号当前 sequence number。
 pub async fn get_sequence_number(client: &Client, address: AccountAddress) -> CliTypedResult<u64> {
     Ok(get_account(client, address).await?.sequence_number)
 }
 
-/// Retrieves the auth key from the rest client
+/// 通过 REST client 读取账号当前 authentication key。
 pub async fn get_auth_key(
     client: &Client,
     address: AccountAddress,
@@ -337,8 +337,10 @@ pub async fn get_auth_key(
     Ok(get_account(client, address).await?.authentication_key)
 }
 
-/// Fund account (and possibly create it) from a faucet. This function waits for the
-/// transaction on behalf of the caller.
+/// 通过 faucet 为账号充值，并代表调用方等待 faucet 提交的交易完成。
+///
+/// faucet 可能创建账号，也可能因网络、限流或额度策略少发/拒绝发放；本函数不绕过
+/// faucet 服务和链上逻辑，只把请求发送到 `faucet_url`。
 pub async fn fund_account(
     rest_client: Client,
     faucet_url: Url,
@@ -356,7 +358,7 @@ pub async fn fund_account(
         .map_err(|err| CliError::ApiError(format!("Faucet issue: {:#}", err)))
 }
 
-/// Wait for transactions, returning an error if any of them fail.
+/// 等待一组交易完成，任一交易失败或超时都会返回错误。
 pub async fn wait_for_transactions(client: &Client, hashes: Vec<HashValue>) -> CliTypedResult<()> {
     let sys_time = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -377,7 +379,7 @@ pub async fn wait_for_transactions(client: &Client, hashes: Vec<HashValue>) -> C
 }
 
 pub fn explorer_account_link(hash: AccountAddress, network: Option<Network>) -> String {
-    // For now, default to what the browser is already on, though the link could be wrong
+    // 没有网络信息时沿用 explorer 当前浏览器默认网络，因此链接可能不是目标网络。
     if let Some(network) = network {
         format!(
             "https://explorer.aptoslabs.com/account/{}?network={}",
@@ -392,7 +394,7 @@ pub fn explorer_transaction_link(
     hash: aptos_crypto::HashValue,
     network: Option<Network>,
 ) -> String {
-    // For now, default to what the browser is already on, though the link could be wrong
+    // 没有网络信息时沿用 explorer 当前浏览器默认网络，因此链接可能不是目标网络。
     if let Some(network) = network {
         format!(
             "https://explorer.aptoslabs.com/txn/{}?network={}",
@@ -407,14 +409,14 @@ pub fn explorer_transaction_link(
     }
 }
 
-/// Strips the private key prefix for a given key string if it is AIP-80 compliant.
+/// 如果私钥字符串符合 AIP-80，剥离已启用的私钥前缀。
 ///
 /// [Read about AIP-80](https://github.com/aptos-foundation/AIPs/blob/main/aips/aip-80.md)
 pub fn strip_private_key_prefix(key: &str) -> CliTypedResult<&str> {
     let disabled_prefixes = ["secp256k1-priv-"];
     let enabled_prefixes = ["ed25519-priv-"];
 
-    // Check for disabled prefixes first
+    // 先拒绝已知但当前不支持的前缀。
     for prefix in disabled_prefixes {
         if key.starts_with(prefix) {
             return Err(CliError::UnexpectedError(format!(
@@ -424,14 +426,14 @@ pub fn strip_private_key_prefix(key: &str) -> CliTypedResult<&str> {
         }
     }
 
-    // Try to strip enabled prefixes
+    // 再尝试剥离已启用的前缀。
     for prefix in enabled_prefixes {
         if let Some(stripped) = key.strip_prefix(prefix) {
             return Ok(stripped);
         }
     }
 
-    // If no prefix is found, return the original key
+    // 没有前缀时保持旧格式私钥输入不变。
     Ok(key)
 }
 
@@ -451,10 +453,10 @@ pub fn deserialize_address_str<'de, D: Deserializer<'de>>(
 ) -> Result<Option<AccountAddress>, D::Error> {
     use serde::de::Error;
 
-    // Deserialize the field as an Option<String>
+    // 先把字段反序列化为 Option<String>。
     let opt: Option<String> = Option::deserialize(deserializer)?;
 
-    // Transform Option<String> into Option<T>
+    // 再把 Option<String> 转成 Option<AccountAddress>。
     opt.map_or(Ok(None), |s| {
         AccountAddress::from_str(&s)
             .map(Some)
@@ -462,7 +464,7 @@ pub fn deserialize_address_str<'de, D: Deserializer<'de>>(
     })
 }
 
-/// Serializes an [`ValidCryptoMaterial`] with a prefix AIP-80 prefix if present.
+/// 按 AIP-80 格式序列化 [`ValidCryptoMaterial`]，可用时带上对应前缀。
 ///
 /// [Read about AIP-80](https://github.com/aptos-foundation/AIPs/blob/main/aips/aip-80.md)
 pub fn serialize_material_with_prefix<S: Serializer, T: ValidCryptoMaterial>(
@@ -482,7 +484,7 @@ pub fn serialize_material_with_prefix<S: Serializer, T: ValidCryptoMaterial>(
     }
 }
 
-/// Deserializes an [`ValidCryptoMaterial`] with a prefix AIP-80 prefix if present.
+/// 反序列化可能带 AIP-80 前缀的 [`ValidCryptoMaterial`]。
 ///
 /// [Read about AIP-80](https://github.com/aptos-foundation/AIPs/blob/main/aips/aip-80.md)
 pub fn deserialize_material_with_prefix<'de, D: Deserializer<'de>, T: ValidCryptoMaterial>(
@@ -490,10 +492,10 @@ pub fn deserialize_material_with_prefix<'de, D: Deserializer<'de>, T: ValidCrypt
 ) -> Result<Option<T>, D::Error> {
     use serde::de::Error;
 
-    // Deserialize the field as an Option<String>
+    // 先把字段反序列化为 Option<String>。
     let opt: Option<String> = Option::deserialize(deserializer)?;
 
-    // Transform Option<String> into Option<T>
+    // 再让具体密钥类型解析编码字符串。
     opt.map_or(Ok(None), |s| {
         T::from_encoded_string(&s)
             .map(Some)
@@ -501,16 +503,16 @@ pub fn deserialize_material_with_prefix<'de, D: Deserializer<'de>, T: ValidCrypt
     })
 }
 
-/// Try parsing JSON in file at path into a specified type.
+/// 尝试把路径上的 JSON 文件解析为指定类型。
 pub fn parse_json_file<T: for<'a> Deserialize<'a>>(path_ref: &Path) -> CliTypedResult<T> {
     serde_json::from_slice::<T>(&read_from_file(path_ref)?).map_err(|err| {
         CliError::UnableToReadFile(format!("{}", path_ref.display()), err.to_string())
     })
 }
 
-/// Convert a view function JSON field into a string option.
+/// 将 view function 返回的 JSON 字段转换为字符串 option。
 ///
-/// A view function JSON return represents an option via an inner JSON array titled `vec`.
+/// view function 的 JSON 返回会用名为 `vec` 的内部数组表示 option。
 pub fn view_json_option_str(option_ref: &serde_json::Value) -> CliTypedResult<Option<String>> {
     if let Some(vec_field) = option_ref.get("vec") {
         if let Some(vec_array) = vec_field.as_array() {
@@ -546,10 +548,9 @@ pub fn view_json_option_str(option_ref: &serde_json::Value) -> CliTypedResult<Op
     }
 }
 
-/// Returns build information for the CLI.
+/// 返回 CLI 构建信息。
 ///
-/// This is a simplified version that returns only the package version,
-/// without depending on `aptos-build-info`.
+/// 这是简化版本，只返回 package version，避免依赖 `aptos-build-info`。
 pub fn cli_build_information() -> BTreeMap<String, String> {
     let mut info = BTreeMap::new();
     info.insert(

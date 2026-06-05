@@ -10,34 +10,34 @@ use anyhow::{Context, Result};
 use self_update::update::ReleaseUpdate;
 use std::path::PathBuf;
 
-/// Update Prover dependency.
+/// 更新 Prover dependency。
 #[derive(Debug)]
 pub struct DependencyInstaller {
-    /// Binary name, such as `boogie` or `z3`
+    /// 该 binary 名称，例如 `boogie` 或 `z3`
     pub binary_name: String,
 
-    /// Actual executable name such as `boogie.exe` in Windows
+    /// 实际 executable 名称，例如 Windows 上的 `boogie.exe`
     pub exe_name: String,
 
-    /// Environment variable to be updated
+    /// 要更新的环境变量
     pub env_var: String,
 
-    /// The string output by the tool before the version
+    /// 工具在版本号前输出的字符串
     pub version_match_string: String,
 
-    /// The option string to be passed to the command such as "/" or "--"
+    /// 传给命令的 option 字符串，例如 "/" 或 "--"
     pub version_option_string: String,
 
-    /// The version to be installed
+    /// 要安装的版本
     pub target_version: String,
 
-    /// The directory to install the binary
+    /// 安装 binary 的目录
     pub install_dir: Option<PathBuf>,
 
-    /// Whether to check availability of a newer version
+    /// 是否检查是否有新版本可用
     pub check: bool,
 
-    /// Assume yes for all yes/no prompts
+    /// 对所有 yes/no 提示假设为 yes
     pub assume_yes: bool,
 }
 
@@ -75,9 +75,9 @@ impl BinaryUpdater for DependencyInstaller {
         self.binary_name.clone()
     }
 
-    /// Return information about whether an update is required.
+    /// 返回是否需要更新的信息。
     fn get_update_info(&self) -> Result<UpdateRequiredInfo> {
-        // Get the current version, if any.
+        // 获取当前版本（如果存在）。
         let dependency_path = self.get_path();
         let current_version = match dependency_path {
             Ok(path) if path.exists() => {

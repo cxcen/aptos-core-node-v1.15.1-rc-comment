@@ -29,8 +29,10 @@ fn clone(key: &Ed25519PrivateKey) -> Ed25519PrivateKey {
 }
 
 impl Cluster {
-    /// We assume the URLs have been validated at this point, specifically to
-    /// confirm that they have a host and port set.
+    /// 根据已校验的 URL 构建压测 cluster。
+    ///
+    /// 调用方应已确认 URL 包含 host 和 port；该函数会并发读取 ledger info，过滤不可达、
+    /// chain id 不匹配或时间戳过旧的 endpoint。
     pub async fn from_host_port(
         peers: Vec<Url>,
         coin_source_key: Ed25519PrivateKey,
@@ -171,8 +173,7 @@ impl Cluster {
             urls.push(url);
         }
 
-        // some sanity check around the URL and whether we expect an API key or not
-        // just print it out for now rather than enforcing, since this is subject to change
+        // 对 URL 和 API key 做提示级 sanity check。这里不强制失败，因为 API key 策略仍可能变化。
         for url in &urls {
             if url.host_str().unwrap().starts_with("api.") {
                 if args.node_api_key.is_none() {
@@ -222,8 +223,9 @@ impl Cluster {
     }
 }
 
-/// In the case that the chain_id is not provided, we can derive it from the instances
-/// Error if there there is a mix of chain_ids from the instances
+/// 未显式提供 chain_id 时，从 endpoint ledger state 推导。
+///
+/// 如果不同 endpoint 返回的 chain id 不一致，则返回错误，避免把多个网络混到同一压测 cluster。
 fn get_chain_id_from_instances(instance_states: Vec<(Instance, State)>) -> Result<ChainId> {
     let num_instances = instance_states.len();
     let mut chain_id_counts = std::collections::HashMap::new();
@@ -270,8 +272,7 @@ mod test {
         let chain_id_2 = ChainId::new(2);
         let chain_id_3 = ChainId::new(3);
 
-        // some dummy instances with a mix of chain_ids
-        // expect this to fail
+        // 构造包含多个 chain_id 的 dummy instance，预期推导失败。
         let instance_states = vec![
             (
                 Instance::new(
@@ -318,8 +319,7 @@ mod test {
     fn test_get_chain_id_from_instances_ok() {
         let chain_id_3 = ChainId::new(3);
 
-        // some dummy instances with a mix of chain_ids
-        // expect this to fail
+        // 构造 chain_id 一致的 dummy instance，预期推导成功。
         let instance_states = vec![
             (
                 Instance::new(

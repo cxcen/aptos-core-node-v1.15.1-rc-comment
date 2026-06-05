@@ -28,23 +28,21 @@ macro_rules! dealt_secret_key_impl {
         use aptos_crypto::arkworks::shamir::Reconstructable;
         use aptos_crypto::arkworks::shamir::ShamirShare;
 
-        /// The size of a serialized *dealt secret key*.
+        /// 序列化 *dealt secret key* 的字节长度。
         pub(crate) const DEALT_SK_NUM_BYTES: usize = $GT_PROJ_NUM_BYTES;
 
-        /// The *dealt secret key* that will be output by the PVSS reconstruction algorithm. This will be of
-        /// a different type than the *input secret* that was given as input to PVSS dealing.
+        /// PVSS reconstruction 算法输出的 *dealt secret key*。
+        /// 它的类型可能不同于 PVSS dealing 输入的 *input secret*。
         ///
-        /// This secret key will never be reconstructed in plaintext. Instead, we will use a simple/efficient
-        /// multiparty computation protocol to reconstruct a function of this secret (e.g., a verifiable
-        /// random function evaluated on an input `x` under this secret).
+        /// 在线上协议中，该 secret key 不应被明文重构。调用方通常通过简单高效的 MPC 流程，
+        /// 只重构该 secret 的某个函数值，例如在该 secret 下对输入 `x` 计算 VRF/VUF 输出。
         ///
-        /// NOTE: We do not implement (de)serialization for this because a dealt secret key `sk` will never be
-        /// materialized in our protocol. Instead, we always use some form of efficient multi-party computation
-        /// MPC protocol to materialize a function of `sk`, such as `f(sk, m)` where `f` is a verifiable random
-        /// function (VRF), for example.
+        /// 注意：这里没有为 `DealtSecretKey` 实现普通序列化，因为协议不应 materialize 完整
+        /// `sk`。测试中的 reconstruction 只验证 PVSS share 的局部数学关系，不表示生产流程会导出
+        /// 明文 secret。
         #[derive(SilentDebug, SilentDisplay, PartialEq, Clone)]
         pub struct DealtSecretKey {
-            /// A group element $\hat{h}^a \in G$, where $G$ is $G_1$, $G_2$ or $G_T$
+            /// group element $\hat{h}^a \in G$，其中 $G$ 可以是 $G_1$、$G_2$ 或 $G_T$。
             h_hat: $GTProjective,
         }
 
@@ -52,7 +50,7 @@ macro_rules! dealt_secret_key_impl {
         static_assertions::assert_not_impl_any!(DealtSecretKey: Clone);
 
         //
-        // DealtSecretKey implementation & traits
+        // `DealtSecretKey` 的实现与 trait。
         //
 
         impl DealtSecretKey {
@@ -86,8 +84,9 @@ macro_rules! dealt_secret_key_impl {
         impl Reconstructable<ThresholdConfigBlstrs> for DealtSecretKey {
             type ShareValue = DealtSecretKeyShare;
 
-            /// Reconstructs the `DealtSecretKey` given a sufficiently-large subset of shares from players.
-            /// Mainly used for testing the PVSS transcript dealing and decryption.
+            /// 使用足够多 player share 重构 `DealtSecretKey`。
+            /// 主要用于测试 PVSS transcript dealing 与 decryption；调用方必须保证 share 的
+            /// player index、threshold config 和 evaluation domain 与原始 transcript 一致。
             fn reconstruct(sc: &ThresholdConfigBlstrs, shares: &[ShamirShare<Self::ShareValue>]) -> anyhow::Result<Self> {
                 assert_ge!(shares.len(), sc.get_threshold());
                 assert_le!(shares.len(), sc.get_total_num_players());

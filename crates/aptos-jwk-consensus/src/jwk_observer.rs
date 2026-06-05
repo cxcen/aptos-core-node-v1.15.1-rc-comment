@@ -12,7 +12,10 @@ use move_core_types::account_address::AccountAddress;
 use std::time::{Duration, Instant};
 use tokio::{sync::oneshot, task::JoinHandle, time::MissedTickBehavior};
 
-/// A process thread that periodically fetch JWKs of a provider and push it back to JWKManager.
+/// 周期性抓取某个 provider JWK 集合并推送给 JWKManager 的异步任务。
+///
+/// observer 只负责从 OpenID configuration/JWKS URI 拉取并排序本地观测结果；它不验证外部
+/// issuer 的现实身份，只把观测结果交给 JWK consensus 进行 validator 侧聚合认证。
 pub struct JWKObserver {
     close_tx: oneshot::Sender<()>,
     join_handle: JoinHandle<()>,
@@ -60,8 +63,8 @@ impl JWKObserver {
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut close_rx = close_rx.into_stream();
         let my_addr = if cfg!(feature = "smoke-test") {
-            // Include self validator address in JWK request,
-            // so dummy OIDC providers in smoke tests can do things like "key A for validator 1, key B for validator 2".
+            // smoke-test 下把本 validator 地址放入 JWK request cookie，方便 dummy OIDC provider
+            // 返回类似 “validator 1 使用 key A，validator 2 使用 key B” 的测试数据。
             Some(my_addr)
         } else {
             None

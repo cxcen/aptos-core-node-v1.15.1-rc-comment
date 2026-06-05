@@ -11,7 +11,7 @@ use crate::{
 };
 use clap::Subcommand;
 
-/// Update the CLI or other tools it depends on.
+/// 更新 CLI 或其依赖的其他工具。
 #[derive(Subcommand)]
 pub enum UpdateTool {
     Aptos(AptosUpdateTool),

@@ -15,18 +15,17 @@ use validate_config::ValidateConfig;
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum Server {
-    /// Run the server.
+    /// 使用完整 YAML 配置运行 server。
     Run(Run),
 
-    /// Run the server but instead of taking in a config, take in arguments on the CLI.
-    /// This is less expressive than Run and is only intended for use alongside local
-    /// testnets.
+    /// 使用 CLI 参数运行简化版 server；表达能力低于完整配置，主要供 local
+    /// testnet 搭配使用。
     RunSimple(RunSimple),
 
-    /// Confirm a server config is valid.
+    /// 验证 server 配置可被解析和构造。
     ValidateConfig(ValidateConfig),
 
-    /// Generate the OpenAPI spec.
+    /// 生成 OpenAPI spec。
     GenerateOpenapi(GenerateOpenapi),
 }
 

@@ -35,74 +35,68 @@ use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, sync::Arc};
 use tokio::task::JoinSet;
 
-/// Implementers of this trait are responsible for checking something about the
-/// request, and if it doesn't look valid, returning a list of rejection reasons
-/// explaining why. It may also do something extra after the funding happened
-/// if there is something to clean up afterwards.
+/// Checker 负责在请求进入 Funder 之前做准入判断；每个实现只描述自己关心
+/// 的失败原因，并通过 `RejectionReason` 返回业务拒绝。Checker 自身的 I/O
+/// 或解析错误会在调用方被归类成服务侧错误，而不是用户可重试的普通拒绝。
+/// `complete` 阶段会在注资流程结束后运行，用于清理或修正限流/存储状态。
 #[async_trait]
 #[enum_dispatch]
 pub trait CheckerTrait: Sync + Send + 'static {
-    /// Returns a list of rejection reasons for the request, if any. If dry_run
-    /// is set, if this Checker would store anything based on the request, it
-    /// instead will not. This is useful for the is_eligible endpoint.
+    /// 返回当前请求命中的拒绝原因。`dry_run` 为 true 时，Checker 只能判断
+    /// 是否会拒绝，不应写入限流计数或其他状态；`/is_eligible` 依赖这个
+    /// 行为来模拟 `/fund` 的前置检查。
     async fn check(
         &self,
         data: CheckerData,
         dry_run: bool,
     ) -> Result<Vec<RejectionReason>, AptosTapError>;
 
-    /// If the Checker wants to do anything after the funding has completed, it
-    /// may do so in this function. For example, for the storage Checkers, this
-    /// function is responsible for marking a request in storage as complete,
-    /// in both success and failure cases. It can also store additional metadata
-    /// included in CompleteData that we might have from the call to the Funder.
-    /// No dry_run flag for this, because we should never need to run this in
-    /// dry_run mode.
+    /// 注资流程结束后给 Checker 的补偿/收尾钩子。例如限流类 Checker 会在
+    /// 服务端 500 时回退计数，存储类 Checker 可在成功或失败后标记请求
+    /// 完成，并记录 Funder 返回的交易哈希。这里没有 `dry_run`，因为干跑
+    /// 请求不会进入真实收尾阶段。
     async fn complete(&self, _data: CompleteData) -> Result<(), AptosTapError> {
         Ok(())
     }
 
-    /// Aribtrary cost, where lower is less cost. We use these to determine the
-    /// order we run checkers.
+    /// Checker 的相对成本，数值越小越早运行。启动时会按该值排序，因此
+    /// IP blocklist、auth token 等轻量检查会先于 captcha 或 Redis 限流。
     fn cost(&self) -> u8;
 
-    /// This function will be called once at startup. In it, the trait implementation
-    /// should spawn any periodic tasks that it wants and return handles to them.
-    /// If tasks want to signal that there is an issue, all they have to do is return.
-    /// If the task wants to tolerate some errors, e.g. only cause the process to die
-    /// if the task has failed n times, it must handle that itself and only return
-    /// when it wants this to happen.
-    // Sadly we can't use ! here yet: https://github.com/rust-lang/rust/issues/35121.
+    /// 服务启动时调用一次，允许 Checker 注册周期任务，例如刷新外部列表或
+    /// 探测后端存储。周期任务一旦返回就表示该 Checker 认为服务应被终止；
+    /// 如果实现想容忍若干次失败，需要在任务内部自行重试和计数。
+    // 当前还不能在这里使用 `!` 返回类型：https://github.com/rust-lang/rust/issues/35121。
     fn spawn_periodic_tasks(&self, _join_set: &mut JoinSet<anyhow::Result<()>>) {}
 }
 
-/// This enum lets us represent all the different checkers in a config. This
-/// should only be used at config reading time.
+/// 配置文件中的 Checker 枚举；仅用于反序列化和启动期构造，运行期会转换成
+/// `Checker` 并按 `cost()` 顺序执行。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type")]
 pub enum CheckerConfig {
-    /// Requires that an auth token is included in the Authorization header.
+    /// 要求 `Authorization` header 中带有允许的 auth token。
     AuthToken(ListManagerConfig),
 
-    /// Requires a legitimate Google ReCaptcha token.
+    /// 要求请求携带可通过 Google ReCaptcha 校验的 token。
     GoogleCaptcha(GoogleCaptchaCheckerConfig),
 
-    /// Rejects requests if their IP is in a blocklisted IPrnage.
+    /// 如果源 IP 落在配置的 blocklist IP 段内则拒绝请求。
     IpBlocklist(IpRangeManagerConfig),
 
-    /// Checkers whether a config-defined magic header kv is present.
+    /// 检查配置中指定的 magic header 键值是否存在且匹配。
     MagicHeader(MagicHeaderCheckerConfig),
 
-    /// Basic in memory ratelimiter that allows a single successful request per IP.
+    /// 基于内存的轻量限流器，按 IP 统计当天非 500 请求次数。
     MemoryRatelimit(MemoryRatelimitCheckerConfig),
 
-    /// Ratelimiter that uses Redis.
+    /// 使用 Redis 作为共享状态的限流器，可按 IP 或 Firebase UID 计数。
     RedisRatelimit(RedisRatelimitCheckerConfig),
 
-    /// Rejects requests if their Referer is blocklisted.
+    /// 如果 `Referer` 命中配置的 blocklist 则拒绝请求。
     RefererBlocklist(ListManagerConfig),
 
-    /// In-house captcha solution.
+    /// faucet 自带的 captcha 方案，配合 `/request_captcha` 端点使用。
     TapCaptcha(TapCaptchaCheckerConfig),
 }
 
@@ -131,7 +125,7 @@ impl CheckerConfig {
     }
 }
 
-/// This enum has as its variants all possible implementations of CheckerTrait.
+/// 运行期 Checker 分发枚举，包含所有 `CheckerTrait` 实现。
 #[enum_dispatch(CheckerTrait)]
 pub enum Checker {
     AuthTokenChecker,

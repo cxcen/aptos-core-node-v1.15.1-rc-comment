@@ -5,15 +5,15 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ServerConfig {
-    /// What address to listen on, e.g. localhost / 0.0.0.0
+    /// API server 监听地址，例如 `localhost` 或 `0.0.0.0`。
     #[serde(default = "ServerConfig::default_listen_address")]
     pub listen_address: String,
 
-    /// What port to listen on.
+    /// API server 监听端口。
     #[serde(default = "ServerConfig::default_listen_port")]
     pub listen_port: u16,
 
-    /// API path base. e.g. "/v1"
+    /// API 路径前缀，例如 `"/v1"`。
     #[serde(default = "ServerConfig::default_api_path_base")]
     pub api_path_base: String,
 }

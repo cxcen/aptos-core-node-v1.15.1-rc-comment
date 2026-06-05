@@ -15,10 +15,16 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{collections::HashMap, hash::Hash};
 
-/// Domain separation tag for Id::from_verifying_key_and_ad().
-/// This must be identical between Rust and TypeScript implementations.
+/// `Id::from_verifying_key_and_ad()` 的 domain separation tag。
+///
+/// 该值必须在 Rust 和 TypeScript 实现之间保持完全一致，确保同一 `vk` 与 associated data
+/// 推导出相同 ciphertext `Id`。
 const ID_HASH_DST: &[u8] = b"APTOS_BATCH_ENCRYPTION_HASH_ID";
 
+/// ciphertext 在 digest 多项式中的根。
+///
+/// `Id` 由外层 Ed25519 verifying key 和 associated data 哈希到 field 得到，用于把
+/// ciphertext 集合编码为 vanishing polynomial。
 #[derive(PartialEq, Eq, Debug, Clone, Copy, Hash, Serialize, Deserialize)]
 pub struct Id {
     #[serde(serialize_with = "ark_se", deserialize_with = "ark_de")]
@@ -42,8 +48,7 @@ impl Id {
         vk: &VerifyingKey,
         associated_data: &impl AssociatedData,
     ) -> Self {
-        // using empty domain separator b/c this is a test implementation
-
+        // 使用固定 domain separator 哈希实际输入；调用方必须保证 associated data 的 BCS 形状一致。
         let vk_bytes = vk.to_bytes();
         let associated_data_bytes =
             bcs::to_bytes(associated_data).expect("Serialization should never fail");
@@ -58,7 +63,7 @@ impl Id {
     }
 }
 
-/// A set of IDs that is encoded via arbitrary roots.
+/// 以任意 field root 编码的一组 `Id`。
 #[derive(PartialEq, Eq, Debug, Clone)]
 pub struct IdSet<Coeffs> {
     pub poly_roots: Vec<Fr>,
@@ -78,8 +83,7 @@ impl IdSet<UncomputedCoeffs> {
     pub fn from_slice(ids: &[Id]) -> Self {
         let mut result = Self::with_capacity(ids.len());
         for id in ids {
-            // Note: although add() can panic, it never should here b/c we initialized Self
-            // with capcity equal to ids.len().
+            // 这里 `add()` 理论上可能 panic，但 `Self` 已按 ids.len() 初始化容量，因此不会越界。
             result.add(id);
         }
         result

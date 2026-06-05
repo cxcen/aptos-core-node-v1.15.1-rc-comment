@@ -1,21 +1,21 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Noise is a [protocol framework](https://noiseprotocol.org/) which we use to
-//! encrypt and authenticate communications between nodes of the network.
+//! Noise 是一个 [protocol framework](https://noiseprotocol.org/)，本库用它加密并认证
+//! 网络节点之间的通信。
 //!
-//! This file implements a stripped-down version of Noise_IK_25519_AESGCM_SHA256.
-//! This means that only the parts that we care about (the IK handshake) are implemented.
+//! 本文件实现 Noise_IK_25519_AESGCM_SHA256 的精简版本，即只实现我们需要的部分
+//! （IK handshake）。
 //!
-//! Note that to benefit from hardware support for AES, you must build this crate with the following
-//! flags: `RUSTFLAGS="-Ctarget-cpu=skylake -Ctarget-feature=+aes,+sse2,+sse4.1,+ssse3"`.
+//! 注意：要受益于 AES 硬件支持，必须用以下 flags 构建此 crate：
+//! `RUSTFLAGS="-Ctarget-cpu=skylake -Ctarget-feature=+aes,+sse2,+sse4.1,+ssse3"`。
 //!
-//! Note that we cannot use the harder-to-shoot-yourself-in-the-foot types of the `ring` crate such
-//! as  OpeningKey/SealingKey and NonceSequence, since Noise's key derivation is non-trivial and
-//! requires us to work with keys as byte arrays. As a result, we make use of `LessSafeKey`,
-//! `UnboundKey` and `Nonce::assume_unique_for_key`.
+//! 注意：这里不能使用 `ring` crate 中更不容易误用的类型，例如 OpeningKey/SealingKey 和
+//! NonceSequence，因为 Noise 的 key derivation 并不简单，且要求我们以字节数组形式处理
+//! keys。因此这里使用 `LessSafeKey`、`UnboundKey` 和 `Nonce::assume_unique_for_key`。
+//! 调用方必须维护每个 session 中 nonce 不重复的边界。
 //!
-//! Usage example:
+//! 使用示例：
 //!
 //! ```
 //! use aptos_crypto::{noise, x25519, traits::*};
@@ -72,117 +72,117 @@ use std::{
 use thiserror::Error;
 
 //
-// Useful constants
-// ----------------
+// 常用常量
+// --------
 //
 
-/// A noise message cannot be larger than 65535 bytes as per the specification.
+/// 按规范，Noise 消息不能大于 65535 字节。
 pub const MAX_SIZE_NOISE_MSG: usize = 65535;
 
-/// The authentication tag length of AES-GCM.
+/// AES-GCM 的 authentication tag 长度。
 pub const AES_GCM_TAGLEN: usize = 16;
 
-/// The only Noise handshake protocol that we implement in this file.
+/// 本文件实现的唯一 Noise handshake protocol。
 const PROTOCOL_NAME: &[u8] = b"Noise_IK_25519_AESGCM_SHA256\0\0\0\0";
 
-/// The nonce size we use for AES-GCM.
+/// 本实现用于 AES-GCM 的 nonce 大小。
 const AES_NONCE_SIZE: usize = 12;
 
-/// A handy const fn to get the expanded size of a plaintext after encryption
+/// 获取明文加密后扩展大小的便捷 const fn。
 pub const fn encrypted_len(plaintext_len: usize) -> usize {
     plaintext_len + AES_GCM_TAGLEN
 }
 
-/// A handy const fn to get the size of a plaintext from a ciphertext size
+/// 根据 ciphertext 大小获取 plaintext 大小的便捷 const fn。
 pub const fn decrypted_len(ciphertext_len: usize) -> usize {
     ciphertext_len - AES_GCM_TAGLEN
 }
 
-/// A handy const fn to get the size of the first handshake message
+/// 获取第一条 handshake message 大小的便捷 const fn。
 pub const fn handshake_init_msg_len(payload_len: usize) -> usize {
     // e
     let e_len = x25519::PUBLIC_KEY_SIZE;
-    // encrypted s
+    // 加密后的 s
     let enc_s_len = encrypted_len(x25519::PUBLIC_KEY_SIZE);
-    // encrypted payload
+    // 加密后的 payload
     let enc_payload_len = encrypted_len(payload_len);
     //
     e_len + enc_s_len + enc_payload_len
 }
 
-/// A handy const fn to get the size of the second handshake message
+/// 获取第二条 handshake message 大小的便捷 const fn。
 pub const fn handshake_resp_msg_len(payload_len: usize) -> usize {
     // e
     let e_len = x25519::PUBLIC_KEY_SIZE;
-    // encrypted payload
+    // 加密后的 payload
     let enc_payload_len = encrypted_len(payload_len);
     //
     e_len + enc_payload_len
 }
 
-/// Convenience method to wrap an `&[u8]` AES key into a `LessSafeKey` type of the `ring` crate
+/// 将 `&[u8]` AES key 包装成 `ring` crate 的 `LessSafeKey` 类型的便捷方法。
 fn aes_key(key: &[u8]) -> LessSafeKey {
     LessSafeKey::new(
         UnboundKey::new(&aead::AES_256_GCM, key).expect("Unexpected AES256-GCM key length"),
     )
 }
 
-/// This implementation relies on the fact that the hash function used has a 256-bit output
+/// 本实现依赖所用 hash 函数输出为 256 bit 这一事实。
 #[rustfmt::skip]
 const _: [(); 32] = [(); HashValue::LENGTH];
 
 //
-// Errors
-// ------
+// 错误
+// ----
 //
 
-/// A NoiseError enum represents the different types of error that noise can return to users of the crate
+/// NoiseError enum 表示 noise 可能返回给 crate 用户的不同错误类型。
 #[derive(Debug, Error)]
 pub enum NoiseError {
-    /// the received message is too short to contain the expected data
+    /// 收到的消息太短，无法包含预期数据。
     #[error("noise: the received message is too short to contain the expected data")]
     MsgTooShort,
 
-    /// HKDF has failed (in practice there is no reason for HKDF to fail)
+    /// HKDF 失败（实践中 HKDF 没有理由失败）。
     #[error("noise: HKDF has failed")]
     Hkdf,
 
-    /// encryption has failed (in practice there is no reason for encryption to fail)
+    /// 加密失败（实践中加密没有理由失败）。
     #[error("noise: encryption has failed")]
     Encrypt,
 
-    /// could not decrypt the received data (most likely the data was tampered with
+    /// 无法解密收到的数据（很可能数据已被篡改）。
     #[error("noise: could not decrypt the received data")]
     Decrypt,
 
-    /// the public key received is of the wrong format
+    /// 收到的 public key 格式错误。
     #[error("noise: the public key received is of the wrong format")]
     WrongPublicKeyReceived,
 
-    /// session was closed due to decrypt error
+    /// session 因解密错误而关闭。
     #[error("noise: session was closed due to decrypt error")]
     SessionClosed,
 
-    /// the payload that we are trying to send is too large
+    /// 尝试发送的 payload 太大。
     #[error("noise: the payload that we are trying to send is too large")]
     PayloadTooLarge,
 
-    /// the message we received is too large
+    /// 收到的消息太大。
     #[error("noise: the message we received is too large")]
     ReceivedMsgTooLarge,
 
-    /// the response buffer passed as argument is too small
+    /// 作为参数传入的 response buffer 太小。
     #[error("noise: the response buffer passed as argument is too small")]
     ResponseBufferTooSmall,
 
-    /// the nonce exceeds the maximum u64 value (in practice this should not happen)
+    /// nonce 超过 u64 最大值（实践中不应发生）。
     #[error("noise: the nonce exceeds the maximum u64 value")]
     NonceOverflow,
 }
 
 //
-// helpers
-// -------
+// 辅助函数
+// --------
 //
 
 fn hash(data: &[u8]) -> Vec<u8> {
@@ -214,47 +214,47 @@ fn mix_key(ck: &mut Vec<u8>, dh_output: &[u8]) -> Result<Vec<u8>, NoiseError> {
 }
 
 //
-// Noise implementation
-// --------------------
+// Noise 实现
+// ----------
 //
 
-/// A key holder structure used for both initiators and responders.
+/// initiator 和 responder 共用的 key holder 结构。
 #[derive(Debug)]
 pub struct NoiseConfig {
     private_key: x25519::PrivateKey,
     public_key: x25519::PublicKey,
 }
 
-/// Refer to the Noise protocol framework specification in order to understand these fields.
+/// 这些字段含义请参考 Noise protocol framework 规范。
 #[cfg_attr(test, derive(Clone))]
 pub struct InitiatorHandshakeState {
-    /// rolling hash
+    /// rolling hash。
     h: Vec<u8>,
-    /// chaining key
+    /// chaining key。
     ck: Vec<u8>,
-    /// ephemeral key
+    /// ephemeral key。
     e: x25519::PrivateKey,
-    /// remote static key used
+    /// 使用的 remote static key。
     rs: x25519::PublicKey,
 }
 
-/// Refer to the Noise protocol framework specification in order to understand these fields.
+/// 这些字段含义请参考 Noise protocol framework 规范。
 #[cfg_attr(test, derive(Clone))]
 pub struct ResponderHandshakeState {
-    /// rolling hash
+    /// rolling hash。
     h: Vec<u8>,
-    /// chaining key
+    /// chaining key。
     ck: Vec<u8>,
-    /// remote static key received
+    /// 收到的 remote static key。
     rs: x25519::PublicKey,
-    /// remote ephemeral key receiced
+    /// 收到的 remote ephemeral key。
     re: x25519::PublicKey,
 }
 
 impl NoiseConfig {
-    /// A peer must create a NoiseConfig through this function before being able to connect with other peers.
+    /// peer 必须先通过此函数创建 NoiseConfig，才能连接其他 peer。
     pub fn new(private_key: x25519::PrivateKey) -> Self {
-        // we could take a public key as argument, and it would be faster, but this is cleaner
+        // 这里也可以接收 public key 作为参数，那样更快，但当前写法更清晰。
         let public_key = private_key.public_key();
         Self {
             private_key,
@@ -262,7 +262,7 @@ impl NoiseConfig {
         }
     }
 
-    /// Handy getter to access the configuration's public key
+    /// 访问配置 public key 的便捷 getter。
     pub fn public_key(&self) -> x25519::PublicKey {
         self.public_key
     }
@@ -271,7 +271,7 @@ impl NoiseConfig {
     // Initiator
     // ---------
 
-    /// An initiator can use this function to initiate a handshake with a known responder.
+    /// initiator 可用此函数与已知 responder 发起 handshake。
     pub fn initiate_connection(
         &self,
         rng: &mut (impl rand::RngCore + rand::CryptoRng),
@@ -280,7 +280,7 @@ impl NoiseConfig {
         payload: Option<&[u8]>,
         response_buffer: &mut [u8],
     ) -> Result<InitiatorHandshakeState, NoiseError> {
-        // checks
+        // 检查。
         let payload_len = payload.map(<[u8]>::len).unwrap_or(0);
         let buffer_size_required = handshake_init_msg_len(payload_len);
         if buffer_size_required > MAX_SIZE_NOISE_MSG {
@@ -289,7 +289,7 @@ impl NoiseConfig {
         if response_buffer.len() < buffer_size_required {
             return Err(NoiseError::ResponseBufferTooSmall);
         }
-        // initialize
+        // 初始化。
         let mut h = PROTOCOL_NAME.to_vec();
         let mut ck = PROTOCOL_NAME.to_vec();
         let rs = remote_public; // for naming consistency with the specification
@@ -346,17 +346,17 @@ impl NoiseConfig {
         Ok(handshake_state)
     }
 
-    /// A client can call this to finalize a connection, after receiving an answer from a server.
+    /// client 在收到 server 响应后，可调用此函数 finalize connection。
     pub fn finalize_connection(
         &self,
         handshake_state: InitiatorHandshakeState,
         received_message: &[u8],
     ) -> Result<(Vec<u8>, NoiseSession), NoiseError> {
-        // checks
+        // 检查。
         if received_message.len() > MAX_SIZE_NOISE_MSG {
             return Err(NoiseError::ReceivedMsgTooLarge);
         }
-        // retrieve handshake state
+        // 取回 handshake state。
         let InitiatorHandshakeState {
             mut h,
             mut ck,
@@ -391,7 +391,7 @@ impl NoiseConfig {
             .open_in_place(nonce, Aad::from(&h), &mut in_out)
             .map_err(|_| NoiseError::Decrypt)?;
 
-        // split
+        // split。
         let (k1, k2) = hkdf(&ck, None)?;
         let session = NoiseSession::new(k1, k2, rs);
 
@@ -402,39 +402,39 @@ impl NoiseConfig {
     //
     // Responder
     // ---------
-    // There are two ways to use this API:
-    // - either use `parse_client_init_message()` followed by `respond_to_client()`
-    // - or use the all-in-one `respond_to_client_and_finalize()`
+    // 此 API 有两种使用方式：
+    // - 先使用 `parse_client_init_message()`，再调用 `respond_to_client()`
+    // - 或使用一站式 `respond_to_client_and_finalize()`
     //
-    // the reason for the first deconstructed API is that we might want to do
-    // some validation of the received initiator's public key which might
+    // 第一种拆分 API 的原因是，调用方可能需要对收到的 initiator public key
+    // 做额外验证；Noise 的结构验证不替代业务上下文校验。
     //
 
-    /// A responder can accept a connection by first parsing an initiator message.
-    /// The function respond_to_client is usually called after this to respond to the initiator.
+    /// responder 可以先解析 initiator message 来接受连接。
+    /// 通常随后调用 respond_to_client 来响应 initiator。
     pub fn parse_client_init_message(
         &self,
         prologue: &[u8],
         received_message: &[u8],
     ) -> Result<
         (
-            x25519::PublicKey,       // initiator's public key
-            ResponderHandshakeState, // state to be used in respond_to_client
-            Vec<u8>,                 // payload received
+            x25519::PublicKey,       // initiator 的 public key
+            ResponderHandshakeState, // respond_to_client 中要使用的 state
+            Vec<u8>,                 // 收到的 payload
         ),
         NoiseError,
     > {
-        // checks
+        // 检查。
         if received_message.len() > MAX_SIZE_NOISE_MSG {
             return Err(NoiseError::ReceivedMsgTooLarge);
         }
-        // initialize
+        // 初始化。
         let mut h = PROTOCOL_NAME.to_vec();
         let mut ck = PROTOCOL_NAME.to_vec();
         mix_hash(&mut h, prologue);
         mix_hash(&mut h, self.public_key.as_slice());
 
-        // buffer message received
+        // 缓冲收到的消息。
         let mut cursor = Cursor::new(received_message);
 
         // <- e
@@ -486,8 +486,7 @@ impl NoiseConfig {
         Ok((rs, handshake_state, received_payload.to_vec()))
     }
 
-    /// A responder can respond to an initiator by calling this function with the state obtained,
-    /// after calling parse_client_init_message
+    /// responder 调用 parse_client_init_message 后，可用获得的 state 调用此函数响应 initiator。
     pub fn respond_to_client(
         &self,
         rng: &mut (impl rand::RngCore + rand::CryptoRng),
@@ -495,7 +494,7 @@ impl NoiseConfig {
         payload: Option<&[u8]>,
         response_buffer: &mut [u8],
     ) -> Result<NoiseSession, NoiseError> {
-        // checks
+        // 检查。
         let payload_len = payload.map(<[u8]>::len).unwrap_or(0);
         let buffer_size_required = handshake_resp_msg_len(payload_len);
         if buffer_size_required > MAX_SIZE_NOISE_MSG {
@@ -505,7 +504,7 @@ impl NoiseConfig {
             return Err(NoiseError::ResponseBufferTooSmall);
         }
 
-        // retrieve handshake state
+        // 取回 handshake state。
         let ResponderHandshakeState {
             mut h,
             mut ck,
@@ -544,7 +543,7 @@ impl NoiseConfig {
             .write(&in_out[..])
             .map_err(|_| NoiseError::ResponseBufferTooSmall)?;
 
-        // split
+        // split。
         let (k1, k2) = hkdf(&ck, None)?;
         let session = NoiseSession::new(k2, k1, rs);
 
@@ -552,8 +551,7 @@ impl NoiseConfig {
         Ok(session)
     }
 
-    /// This function is a one-call that replaces calling the two functions parse_client_init_message
-    /// and respond_to_client consecutively
+    /// 此函数是单次调用版本，用于替代连续调用 parse_client_init_message 与 respond_to_client。
     pub fn respond_to_client_and_finalize(
         &self,
         rng: &mut (impl rand::RngCore + rand::CryptoRng),
@@ -563,8 +561,8 @@ impl NoiseConfig {
         response_buffer: &mut [u8],
     ) -> Result<
         (
-            Vec<u8>,      // the payload the initiator sent
-            NoiseSession, // The created session
+            Vec<u8>,      // initiator 发送的 payload
+            NoiseSession, // 创建出的 session
         ),
         NoiseError,
     > {
@@ -579,20 +577,20 @@ impl NoiseConfig {
 // Post-Handshake
 // --------------
 
-/// A NoiseSession is produced after a successful Noise handshake, and can be use to encrypt and decrypt messages to the other peer.
+/// Noise handshake 成功后会产生 NoiseSession，可用于加密发往对端的消息并解密来自对端的消息。
 #[cfg_attr(test, derive(Clone))]
 pub struct NoiseSession {
-    /// a session can be marked as invalid if it has seen a decryption failure
+    /// session 在遇到解密失败后可被标记为无效。
     valid: bool,
-    /// the public key of the other peer
+    /// 对端 peer 的 public key。
     remote_public_key: x25519::PublicKey,
-    /// key used to encrypt messages to the other peer
+    /// 用于加密发往对端消息的 key。
     write_key: Vec<u8>,
-    /// associated nonce (in practice the maximum u64 value cannot be reached)
+    /// 关联 nonce（实践中不会达到 u64 最大值）。
     write_nonce: u64,
-    /// key used to decrypt messages received from the other peer
+    /// 用于解密来自对端消息的 key。
     read_key: Vec<u8>,
-    /// associated nonce (in practice the maximum u64 value cannot be reached)
+    /// 关联 nonce（实践中不会达到 u64 最大值）。
     read_nonce: u64,
 }
 
@@ -608,7 +606,7 @@ impl NoiseSession {
         }
     }
 
-    /// create a dummy session with 0 keys
+    /// 创建使用 0 key 的 dummy session。
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn new_for_testing() -> Self {
         Self::new(
@@ -618,15 +616,15 @@ impl NoiseSession {
         )
     }
 
-    /// obtain remote static public key
+    /// 获取 remote static public key。
     pub fn get_remote_static(&self) -> x25519::PublicKey {
         self.remote_public_key
     }
 
-    /// encrypts a message for the other peers (post-handshake)
-    /// the function encrypts in place, and returns the authentication tag as result
+    /// 为对端加密消息（post-handshake）。
+    /// 此函数原地加密，并返回 authentication tag。
     pub fn write_message_in_place(&mut self, message: &mut [u8]) -> Result<Vec<u8>, NoiseError> {
-        // checks
+        // 检查。
         if !self.valid {
             return Err(NoiseError::SessionClosed);
         }
@@ -634,7 +632,7 @@ impl NoiseSession {
             return Err(NoiseError::PayloadTooLarge);
         }
 
-        // encrypt in place
+        // 原地加密。
         let write_key = aes_key(&self.write_key[..]);
 
         let mut nonce = [0u8; 4].to_vec();
@@ -648,23 +646,23 @@ impl NoiseSession {
             .seal_in_place_separate_tag(nonce, aead::Aad::empty(), message)
             .map_err(|_| NoiseError::Encrypt)?;
 
-        // increment nonce
+        // 递增 nonce。
         self.write_nonce = self
             .write_nonce
             .checked_add(1)
             .ok_or(NoiseError::NonceOverflow)?;
 
-        // return a subslice without the authentication tag
+        // 返回不包含 authentication tag 的子 slice。
         Ok(authentication_tag.as_ref().into())
     }
 
-    /// decrypts a message from the other peer (post-handshake)
-    /// the function decrypts in place, and returns a subslice without the auth tag
+    /// 解密来自对端的消息（post-handshake）。
+    /// 此函数原地解密，并返回不包含 auth tag 的子 slice。
     pub fn read_message_in_place<'a>(
         &mut self,
         message: &'a mut [u8],
     ) -> Result<&'a [u8], NoiseError> {
-        // checks
+        // 检查。
         if !self.valid {
             return Err(NoiseError::SessionClosed);
         }
@@ -677,7 +675,7 @@ impl NoiseSession {
             return Err(NoiseError::ResponseBufferTooSmall);
         }
 
-        // decrypt in place
+        // 原地解密。
         let read_key = aes_key(&self.read_key[..]);
 
         let mut nonce = [0u8; 4].to_vec();
@@ -696,13 +694,13 @@ impl NoiseSession {
 
         let (buffer, _authentication_tag) = message.split_at_mut(message.len() - AES_GCM_TAGLEN);
 
-        // increment nonce
+        // 递增 nonce。
         self.read_nonce = self
             .read_nonce
             .checked_add(1)
             .ok_or(NoiseError::NonceOverflow)?;
 
-        // return a subslice of the buffer representing the decrypted plaintext
+        // 返回表示已解密 plaintext 的 buffer 子 slice。
         Ok(buffer)
     }
 }

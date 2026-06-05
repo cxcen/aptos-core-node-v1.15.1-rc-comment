@@ -14,18 +14,18 @@ use async_trait::async_trait;
 use enum_dispatch::enum_dispatch;
 use serde::{Deserialize, Serialize};
 
-/// This trait defines something that checks whether a given request should
-/// skip all the checkers and storage, for example an IP allowlist.
+/// Bypasser 在 Checker 之前运行，用于判断请求是否可以完全绕过所有 Checker
+/// 和相关存储写入，例如内部 IP allowlist 或专用 auth token。
 #[async_trait]
 #[enum_dispatch]
 pub trait BypasserTrait: Sync + Send + 'static {
-    /// Returns true if the request should be allowed to bypass all checkers
-    /// and storage.
+    /// 返回 true 表示请求可短路通过；调用方不会再执行 checker，也不会让
+    /// checker 在完成阶段写入状态。
     async fn request_can_bypass(&self, data: CheckerData) -> Result<bool>;
 }
 
-/// This enum lets us represent all the different Bypassers in a config.
-/// This should only be used at config reading time.
+/// 配置文件中的 Bypasser 枚举；仅在启动读取配置时使用，运行期会转换成
+/// `Bypasser` 依次尝试。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type")]
 pub enum BypasserConfig {
@@ -45,7 +45,7 @@ impl BypasserConfig {
     }
 }
 
-/// This enum has as its variants all possible implementations of BypasserTrait.
+/// 运行期 Bypasser 分发枚举，包含所有 `BypasserTrait` 实现。
 #[enum_dispatch(BypasserTrait)]
 pub enum Bypasser {
     AuthTokenBypasser,

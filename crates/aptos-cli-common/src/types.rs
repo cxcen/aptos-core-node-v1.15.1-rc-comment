@@ -1,8 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Core CLI types: error types, result aliases, the `CliCommand` trait,
-//! `TransactionOptions`, `TransactionSummary`, and related definitions.
+//! CLI 核心类型：错误类型、结果别名、`CliCommand` trait、`TransactionSummary`
+//! 以及相关定义。
+//!
+//! 这些类型统一命令输出、telemetry 分类和交易摘要展示；错误字符串和 JSON 字段保持稳定，
+//! 由具体命令负责填充业务结果。
 
 use aptos_crypto::encoding_type::EncodingError;
 use aptos_logger::Level;
@@ -44,13 +47,13 @@ pub const MOVE_FOLDER_GIT_IGNORE: &str = indoc! {"
 
 pub const CONFIG_FOLDER: &str = ".aptos";
 
-/// A common result to be returned to users
+/// 返回给用户的通用字符串结果。
 pub type CliResult = Result<String, String>;
 
-/// A common result to remove need for typing `Result<T, CliError>`
+/// CLI 内部使用的通用类型化结果，避免重复书写 `Result<T, CliError>`。
 pub type CliTypedResult<T> = Result<T, CliError>;
 
-/// CLI Errors for reporting through telemetry and outputs
+/// 用于 telemetry 分类和命令输出的 CLI 错误类型。
 #[derive(Debug, Error)]
 pub enum CliError {
     #[error("Aborted command")]
@@ -208,14 +211,14 @@ impl From<reqwest::Error> for CliError {
     }
 }
 
-/// Types of Keys used by the blockchain
+/// 区块链不同子系统使用的密钥类型。
 #[derive(ValueEnum, Clone, Copy, Debug)]
 pub enum KeyType {
-    /// Ed25519 key used for signing
+    /// 用于交易签名的 Ed25519 key。
     Ed25519,
-    /// X25519 key used for network handshakes and identity
+    /// 用于网络握手和身份识别的 X25519 key。
     X25519,
-    /// A BLS12381 key for consensus
+    /// 用于 consensus 的 BLS12381 key。
     Bls12381,
 }
 
@@ -243,27 +246,27 @@ impl FromStr for KeyType {
     }
 }
 
-/// A common trait for all CLI commands to have consistent outputs
+/// 所有 CLI 命令共用的 trait，用于统一执行、序列化输出和 telemetry 上报。
 #[async_trait]
 pub trait CliCommand<T: Serialize + Send>: Sized + Send {
-    /// Returns a name for logging purposes
+    /// 返回用于日志和 telemetry 的命令名称。
     fn command_name(&self) -> &'static str;
 
-    /// Returns whether the error should be JSONifyed.
+    /// 返回错误是否应包装为 JSON 输出。
     fn jsonify_error_output(&self) -> bool {
         true
     }
 
-    /// Executes the command, returning a command specific type
+    /// 执行命令并返回命令专属的类型化结果。
     async fn execute(self) -> CliTypedResult<T>;
 
-    /// Executes the command, and serializes it to the common JSON output type
+    /// 执行命令，并序列化为统一 JSON 输出。
     async fn execute_serialized(self) -> CliResult {
         self.execute_serialized_with_logging_level(Level::Warn)
             .await
     }
 
-    /// Execute the command with customized logging level
+    /// 使用指定日志级别执行命令并输出统一 JSON。
     async fn execute_serialized_with_logging_level(self, level: Level) -> CliResult {
         let command_name = self.command_name();
         crate::start_logger(level);
@@ -278,7 +281,7 @@ pub trait CliCommand<T: Serialize + Send>: Sized + Send {
         .await
     }
 
-    /// Same as execute serialized without setting up logging
+    /// 与序列化执行相同，但不初始化 logger。
     async fn execute_serialized_without_logger(self) -> CliResult {
         let command_name = self.command_name();
         let start_time = Instant::now();
@@ -292,7 +295,7 @@ pub trait CliCommand<T: Serialize + Send>: Sized + Send {
         .await
     }
 
-    /// Executes the command, and throws away Ok(result) for the string Success
+    /// 执行命令，并把成功结果压缩为字符串 Success。
     async fn execute_serialized_success(self) -> CliResult {
         crate::start_logger(Level::Warn);
         let command_name = self.command_name();
@@ -308,7 +311,7 @@ pub trait CliCommand<T: Serialize + Send>: Sized + Send {
     }
 }
 
-/// A shortened transaction output
+/// 面向 CLI 用户的精简交易输出。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TransactionSummary {
     pub transaction_hash: HashValue,
@@ -333,17 +336,17 @@ pub struct TransactionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vm_status: Option<String>,
 
-    /// The address of the deployed code object. Only present for code object deployment transactions.
+    /// 已部署 code object 的地址，仅 code object deployment 交易会返回。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deployed_object_address: Option<AccountAddress>,
 }
 
-/// Format a `TransactionStatus` into the string surfaced as `vm_status` in
-/// `TransactionSummary`. Prefers the VM-enriched `ExecutionStatus` (which
-/// carries abort location and `AbortInfo`) over the top-level `VMStatus`,
-/// whose `Display` impl drops both. `fallback` is used only for `Retry`.
+/// 将 `TransactionStatus` 格式化为 `TransactionSummary.vm_status` 中展示的字符串。
 ///
-/// TODO: See if we can unify this with `fn explain_vm_status` in `api/src/view_function.rs`
+/// 这里优先使用包含 abort location 和 `AbortInfo` 的 `ExecutionStatus`，而不是顶层
+/// `VMStatus`，因为后者的 `Display` 会丢弃这些诊断信息。`fallback` 只用于 `Retry`。
+///
+/// TODO: 评估是否能与 `api/src/view_function.rs` 中的 `fn explain_vm_status` 合并。
 pub fn format_txn_status(status: &TransactionStatus, fallback: &VMStatus) -> String {
     fn loc(l: &AbortLocation) -> String {
         match l {
@@ -521,7 +524,7 @@ impl From<&Transaction> for TransactionSummary {
     }
 }
 
-/// A summary of a `WriteSetChange` for easy printing
+/// 便于 CLI 打印的 `WriteSetChange` 摘要。
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ChangeSummary {
     #[serde(skip_serializing_if = "Option::is_none")]

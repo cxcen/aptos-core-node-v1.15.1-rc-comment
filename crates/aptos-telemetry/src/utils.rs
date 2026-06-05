@@ -7,23 +7,23 @@ use aptos_telemetry_service::types::telemetry::TelemetryEvent;
 use prometheus::proto::MetricFamily;
 use std::collections::BTreeMap;
 
-/// Build information event name
+/// build information telemetry event name。
 const APTOS_NODE_BUILD_INFORMATION: &str = "APTOS_NODE_BUILD_INFORMATION";
-/// Build information keys
+/// build information 字段 key。
 pub const BUILD_CHAIN_ID: &str = "build_chain_id";
 
-/// Collects and sends the build information via telemetry
+/// 根据 build information 创建 telemetry event。
 pub(crate) async fn create_build_info_telemetry_event(
     build_info: BTreeMap<String, String>,
 ) -> TelemetryEvent {
-    // Create and return a new telemetry event
+    // 直接透传 build_info 字段；该 helper 不读取环境或修改节点状态。
     TelemetryEvent {
         name: APTOS_NODE_BUILD_INFORMATION.into(),
         params: build_info,
     }
 }
 
-/// Inserts an optional value into the given map iff the value exists
+/// 当 optional value 存在时将其写入 map。
 pub(crate) fn insert_optional_value(
     map: &mut BTreeMap<String, String>,
     key: &str,
@@ -34,7 +34,7 @@ pub(crate) fn insert_optional_value(
     }
 }
 
-/// Sums all gauge counts in the given set of metric families
+/// 汇总给定 metric families 中所有 gauge 的值。
 pub fn sum_all_gauges(metric_families: &Vec<MetricFamily>) -> f64 {
     let mut gauge_sum = 0.0;
     for metric_family in metric_families {
@@ -45,7 +45,7 @@ pub fn sum_all_gauges(metric_families: &Vec<MetricFamily>) -> f64 {
     gauge_sum
 }
 
-/// Sums all histogram sample counts in the given set of metric families
+/// 汇总给定 metric families 中所有 histogram sample count。
 pub fn sum_all_histogram_counts(metric_families: &Vec<MetricFamily>) -> f64 {
     let mut count_sum = 0.0;
     for metric_family in metric_families {
@@ -56,7 +56,7 @@ pub fn sum_all_histogram_counts(metric_families: &Vec<MetricFamily>) -> f64 {
     count_sum
 }
 
-/// Sums all histogram sample sums in the given set of metric families
+/// 汇总给定 metric families 中所有 histogram sample sum。
 pub fn sum_all_histogram_sums(metric_families: &Vec<MetricFamily>) -> f64 {
     let mut count_sum = 0.0;
     for metric_family in metric_families {

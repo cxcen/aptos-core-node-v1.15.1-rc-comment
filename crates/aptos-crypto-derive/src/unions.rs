@@ -29,7 +29,7 @@ pub fn parse_newtype_fields(item: &syn::DeriveInput) -> (syn::Type, proc_macro2:
 }
 
 pub fn impl_enum_tryfrom(name: &Ident, variants: &DataEnum) -> proc_macro2::TokenStream {
-    // the TryFrom dispatch
+    // 生成按 enum variant 顺序尝试解析字节的 TryFrom 分发；具体格式校验由每个 variant 类型负责。
     let mut try_iter = variants.variants.iter();
     let first_variant = try_iter
         .next()
@@ -69,7 +69,7 @@ pub fn impl_enum_tryfrom(name: &Ident, variants: &DataEnum) -> proc_macro2::Toke
 }
 
 fn match_enum_to_bytes(name: &Ident, variants: &DataEnum) -> proc_macro2::TokenStream {
-    // the ValidCryptoMaterial dispatch proper
+    // 生成 ValidCryptoMaterial::to_bytes 的按 variant 分发；不会重新规范化内部字节。
     let mut match_arms = quote! {};
     for variant in variants.variants.iter() {
         let variant_ident = &variant.ident;

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file implements traits for Ed25519 private keys and public keys.
+//! 本文件为 Ed25519 private keys 和 public keys 实现相关 trait。
 
 #[cfg(any(test, feature = "fuzzing"))]
 use crate::test_utils::{self, KeyPair};
@@ -19,7 +19,7 @@ use proptest::prelude::*;
 use serde::Serialize;
 use std::fmt;
 
-/// An Ed25519 private key
+/// Ed25519 private key。
 #[derive(DeserializeKey, SerializeKey, SilentDebug, SilentDisplay)]
 pub struct Ed25519PrivateKey(pub(crate) ed25519_dalek::SecretKey);
 
@@ -34,7 +34,7 @@ impl Clone for Ed25519PrivateKey {
     }
 }
 
-/// An Ed25519 public key
+/// Ed25519 public key。
 #[derive(DeserializeKey, Clone, SerializeKey)]
 pub struct Ed25519PublicKey(pub(crate) ed25519_dalek::PublicKey);
 
@@ -48,15 +48,15 @@ impl<'a> arbitrary::Arbitrary<'a> for Ed25519PublicKey {
 }
 
 impl Ed25519PrivateKey {
-    /// The length of the Ed25519PrivateKey
+    /// Ed25519PrivateKey 的长度。
     pub const LENGTH: usize = ED25519_PRIVATE_KEY_LENGTH;
 
-    /// Serialize an Ed25519PrivateKey.
+    /// 序列化 Ed25519PrivateKey。
     pub fn to_bytes(&self) -> [u8; ED25519_PRIVATE_KEY_LENGTH] {
         self.0.to_bytes()
     }
 
-    /// Deserialize an Ed25519PrivateKey without any validation checks apart from expected key size.
+    /// 反序列化 Ed25519PrivateKey。除预期 key size 外，不执行额外验证检查。
     fn from_bytes_unchecked(
         bytes: &[u8],
     ) -> std::result::Result<Ed25519PrivateKey, CryptoMaterialError> {
@@ -66,8 +66,8 @@ impl Ed25519PrivateKey {
         }
     }
 
-    /// Private function aimed at minimizing code duplication between sign
-    /// methods of the SigningKey implementation. This should remain private.
+    /// 私有函数，用于减少 SigningKey 实现中不同 sign 方法之间的重复代码。
+    /// 该函数应保持私有，避免调用方绕过类型化签名入口。
     fn sign_arbitrary_message(&self, message: &[u8]) -> Ed25519Signature {
         let secret_key: &ed25519_dalek::SecretKey = &self.0;
         let public_key: Ed25519PublicKey = self.into();
@@ -77,8 +77,9 @@ impl Ed25519PrivateKey {
         Ed25519Signature(sig)
     }
 
-    /// Derive the actual scalar represented by the secret key.
-    /// TODO: We are temporarily breaking the abstraction here and exposing the SK scalar. In the future, we should add traits for encryption inside aptos-crypto so that we can both sign and decrypt with an Ed25519PrivateKey.
+    /// 派生 secret key 所表示的实际 scalar。
+    /// TODO: 这里临时打破抽象并暴露 SK scalar。未来应在 aptos-crypto 内添加 encryption
+    /// trait，使 Ed25519PrivateKey 能同时用于 sign 与 decrypt，而不是直接暴露内部 scalar。
     pub fn derive_scalar(&self) -> Scalar {
         let expanded_bytes = ExpandedSecretKey::from(&self.0).to_bytes();
         let bits = expanded_bytes[..32]
@@ -89,18 +90,18 @@ impl Ed25519PrivateKey {
 }
 
 impl Ed25519PublicKey {
-    /// The maximum size in bytes.
+    /// 最大字节大小。
     pub const LENGTH: usize = ED25519_PUBLIC_KEY_LENGTH;
 
-    /// Serialize an Ed25519PublicKey.
+    /// 序列化 Ed25519PublicKey。
     pub fn to_bytes(&self) -> [u8; ED25519_PUBLIC_KEY_LENGTH] {
         self.0.to_bytes()
     }
 
-    /// Deserialize an Ed25519PublicKey without any validation checks apart from expected key size
-    /// and valid curve point, although not necessarily in the prime-order subgroup.
+    /// 反序列化 Ed25519PublicKey。除预期 key size 与有效 curve point 外，不执行额外验证；
+    /// 该点不一定属于 prime-order subgroup。
     ///
-    /// This function does NOT check the public key for membership in a small subgroup.
+    /// 该函数不会检查 public key 是否属于 small subgroup。
     pub(crate) fn from_bytes_unchecked(
         bytes: &[u8],
     ) -> std::result::Result<Ed25519PublicKey, CryptoMaterialError> {
@@ -110,22 +111,17 @@ impl Ed25519PublicKey {
         }
     }
 
-    /// Deserialize an Ed25519PublicKey from its representation as an x25519
-    /// public key, along with an indication of sign. This is meant to
-    /// compensate for the poor key storage capabilities of key management
-    /// solutions, and NOT to promote double usage of keys under several
-    /// schemes, which would lead to BAD vulnerabilities.
+    /// 根据 x25519 public key 表示以及符号指示反序列化 Ed25519PublicKey。该函数用于弥补
+    /// key management solution 较弱的 key 存储能力，并不是鼓励在多个 scheme 下复用 key。
+    /// 跨 scheme 复用 key 可能导致严重漏洞。
     ///
-    /// This function does NOT check if the public key lies in a small subgroup.
+    /// 该函数不会检查 public key 是否位于 small subgroup。
     ///
-    /// Arguments:
-    /// - `x25519_bytes`: bit representation of a public key in clamped
-    ///            Montgomery form, a.k.a. the x25519 public key format.
-    /// - `negative`: whether to interpret the given point as a negative point,
-    ///               as the Montgomery form erases the sign byte. By XEdDSA
-    ///               convention, if you expect to ever convert this back to an
-    ///               x25519 public key, you should pass `false` for this
-    ///               argument.
+    /// 参数：
+    /// - `x25519_bytes`：clamped Montgomery form 的 public key bit 表示，也就是
+    ///   x25519 public key format。
+    /// - `negative`：是否将给定点解释为负点，因为 Montgomery form 会擦除符号字节。
+    ///   按 XEdDSA 约定，如果未来可能将它转换回 x25519 public key，应为此参数传入 `false`。
     #[cfg(test)]
     pub(crate) fn from_x25519_public_bytes(
         x25519_bytes: &[u8],
@@ -147,7 +143,7 @@ impl Ed25519PublicKey {
         Ed25519PublicKey::try_from(&ed_point.compress().as_bytes()[..])
     }
 
-    /// Derive the actual curve point represented by the public key.
+    /// 派生 public key 所表示的实际 curve point。
     pub fn to_compressed_edwards_y(&self) -> CompressedEdwardsY {
         let bytes = self.to_bytes();
         CompressedEdwardsY::from_slice(bytes.as_slice())
@@ -199,20 +195,17 @@ impl PartialEq<Self> for Ed25519PrivateKey {
 
 impl Eq for Ed25519PrivateKey {}
 
-// We could have a distinct kind of validation for the PrivateKey: e.g., checking the derived
-// PublicKey is valid?
+// 可以为 PrivateKey 定义一种独立验证，例如检查派生出的 PublicKey 是否有效。
 impl TryFrom<&[u8]> for Ed25519PrivateKey {
     type Error = CryptoMaterialError;
 
-    /// Deserialize an Ed25519PrivateKey. This method will check for private key validity: i.e.,
-    /// correct key length.
+    /// 反序列化 Ed25519PrivateKey。此方法会检查 private key 有效性，即 key 长度正确。
     fn try_from(bytes: &[u8]) -> std::result::Result<Ed25519PrivateKey, CryptoMaterialError> {
-        // Note that the only requirement is that the size of the key is 32 bytes, something that
-        // is already checked during deserialization of ed25519_dalek::SecretKey
+        // 注意，唯一要求是 key 大小为 32 字节；这一点已在 ed25519_dalek::SecretKey
+        // 反序列化过程中检查。
         //
-        // Also, the underlying ed25519_dalek implementation ensures that the derived public key
-        // is safe and it will not lie in a small-order group, thus no extra check for PublicKey
-        // validation is required.
+        // 同时，底层 ed25519_dalek 实现确保派生出的 public key 是安全的，且不会位于
+        // small-order group，因此不需要额外执行 PublicKey 验证。
         Ed25519PrivateKey::from_bytes_unchecked(bytes)
     }
 }
@@ -243,7 +236,7 @@ impl Genesis for Ed25519PrivateKey {
 // PublicKey Traits //
 //////////////////////
 
-// Implementing From<&PrivateKey<...>> allows to derive a public key in a more elegant fashion
+// 实现 From<&PrivateKey<...>>，可更自然地派生 public key。
 impl From<&Ed25519PrivateKey> for Ed25519PublicKey {
     fn from(private_key: &Ed25519PrivateKey) -> Self {
         let secret: &ed25519_dalek::SecretKey = &private_key.0;
@@ -252,7 +245,7 @@ impl From<&Ed25519PrivateKey> for Ed25519PublicKey {
     }
 }
 
-// We deduce PublicKey from this
+// 由此推导 PublicKey。
 impl PublicKey for Ed25519PublicKey {
     type PrivateKeyMaterial = Ed25519PrivateKey;
 }
@@ -264,7 +257,7 @@ impl std::hash::Hash for Ed25519PublicKey {
     }
 }
 
-// Those are required by the implementation of hash above
+// 上面的 hash 实现需要这些实现。
 impl PartialEq for Ed25519PublicKey {
     fn eq(&self, other: &Ed25519PublicKey) -> bool {
         self.to_bytes() == other.to_bytes()
@@ -273,8 +266,8 @@ impl PartialEq for Ed25519PublicKey {
 
 impl Eq for Ed25519PublicKey {}
 
-// We deduce VerifyingKey from pointing to the signature material
-// we get the ability to do `pubkey.validate(msg, signature)`
+// 通过指向 signature material 推导 VerifyingKey，
+// 从而获得执行 `pubkey.validate(msg, signature)` 的能力。
 impl VerifyingKey for Ed25519PublicKey {
     type SignatureMaterial = Ed25519Signature;
     type SigningKeyMaterial = Ed25519PrivateKey;
@@ -295,10 +288,9 @@ impl fmt::Debug for Ed25519PublicKey {
 impl TryFrom<&[u8]> for Ed25519PublicKey {
     type Error = CryptoMaterialError;
 
-    /// Deserialize an Ed25519PublicKey. This method will NOT check for key validity, which means
-    /// the returned public key could be in a small subgroup. Nonetheless, our signature
-    /// verification implicitly checks if the public key lies in a small subgroup, so canonical
-    /// uses of this library will not be susceptible to small subgroup attacks.
+    /// 反序列化 Ed25519PublicKey。此方法不会检查 key 有效性，因此返回的 public key
+    /// 可能位于 small subgroup。不过，本库 signature verification 会隐式检查 public key
+    /// 是否位于 small subgroup，因此按规范路径使用本库不会受到 small subgroup attack 影响。
     fn try_from(bytes: &[u8]) -> std::result::Result<Ed25519PublicKey, CryptoMaterialError> {
         Ed25519PublicKey::from_bytes_unchecked(bytes)
     }
@@ -322,13 +314,13 @@ impl ValidCryptoMaterial for Ed25519PublicKey {
 // Fuzzing //
 /////////////
 
-/// Produces a uniformly random Ed25519 keypair from a seed
+/// 从 seed 产生均匀随机的 Ed25519 keypair。
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn keypair_strategy() -> impl Strategy<Value = KeyPair<Ed25519PrivateKey, Ed25519PublicKey>> {
     test_utils::uniform_keypair_strategy::<Ed25519PrivateKey, Ed25519PublicKey>()
 }
 
-/// Produces a uniformly random Ed25519 public key
+/// 产生均匀随机的 Ed25519 public key。
 #[cfg(any(test, feature = "fuzzing"))]
 impl proptest::arbitrary::Arbitrary for Ed25519PublicKey {
     type Parameters = ();

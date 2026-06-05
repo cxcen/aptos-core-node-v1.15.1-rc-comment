@@ -39,7 +39,7 @@ impl TransactionGenerator for PublishPackageGenerator {
     ) -> Vec<SignedTransaction> {
         let mut requests = Vec::with_capacity(num_to_create);
 
-        // First publish the module and then use it
+        // 先发布 module，再立刻生成调用该 module 的交易，覆盖 publish+use 的组合路径。
         let package = self
             .package_handler
             .write()
@@ -53,7 +53,7 @@ impl TransactionGenerator for PublishPackageGenerator {
         //     let request = package.use_random_transaction(&mut self.rng, account, &self.txn_factory);
         //     requests.push(request);
         // }
-        // republish
+        // 可选的 republish 流程保留在这里便于调试 package upgrade 行为。
         // let package = self
         //     .package_handler
         //     .write()

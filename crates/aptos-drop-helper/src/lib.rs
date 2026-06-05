@@ -19,8 +19,10 @@ thread_local! {
 pub static DEFAULT_DROPPER: Lazy<AsyncConcurrentDropper> =
     Lazy::new(|| AsyncConcurrentDropper::new("default", 32, 8));
 
-/// Arc<T: ArcAsyncDrop> will be `Send + 'static`, which is required to be able to drop Arc<T>
-/// in another thread
+/// 标记可被异步 drop 线程处理的类型。
+///
+/// `Arc<T: ArcAsyncDrop>` 必须满足 `Send + 'static`，这样 `Arc<T>` 才能安全移动到另一个线程中
+/// 执行 drop。
 pub trait ArcAsyncDrop: Send + Sync + 'static {}
 
 impl<T: Send + Sync + 'static> ArcAsyncDrop for T {}

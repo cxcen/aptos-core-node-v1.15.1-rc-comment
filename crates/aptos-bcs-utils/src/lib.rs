@@ -3,6 +3,10 @@
 
 use anyhow::bail;
 
+/// 将 `u64` 按 ULEB128 编码追加到 `buffer`。
+///
+/// 这是 BCS 编码路径中的小型辅助函数，只负责字节表示；上层协议仍需负责字段含义、长度限制
+/// 和兼容性校验。
 pub fn serialize_uleb128(buffer: &mut Vec<u8>, mut val: u64) -> anyhow::Result<()> {
     loop {
         let cur = val & 0x7F;
@@ -17,13 +21,16 @@ pub fn serialize_uleb128(buffer: &mut Vec<u8>, mut val: u64) -> anyhow::Result<(
     Ok(())
 }
 
-/// Returns Uleb128 value, followed by bytes read
+/// 从 `buffer` 头部读取一个 ULEB128 值，并返回解码出的值和已读取字节数。
+///
+/// 非 canonical 表示、溢出等编码错误会返回 `anyhow::Error`。该 helper 不改变上层 BCS
+/// 协议正确性，只把底层字节解析结果暴露给调用方。
 pub fn deserialize_uleb128(buffer: &[u8]) -> anyhow::Result<(u64, usize)> {
     let mut value: u64 = 0;
     let mut shift = 0;
     let mut i = 0;
 
-    // Go through values until the full number is found
+    // 逐字节读取，直到遇到 continuation bit 为 0 的结束字节。
     loop {
         let byte = buffer[i];
         let cur = (byte & 0x7F) as u64;

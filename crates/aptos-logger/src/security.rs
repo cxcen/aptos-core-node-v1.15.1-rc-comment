@@ -2,10 +2,9 @@
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
 //!
-//! The security module gathers security-related logs:
-//! logs to detect malicious behavior from other validators.
+//! 该 security 模块收集安全相关日志，用于辅助发现其他 validator 的恶意行为。
 //!
-//! TODO: This likely belongs outside of the logging crate
+//! TODO: 该模块可能更适合放在 logging crate 之外。
 //!
 //! ```
 //! use aptos_logger::{error, SecurityEvent};
@@ -24,60 +23,59 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum SecurityEvent {
     //
-    // Mempool
+    // Mempool 相关事件。
     //
-    /// Mempool received a transaction from another peer with an invalid signature
+    /// Mempool 收到来自其他 peer 且签名无效的交易。
     InvalidTransactionMempool,
 
-    /// Mempool received an invalid network event
+    /// Mempool 收到无效的网络事件。
     InvalidNetworkEventMempool,
 
-    // Consensus
+    // Consensus 相关事件。
     // ---------
-    /// Consensus received an invalid message (not well-formed, invalid vote data or incorrect signature)
+    /// Consensus 收到无效消息，例如格式错误、投票数据无效或签名不正确。
     ConsensusInvalidMessage,
 
-    /// Consensus received an equivocating vote
+    /// Consensus 收到双重投票。
     ConsensusEquivocatingVote,
 
-    /// Consensus received an equivocating order vote
+    /// Consensus 收到双重 order vote。
     ConsensusEquivocatingOrderVote,
 
-    /// Consensus received an invalid proposal
+    /// Consensus 收到无效 proposal。
     InvalidConsensusProposal,
 
-    /// Consensus received an invalid new round message
+    /// Consensus 收到无效 new round 消息。
     InvalidConsensusRound,
 
-    /// Consensus received an invalid sync info message
+    /// Consensus 收到无效 sync info 消息。
     InvalidSyncInfoMsg,
 
-    /// A received block is invalid
+    /// 收到的 block 无效。
     InvalidRetrievedBlock,
 
-    /// A block being committed or executed is invalid
+    /// 正在 commit 或执行的 block 无效。
     InvalidBlock,
 
-    // State-Sync
+    // State-Sync 相关事件。
     // ----------
-    /// Invalid chunk of transactions received
+    /// 收到无效的交易 chunk。
     StateSyncInvalidChunk,
 
-    // Health Checker
+    // Health Checker 相关事件。
     // --------------
-    /// HealthChecker received an invalid network event
+    /// HealthChecker 收到无效的网络事件。
     InvalidNetworkEventHC,
 
-    /// HealthChecker received an invalid message
+    /// HealthChecker 收到无效消息。
     InvalidHealthCheckerMsg,
 
-    // Network
+    // Network 相关事件。
     // -------
-    /// Network received an invalid message from a remote peer
+    /// Network 收到来自远端 peer 的无效消息。
     InvalidNetworkEvent,
 
-    /// A failed noise handshake that's either a clear bug or indicates some
-    /// security issue.
+    /// Noise 握手失败，可能是明确 bug，也可能表示安全问题。
     NoiseHandshake,
 }
 

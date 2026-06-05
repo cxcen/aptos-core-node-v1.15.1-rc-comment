@@ -13,16 +13,18 @@ use std::sync::{
 };
 use threadpool::ThreadPool;
 
-/// A helper to send things to a thread pool for asynchronous dropping.
+/// 把值发送到专用线程池中异步 drop 的 helper。
 ///
-/// Be aware that there is a bounded number of concurrent drops, as a result:
-///   1. when it's "out of capacity", `schedule_drop` will block until a slot to be available.
-///   2. if the `Drop` implementation tries to lock things, there can be a potential deadlock due
-///      to another thing being waiting for a slot to be available.
+/// 并发 drop 数量有上限，因此需要注意：
+/// 1. 达到容量上限时，`schedule_drop` 会阻塞，直到有 drop slot 可用。
+/// 2. 如果被 drop 类型的 `Drop` 实现还会尝试获取其他锁，而另一个线程正等待 drop slot，
+///    可能形成死锁。
+///
+/// 该 helper 只改变 drop 发生的线程和排队方式，不吞掉 `Drop` 内部的 panic 或锁等待问题。
 pub struct AsyncConcurrentDropper {
     name: &'static str,
     num_tasks_tracker: Arc<NumTasksTracker>,
-    /// use dedicated thread pool to minimize the possibility of deadlock
+    /// 使用专用线程池，以降低与调用方业务线程互相等待导致死锁的概率。
     thread_pool: ThreadPool,
 }
 
@@ -153,11 +155,11 @@ mod tests {
     fn test_within_concurrency_limit() {
         let s = AsyncConcurrentDropper::new("test", 8, 4);
         let now = std::time::Instant::now();
-        let rx1 = s.schedule_drop_with_waiter(SlowDropper); // first round
+        let rx1 = s.schedule_drop_with_waiter(SlowDropper); // 第一轮 drop。
         for _ in 0..3 {
             s.schedule_drop(SlowDropper);
         }
-        let rx2 = s.schedule_drop_with_waiter(SlowDropper); // second round
+        let rx2 = s.schedule_drop_with_waiter(SlowDropper); // 第二轮 drop。
         for _ in 0..3 {
             s.schedule_drop(SlowDropper);
         }
@@ -231,14 +233,14 @@ mod tests {
             _inner: DropHelper<SlowDropper>,
         }
 
-        // pump 2 x max_tasks to the drop queue
+        // 向 drop 队列压入 2 倍 max_tasks 的任务。
         let num_items = DEFAULT_DROPPER.max_tasks() * 2;
         let items = vec![DropHelper::new(Nested::default()); num_items];
         let drop_thread = std::thread::spawn(move || {
             items.into_par_iter().for_each(drop);
         });
 
-        // expect no deadlock and the whole thing to be dropped in full concurrency (with some leeway)
+        // 期望不会死锁，并允许在接近满并发的时间窗口内完成全部 drop。
         sleep(Duration::from_millis(
             200 + 200 * num_items as u64 / DEFAULT_DROPPER.num_threads() as u64,
         ));

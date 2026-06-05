@@ -48,11 +48,10 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt::Formatter, path::PathBuf};
 
-/// Tool for on-chain governance
+/// 用于链上治理的工具
 ///
-/// This tool allows voters that have stake to vote the ability to
-/// propose changes to the chain, as well as vote and execute these
-/// proposals.
+/// 此工具允许拥有质押投票权的投票者提出链上变更，
+/// 并对这些提案投票和执行提案。
 #[derive(Parser)]
 pub enum GovernanceTool {
     Propose(SubmitProposal),
@@ -84,13 +83,13 @@ impl GovernanceTool {
     }
 }
 
-/// View a known on-chain governance proposal
+/// 查看已知的链上治理提案
 ///
-/// This command will return the proposal requested as well as compute
-/// the hash of the metadata to determine whether it was verified or not.
+/// 此命令会返回请求的提案，并计算 metadata 的 hash，
+/// 用于判断该 metadata 是否已验证。
 #[derive(Parser)]
 pub struct ViewProposal {
-    /// The identifier of the onchain governance proposal
+    /// 链上治理提案的标识符
     #[clap(long)]
     proposal_id: u64,
 
@@ -107,7 +106,7 @@ impl CliCommand<VerifiedProposal> for ViewProposal {
     }
 
     async fn execute(mut self) -> CliTypedResult<VerifiedProposal> {
-        // Get proposal
+        // 读取提案
         let client = self.rest_options.client(&self.profile)?;
         let forum = client
             .get_account_resource_bcs::<VotingForum>(
@@ -125,7 +124,7 @@ impl CliCommand<VerifiedProposal> for ViewProposal {
         let metadata_hash = proposal.metadata.get("metadata_hash").unwrap();
         let metadata_url = proposal.metadata.get("metadata_location").unwrap();
 
-        // Compute the hash and verify accordingly
+        // 计算 hash 并据此验证
         let mut metadata_verified = false;
         let mut actual_metadata_hash = "Unable to fetch metadata url".to_string();
         let mut actual_metadata = None;
@@ -149,10 +148,10 @@ impl CliCommand<VerifiedProposal> for ViewProposal {
     }
 }
 
-/// List the last 100 visible onchain proposals
+/// 列出最近 100 个可见的链上提案
 ///
-/// Note, if the full node you are talking to is pruning data, it may not have some of the
-/// proposals show here
+/// 注意，如果当前访问的 full node 正在裁剪数据，
+/// 这里显示的一些提案可能无法在该节点上读取。
 #[derive(Parser)]
 pub struct ListProposals {
     #[clap(flatten)]
@@ -168,7 +167,7 @@ impl CliCommand<Vec<ProposalSummary>> for ListProposals {
     }
 
     async fn execute(mut self) -> CliTypedResult<Vec<ProposalSummary>> {
-        // List out known proposals based on events
+        // 根据事件列出已知提案
         let client = self.rest_options.client(&self.profile)?;
 
         let events = client
@@ -195,18 +194,17 @@ impl CliCommand<Vec<ProposalSummary>> for ListProposals {
             }
         }
 
-        // TODO: Show more information about proposal?
+        // 待办：显示更多提案信息？
         Ok(proposals)
     }
 }
 
-/// Verify a proposal given the source code of the script
+/// 使用脚本源码验证提案
 ///
-/// The script's bytecode or source can be provided and it will
-/// verify whether the hash matches the onchain hash
+/// 可以提供脚本的 bytecode 或源码，并验证其 hash 是否匹配链上 hash
 #[derive(Parser)]
 pub struct VerifyProposal {
-    /// The id of the onchain proposal
+    /// 链上提案的 id
     #[clap(long)]
     pub(crate) proposal_id: u64,
 
@@ -227,14 +225,14 @@ impl CliCommand<VerifyProposalResponse> for VerifyProposal {
     }
 
     async fn execute(mut self) -> CliTypedResult<VerifyProposalResponse> {
-        // Compile local first to get the hash
+        // 先在本地编译以获得 hash
         let (_, hash) = self.compile_proposal_args.compile(
             &DiagWriter::stderr(),
             "SubmitProposal",
             self.prompt_options,
         )?;
 
-        // Retrieve the onchain proposal
+        // 读取链上提案
         let client = self.rest_options.client(&self.profile)?;
         let forum = client
             .get_account_resource_bcs::<VotingForum>(
@@ -249,7 +247,7 @@ impl CliCommand<VerifyProposalResponse> for VerifyProposal {
             .await?
             .into();
 
-        // Compare the hashes
+        // 比较 hash
         let computed_hash = hash.to_hex();
         let onchain_hash = proposal.execution_hash;
 
@@ -279,7 +277,7 @@ async fn get_proposal(
         .map_err(|err| CliError::CommandArgumentError(format!("Failed to parse proposal {}", err)))
 }
 
-/// Submit a governance proposal
+/// 提交治理提案
 #[derive(Parser)]
 pub struct SubmitProposal {
     #[clap(flatten)]
@@ -290,18 +288,18 @@ pub struct SubmitProposal {
 
 #[derive(Parser)]
 pub struct SubmitProposalArgs {
-    /// Location of the JSON metadata of the proposal
+    /// 提案 JSON metadata 的位置
     ///
-    /// If this location does not keep the metadata in the exact format, it will be less likely
-    /// that voters will approve this proposal, as they won't be able to verify it.
+    /// 如果该位置没有以精确格式保存 metadata，
+    /// 投票者将无法验证它，因此更不可能批准该提案。
     #[clap(long)]
     pub(crate) metadata_url: Url,
 
     #[cfg(feature = "no-upload-proposal")]
-    /// A JSON file to be uploaded later at the metadata URL
+    /// 稍后要上传到 metadata URL 的 JSON 文件
     ///
-    /// If this does not match properly, voters may choose to vote no.  For real proposals,
-    /// it is better to already have it uploaded at the URL.
+    /// 如果内容无法正确匹配，投票者可能会选择投 no。
+    /// 对于真实提案，最好在提交前已经将其上传到该 URL。
     #[clap(long)]
     pub(crate) metadata_path: Option<PathBuf>,
 
@@ -315,7 +313,7 @@ pub struct SubmitProposalArgs {
 }
 
 impl SubmitProposalArgs {
-    /// Compile the proposal and return the script hash and metadata hash.
+    /// 编译提案并返回脚本 hash 与 metadata hash。
     pub async fn compile_proposals(&self) -> CliTypedResult<(HashValue, HashValue)> {
         let (_bytecode, script_hash) = self.compile_proposal_args.compile(
             &DiagWriter::stderr(),
@@ -323,7 +321,7 @@ impl SubmitProposalArgs {
             self.txn_options.prompt_options,
         )?;
 
-        // Validate the proposal metadata
+        // 验证提案 metadata
         let (metadata, metadata_hash) = self.get_metadata().await?;
 
         println!(
@@ -333,7 +331,7 @@ impl SubmitProposalArgs {
         Ok((script_hash, metadata_hash))
     }
 
-    /// Retrieve metadata and validate it
+    /// 读取并验证 metadata
     async fn get_metadata(&self) -> CliTypedResult<(ProposalMetadata, HashValue)> {
         #[cfg(feature = "no-upload-proposal")]
         let bytes = if let Some(ref path) = self.metadata_path {
@@ -374,7 +372,7 @@ impl CliCommand<ProposalSubmissionSummary> for SubmitProposal {
     }
 
     async fn execute(mut self) -> CliTypedResult<ProposalSubmissionSummary> {
-        // Validate the proposal metadata
+        // 验证提案 metadata
         let (script_hash, metadata_hash) = self.args.compile_proposals().await?;
         prompt_yes_with_override(
             "Do you want to submit this proposal?",
@@ -412,7 +410,7 @@ impl CliCommand<ProposalSubmissionSummary> for SubmitProposal {
     }
 }
 
-/// Retrieve the Metadata from the given URL
+/// 从给定 URL 读取 Metadata
 async fn get_metadata_from_url(metadata_url: &Url) -> CliTypedResult<Vec<u8>> {
     let client = reqwest::ClientBuilder::default()
         .tls_built_in_root_certs(true)
@@ -439,10 +437,10 @@ async fn get_metadata_from_url(metadata_url: &Url) -> CliTypedResult<Vec<u8>> {
         })
 }
 
-/// Extract the proposal id from the events of a proposal creation transaction.
+/// 从创建提案交易的事件中提取 proposal id。
 fn extract_proposal_id(txn: &Transaction) -> CliTypedResult<Option<u64>> {
     if let Transaction::UserTransaction(inner) = txn {
-        // Find event with proposal id
+        // 查找包含 proposal id 的事件
         let proposal_id =
             if let Some(event) = inner.events.iter().find(|event| {
                 is_aptos_governance_create_proposal_event(event.typ.to_string().as_str())
@@ -478,13 +476,13 @@ pub struct ProposalSubmissionSummary {
     transaction: TransactionSummary,
 }
 
-/// Submit a vote on a proposal
+/// 对提案提交投票
 ///
-/// Votes can only be given on proposals that are currently open for voting. You can vote
-/// with `--yes` for a yes vote, and `--no` for a no vote.
+/// 只有当前开放投票的提案才能投票。可用 `--yes` 投赞成票，
+/// 用 `--no` 投反对票。
 #[derive(Parser)]
 pub struct SubmitVote {
-    /// Space separated list of pool addresses.
+    /// 以空格分隔的 pool 地址列表。
     #[clap(long, num_args = 0.., value_parser = crate::common::types::load_account_arg)]
     pub(crate) pool_addresses: Vec<AccountAddress>,
 
@@ -495,19 +493,19 @@ pub struct SubmitVote {
 #[derive(Parser)]
 #[group(id = "vote", required = true, multiple = false)]
 pub struct SubmitVoteArgs {
-    /// Id of the proposal to vote on
+    /// 要投票的提案 id
     #[clap(long)]
     pub(crate) proposal_id: u64,
 
-    /// Vote to accept the proposal
+    /// 投票接受该提案
     #[clap(long, group = "vote")]
     pub(crate) yes: bool,
 
-    /// Vote to reject the proposal
+    /// 投票拒绝该提案
     #[clap(long, group = "vote")]
     pub(crate) no: bool,
 
-    /// Voting power to use for the vote.  If not specified, all the voting power will be used.
+    /// 本次投票使用的 voting power。若未指定，则使用全部 voting power。
     #[clap(long)]
     pub(crate) voting_power: Option<u64>,
 
@@ -516,8 +514,8 @@ pub struct SubmitVoteArgs {
 }
 
 impl SubmitVote {
-    // Partial governance voting is controlled by a feature flag. If the feature flag is on, the way
-    // to check voting power will be different.
+    // 该 Partial governance voting 由 feature flag 控制。若该 feature flag 开启，
+    // 检查 voting power 的方式会不同。
     async fn vote_before_partial_governance_voting(
         &self,
         client: &Client,
@@ -594,8 +592,8 @@ impl SubmitVote {
         Ok(summaries)
     }
 
-    // Partial governance voting is controlled by a feature flag. If the feature flag is on, the way
-    // to check voting power will be different.
+    // 该 Partial governance voting 由 feature flag 控制。若该 feature flag 开启，
+    // 检查 voting power 的方式会不同。
     async fn vote_after_partial_governance_voting(
         &self,
         vote: bool,
@@ -698,7 +696,7 @@ impl CliCommand<Vec<TransactionSummary>> for SubmitVote {
     }
 
     async fn execute(mut self) -> CliTypedResult<Vec<TransactionSummary>> {
-        // The vote option is a group, so only one of yes and no must be true.
+        // 该 vote 选项是一个组，因此 yes 和 no 中只能有一个为 true。
         let vote = self.args.yes;
 
         let client: &Client = &self
@@ -717,11 +715,11 @@ impl CliCommand<Vec<TransactionSummary>> for SubmitVote {
     }
 }
 
-/// Submit a transaction to approve a proposal's script hash to bypass the transaction size limit.
-/// This is needed for upgrading large packages such as aptos-framework.
+/// 提交交易以批准提案的脚本 hash，从而绕过交易大小限制。
+/// 升级 aptos-framework 等大型 package 时需要这样做。
 #[derive(Parser)]
 pub struct ApproveExecutionHash {
-    /// Id of the proposal to vote on
+    /// 要投票的提案 id
     #[clap(long)]
     pub(crate) proposal_id: u64,
 
@@ -770,10 +768,10 @@ impl std::fmt::Display for ProposalMetadata {
     }
 }
 
-/// Execute a proposal that has passed voting requirements
+/// 执行已满足投票要求的提案
 #[derive(Parser)]
 pub struct ExecuteProposal {
-    /// Proposal Id being executed
+    /// 正在执行的 Proposal Id
     #[clap(long)]
     pub(crate) proposal_id: u64,
     #[clap(flatten)]
@@ -794,7 +792,7 @@ impl CliCommand<TransactionSummary> for ExecuteProposal {
             "ExecuteProposal",
             self.txn_options.prompt_options,
         )?;
-        // TODO: Check hash so we don't do a failed roundtrip?
+        // 待办：检查 hash，避免无效的往返请求？
 
         let args = vec![TransactionArgument::U64(self.proposal_id)];
         let txn = TransactionPayload::Script(Script::new(bytecode, vec![], args));
@@ -806,28 +804,26 @@ impl CliCommand<TransactionSummary> for ExecuteProposal {
     }
 }
 
-/// Generates a package upgrade proposal script.
+/// 生成 package 升级提案脚本。
 #[derive(Parser)]
 pub struct GenerateUpgradeProposal {
-    /// Address of the account which the proposal addresses.
+    /// 该提案所针对账户的地址。
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub(crate) account: AccountAddress,
 
-    /// Where to store the generated proposal
+    /// 生成提案的保存位置
     #[clap(long, value_parser, default_value = "proposal.move")]
     pub(crate) output: PathBuf,
 
-    /// What artifacts to include in the package. This can be one of `none`, `sparse`, and
-    /// `all`. `none` is the most compact form and does not allow to reconstruct a source
-    /// package from chain; `sparse` is the minimal set of artifacts needed to reconstruct
-    /// a source package; `all` includes all available artifacts. The choice of included
-    /// artifacts heavily influences the size and therefore gas cost of publishing: `none`
-    /// is the size of bytecode alone; `sparse` is roughly 2 times as much; and `all` 3-4
-    /// as much.
+    /// 该 package 中要包含的 artifact。可为 `none`、`sparse` 或 `all`。
+    /// `none` 是最紧凑的形式，但无法从链上重建源码 package；`sparse` 是重建
+    /// 源码 package 所需的最小 artifact 集；`all` 包含所有可用 artifact。
+    /// 选择包含哪些 artifact 会显著影响发布大小及 gas 成本：`none` 仅为 bytecode
+    /// 大小；`sparse` 约为其 2 倍；`all` 约为其 3-4 倍。
     #[clap(long, default_value_t = IncludedArtifacts::Sparse)]
     pub(crate) included_artifacts: IncludedArtifacts,
 
-    /// Generate the script for mainnet governance proposal by default or generate the upgrade script for testnet.
+    /// 默认生成 mainnet 治理提案脚本，或生成 testnet 升级脚本。
     #[clap(long)]
     pub(crate) testnet: bool,
 
@@ -858,13 +854,13 @@ impl CliCommand<()> for GenerateUpgradeProposal {
         let package = BuiltPackage::build(package_path, options)?;
         let release = new_release_package(package)?;
 
-        // If we're generating a single-step proposal on testnet
+        // 如果正在 testnet 上生成单步提案
         if testnet && next_execution_hash.is_empty() {
             release.generate_script_proposal_testnet(account, output)?;
-            // If we're generating a single-step proposal on mainnet
+            // 如果正在 mainnet 上生成单步提案
         } else if next_execution_hash.is_empty() {
             release.generate_script_proposal(account, output)?;
-            // If we're generating a multi-step proposal
+            // 如果正在生成多步提案
         } else {
             let next_execution_hash_bytes = hex::decode(next_execution_hash)?;
             let next_execution_hash =
@@ -881,7 +877,7 @@ impl CliCommand<()> for GenerateUpgradeProposal {
     }
 }
 
-/// Generate execution hash for a specified script.
+/// 为指定脚本生成 execution hash。
 #[derive(Parser)]
 pub struct GenerateExecutionHash {
     #[clap(long)]
@@ -927,7 +923,7 @@ impl GenerateExecutionHash {
     }
 }
 
-/// Response for `verify proposal`
+/// `verify proposal` 的响应
 #[derive(Serialize, Deserialize, Debug)]
 pub struct VerifyProposalResponse {
     pub verified: bool,
@@ -935,9 +931,9 @@ pub struct VerifyProposalResponse {
     pub onchain_hash: String,
 }
 
-/// Voting forum onchain type
+/// 链上 Voting forum 类型
 ///
-/// TODO: Move to a shared location
+/// 待办：移到共享位置
 #[derive(Serialize, Deserialize, Debug)]
 pub struct VotingForum {
     table_handle: TableHandle,
@@ -953,7 +949,7 @@ pub struct VotingEvents {
     vote_events: EventHandle,
 }
 
-/// Summary of proposal from the listing events for `ListProposals`
+/// 从 `ListProposals` 的列表事件中得到的提案摘要
 #[derive(Serialize, Deserialize, Debug)]
 struct ProposalSummary {
     proposer: AccountAddress,
@@ -989,7 +985,7 @@ struct CreateProposalFullEvent {
     proposal_metadata: Vec<(String, Vec<u8>)>,
 }
 
-/// A proposal and the verified information about it
+/// 提案及其验证信息
 #[derive(Serialize, Deserialize, Debug)]
 pub struct VerifiedProposal {
     metadata_verified: bool,
@@ -998,7 +994,7 @@ pub struct VerifiedProposal {
     proposal: Proposal,
 }
 
-/// A reformatted type that has human readable version of the proposal onchain
+/// 重新格式化后的类型，提供链上提案的人类可读版本
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Proposal {
     proposer: AccountAddress,
@@ -1055,7 +1051,7 @@ impl From<JsonProposal> for Proposal {
     }
 }
 
-/// An ugly JSON parsing version for from the JSON API
+/// 从 JSON API 读取时使用的临时 JSON 解析版本
 #[derive(Serialize, Deserialize, Debug)]
 struct JsonProposal {
     creation_time_secs: U64,

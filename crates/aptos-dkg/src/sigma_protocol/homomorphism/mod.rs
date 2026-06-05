@@ -10,30 +10,27 @@ use std::{convert::Infallible, fmt::Debug};
 pub mod fixed_base_msms;
 pub mod tuple;
 
-/// A `Homomorphism` represents a structure-preserving map between algebraic objects.
+/// `Homomorphism` 表示代数对象之间保持结构的映射。
 ///
-/// Formally, it is a function from a `Domain` to a `Codomain` that preserves
-/// the relevant algebraic structure (e.g. group, ring, or module operations).
+/// 形式上，它是从 `Domain` 到 `Codomain` 的函数，并保持相关代数结构，例如 group、
+/// ring 或 module 操作。
 ///
-/// In the context of sigma protocols, homomorphisms are the key building blocks:
-/// they capture the algebraic relations that proofs are designed to demonstrate.
+/// 在 sigma protocol 中，homomorphism 是核心构件，用来描述 proof 需要证明的代数关系。
 ///
-/// The `Codomain` type represents the output of the homomorphism, which may admit
-/// multiple equivalent representations (e.g. projective vs. affine group elements).
+/// `Codomain` 表示 homomorphism 的输出，它可能有多个等价表示，例如 projective 与 affine
+/// group element。
 ///
-/// The associated type `CodomainNormalized` represents a *canonical* or
-/// *normalized* form of the codomain element. This form is intended to be:
+/// `CodomainNormalized` 表示 codomain element 的 canonical/normalized 形式，该形式应当：
 ///
-/// - uniquely determined,
-/// - suitable for deterministic serialization, and
-/// - stable for use as input to Fiat–Shamir transcripts and challenge
-///   derivation.
+/// - 由输入唯一确定；
+/// - 适合确定性序列化；
+/// - 可稳定写入 Fiat-Shamir transcript 并用于 challenge 派生。
 ///
-/// The `normalize` method converts a `Codomain` value into this canonical
-/// representation.
+/// `normalize` 方法把 `Codomain` 转换为该 canonical 表示。
 ///
-/// CanonicalSerialize is added here so the parameters of the homomorphism (which will
-/// be MSM bases) can be used for Fiat-Shamir challenges.
+/// 这里要求 `CanonicalSerialize`，是为了把 homomorphism 的 public parameters
+/// （通常是 MSM bases）写入 Fiat-Shamir transcript。调用方仍需保证这些 parameters 与
+/// statement 和 proof 属于同一个协议实例。
 pub trait Trait: CanonicalSerialize {
     type Domain;
     type Codomain;
@@ -43,26 +40,24 @@ pub trait Trait: CanonicalSerialize {
     fn normalize(&self, value: Self::Codomain) -> Self::CodomainNormalized;
 }
 
-/// `LiftHomomorphism` adapts a homomorphism `H` defined on some `Domain`
-/// so that it can act on a larger `LargerDomain` by precomposing `H`
-/// with a natural projection map `π`, which should also be a homomorphism.
+/// `LiftHomomorphism` 把定义在某个 `Domain` 上的 homomorphism `H` 适配到更大的
+/// `LargerDomain`：先通过自然投影 `π` 提取 `Domain`，再应用 `H`。
+/// 该投影本身也应保持所需的 homomorphism 结构。
 ///
-/// In other words, given:
-/// - a homomorphism `h: Domain -> Codomain`
-/// - another homomorphism `π: LargerDomain -> Domain`
+/// 换言之，给定：
+/// - homomorphism `h: Domain -> Codomain`
+/// - homomorphism `π: LargerDomain -> Domain`
 ///
-/// `LiftHomomorphism` represents the composed homomorphism:
+/// `LiftHomomorphism` 表示组合映射：
 /// `h ∘ π : LargerDomain -> Codomain`.
 ///
-/// # Example
+/// # 示例
 ///
-/// A common case is when `LargerDomain` is a Cartesian product type like `X × Y`
-/// and the projection is `(x, y) ↦ x`. Then `LiftHomomorphism`
-/// lets `h` act on the first component of the pair, so `(h ∘ π)(x,y) = h(x)`.
+/// 常见场景是 `LargerDomain` 是 `X × Y` 这样的笛卡尔积，投影为 `(x, y) ↦ x`。
+/// 此时 `LiftHomomorphism` 让 `h` 作用在 pair 的第一个分量上，即 `(h ∘ π)(x,y) = h(x)`。
 ///
-/// Naturally this method immediately extends to composing arbitrary homomorphisms,
-/// but we don't need that formalism for now. We are not deriving Eq here because
-/// function pointer comparisons do not seem useful in this context.
+/// 该方法自然可推广到任意 homomorphism 组合，但当前不需要引入完整形式化。
+/// 这里不 derive `Eq`，因为函数指针比较在此上下文中没有实际意义。
 #[derive(Debug, Clone)]
 pub struct LiftHomomorphism<H, LargerDomain>
 where
@@ -72,8 +67,7 @@ where
     pub projection: fn(&LargerDomain) -> H::Domain,
 }
 
-// We only care about the "bases" that are being used to define the homomorphism, so in serializing
-// we ignore `projection` entirely
+// 序列化时只关心定义 homomorphism 的 public bases，因此完全忽略 `projection`。
 impl<H, LargerDomain> CanonicalSerialize for LiftHomomorphism<H, LargerDomain>
 where
     H: Trait,
@@ -91,11 +85,9 @@ where
     }
 }
 
-/// Implements `Homomorphism` for `LiftHomomorphism` by composing
-/// the original homomorphism with the projection.
+/// 通过组合原 homomorphism 与 projection，为 `LiftHomomorphism` 实现 `Homomorphism`。
 ///
-/// That is, applying `LiftHomomorphism` to an input `x` is equivalent to
-/// first computing `projection(x)` and then applying `hom` to the result.
+/// 对输入 `x` 应用 `LiftHomomorphism`，等价于先计算 `projection(x)`，再把结果交给 `hom`。
 impl<H, LargerDomain> Trait for LiftHomomorphism<H, LargerDomain>
 where
     H: Trait,
@@ -114,15 +106,14 @@ where
     }
 }
 
-/// A trait for types that support **entrywise mapping** over their contents.
+/// 支持对内部元素执行 entrywise mapping 的类型 trait。
 ///
-/// Given a value of this type, you can apply a function to each "entry" independently,
-/// producing a new value of the same shape but possibly with a different inner type.
+/// 给定该类型的值，可以独立映射每个 entry，生成形状相同但内部类型可能不同的新值。
 pub trait EntrywiseMap<T>: Sized {
-    /// The resulting type after mapping the inner elements to type `U`.
+    /// 将内部元素映射为 `U` 后的结果类型。
     type Output<U: CanonicalSerialize + CanonicalDeserialize + Clone + Debug + Eq>;
 
-    /// Map each entry with `f`. Default implementation delegates to `try_map` with `Infallible`.
+    /// 用 `f` 映射每个 entry；默认实现委托给错误类型为 `Infallible` 的 `try_map`。
     fn map<U, F>(self, mut f: F) -> Self::Output<U>
     where
         F: FnMut(T) -> U,
@@ -131,7 +122,7 @@ pub trait EntrywiseMap<T>: Sized {
         self.try_map::<U, Infallible, _>(|x| Ok(f(x))).unwrap()
     }
 
-    /// Like `map`, but the closure returns a `Result`; short-circuits on first error.
+    /// 类似 `map`，但闭包返回 `Result`，遇到第一个错误时短路。
     fn try_map<U, E, F>(self, f: F) -> Result<Self::Output<U>, E>
     where
         F: FnMut(T) -> Result<U, E>,
@@ -142,11 +133,12 @@ pub trait EntrywiseMap<T>: Sized {
 // ============================= BEGIN: TRIVIAL SHAPE ============================
 // ===============================================================================
 
-/// A trivial wrapper type for a single value. Should be used to wrap when the codomain of a homomorphism is something like E::G1
+/// 单值的 trivial wrapper。
+/// 当 homomorphism 的 codomain 类似 `E::G1` 这种单个值时，用它统一 shape 接口。
 #[derive(CanonicalSerialize, CanonicalDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TrivialShape<T: CanonicalSerialize + CanonicalDeserialize + Clone + Debug + Eq>(pub T);
 
-/// Implements `EntrywiseMap` for `TrivialShape`, mapping the inner value.
+/// 为 `TrivialShape` 实现 `EntrywiseMap`，只映射内部单个值。
 impl<T: CanonicalSerialize + CanonicalDeserialize + Clone + Debug + Eq> EntrywiseMap<T>
     for TrivialShape<T>
 {
@@ -162,7 +154,7 @@ impl<T: CanonicalSerialize + CanonicalDeserialize + Clone + Debug + Eq> Entrywis
     }
 }
 
-/// Implements `IntoIterator` for `TrivialShape`, producing a single-element iterator.
+/// 为 `TrivialShape` 实现 `IntoIterator`，产生单元素 iterator。
 impl<T: CanonicalSerialize + CanonicalDeserialize + Clone + Debug + Eq> IntoIterator
     for TrivialShape<T>
 {
@@ -178,8 +170,8 @@ impl<T: CanonicalSerialize + CanonicalDeserialize + Clone + Debug + Eq> IntoIter
 // ============================= END: TRIVIAL SHAPE ==============================
 // ===============================================================================
 
-/// Builds a domain-separation tag for a composite homomorphism by prefixing each
-/// sub-DST with its length (big-endian), so e.g. `[a|b]` and `[ab|]` do not collide.
+/// 为 composite homomorphism 构造 domain-separation tag。
+/// 每个子 DST 前都会写入 big-endian 长度，避免 `[a|b]` 与 `[ab|]` 这类拼接歧义碰撞。
 #[inline]
 pub fn domain_separate_dsts(prefix: &[u8], parts: &[Vec<u8>], suffix: &[u8]) -> Vec<u8> {
     let mut out = Vec::from(prefix);

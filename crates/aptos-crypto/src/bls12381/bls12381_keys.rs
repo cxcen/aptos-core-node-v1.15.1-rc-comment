@@ -1,24 +1,20 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides APIs for private keys and public keys used in Boneh-Lynn-Shacham (BLS)
-//! aggregate signatures (including individual signatures and multisignatures) implemented on top of
-//! Barreto-Lynn-Scott BLS12-381 elliptic curves (<https://github.com/supranational/blst>).
+//! 该模块提供 Boneh-Lynn-Shacham (BLS) aggregate signatures 使用的 private key 和
+//! public key API（包括 individual signatures 和 multisignatures），底层基于
+//! Barreto-Lynn-Scott BLS12-381 elliptic curves (<https://github.com/supranational/blst>)。
 //!
-//! The `PublicKey` struct is used to represent both the public key of an individual signer
-//! as well as the aggregate public key of several signers. Before passing this struct as an
-//! argument, the caller should *always* verify its proof-of-possession (PoP) via
-//! `ProofOfPossession::verify`.
+//! `PublicKey` 结构既表示单个 signer 的 public key，也表示多个 signer 的 aggregate public key。
+//! 在把该结构作为参数传入前，调用方应当*始终*通过 `ProofOfPossession::verify` 验证它的
+//! proof-of-possession (PoP)。
 //!
-//! The `PublicKey::aggregate` API assumes the caller has already verified
-//! proofs-of-possession for all the given public keys and therefore all public keys are valid,
-//! prime-order subgroup elements.
+//! `PublicKey::aggregate` API 假设调用方已经验证所有给定 public key 的 proofs-of-possession，
+//! 因而这些 public key 都是有效的 prime-order subgroup 元素。
 //!
-//! In general, with the exception of `ProofOfPossession::verify` no library function should
-//! be given a public key as argument without first verifying that public key's PoP. Note that
-//! for aggregate public keys obtained via `PublicKey::aggregate` there is no PoP to verify, but
-//! the security assumption will be that all public keys given as input to this function have had
-//! their PoPs verified.
+//! 通常，除 `ProofOfPossession::verify` 外，不应在未先验证 public key 的 PoP 时把它传给任何
+//! 库函数。注意，通过 `PublicKey::aggregate` 得到的 aggregate public key 没有可验证的 PoP；
+//! 它的安全假设是输入给该函数的所有 public key 都已经验证过 PoP。
 
 use crate::{
     bls12381, bls12381::DST_BLS_SIG_IN_G2_WITH_POP, hash::CryptoHash, signing_message, traits,
@@ -31,15 +27,15 @@ use serde::Serialize;
 use std::{convert::TryFrom, fmt};
 
 #[derive(Clone, Eq, SerializeKey, DeserializeKey)]
-/// A BLS12381 public key
+/// BLS12381 public key。
 pub struct PublicKey {
     pub(crate) pubkey: blst::min_pk::PublicKey,
-    // NOTE: In order to minimize the size of this struct, we do not keep the PoP here.
-    // One reason for this is these PKs are stored in the root of the Merkle accumulator.
+    // NOTE: 为了尽量缩小该结构体大小，这里不保存 PoP。
+    // 原因之一是这些 PK 会存储在 Merkle accumulator 的根中。
 }
 
 #[derive(SerializeKey, DeserializeKey, SilentDebug, SilentDisplay)]
-/// A BLS12381 private key
+/// BLS12381 private key。
 pub struct PrivateKey {
     pub(crate) privkey: blst::min_pk::SecretKey,
 }
@@ -49,34 +45,34 @@ pub struct PrivateKey {
 //////////////////////////////////////////////////////
 
 impl PublicKey {
-    /// The length of a serialized PublicKey struct.
-    // NOTE: We have to hardcode this here because there is no library-defined constant.
+    /// 序列化后的 PublicKey 结构长度。
+    // NOTE: 这里必须硬编码，因为库没有定义对应常量。
     pub const LENGTH: usize = 48;
 
-    /// Serialize a PublicKey.
+    /// 序列化 PublicKey。
     pub fn to_bytes(&self) -> [u8; Self::LENGTH] {
         self.pubkey.to_bytes()
     }
 
-    /// Subgroup-checks the public key (i.e., verifies the public key is an element of the prime-order
-    /// subgroup and it is not the identity element).
+    /// 对 public key 执行 subgroup-check（即验证 public key 是 prime-order subgroup 的元素，
+    /// 且不是 identity element）。
     ///
-    /// WARNING: Subgroup-checking is done implicitly when verifying the proof-of-possession (PoP) for
-    /// this public key  in `ProofOfPossession::verify`, so this function should not be called
-    /// separately for most use-cases. We leave it here just in case.
+    /// WARNING: `ProofOfPossession::verify` 验证该 public key 的 proof-of-possession (PoP) 时
+    /// 会隐式执行 subgroup-check，因此大多数用例不应单独调用本函数。这里保留它是为了应对
+    /// 需要手动检查的场景。
     pub fn subgroup_check(&self) -> Result<()> {
         self.pubkey.validate().map_err(|e| anyhow!("{:?}", e))
     }
 
-    /// Aggregates the public keys of several signers into an aggregate public key, which can be later
-    /// used to verify a multisig aggregated from those signers.
+    /// 将多个 signer 的 public key 聚合成 aggregate public key，之后可用于验证这些 signer
+    /// 聚合得到的 multisig。
     ///
-    /// WARNING: This function assumes all public keys have had their proofs-of-possession verified
-    /// and have thus been group-checked.
+    /// WARNING: 本函数假设所有 public key 都已经验证过 proofs-of-possession，因此也已经完成
+    /// group-check。
     pub fn aggregate(pubkeys: Vec<&Self>) -> Result<PublicKey> {
         let blst_pubkeys: Vec<_> = pubkeys.iter().map(|pk| &pk.pubkey).collect();
 
-        // CRYPTONOTE(Alin): We assume the PKs have had their PoPs verified and thus have also been subgroup-checked
+        // CRYPTONOTE(Alin): 这里假设 PK 已经验证过 PoP，因此也已经完成 subgroup-check。
         let aggpk = blst::min_pk::AggregatePublicKey::aggregate(&blst_pubkeys[..], false)
             .map_err(|e| anyhow!("{:?}", e))?;
 
@@ -87,11 +83,11 @@ impl PublicKey {
 }
 
 impl PrivateKey {
-    /// The length of a serialized PrivateKey struct.
-    // NOTE: We have to hardcode this here because there is no library-defined constant
+    /// 序列化后的 PrivateKey 结构长度。
+    // NOTE: 这里必须硬编码，因为库没有定义对应常量。
     pub const LENGTH: usize = 32;
 
-    /// Serialize a PrivateKey.
+    /// 序列化 PrivateKey。
     pub fn to_bytes(&self) -> [u8; Self::LENGTH] {
         self.privkey.to_bytes()
     }
@@ -145,7 +141,7 @@ impl Length for PrivateKey {
 impl TryFrom<&[u8]> for PrivateKey {
     type Error = CryptoMaterialError;
 
-    /// Deserializes a PrivateKey from a sequence of bytes.
+    /// 从字节序列反序列化 PrivateKey。
     fn try_from(bytes: &[u8]) -> std::result::Result<Self, CryptoMaterialError> {
         Ok(Self {
             privkey: blst::min_pk::SecretKey::from_bytes(bytes)
@@ -159,9 +155,9 @@ impl Uniform for PrivateKey {
     where
         R: ::rand::RngCore + ::rand::CryptoRng,
     {
-        // CRYPTONOTE(Alin): This "initial key material (IKM)" is the randomness used inside key_gen
-        // below to pseudo-randomly derive the secret key via an HKDF
-        // (see <https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature#section-2.3>)
+        // CRYPTONOTE(Alin): 这个 "initial key material (IKM)" 是下面 key_gen 内部使用的随机性，
+        // 用于通过 HKDF 伪随机派生 secret key
+        // （见 <https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature#section-2.3>）。
         let mut ikm = [0u8; 32];
         rng.fill_bytes(&mut ikm);
         let privkey =
@@ -227,18 +223,19 @@ impl Length for PublicKey {
 impl TryFrom<&[u8]> for PublicKey {
     type Error = CryptoMaterialError;
 
-    /// Deserializes a PublicKey from a sequence of bytes.
+    /// 从字节序列反序列化 PublicKey。
     ///
-    /// WARNING: Does NOT subgroup-check the public key! Instead, the caller is responsible for
-    /// verifying the public key's proof-of-possession (PoP) via `ProofOfPossession::verify`,
-    /// which implicitly subgroup-checks the public key.
+    /// WARNING: 不会对 public key 执行 subgroup-check！调用方负责通过
+    /// `ProofOfPossession::verify` 验证该 public key 的 proof-of-possession (PoP)，
+    /// 该验证会隐式执行 subgroup-check。
     ///
-    /// NOTE: This function will only check that the PK is a point on the curve:
-    ///  - `blst::min_pk::PublicKey::from_bytes(bytes)` calls `blst::min_pk::PublicKey::deserialize(bytes)`,
-    ///    which calls `$pk_deser` in <https://github.com/supranational/blst/blob/711e1eec747772e8cae15d4a1885dd30a32048a4/bindings/rust/src/lib.rs#L734>,
-    ///    which is mapped to `blst_p1_deserialize` in <https://github.com/supranational/blst/blob/711e1eec747772e8cae15d4a1885dd30a32048a4/bindings/rust/src/lib.rs#L1652>
-    ///  - `blst_p1_deserialize` eventually calls `POINTonE1_Deserialize_BE`, which checks
-    ///    the point is on the curve: <https://github.com/supranational/blst/blob/711e1eec747772e8cae15d4a1885dd30a32048a4/src/e1.c#L296>
+    /// NOTE: 本函数只会检查 PK 是曲线上的点：
+    ///  - `blst::min_pk::PublicKey::from_bytes(bytes)` 调用 `blst::min_pk::PublicKey::deserialize(bytes)`，
+    ///    后者调用 <https://github.com/supranational/blst/blob/711e1eec747772e8cae15d4a1885dd30a32048a4/bindings/rust/src/lib.rs#L734>
+    ///    中的 `$pk_deser`，再映射到 <https://github.com/supranational/blst/blob/711e1eec747772e8cae15d4a1885dd30a32048a4/bindings/rust/src/lib.rs#L1652>
+    ///    中的 `blst_p1_deserialize`
+    ///  - `blst_p1_deserialize` 最终调用 `POINTonE1_Deserialize_BE`，它检查该点是否在曲线上：
+    ///    <https://github.com/supranational/blst/blob/711e1eec747772e8cae15d4a1885dd30a32048a4/src/e1.c#L296>
     fn try_from(bytes: &[u8]) -> std::result::Result<Self, CryptoMaterialError> {
         Ok(Self {
             pubkey: blst::min_pk::PublicKey::from_bytes(bytes)
@@ -254,7 +251,7 @@ impl std::hash::Hash for PublicKey {
     }
 }
 
-// PartialEq trait implementation is required by the std::hash::Hash trait implementation above
+// 上面的 std::hash::Hash trait 实现需要 PartialEq trait 实现。
 impl PartialEq for PublicKey {
     fn eq(&self, other: &Self) -> bool {
         self.to_bytes()[..] == other.to_bytes()[..]

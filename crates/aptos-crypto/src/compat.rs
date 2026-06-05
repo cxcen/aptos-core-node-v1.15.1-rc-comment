@@ -1,8 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Wrapper structs for types that need [RustCrypto](https://github.com/RustCrypto)
-//! traits implemented.
+//! 为需要实现 [RustCrypto](https://github.com/RustCrypto) trait 的类型提供 wrapper 结构。
 
 use digest::{
     consts::{U136, U32},
@@ -11,14 +10,13 @@ use digest::{
 };
 use tiny_keccak::{Hasher, Sha3};
 
-/// A wrapper for [`tiny_keccak::Sha3::v256`] that
-/// implements RustCrypto [`digest`] traits [`BlockInput`], [`Update`], [`Reset`],
-/// and [`FixedOutput`]. Consequently, this wrapper can be used in RustCrypto
-/// APIs that require a hash function (usually something that impls [`Digest`]).
+/// [`tiny_keccak::Sha3::v256`] 的 wrapper，实现 RustCrypto [`digest`] trait
+/// [`BlockInput`]、[`Update`]、[`Reset`] 和 [`FixedOutput`]。因此，该 wrapper 可用于
+/// 需要 hash 函数的 RustCrypto API（通常要求实现 [`Digest`]）。
 #[derive(Clone)]
 pub struct Sha3_256(Sha3);
 
-// ensure that we impl all of the sub-traits required for the Digest trait alias
+// 确保实现 Digest trait alias 所需的全部子 trait。
 static_assertions::assert_impl_all!(Sha3_256: Digest);
 
 impl Default for Sha3_256 {

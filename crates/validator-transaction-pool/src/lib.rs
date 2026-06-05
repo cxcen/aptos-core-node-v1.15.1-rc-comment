@@ -53,8 +53,11 @@ impl Default for VTxnPoolState {
     }
 }
 impl VTxnPoolState {
-    /// Append a txn to the pool.
-    /// Return a txn guard that allows you to later delete the txn from the pool.
+    /// 向工具层 validator transaction pool 追加一笔交易。
+    ///
+    /// 返回的 `TxnGuard` 持有删除权限，调用方可以通过丢弃 guard 在 epoch 切换或
+    /// 上游状态失效时清理交易。这个结构只服务 validator transaction 的轻量排队，
+    /// 不是生产 mempool 的替代实现，也不承担 gossip、准入或重放保护。
     pub fn put(
         &self,
         topic: Topic,
@@ -108,25 +111,28 @@ struct PoolItem {
     pull_notification_tx: Option<aptos_channel::Sender<(), Arc<ValidatorTransaction>>>,
 }
 
-/// PoolState invariants.
-/// `(seq_num=i, topic=T)` exists in `txn_queue` if and only if it exists in `seq_nums_by_topic`.
+/// `PoolStateInner` 的内部不变量。
+///
+/// 当且仅当 `(seq_num=i, topic=T)` 同时存在于 `txn_queue` 和
+/// `seq_nums_by_topic` 中时，该交易才被视为仍在池内；同一 `Topic` 只保留最新一笔。
 #[derive(Default)]
 pub struct PoolStateInner {
-    /// Incremented every time a txn is pushed in. The txn gets the old value as its sequence number.
+    /// 每次 `put` 时递增，交易使用递增前的值作为本地入队顺序号。
     next_seq_num: u64,
 
-    /// Track Topic -> seq_num mapping.
-    /// We allow only 1 txn per topic and this index helps find the old txn when adding a new one for the same topic.
+    /// 维护 `Topic -> seq_num` 索引。
+    ///
+    /// 池内每个 `Topic` 只允许一笔交易；同主题新交易进入时通过该索引找到旧交易并移除。
     seq_nums_by_topic: HashMap<Topic, u64>,
 
-    /// Txns ordered by their sequence numbers (i.e. time they entered the pool).
+    /// 按本地顺序号排序的交易队列，顺序号近似表示进入该轻量池的时间。
     txn_queue: BTreeMap<u64, PoolItem>,
 }
 
-/// Returned for `txn` when you call `PoolState::put(txn, ...)`.
-/// If this is dropped, `txn` will be deleted from the pool (if it has not been).
+/// `PoolState::put(txn, ...)` 返回的生命周期 guard。
 ///
-/// This allows the pool to be emptied on epoch boundaries.
+/// 如果 guard 被丢弃且交易尚未被替换，交易会从池中删除。调用方可用它在 epoch 边界
+/// 或组件关闭时批量清空本地 validator transaction pool。
 #[derive(Clone)]
 pub struct TxnGuard {
     pool: Arc<Mutex<PoolStateInner>>,
@@ -159,9 +165,10 @@ impl PoolStateInner {
         let mut ret = vec![];
         let mut seq_num_lower_bound = 0;
 
-        // Check deadline at the end of every iteration to ensure validator txns get a chance no matter what current proposal delay is.
+        // 在每轮末尾检查 deadline，确保即便当前 proposal 延迟很小，也至少给
+        // validator transaction 一次按 quota 被选中的机会。
         while max_items >= 1 && max_bytes >= 1 {
-            // Find the seq_num of the first txn that satisfies the quota.
+            // 找到第一笔未被过滤且仍满足 item/bytes quota 的交易顺序号。
             if let Some(seq_num) = self
                 .txn_queue
                 .range(seq_num_lower_bound..)
@@ -172,8 +179,7 @@ impl PoolStateInner {
                 .map(|(seq_num, _)| *seq_num)
                 .next()
             {
-                // Update the quota usage.
-                // Send the pull notification if requested.
+                // 扣减 quota，并在调用方请求时发送 pull notification。
                 let PoolItem {
                     txn,
                     pull_notification_tx,

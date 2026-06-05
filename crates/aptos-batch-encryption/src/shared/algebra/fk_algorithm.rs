@@ -18,10 +18,10 @@ use serde::{
 };
 use std::{fmt, marker::PhantomData, ops::Mul};
 
-/// To efficiently evaluate a Circulant matrix of size `n x n` over an input,
-/// a FFT-friendly subset of a field of size `n` is required. This struct
-/// represents that subset. Following the terminology in Arkworks, we call this
-/// subset a "domain".
+/// 用于高效求值 `n x n` circulant matrix 的 FFT domain。
+///
+/// 对 circulant matrix 做快速求值时，需要大小为 `n` 的 FFT-friendly field 子集；沿用
+/// Arkworks 术语，这里称为 domain。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CirculantDomain<F: FftField> {
     #[serde(
@@ -54,8 +54,7 @@ impl<F: FftField, T: DomainCoeff<F> + CanonicalSerialize + CanonicalDeserialize>
 }
 
 impl<F: FftField> CirculantDomain<F> {
-    /// Create a new CirculantDomain of the specified `dimension`, which supports
-    /// evaluating circulants of size `dimension x dimension`.
+    /// 创建支持 `dimension x dimension` circulant matrix 求值的 `CirculantDomain`。
     pub fn new(dimension: usize) -> Option<Self> {
         Some(Self {
             fft_domain: Radix2EvaluationDomain::new(dimension)?,
@@ -66,10 +65,9 @@ impl<F: FftField> CirculantDomain<F> {
         self.fft_domain.size()
     }
 
-    /// Evaluate a circulant matrix given by the vector `circulant`, on an input
-    /// `input`.
+    /// 在输入 `input` 上求值由向量 `circulant` 表示的 circulant matrix。
     ///
-    /// A circulant matrix
+    /// circulant matrix
     /// ```txt
     /// ┌       ┐
     /// │ a c b │
@@ -77,21 +75,18 @@ impl<F: FftField> CirculantDomain<F> {
     /// │ c b a │
     /// └       ┘
     /// ```
-    /// is represented by a vector
+    /// 表示为向量
     /// ```txt
     /// ┌       ┐
     /// │ a b c │
     /// └       ┘
     /// ```
     ///
-    /// The circulant matrix `C` can be thought of as a polynomial `C(X) = a + bX + cX^2`. Consider
-    /// some input vector `v = [v_0, v_1, v_2]^T`, which can also be thought of as representing
-    /// a polynomial $v(X) = v_0 + v_1 X + v_2 X^2`. The evaluation `Cx` of `C` on input `x` is the
-    /// same as computing the convolution (i.e. multiplication in $F[X]/(X^n - 1)$) of the two
-    /// polynomials `C(X)` and `v(X)`. Convolution of two polynomials can be computed by
-    /// elementwise multiplication in the evaluation domain. Thus, we can compute `Cx` by moving
-    /// `C` and `x` to the eval domain via FFT, multiplying elementwise, and then using iFFT to
-    /// move back to the coefficient domain.
+    /// 可把 circulant matrix `C` 看成多项式 `C(X) = a + bX + cX^2`。输入向量
+    /// `v = [v_0, v_1, v_2]^T` 也可看成多项式 `v(X) = v_0 + v_1 X + v_2 X^2`。在
+    /// `v` 上求值 `C` 等价于在 `F[X]/(X^n - 1)` 中计算两个多项式的 convolution。该
+    /// convolution 可通过 evaluation domain 中的逐点乘法完成，因此流程是 FFT 到 eval
+    /// domain、逐点相乘，再 iFFT 回 coefficient domain。
     pub fn eval<T: DomainCoeff<F> + CanonicalSerialize + CanonicalDeserialize>(
         &self,
         circulant: &[F],
@@ -104,10 +99,9 @@ impl<F: FftField> CirculantDomain<F> {
         self.eval_prepared(circulant, &prepared_input)
     }
 
-    /// One of the steps of efficient circulant matrix evaluation is an FFT on the input. Assuming you
-    /// are going to evaluate multiple circulant matrices on the same input, it makes sense to do
-    /// this step ahead of time. This function does this input preparation, taking an input vector
-    /// `input` and outputting a [`PreparedInput`] which stores the result of this FFT.
+    /// 对输入预先执行 FFT，生成可复用的 [`PreparedInput`]。
+    ///
+    /// 如果多个 circulant matrix 要在同一输入上求值，提前完成这一步可以避免重复 FFT。
     pub fn prepare_input<T: DomainCoeff<F> + CanonicalSerialize + CanonicalDeserialize>(
         &self,
         input: &[T],
@@ -116,8 +110,7 @@ impl<F: FftField> CirculantDomain<F> {
         PreparedInput::new(y)
     }
 
-    /// Evaluate a circulant matrix given by the vector `circulant`, on a prepared input
-    /// `prepared_input`.
+    /// 在已经预处理的输入 `prepared_input` 上求值由 `circulant` 表示的 circulant matrix。
     pub fn eval_prepared<T: DomainCoeff<F> + CanonicalSerialize + CanonicalDeserialize>(
         &self,
         circulant: &[F],
@@ -128,11 +121,9 @@ impl<F: FftField> CirculantDomain<F> {
 
         let v = self.fft_domain.fft(circulant);
 
-        // Hadamard product of y and v
-        // Would like to write
+        // y 和 v 的 Hadamard product。理想写法是
         // let u : Vec<T> = zip(y, v).map(|(yi, vi)| yi * vi).collect();
-        // but looks like DomainCoeff only is required to implement MulAssign<F> and not Mul<F>...
-        // so have to do something uglier:
+        // 但 DomainCoeff 只要求实现 MulAssign<F>，不要求 Mul<F>，因此这里就地乘。
         let mut u: Vec<T> = prepared_input.y.clone();
         u.par_iter_mut().zip(v.par_iter()).for_each(|(u, v)| {
             *u *= *v;
@@ -142,10 +133,10 @@ impl<F: FftField> CirculantDomain<F> {
     }
 }
 
-/// To efficiently evaluate a Toeplitz matrix of size `n x n` over an input,
-/// a FFT-friendly subset of a field of size `2 * n` is required. This struct
-/// represents that subset. Following the terminology in Arkworks, we call this
-/// subset a "domain".
+/// 用于高效求值 `n x n` Toeplitz matrix 的 FFT domain。
+///
+/// Toeplitz matrix 会被嵌入到大小 `2 * n` 的 circulant matrix 中，因此需要相应大小的
+/// FFT-friendly field 子集。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound(serialize = "", deserialize = ""))]
 pub struct ToeplitzDomain<F: FftField + Sized> {
@@ -153,8 +144,7 @@ pub struct ToeplitzDomain<F: FftField + Sized> {
 }
 
 impl<F: FftField + Sized> ToeplitzDomain<F> {
-    /// dimension is `n` where Toeplitz matrix is size `n x n`, and thus the vector
-    /// representation of the matrix is of size `2*n - 1`.
+    /// `dimension` 是 Toeplitz matrix 的 `n`，因此矩阵的向量表示长度为 `2*n - 1`。
     pub fn new(dimension: usize) -> Option<Self> {
         Some(Self {
             circulant_domain: CirculantDomain::new(2 * dimension)?,
@@ -165,10 +155,11 @@ impl<F: FftField + Sized> ToeplitzDomain<F> {
         self.circulant_domain.dimension() / 2
     }
 
-    /// Convert a Toeplitz matrix `T` into a corresponding circulant matrix
-    /// `C` such that `Tx = C[x 0^dimension]^T`.
+    /// 将 Toeplitz matrix `T` 转换为对应的 circulant matrix `C`。
     ///
-    /// A Toeplitz matrix
+    /// 转换保持 `Tx = C[x 0^dimension]^T`，其中输入尾部补 `dimension` 个零。
+    ///
+    /// Toeplitz matrix
     /// ```txt
     /// ┌       ┐
     /// │ c b a │
@@ -176,14 +167,13 @@ impl<F: FftField + Sized> ToeplitzDomain<F> {
     /// │ e d c │
     /// └       ┘
     /// ```
-    /// is represented by a vector
+    /// 表示为向量
     /// ```txt
     /// ┌           ┐
     /// │ a b c d e │
     /// └           ┘
     /// ```
-    /// and is converted into a circulant matrix of twice
-    /// the dimension:
+    /// 并转换为两倍 dimension 的 circulant matrix：
     /// ```txt
     /// ┌              ┐
     /// │ c b a  c e d │
@@ -195,13 +185,13 @@ impl<F: FftField + Sized> ToeplitzDomain<F> {
     /// │ b a c  e d c │
     /// └              ┘
     /// ```
-    /// which is represented by a vector
+    /// 该 circulant matrix 表示为向量
     /// ```txt
     /// ┌             ┐
     /// │ c d e c a b │
     /// └             ┘
     /// ```
-    /// and where the evaluation identity above holds. Why this is true is explained in
+    /// 上述求值等式在该表示下成立。推导见
     /// [https://alinush.github.io/2020/03/19/multiplying-a-vector-by-a-toeplitz-matrix.html#multiplying-a-toeplitz-matrix-by-a-vector](https://alinush.github.io/2020/03/19/multiplying-a-vector-by-a-toeplitz-matrix.html#multiplying-a-toeplitz-matrix-by-a-vector).
     pub fn toeplitz_to_circulant(&self, toeplitz: &[F]) -> Vec<F> {
         assert_eq!(toeplitz.len() + 1, self.circulant_domain.dimension());
@@ -222,12 +212,10 @@ impl<F: FftField + Sized> ToeplitzDomain<F> {
         circulant
     }
 
-    /// Evaluate a Toeplitz matrix given by the vector `toeplitz`, on an input
-    /// `input`.
+    /// 在输入 `input` 上求值由向量 `toeplitz` 表示的 Toeplitz matrix。
     ///
-    /// This is done efficiently by first converting the Toeplitz matrix to a circulant matrix
-    /// in a way that preserves evaluation (see [`Self::toeplitz_to_circulant()`]), and then by
-    /// evaluating the circulant matrix efficiently using [`CirculantDomain::eval()`].
+    /// 实现会先通过 [`Self::toeplitz_to_circulant()`] 转成保持求值结果的 circulant matrix，
+    /// 再使用 [`CirculantDomain::eval()`] 高效求值。
     pub fn eval<T: DomainCoeff<F> + CanonicalSerialize + CanonicalDeserialize>(
         &self,
         toeplitz: &[F],
@@ -241,7 +229,7 @@ impl<F: FftField + Sized> ToeplitzDomain<F> {
         self.eval_prepared(toeplitz, &prepared_input)
     }
 
-    /// Prepare an input `input` in a similar way to [`CirculantDomain::prepare_input`].
+    /// 以类似 [`CirculantDomain::prepare_input`] 的方式预处理输入 `input`。
     pub fn prepare_input<T: DomainCoeff<F> + CanonicalSerialize + CanonicalDeserialize>(
         &self,
         input: &[T],
@@ -254,8 +242,7 @@ impl<F: FftField + Sized> ToeplitzDomain<F> {
         self.circulant_domain.prepare_input(&expanded_input)
     }
 
-    /// Evaluate a Toeplitz matrix given by the vector `toeplitz`, on a prepared input
-    /// `prepared_input`.
+    /// 在已经预处理的输入 `prepared_input` 上求值由 `toeplitz` 表示的 Toeplitz matrix。
     pub fn eval_prepared<T: DomainCoeff<F> + CanonicalSerialize + CanonicalDeserialize>(
         &self,
         toeplitz: &[F],
@@ -273,8 +260,10 @@ impl<F: FftField + Sized> ToeplitzDomain<F> {
     }
 }
 
-/// Encapsulates the [`ToeplitzDomain`] and a FFT evaluation domain required for running the FK
-/// algorithm.
+/// 运行 FK algorithm 所需的 [`ToeplitzDomain`]、FFT evaluation domain 和预处理输入。
+///
+/// 该结构服务于 KZG eval proof 生成；调用方必须保证 `tau_powers` 与 `DigestKey` 的 round
+/// 维度一致。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FKDomain<F: FftField, T: DomainCoeff<F> + CanonicalSerialize + CanonicalDeserialize> {
     pub toeplitz_domain: ToeplitzDomain<F>,
@@ -317,9 +306,10 @@ impl<
         })
     }
 
-    /// Compute the corresponding Toeplitz matrix for a polynomial `f`, as explained here:
+    /// 为多项式 `f` 计算对应 Toeplitz matrix，推导见：
     /// [https://alinush.github.io/feist-khovratovich#computing-the-h_j--gh_jtau-commitments](https://alinush.github.io/feist-khovratovich#computing-the-h_j--gh_jtau-commitments)
-    /// TODO explain this diagram
+    ///
+    /// 下图展示 `H_j(X)` 系列多项式如何由 `f` 的系数组成 Toeplitz 线性变换。
     /// ```txt
     /// [        ]     [            ]   [  ]
     /// [ H (X)  ]     [ f   f   f  ]   [ 2]
@@ -349,20 +339,19 @@ impl<
             F::zero(),
             self.toeplitz_domain.dimension() + 1 - f.len(),
         ));
-        // f.len() = (degree of f) + 1. Degree of f should be equal to the toeplitz domain
-        // dimension.
+        // f.len() = degree(f) + 1；这里要求 degree(f) 等于 toeplitz domain dimension。
         debug_assert_eq!(self.toeplitz_domain.dimension(), f.len() - 1);
 
         self.toeplitz_domain.eval_prepared(
             &self.toeplitz_for_poly(&f),
-            // The Toeplitz matrix is only evaluated on the powers up to max_poly_degree - 1,
-            // since the H_j(X) polynomials have degree at most that
+            // Toeplitz matrix 只需要在最高 max_poly_degree - 1 的 powers 上求值，因为
+            // `H_j(X)` 多项式的 degree 至多如此。
             &self.prepared_toeplitz_inputs[round],
         )
     }
 
-    /// Compute the evaluation proofs for a KZG commitment of a polynomial `f`, committed to under
-    /// `tau_powers`, on the FFT domain encapsulated by this [`FKDomain`].
+    /// 在该 [`FKDomain`] 封装的 FFT domain 上，为多项式 `f` 的 KZG commitment 计算
+    /// roots-of-unity 位置的 eval proof。
     pub fn eval_proofs_at_roots_of_unity(&self, f: &[F], round: usize) -> Vec<T> {
         let h_term_commitments = self.compute_h_term_commitments(f, round);
         self.fft_domain.fft(&h_term_commitments)
@@ -567,8 +556,7 @@ mod tests {
 
     #[test]
     fn compute_eval_proofs_at_roots_of_unity() {
-        // TODO right now the only supported (max) polynomial degrees are powers of 2. Maybe I should change
-        // that for better usability?
+        // TODO: 当前只支持 2 的幂作为最大多项式 degree；之后可放宽以提升易用性。
         for poly_degree_exp in 1..4 {
             let poly_degree = 2usize.pow(poly_degree_exp);
             let mut rng = thread_rng();

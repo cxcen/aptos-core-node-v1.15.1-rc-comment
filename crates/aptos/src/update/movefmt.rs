@@ -21,30 +21,28 @@ const FORMATTER_EXE: &str = "movefmt.exe";
 #[cfg(not(target_os = "windows"))]
 const FORMATTER_EXE: &str = "movefmt";
 
-/// Update Movefmt, the tool used for formatting Move code.
+/// 更新 Movefmt，即用于格式化 Move 代码的工具。
 #[derive(Debug, Parser)]
 pub struct FormatterUpdateTool {
-    /// The owner of the repo to download the binary from.
+    /// 下载 binary 所用 repo 的 owner。
     #[clap(long, default_value = "movebit")]
     repo_owner: String,
 
-    /// The name of the repo to download the binary from.
+    /// 下载 binary 所用 repo 的名称。
     #[clap(long, default_value = "movefmt")]
     repo_name: String,
 
-    /// The version to install, e.g. 1.0.1. Use with caution, the default value is a
-    /// version that is tested for compatibility with the version of the CLI you are
-    /// using.
+    /// 要安装的版本，例如 1.0.1。请谨慎使用；默认值是已测试为兼容当前
+    /// 当前 CLI 版本的版本。
     #[clap(long, default_value = TARGET_FORMATTER_VERSION)]
     target_version: String,
 
-    /// Where to install the binary. Make sure this directory is on your PATH. If not
-    /// given we will put it in a standard location for your OS that the CLI will use
-    /// later when the tool is required.
+    /// 该 binary 的安装位置。请确保该目录位于 PATH 中。
+    /// 若未提供，则放入当前 OS 的标准位置，供 CLI 后续需要该工具时使用。
     #[clap(long)]
     install_dir: Option<PathBuf>,
 
-    /// If set, it will check if there are updates for the tool, but not actually update
+    /// 如果设置，则只检查该工具是否有更新，不实际更新
     #[clap(long, default_value_t = false)]
     check: bool,
 
@@ -71,9 +69,9 @@ impl BinaryUpdater for FormatterUpdateTool {
         "movefmt".to_string()
     }
 
-    /// Return information about whether an update is required.
+    /// 返回是否需要更新的信息。
     fn get_update_info(&self) -> Result<UpdateRequiredInfo> {
-        // Get the current version, if any.
+        // 获取当前版本（如果存在）。
         let fmt_path = get_movefmt_path();
         let current_version = match fmt_path {
             Ok(path) => {

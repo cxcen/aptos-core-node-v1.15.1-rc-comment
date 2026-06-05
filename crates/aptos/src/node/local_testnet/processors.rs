@@ -29,13 +29,12 @@ use tracing::info;
 
 static RUN_MIGRATIONS_ONCE: OnceCell<bool> = OnceCell::const_new();
 
-/// This struct is used to parse the command line arguments for the processors.
+/// 解析 localnet processors 相关命令行参数。
 #[derive(Debug, Parser)]
 pub struct ProcessorArgs {
-    /// The value of this flag determines which processors we will run if
-    /// --with-indexer-api is set. Note that some processors are not supported in the
-    /// localnet (e.g. ANS). If you try to set those an error will be thrown
-    /// immediately.
+    /// 设置 `--with-indexer-api` 时要运行的 processors 列表。
+    ///
+    /// 部分 processors（例如 ANS）不支持 localnet；若指定这些 processors，会立即报错。
     #[clap(
         long,
         value_enum,
@@ -99,7 +98,7 @@ impl ProcessorManager {
         Ok(manager)
     }
 
-    /// This function returns many new ProcessorManagers, one for each processor.
+    /// 为每个 processor 创建一个 ProcessorManager。
     pub fn many_new(
         args: &RunLocalnet,
         prerequisite_health_checkers: HashSet<HealthChecker>,
@@ -121,7 +120,7 @@ impl ProcessorManager {
         Ok(managers)
     }
 
-    /// Create the necessary tables in the DB for the processors to work.
+    /// 为 processors 创建运行所需的数据库表。
     async fn run_migrations(&self) -> Result<()> {
         let connection_string = match &self.config.db_config {
             DbConfig::PostgresConfig(postgres_config) => postgres_config.connection_string.clone(),
@@ -131,8 +130,8 @@ impl ProcessorManager {
         };
 
         tokio::task::spawn_blocking(move || {
-            // This lets us use the connection like a normal diesel connection. See more:
-            // https://docs.rs/diesel-async/latest/diesel_async/async_connection_wrapper/type.AsyncConnectionWrapper.html
+            // 该 wrapper 允许把 async connection 当作普通 diesel connection 使用。
+            // 参考：https://docs.rs/diesel-async/latest/diesel_async/async_connection_wrapper/type.AsyncConnectionWrapper.html
             let mut conn: AsyncConnectionWrapper<AsyncPgConnection> =
                 AsyncConnectionWrapper::establish(&connection_string).with_context(|| {
                     format!("Failed to connect to postgres at {}", connection_string)
@@ -169,17 +168,13 @@ impl ServiceManager for ProcessorManager {
     }
 
     async fn run_service(self: Box<Self>) -> Result<()> {
-        // By default, when a processor starts up (specifically in Worker.run) it runs
-        // any pending migrations. Unfortunately, if you start multiple processors at
-        // the same time, they can sometimes clash with errors like this:
+        // 默认情况下，processor 启动时（具体在 Worker.run 中）会运行 pending migrations。
+        // 多个 processors 同时启动时可能发生迁移冲突，例如：
         //
         // https://stackoverflow.com/q/54351783/3846032
         //
-        // To fix this, we run the migrations ourselves here in the CLI first. We use
-        // OnceCell to make sure we only run the migration once. When all the processor
-        // ServiceManagers reach this point, one of them will run the code and the rest
-        // will wait. Doing it at this point in the code is safer than relying on
-        // coordiation outside of this manager.
+        // 为避免冲突，CLI 在此处先自行运行 migrations。OnceCell 确保迁移只运行一次；
+        // 所有 ProcessorManager 到达这里时，只有一个会执行，其余等待。这样比依赖外部协调更可靠。
         RUN_MIGRATIONS_ONCE
             .get_or_init(|| async {
                 info!("Running DB migrations for the indexer processors");
@@ -191,7 +186,7 @@ impl ServiceManager for ProcessorManager {
             })
             .await;
 
-        // Run the processor.
+        // 运行 processor；它会从节点 data service 读取交易并写入 Postgres。
         self.config.run().await
     }
 }

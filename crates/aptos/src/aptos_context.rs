@@ -1,11 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Implementation of [`aptos_move_cli::AptosContext`] for the full Aptos CLI.
+//! full Aptos CLI 对 [`aptos_move_cli::AptosContext`] 的实现。
 //!
-//! This bridges `aptos-move-cli` commands (which use `aptos_cli_common::TransactionOptions`)
-//! to the full Aptos CLI environment for network operations, local simulation,
-//! gas profiling, benchmarking, and session-based execution.
+//! 这里把 `aptos-move-cli` 使用的 `aptos_cli_common::TransactionOptions` 接入完整
+//! Aptos CLI 环境：根据 `--local`、`--benchmark`、`--profile-gas`、`--session`
+//! 决定本地模拟方式；否则使用 profile / `--url` 解析出的 REST client 构造、签名并提交交易。
+//! 它只负责客户端侧分流与交易构造，最终的签名验证、sequence number、gas 和 Move 校验仍由节点执行。
 
 use aptos_cli_common::{
     explorer_transaction_link, format_txn_status, get_account_with_state, prompt_yes_with_override,
@@ -34,10 +35,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Real implementation of [`aptos_move_cli::AptosContext`] for the full Aptos CLI.
+/// full Aptos CLI 使用的真实 [`aptos_move_cli::AptosContext`] 实现。
 ///
-/// Routes transactions to the appropriate backend: local simulation, benchmarking,
-/// gas profiling, session-based execution, or remote chain submission.
+/// 根据交易选项把 payload 路由到本地模拟、benchmark、gas profiling、session 执行，
+/// 或远端链上提交路径。
 pub struct RealAptosContext;
 
 #[async_trait]
@@ -47,7 +48,7 @@ impl aptos_move_cli::AptosContext for RealAptosContext {
         options: &TransactionOptions,
         payload: TransactionPayload,
     ) -> CliTypedResult<TransactionSummary> {
-        // Validation
+        // 先校验互斥选项，避免同一次执行同时选择多个本地执行后端。
         if options.profile_gas && options.benchmark {
             return Err(CliError::UnexpectedError(
                 "Cannot perform benchmarking and gas profiling at the same time.".to_string(),
@@ -64,7 +65,7 @@ impl aptos_move_cli::AptosContext for RealAptosContext {
             ));
         }
 
-        // Route to the appropriate backend.
+        // 根据 `TransactionOptions` 选择执行后端；只有最后一个分支会提交到远端链。
         if let Some(session_path) = &options.session {
             simulate_using_session(options, session_path, payload).await
         } else if options.profile_gas {
@@ -149,7 +150,7 @@ impl aptos_move_cli::AptosContext for RealAptosContext {
     }
 }
 
-// ── Local simulation using AptosDebugger ──
+// ── 使用 AptosDebugger 做本地模拟 ──
 
 async fn simulate_using_debugger<F>(
     options: &TransactionOptions,
@@ -176,6 +177,7 @@ where
         .gas_unit_price
         .unwrap_or(DEFAULT_GAS_UNIT_PRICE);
     let (account, state) = get_account_with_state(&client, sender_address).await?;
+    // debugger 模拟以 REST 读到的最新 ledger version 为状态基线。
     let version = state.version;
     let chain_id = ChainId::new(state.chain_id);
     let sequence_number = account.sequence_number;
@@ -235,7 +237,7 @@ where
     })
 }
 
-// ── Session-based local simulation ──
+// ── 基于本地 session 文件的模拟 ──
 
 async fn simulate_using_session(
     options: &TransactionOptions,
@@ -301,7 +303,7 @@ async fn simulate_using_session(
     })
 }
 
-// ── Remote chain submission ──
+// ── 远端链上提交 ──
 
 async fn submit_to_chain(
     options: &TransactionOptions,
@@ -310,7 +312,7 @@ async fn submit_to_chain(
     let client = options.rest_client()?;
     let (sender_public_key, sender_address) = options.get_public_key_and_address()?;
 
-    // Estimate gas unit price if not specified
+    // 未显式指定 `--gas-unit-price` 时，通过 REST 向 fullnode 估算 gas 单价。
     let ask_to_confirm_price;
     let gas_unit_price = if let Some(gas_unit_price) = options.gas_options.gas_unit_price {
         ask_to_confirm_price = false;
@@ -321,11 +323,11 @@ async fn submit_to_chain(
         gas_unit_price
     };
 
-    // Get sequence number for account
+    // 从链上账号资源读取当前 sequence number；CLI 不自行推断或绕过链上重放保护。
     let (account, state) = get_account_with_state(&client, sender_address).await?;
     let sequence_number = account.sequence_number;
 
-    // Retrieve local time and check clock skew
+    // 使用本机时间计算过期时间，并与链上时间做粗略偏移检查。
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|err| CliError::UnexpectedError(err.to_string()))?
@@ -342,7 +344,7 @@ async fn submit_to_chain(
 
     let chain_id = ChainId::new(state.chain_id);
 
-    // Determine max gas
+    // 解析 `--max-gas`；未指定时先模拟交易，由节点返回的执行结果估算 gas 上限。
     let max_gas = if let Some(max_gas) = options.gas_options.max_gas {
         if ask_to_confirm_price {
             let message = format!(
@@ -384,7 +386,7 @@ async fn submit_to_chain(
             .into_inner();
         let simulated_txn = txns.first().unwrap();
 
-        // Check if the transaction will pass
+        // 模拟失败时直接返回 VM status，避免提交已知会失败的交易。
         if !simulated_txn.info.success {
             return Err(CliError::SimulationError(
                 simulated_txn.info.vm_status.clone(),
@@ -405,13 +407,13 @@ async fn submit_to_chain(
         adjusted_max_gas
     };
 
-    // Build the final transaction
+    // 使用 chain_id、gas 和过期时间构造最终交易工厂。
     let transaction_factory = TransactionFactory::new(chain_id)
         .with_gas_unit_price(gas_unit_price)
         .with_max_gas_amount(max_gas)
         .with_transaction_expiration_time(options.gas_options.expiration_secs);
 
-    // Sign with the appropriate signer
+    // 根据 profile / 私钥输入选择本地私钥或 Ledger 硬件钱包签名。
     let transaction = match options.get_transaction_account_type() {
         Ok(AccountType::Local) => {
             let (private_key, _) = options.get_key_and_address()?;
@@ -446,14 +448,14 @@ async fn submit_to_chain(
         Err(err) => return Err(err),
     };
 
-    // Submit the transaction
+    // 通过 REST `submit_bcs` 提交已签名交易；链上仍会重新执行完整验证。
     client
         .submit_bcs(&transaction)
         .await
         .map_err(|err| CliError::ApiError(err.to_string()))?;
     let transaction_hash = transaction.clone().committed_hash();
 
-    // Print explorer link
+    // 尽量从 profile network 或 REST URL 推断 explorer 链接所需的网络。
     let network = options.profile_options.profile().ok().and_then(|profile| {
         if let Some(network) = profile.network {
             Some(network)

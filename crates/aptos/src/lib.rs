@@ -29,10 +29,10 @@ use async_trait::async_trait;
 use clap::Parser;
 use std::{collections::BTreeMap, sync::Arc};
 
-/// Create a fully wired `MoveEnv` with `RealAptosContext` and debugger support.
+/// 创建已接入 `RealAptosContext` 和 debugger 的完整 `MoveEnv`。
 ///
-/// Use this when constructing move CLI commands (e.g., `RunScript`, `RunFunction`)
-/// outside the main CLI dispatch.
+/// 当主 CLI 分发之外需要构造 Move CLI 命令（例如 `RunScript`、`RunFunction`）时使用。
+/// 该环境会让 Move 子命令复用 Aptos CLI 的 profile、REST client、交易选项和本地模拟路径。
 pub fn create_move_env() -> Arc<MoveEnv> {
     Arc::new(MoveEnv::new(
         Box::new(RealAptosContext),
@@ -40,7 +40,7 @@ pub fn create_move_env() -> Arc<MoveEnv> {
     ))
 }
 
-/// Command Line Interface (CLI) for developing and interacting with the Aptos blockchain
+/// 用于开发、链上交互和节点运维的 Aptos CLI 顶层命令。
 #[derive(Parser)]
 #[clap(name = "aptos", author, version, propagate_version = true, styles = aptos_cli_common::aptos_cli_style())]
 pub enum Tool {
@@ -79,7 +79,7 @@ impl Tool {
             Genesis(tool) => tool.execute().await,
             Governance(tool) => tool.execute().await,
             Info(tool) => tool.execute_serialized().await,
-            // TODO: Replace entirely with config init
+            // TODO: 完全替换为 config init。
             Init(tool) => tool.execute_serialized_success().await,
             Key(tool) => tool.execute().await,
             Move(tool) => tool.execute(create_move_env()).await,
@@ -100,9 +100,9 @@ impl Tool {
     }
 }
 
-/// Show build information about the CLI
+/// 展示 CLI 构建信息。
 ///
-/// This is useful for debugging as well as determining what versions are compatible with the CLI
+/// 该信息可用于排障，也可帮助判断 CLI 与节点或工具版本是否兼容。
 #[derive(Parser)]
 pub struct InfoTool {}
 

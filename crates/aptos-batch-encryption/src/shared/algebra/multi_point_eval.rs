@@ -114,8 +114,8 @@ pub fn multi_point_eval<F: FftField, T: DomainCoeff<F> + Mul<F, Output = T>>(
     f: &[T],
     x_coords: &[F],
 ) -> Vec<T> {
-    // The way it is written right now, this only supports
-    // evaluating a poly on a number of x coords greater than deg(f) + 1
+    // 当前实现要求求值点数量不少于 `deg(f) + 1`，因此调用方不能把它用于任意小的
+    // x_coords 集合。
     assert!(x_coords.len() >= f.len());
     let mult_tree = compute_mult_tree(x_coords);
     recurse(f, &mult_tree, mult_tree.len() - 1, 0)
@@ -128,8 +128,7 @@ pub fn multi_point_eval_naive<
     f: &[T::MulBase],
     x_coords: &[F],
 ) -> Vec<T> {
-    // Note: unlike the non-naive algorithm, this supports an arbitrary
-    // number of x coords
+    // 与上面的非 naive 路径不同，这里支持任意数量的 x_coords，但复杂度更高。
     let powers = x_coords
         .into_par_iter()
         .map(|x| {

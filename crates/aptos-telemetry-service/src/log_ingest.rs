@@ -46,7 +46,7 @@ pub async fn handle_log_ingest(
 ) -> anyhow::Result<impl Reply, Rejection> {
     debug!("handling log ingest");
 
-    // Apply rate limiting for unknown/untrusted nodes
+    // unknown/untrusted 节点先经过全局 logs 限流；trusted 节点不在这里限流。
     let is_unknown = matches!(
         claims.node_type,
         NodeType::Unknown | NodeType::UnknownValidator | NodeType::UnknownFullNode
@@ -61,7 +61,7 @@ pub async fn handle_log_ingest(
         )));
     }
 
-    // Standard log ingestion requires humio_ingest_config to be configured
+    // 标准 log ingest 依赖 humio_ingest_config/log_ingest_config；缺失配置时直接拒绝。
     let log_clients = context.log_ingest_clients().ok_or_else(|| {
         error!("Standard log ingestion not configured - rejecting request");
         reject::custom(ServiceError::new(
@@ -88,7 +88,7 @@ pub async fn handle_log_ingest(
     let log_messages: Vec<String> = if let Some(encoding) = encoding {
         if encoding.eq_ignore_ascii_case("gzip") {
             let decoder = GzDecoder::new(body.reader());
-            // Limit decompressed size to prevent decompression bomb attacks
+            // 限制解压后大小，避免 gzip bomb 消耗内存。
             let limited_reader = decoder.take(MAX_DECOMPRESSED_LENGTH as u64);
             serde_json::from_reader(limited_reader).map_err(|e| {
                 debug!("unable to decode and deserialize body: {}", e);
@@ -140,6 +140,7 @@ pub async fn handle_log_ingest(
             if res.status().is_success() {
                 debug!("log ingested into humio succeessfully");
             } else {
+                // 非 2xx 表示远端拒绝该批日志；本服务不在这里重试，调用方会收到失败响应。
                 error!(
                     "humio log ingestion failed: {}",
                     res.error_for_status().err().unwrap()
@@ -150,6 +151,7 @@ pub async fn handle_log_ingest(
             }
         },
         Err(err) => {
+            // 传输层错误已经经过客户端内部 transient retry；到这里视为该批日志写入失败。
             LOG_INGEST_BACKEND_REQUEST_DURATION
                 .with_label_values(&["Unknown"])
                 .observe(start_timer.elapsed().as_secs_f64());

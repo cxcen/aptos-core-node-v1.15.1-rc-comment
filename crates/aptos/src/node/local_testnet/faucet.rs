@@ -10,30 +10,28 @@ use maplit::hashset;
 use reqwest::Url;
 use std::{collections::HashSet, net::Ipv4Addr, path::PathBuf};
 
-/// Args related to running a faucet in the localnet.
+/// localnet 中运行 faucet 的参数。
 #[derive(Debug, Parser)]
 pub struct FaucetArgs {
-    /// Do not run a faucet alongside the node.
+    /// 不随节点运行 faucet。
     ///
-    /// Running a faucet alongside the node allows you to create and fund accounts
-    /// for testing.
+    /// 随节点运行 faucet 便于测试中创建账号并发放资金。
     #[clap(long)]
     pub no_faucet: bool,
 
-    /// This does nothing, we already run a faucet by default. We only keep this here
-    /// for backwards compatibility with tests. We will remove this once the commit
-    /// that added --no-faucet makes its way to the testnet branch.
+    /// 该 flag 当前不执行任何动作，因为默认已经运行 faucet。
+    /// 保留它只是为了兼容旧测试；等添加 `--no-faucet` 的变更进入 testnet 分支后可移除。
     #[clap(long, hide = true)]
     pub with_faucet: bool,
 
-    /// Port to run the faucet on.
+    /// faucet 监听端口。
     ///
-    /// When running, you'll be able to use the faucet at `http://127.0.0.1:<port>/mint` e.g.
+    /// 运行后可通过 `http://127.0.0.1:<port>/mint` 使用 faucet，例如：
     /// `http//127.0.0.1:8081/mint`
     #[clap(long, default_value_t = 8081)]
     pub faucet_port: u16,
 
-    /// Disable the delegation of faucet minting to a dedicated account.
+    /// 禁用把 faucet minting 委托给专用账号的行为。
     #[clap(long)]
     pub do_not_delegate: bool,
 }

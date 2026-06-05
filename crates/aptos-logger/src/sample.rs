@@ -1,28 +1,26 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Periodic sampling for logs, metrics, and other use cases through a simple macro
+//! 通过简单宏为日志、指标和其他场景提供周期性采样。
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
 
-/// The rate at which a `sample!` macro will run it's given function
+/// `sample!` 宏执行给定代码块的采样频率。
 #[derive(Debug)]
 pub enum SampleRate {
-    /// Only sample a single time during a window of time. This rate only has a resolution in
-    /// seconds.
+    /// 在一个时间窗口内最多采样一次。该频率只具备秒级精度。
     Duration(Duration),
-    /// Sample based on the frequency of the event. The provided u64 is the inverse of the
-    /// frequency (1/x), for example Frequency(2) means that 1 out of every 2 events will be
-    /// sampled (1/2).
+    /// 按事件频率采样。传入的 u64 是频率倒数 (1/x)，例如 Frequency(2)
+    /// 表示每 2 个事件采样 1 个 (1/2)。
     Frequency(u64),
-    /// Always Sample
+    /// 始终采样。
     Always,
 }
 
-/// An internal struct that can be checked if a sample is ready for the `sample!` macro
+/// `sample!` 宏使用的内部状态，用于判断当前调用是否命中采样。
 pub struct Sampling {
     rate: SampleRate,
     state: AtomicU64,
@@ -61,7 +59,7 @@ impl Sampling {
 
     fn sample_duration(rate: &Duration, last_sample: &AtomicU64) -> bool {
         let rate = rate.as_secs();
-        // Seconds since Unix Epoch
+        // 自 Unix Epoch 以来的秒数。
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("SystemTime before UNIX EPOCH!")
@@ -79,8 +77,8 @@ impl Sampling {
     }
 }
 
-/// Samples a given function at a `SampleRate`, useful for periodically emitting logs or metrics on
-/// high throughput pieces of code.
+/// 按 `SampleRate` 对给定代码采样，适合在高吞吐路径上周期性输出日志或指标。
+/// 未命中采样时，传入代码不会执行，可避免昂贵日志字段或指标计算的调用开销。
 #[macro_export]
 macro_rules! sample {
     ($sample_rate:expr, $($args:expr)+ ,) => {
@@ -101,7 +99,7 @@ mod tests {
 
     #[test]
     fn frequency() {
-        // Frequency
+        // 频率采样。
         let sampling = Sampling::new(SampleRate::Frequency(10));
         let mut v = Vec::new();
         for i in 0..=25 {
@@ -115,7 +113,7 @@ mod tests {
 
     #[test]
     fn always() {
-        // Always
+        // 始终采样。
         let sampling = Sampling::new(SampleRate::Always);
         let mut v = Vec::new();
         for i in 0..5 {
@@ -130,7 +128,7 @@ mod tests {
     #[ignore]
     #[test]
     fn duration() {
-        // Duration
+        // 时间窗口采样。
         let sampling = Sampling::new(SampleRate::Duration(Duration::from_secs(1)));
         let mut v = Vec::new();
         for i in 0..5 {

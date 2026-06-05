@@ -12,14 +12,19 @@ pub trait BatchThresholdEncryption {
     type ThresholdConfig: aptos_crypto::TSecretSharingConfig;
     type SubTranscript: TranscriptCore;
 
-    /// An encryption key for the scheme. Allows for generating ciphertexts.
+    /// 方案的 encryption key，用于生成 ciphertext。
     type EncryptionKey;
 
-    /// A digest key for the scheme. Allows for generating digests given a list of ciphertexts.
-    /// Internally, this is a modified KZG setup.
+    /// 方案的 digest key，用于从 ciphertext 列表生成 `Digest`。
+    ///
+    /// 内部是经过修改的 KZG setup；调用方必须保证它的 batch size、round 数和曲线参数与
+    /// 后续 eval proof、TypeScript 兼容路径保持一致。
     type DigestKey;
 
-    /// A ciphertext for the scheme.
+    /// 方案的 ciphertext。
+    ///
+    /// ciphertext 绑定 plaintext、associated data 和内部 `Id`，但是否能进入某个 batch
+    /// 仍由调用方先执行 `verify_ct` 并保持 batch 输入一致来决定。
     type Ciphertext: Serialize
         + DeserializeOwned
         + Eq
@@ -30,8 +35,10 @@ pub trait BatchThresholdEncryption {
         + Send
         + Sync;
 
-    /// A ciphertext may be "prepared" once a digest and an eval proof corresponding to the
-    /// ciphertext has been computed. Decrypting the resulting `PreparedCiphertext`
+    /// ciphertext 在对应 `Digest` 和单个 eval proof 计算完成后可转换成 prepared 形态。
+    ///
+    /// `PreparedCiphertext` 允许把 expensive proof/pairing 前处理放到 decryption key
+    /// 重构之前，降低解密关键路径延迟。
     type PreparedCiphertext: Serialize
         + DeserializeOwned
         + Eq
@@ -41,37 +48,37 @@ pub trait BatchThresholdEncryption {
         + Send
         + Sync;
 
-    /// The succinct commitment to the set of ciphertexts.
+    /// 对一组 ciphertext `Id` 的 succinct commitment。
     type Digest: Sized + Send + Sync;
 
-    /// A promise representing an uncomputed set of eval proofs.
+    /// 尚未实际计算的一组 eval proof 的承诺。
     type EvalProofsPromise;
 
-    /// The eval proofs required for decryption.
+    /// 解密准备阶段需要的 eval proof 集合。
     type EvalProofs: Sized + Send + Sync;
 
-    /// An individual eval proof.
+    /// 单个 ciphertext `Id` 对应的 eval proof。
     type EvalProof;
 
-    /// A share of the master secret key, which allows for deriving
-    /// decryption key shares.
+    /// master secret key share，用于针对某个 `Digest` 派生 decryption key share。
     type MasterSecretKeyShare;
 
-    /// Used to verify whether a specific player's decryption key share is valid w.r.t. a specific
-    /// digest.
+    /// 用于验证某个 player 的 decryption key share 是否针对指定 `Digest` 正确派生。
     type VerificationKey: VerificationKey;
 
-    /// A share of the decryption key.
+    /// decryption key share。
     type DecryptionKeyShare: DecryptionKeyShare;
 
-    /// A decryption key that has been reconstructed by a threshold of decryption key shares.
+    /// 由达到 threshold 的 decryption key share 重构得到的 decryption key。
     type DecryptionKey: Send + Sized + Sync;
     type Id: PartialEq + Eq;
 
-    /// Generates an (insecure) setup for the batch threshold encryption scheme. Consists of
-    /// an [`EncryptionKey`] which can be used to encrypt messages and to compute a digest from a list
-    /// of ciphertexts, along with a vector of shares of type [`MasterSecretKeyShare`], which share
-    /// the secret key according to the [`ThresholdConfig`] given as input. In production,
+    /// 从 DKG/PVSS 产物中抽取当前节点需要的 batch encryption setup。
+    ///
+    /// 返回的 [`EncryptionKey`]、所有 [`VerificationKey`] 和当前节点的
+    /// [`MasterSecretKeyShare`] 必须与同一个 `SubTranscript`、`ThresholdConfig` 和
+    /// `DigestKey` 配套使用。生产环境中这些输入由 DKG/PVSS 和单次 trusted setup 组合提供；
+    /// 本函数只做局部一致性构造，不替代上层对 transcript 与 validator 集合的认证。
     fn setup(
         digest_key: &Self::DigestKey,
         pvss_public_params: &<Self::SubTranscript as TranscriptCore>::PublicParameters,
@@ -90,9 +97,10 @@ pub trait BatchThresholdEncryption {
         subtranscript: &Self::SubTranscript,
     ) -> Result<Self::EncryptionKey>;
 
-    /// Generates an (insecure) setup for the batch threshold encryption scheme. In production,
-    /// a DKG will be used to produce all parts of this setup except for [`DigestKey`], which will
-    /// be produced using a single-time trusted setup ceremony.
+    /// 生成仅用于测试的不安全 setup。
+    ///
+    /// 生产环境中除 [`DigestKey`] 外的部分应由 DKG 产生，`DigestKey` 则来自单次 trusted
+    /// setup ceremony。测试路径使用 seed 生成全部材料，调用方不能把它用于真实协议。
     fn setup_for_testing(
         seed: u64,
         max_batch_size: usize,
@@ -105,9 +113,10 @@ pub trait BatchThresholdEncryption {
         Vec<Self::MasterSecretKeyShare>,
     )>;
 
-    /// Encrypt a plaintext with respect to any arbitrary associated data. This associated data is
-    /// "bound" to the resulting CT, such that it will only verify with respect to the same
-    /// associated data.
+    /// 使用任意 associated data 加密 plaintext。
+    ///
+    /// associated data 会绑定到输出 CT；之后只有使用完全相同的 associated data 调用
+    /// `verify_ct` 才能通过。
     fn encrypt<R: CryptoRng + RngCore>(
         ek: &Self::EncryptionKey,
         rng: &mut R,
@@ -115,31 +124,33 @@ pub trait BatchThresholdEncryption {
         associated_data: &impl AssociatedData,
     ) -> Result<Self::Ciphertext>;
 
-    /// Derive a digest from a [`DigestKey`] and a slice of ciphertexts.
+    /// 从 [`DigestKey`]、ciphertext 切片和 round 派生 `Digest`。
+    ///
+    /// 调用方需要保证 ciphertext 切片顺序、容量和 round 与上层 batch 定义一致；`Digest`
+    /// 只承诺 ciphertext `Id` 集合，不承诺业务层交易排序或外部身份真实性。
     fn digest(
         digest_key: &Self::DigestKey,
         cts: &[Self::Ciphertext],
         round: u64,
     ) -> Result<(Self::Digest, Self::EvalProofsPromise)>;
 
-    /// Validators *must* verify each ciphertext before approving it to be decrypted, in order to
-    /// prevent malleability attacks. Verification happens w.r.t. some associated data that was
-    /// passed into the encrypt fn.
+    /// 验证 ciphertext 与加密时 associated data 的绑定关系。
+    ///
+    /// validator 在批准解密前必须对每个 ciphertext 执行该校验，以避免 malleability attack。
     fn verify_ct(ct: &Self::Ciphertext, associated_data: &impl AssociatedData) -> Result<()>;
 
-    /// Although I'd like to expose as little of the identities as possible, Daniel told me that
-    /// knowing the ID of a ciphertext will potentially help with deduplication.
+    /// 返回 ciphertext 的 `Id`，供 batch 去重或 digest 输入构造使用。
     fn ct_id(ct: &Self::Ciphertext) -> Self::Id;
 
-    /// Compute KZG eval proofs. This will be the most expensive operation in the scheme.
+    /// 计算所有 KZG eval proof；这是方案中最昂贵的操作之一。
     fn eval_proofs_compute_all(
         proofs: &Self::EvalProofsPromise,
         digest_key: &Self::DigestKey,
     ) -> Self::EvalProofs;
 
-    /// Compute KZG eval proofs. This will be the most expensive operation in the scheme. This
-    /// version uses a different (slower for our parameter regime) multi-point-eval algorithm,
-    /// from von zur Gathen and Gerhardt. Currently for benchmarking only, not for production use.
+    /// 使用 von zur Gathen 和 Gerhardt 的多点求值算法计算所有 KZG eval proof。
+    ///
+    /// 在当前参数下该路径更慢，仅用于 benchmark 对比，不用于生产关键路径。
     fn eval_proofs_compute_all_vzgg_multi_point_eval(
         proofs: &Self::EvalProofsPromise,
         digest_key: &Self::DigestKey,
@@ -150,55 +161,55 @@ pub trait BatchThresholdEncryption {
         ct: &Self::Ciphertext,
     ) -> Option<Self::EvalProof>;
 
-    /// Derive a decryption key share given a [`Digest`] and a round number, whose
-    /// corresponding reconstructed decryption key will be able to decrypt any ciphertext encrypted
-    /// to that round number and committed to by that digest.
+    /// 根据 [`Digest`] 派生 decryption key share。
+    ///
+    /// 由这些 share 重构出的 decryption key 只能解开同一 round 且被该 `Digest` 承诺的
+    /// ciphertext。
     fn derive_decryption_key_share(
         msk_share: &Self::MasterSecretKeyShare,
         digest: &Self::Digest,
     ) -> Result<Self::DecryptionKeyShare>;
 
-    /// With respect to a verification key and a digest, verify that a decryption key share was
-    /// honestly derived.
+    /// 在 verification key 和 `Digest` 下验证 decryption key share 是否诚实派生。
     fn verify_decryption_key_share(
         verification_key: &Self::VerificationKey,
         digest: &Self::Digest,
         decryption_key_share: &Self::DecryptionKeyShare,
     ) -> Result<()>;
 
-    /// Reconstruct a decryption key from a set of [`DecryptionKeyShare`]s assuming the set of
-    /// shares surpasses the threshold.
+    /// 从超过 threshold 的 [`DecryptionKeyShare`] 集合重构 decryption key。
     fn reconstruct_decryption_key(
         shares: &[Self::DecryptionKeyShare],
         config: &Self::ThresholdConfig,
     ) -> Result<Self::DecryptionKey>;
 
-    /// With respect to the scheme's encryption key and a digest, verify that the decryption key
-    /// was honestly reconstructed from honestly-derived decryption key shares.
+    /// 在 encryption key 和 `Digest` 下验证 reconstructed decryption key 的一致性。
     fn verify_decryption_key(
         encryption_key: &Self::EncryptionKey,
         digest: &Self::Digest,
         decryption_key: &Self::DecryptionKey,
     ) -> Result<()>;
 
-    /// Take a ciphertext, digest, and eval proofs as input and output a prepared ciphertext. This
-    /// can be done before reconstructing the decryption key.
+    /// 用 ciphertext、`Digest` 和 eval proof 集合生成 prepared ciphertext。
+    ///
+    /// 该步骤可在 decryption key 重构前执行；调用方必须为该 ciphertext 提供对应 `Id` 的
+    /// eval proof。
     fn prepare_ct(
         ct: &Self::Ciphertext,
         digest: &Self::Digest,
         eval_proofs: &Self::EvalProofs,
     ) -> std::result::Result<Self::PreparedCiphertext, MissingEvalProofError>;
 
-    /// Decrypt a prepared ciphertext using the reconstructed decryption key.
+    /// 使用 reconstructed decryption key 解密 prepared ciphertext。
     fn decrypt<P: Plaintext>(
         decryption_key: &Self::DecryptionKey,
         ct: &Self::PreparedCiphertext,
     ) -> Result<P>;
 
-    /// Convenience method which performs both prepare and decrypt steps. As performing the steps
-    /// individually results in a lower critical-path latency, since `prepare` can be done before
-    /// reconstructing the decryption key, this should only be used during state sync for verifying
-    /// correct decryption.
+    /// 同时执行 prepare 和 decrypt 的便利方法。
+    ///
+    /// 分步执行通常能降低关键路径延迟，因为 `prepare` 可提前完成；该方法主要用于 state
+    /// sync 验证历史解密正确性。
     fn decrypt_slow<P: Plaintext>(
         decryption_key: &Self::DecryptionKey,
         ct: &Self::Ciphertext,
@@ -207,8 +218,9 @@ pub trait BatchThresholdEncryption {
     ) -> Result<P>;
 }
 
-/// An element of the plaintext space. Does not depend on the specific scheme; any struct that is
-/// serializeable should allow for being used as a plaintext.
+/// plaintext 空间中的元素。
+///
+/// 它不依赖具体方案；任何可序列化并可反序列化的结构通常都可作为 plaintext。
 pub trait Plaintext: Serialize + DeserializeOwned + Send + Sync {}
 
 pub trait AssociatedData:

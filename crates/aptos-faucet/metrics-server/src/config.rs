@@ -5,15 +5,15 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MetricsServerConfig {
-    /// Whether to disable the metrics server.
+    /// 是否禁用 metrics server。
     #[serde(default = "MetricsServerConfig::default_disable")]
     pub disable: bool,
 
-    /// What address to listen on, e.g. localhost / 0.0.0.0
+    /// metrics server 监听地址，例如 `localhost` 或 `0.0.0.0`。
     #[serde(default = "MetricsServerConfig::default_listen_address")]
     pub listen_address: String,
 
-    /// What port to listen on.
+    /// metrics server 监听端口。
     #[serde(default = "MetricsServerConfig::default_listen_port")]
     pub listen_port: u16,
 }

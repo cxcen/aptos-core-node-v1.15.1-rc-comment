@@ -28,27 +28,29 @@ use std::{
 use tokio::{runtime::Runtime, task::JoinHandle, time};
 use uuid::Uuid;
 
-// The chain ID key
+// telemetry event 中记录 Chain ID 的 key。
 const CHAIN_ID_KEY: &str = "CHAIN_ID";
-// The telemetry token key
+// telemetry event 中记录随机关联 token 的 key。
 const TELEMETRY_TOKEN_KEY: &str = "TELEMETRY_TOKEN";
-// The default for unknown metric values
+// 未知 metric 值的默认占位符。
 const UNKNOWN_METRIC_VALUE: &str = "UNKNOWN";
 
 const APTOS_NODE_CONFIG_EVENT_NAME: &str = "APTOS_NODE_CONFIG";
 
-/// The random token presented by the node to connect all
-/// telemetry events.
-/// TODO(joshlind): leverage real authentication!
+/// 节点本进程内用于关联 telemetry events 的随机 token。
+///
+/// 该 token 只做观测关联，不作为认证凭据。
+/// TODO(joshlind): 后续应移除对 GA4 兼容路径的临时 token 依赖。
 static TELEMETRY_TOKEN: Lazy<String> = Lazy::new(|| {
     let mut rng = OsRng;
     let token = rng.r#gen::<u32>();
     format!("TOKEN_{:?}", token)
 });
 
-/// Returns true iff the given environment variable is set to true. Note: true
-/// values are "true", "t", "1", "yes" or "y" (all case-insensitive). Any other
-/// values are considered false (including when the variable is not set).
+/// 判断指定环境变量是否显式设置为 true。
+///
+/// true 值包括 "true"、"t"、"1"、"yes" 或 "y"，大小写不敏感；
+/// 其他值和未设置都视为 false。
 #[inline]
 fn is_env_variable_true(env_variable: &str) -> bool {
     match env::var(env_variable) {
@@ -62,19 +64,19 @@ fn is_env_variable_true(env_variable: &str) -> bool {
     }
 }
 
-/// Returns true iff telemetry is disabled
+/// 判断 telemetry 是否被环境变量禁用。
 #[inline]
 pub fn telemetry_is_disabled() -> bool {
     is_env_variable_true(ENV_APTOS_DISABLE_TELEMETRY)
 }
 
-/// Flag to force enabling/disabling of telemetry
+/// 判断是否通过环境变量强制启用 telemetry。
 #[inline]
 fn force_enable_telemetry() -> bool {
     is_env_variable_true(ENV_APTOS_FORCE_ENABLE_TELEMETRY)
 }
 
-/// Flag to control enabling/disabling prometheus push metrics
+/// 判断是否启用 Prometheus push metrics。
 #[inline]
 fn enable_prometheus_push_metrics() -> bool {
     force_enable_telemetry()
@@ -87,14 +89,14 @@ fn enable_prometheus_node_metrics() -> bool {
     !is_env_variable_true(ENV_APTOS_DISABLE_PROMETHEUS_NODE_METRICS)
 }
 
-/// Flag to control enabling/disabling push logs
+/// 判断是否启用 telemetry push logs。
 #[inline]
 fn enable_push_logs() -> bool {
     force_enable_telemetry()
         || !(telemetry_is_disabled() || is_env_variable_true(ENV_APTOS_DISABLE_TELEMETRY_PUSH_LOGS))
 }
 
-/// Flag to control enabling/disabling telemetry push events
+/// 判断是否启用 telemetry push events。
 #[inline]
 fn enable_push_custom_events() -> bool {
     force_enable_telemetry()
@@ -108,8 +110,10 @@ fn enable_log_env_polling() -> bool {
         || !(telemetry_is_disabled() || is_env_variable_true(ENV_APTOS_DISABLE_LOG_ENV_POLLING))
 }
 
-/// Starts the telemetry service and returns the execution runtime.
-/// Note: The service will not be created if telemetry is disabled.
+/// 启动节点侧 telemetry service，并返回专用 runtime。
+///
+/// telemetry 被禁用时不会创建 runtime；已注册的 node resource metrics 只提供观测能力，
+/// 不参与共识、执行或存储正确性。
 pub fn start_telemetry_service(
     node_config: NodeConfig,
     chain_id: ChainId,
@@ -121,13 +125,13 @@ pub fn start_telemetry_service(
         aptos_node_resource_metrics::register_node_metrics_collector(Some(&build_info));
     }
 
-    // Don't start the service if telemetry has been disabled
+    // telemetry 禁用时不启动后台发送任务。
     if telemetry_is_disabled() {
         warn!("Aptos telemetry is disabled!");
         return None;
     }
 
-    // Create the telemetry runtime
+    // 创建专用 telemetry runtime，避免遥测发送阻塞节点主要 runtime。
     let telemetry_runtime = aptos_runtimes::spawn_named_runtime(
         "telemetry".into(),
         node_config.telemetry_service.num_threads,
@@ -175,8 +179,8 @@ async fn spawn_telemetry_service(
                 "Aptos telemetry is not sent to the telemetry service because the service is not configured for chain ID {}",
                 chain_id
             );
-        // Spawn the custom event sender to send to GA4 only.
-        // This is a temporary workaround while we deprecate and remove GA4 completely.
+        // chain 尚未被 telemetry service 接受时，仅保留 GA4 custom event 兼容发送。
+        // 这是逐步废弃 GA4 前的临时路径。
         let peer_id = fetch_peer_id(&node_config);
         let handle = tokio::spawn(custom_event_sender(
             None,
@@ -187,7 +191,7 @@ async fn spawn_telemetry_service(
         ));
         info!("Telemetry service for GA4 started!");
 
-        // Check for chain access periodically in case the service is configured later
+        // 周期性检查 chain access，以便服务端稍后配置该 chain 后切换到 telemetry service。
         let mut interval = time::interval(Duration::from_secs(CHAIN_ACCESS_CHECK_FREQ_SECS));
         loop {
             interval.tick().await;
@@ -204,7 +208,7 @@ async fn spawn_telemetry_service(
     try_spawn_custom_event_sender(node_config, telemetry_sender.clone(), chain_id, build_info);
     try_spawn_log_env_poll_task(telemetry_sender);
 
-    // Run the logger filter update job within the telemetry runtime.
+    // logger filter update job 放在 telemetry runtime 内运行，避免占用节点主路径。
     if let Some(job) = logger_filter_update_job {
         tokio::spawn(job.run());
     }
@@ -215,6 +219,7 @@ async fn spawn_telemetry_service(
 fn try_spawn_log_env_poll_task(sender: TelemetrySender) {
     if enable_log_env_polling() {
         tokio::spawn(async move {
+            // 记录启动时的 RUST_LOG_TELEMETRY，远端没有配置时恢复该值。
             let original_value = env::var(RUST_LOG_TELEMETRY).ok();
             let mut interval = time::interval(Duration::from_secs(LOG_ENV_POLL_FREQ_SECS));
             loop {
@@ -226,13 +231,13 @@ fn try_spawn_log_env_poll_task(sender: TelemetrySender) {
                         env::var(RUST_LOG_TELEMETRY).ok(),
                         env
                     );
-                    // TODO: Audit that the environment access only happens in single-threaded code.
+                    // TODO: 审计环境变量访问是否只发生在单线程安全上下文。
                     unsafe { env::set_var(RUST_LOG_TELEMETRY, env) }
                 } else if let Some(ref value) = original_value {
-                    // TODO: Audit that the environment access only happens in single-threaded code.
+                    // TODO: 审计环境变量访问是否只发生在单线程安全上下文。
                     unsafe { env::set_var(RUST_LOG_TELEMETRY, value) }
                 } else {
-                    // TODO: Audit that the environment access only happens in single-threaded code.
+                    // TODO: 审计环境变量访问是否只发生在单线程安全上下文。
                     unsafe { env::remove_var(RUST_LOG_TELEMETRY) }
                 }
             }
@@ -247,7 +252,7 @@ fn try_spawn_custom_event_sender(
     build_info: BTreeMap<String, String>,
 ) {
     if enable_push_custom_events() {
-        // Spawn the custom event sender
+        // 启动 custom event 周期发送任务。
         let peer_id = fetch_peer_id(&node_config);
         tokio::spawn(custom_event_sender(
             Some(telemetry_sender),
@@ -262,7 +267,7 @@ fn try_spawn_custom_event_sender(
 fn try_spawn_metrics_sender(telemetry_sender: TelemetrySender) {
     if enable_prometheus_push_metrics() {
         tokio::spawn(async move {
-            // Periodically send ALL prometheus metrics (This replaces the previous core and network metrics implementation)
+            // 周期性发送所有 Prometheus metrics，替代旧的 core/network metrics 单独采集路径。
             let mut interval =
                 time::interval(Duration::from_secs(PROMETHEUS_PUSH_METRICS_FREQ_SECS));
             loop {
@@ -285,8 +290,7 @@ fn try_spawn_log_sender(
     }
 }
 
-/// Returns the peer id given the node config.
-/// Returns UNKNOWN otherwise.
+/// 从 node config 读取 peer id；缺失时返回 UNKNOWN。
 fn fetch_peer_id(node_config: &NodeConfig) -> String {
     match node_config.get_peer_id() {
         Some(peer_id) => peer_id.to_string(),
@@ -305,7 +309,7 @@ where
     }
 }
 
-/// Spawns the dedicated telemetry service that operates periodically
+/// 启动周期性 custom event 发送集合。
 async fn custom_event_sender(
     telemetry_sender: Option<TelemetrySender>,
     peer_id: String,
@@ -314,7 +318,7 @@ async fn custom_event_sender(
     build_info: BTreeMap<String, String>,
 ) {
     futures::future::join5(
-        // Periodically send build information
+        // 周期性发送 build information。
         run_function_periodically(NODE_BUILD_INFO_FREQ_SECS, || {
             send_build_information(
                 peer_id.clone(),
@@ -323,7 +327,7 @@ async fn custom_event_sender(
                 telemetry_sender.clone(),
             )
         }),
-        // Periodically send system information
+        // 周期性发送 system information。
         run_function_periodically(NODE_SYS_INFO_FREQ_SECS, || {
             send_system_information(
                 peer_id.clone(),
@@ -331,7 +335,7 @@ async fn custom_event_sender(
                 telemetry_sender.clone(),
             )
         }),
-        // Periodically send node core metrics
+        // 周期性发送 node core metrics。
         run_function_periodically(NODE_CORE_METRICS_FREQ_SECS, || {
             send_node_core_metrics(
                 peer_id.clone(),
@@ -340,7 +344,7 @@ async fn custom_event_sender(
                 telemetry_sender.clone(),
             )
         }),
-        // Periodically send node network metrics
+        // 周期性发送 node network metrics。
         run_function_periodically(NODE_NETWORK_METRICS_FREQ_SECS, || {
             send_node_network_metrics(
                 peer_id.clone(),
@@ -360,7 +364,7 @@ async fn custom_event_sender(
     .await;
 }
 
-/// Collects and sends the build information via telemetry
+/// 采集并发送 build information telemetry event。
 async fn send_build_information(
     peer_id: String,
     chain_id: String,
@@ -371,7 +375,7 @@ async fn send_build_information(
     prepare_and_send_telemetry_event(peer_id, chain_id, telemetry_sender, telemetry_event).await;
 }
 
-/// Collects and sends the core node metrics via telemetry
+/// 序列化并发送 node config telemetry event。
 async fn send_node_config(
     peer_id: String,
     chain_id: String,
@@ -398,7 +402,7 @@ async fn send_node_config(
     prepare_and_send_telemetry_event(peer_id, chain_id, telemetry_sender, telemetry_event).await;
 }
 
-/// Collects and sends the core node metrics via telemetry
+/// 采集并发送 core node metrics telemetry event。
 async fn send_node_core_metrics(
     peer_id: String,
     chain_id: String,
@@ -409,7 +413,7 @@ async fn send_node_core_metrics(
     prepare_and_send_telemetry_event(peer_id, chain_id, telemetry_sender, telemetry_event).await;
 }
 
-/// Collects and sends the node network metrics via telemetry
+/// 采集并发送 node network metrics telemetry event。
 async fn send_node_network_metrics(
     peer_id: String,
     chain_id: String,
@@ -419,7 +423,7 @@ async fn send_node_network_metrics(
     prepare_and_send_telemetry_event(peer_id, chain_id, telemetry_sender, telemetry_event).await;
 }
 
-/// Collects and sends the system information via telemetry
+/// 采集并发送 system information telemetry event。
 async fn send_system_information(
     peer_id: String,
     chain_id: String,
@@ -429,51 +433,51 @@ async fn send_system_information(
     prepare_and_send_telemetry_event(peer_id, chain_id, telemetry_sender, telemetry_event).await;
 }
 
-/// Fetches the IP address and sends the given telemetry event
-/// along with the IP address. Also sends a randomly generated
-/// token to help correlate metrics across events.
+/// 准备 telemetry event，并附加 chain id 与进程随机 token 后异步发送。
+///
+/// 返回 JoinHandle，调用方可选择等待；节点后台路径通常不等待单次发送完成。
 pub(crate) async fn prepare_and_send_telemetry_event(
     peer_id: String,
     chain_id: String,
     telemetry_sender: Option<TelemetrySender>,
     telemetry_event: TelemetryEvent,
 ) -> JoinHandle<()> {
-    // Update the telemetry event with the ip address and random token
+    // 添加 chain id 和随机 token，便于下游把同一节点进程的事件关联起来。
     let TelemetryEvent { name, mut params } = telemetry_event;
     params.insert(TELEMETRY_TOKEN_KEY.to_string(), TELEMETRY_TOKEN.clone());
     params.insert(CHAIN_ID_KEY.into(), chain_id);
     let telemetry_event = TelemetryEvent { name, params };
 
-    // Send the telemetry event
+    // 根据是否有 TelemetrySender 选择发送目标。
     send_telemetry_event(peer_id, telemetry_sender, telemetry_event).await
 }
 
-/// Sends the given event and params to the telemetry endpoint
+/// 将 telemetry event 发往 telemetry service 或 GA4 兼容 endpoint。
 async fn send_telemetry_event(
     peer_id: String,
     telemetry_sender: Option<TelemetrySender>,
     telemetry_event: TelemetryEvent,
 ) -> JoinHandle<()> {
-    // Parse the Google analytics env variables
+    // 解析 Google Analytics 环境变量；仅 CLI/兼容路径使用。
     let api_secret =
         env::var(ENV_GA_API_SECRET).unwrap_or_else(|_| APTOS_GA_API_SECRET.to_string());
     let measurement_id =
         env::var(ENV_GA_MEASUREMENT_ID).unwrap_or_else(|_| APTOS_GA_MEASUREMENT_ID.to_string());
 
-    // Create and send the telemetry dump
+    // 创建 telemetry dump 并发出。
     let event_name = telemetry_event.name.clone();
     let timestamp_micros = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_micros().to_string(),
         Err(_) => UNKNOWN_METRIC_VALUE.into(),
     };
     let telemetry_dump = TelemetryDump {
-        client_id: Uuid::new_v4().to_string(), // We generate a random client id for each request
+        client_id: Uuid::new_v4().to_string(), // 每个请求生成一个随机 client id。
         user_id: peer_id,
         timestamp_micros,
         events: vec![telemetry_event],
     };
     if telemetry_sender.is_none() {
-        // telemetry_sender is None for Aptos CLI.
+        // Aptos CLI 没有 telemetry_sender，仍走 GA4 兼容路径。
         spawn_event_sender_to_google_analytics(
             api_secret,
             measurement_id,
@@ -481,12 +485,12 @@ async fn send_telemetry_event(
             telemetry_dump,
         )
     } else {
-        // Aptos nodes send their metrics to aptos-telemetry-service crate.
+        // Aptos 节点通过 aptos-telemetry-service 接收端发送。
         spawn_event_sender_to_telemetry_service(event_name, telemetry_sender, telemetry_dump)
     }
 }
 
-/// Spawns the telemetry event sender on a new thread to avoid blocking
+/// spawn telemetry service 发送任务，避免阻塞调用方。
 fn spawn_event_sender_to_telemetry_service(
     event_name: String,
     telemetry_sender: Option<TelemetrySender>,
@@ -500,7 +504,7 @@ fn spawn_event_sender_to_telemetry_service(
     })
 }
 
-/// Spawns the telemetry event sender on a new thread to avoid blocking
+/// spawn GA4 兼容发送任务，避免阻塞 CLI 或后台采集调用方。
 fn spawn_event_sender_to_google_analytics(
     api_secret: String,
     measurement_id: String,
@@ -508,10 +512,10 @@ fn spawn_event_sender_to_google_analytics(
     telemetry_dump: TelemetryDump,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        // Create a request client
+        // 创建一次性 request client。
         let client = reqwest::Client::new();
 
-        // Send the request and wait for a response
+        // 发送请求并等待 GA4 响应。
         let send_result = client
             .post(format!(
                 "{}?&measurement_id={}&api_secret={}",
@@ -521,7 +525,7 @@ fn spawn_event_sender_to_google_analytics(
             .send()
             .await;
 
-        // Process the response
+        // 非成功状态只记录失败指标，不影响调用方主流程。
         match send_result {
             Ok(response) => {
                 let status_code = response.status();

@@ -1,12 +1,17 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! `chunky` PVSS 把 scalar share 拆成固定 bit 宽的 chunks，再结合 chunked ElGamal、
+//! hiding KZG/DeKART range proof 和 weighted transcript 验证。模块不保存线上状态；
+//! 调用方需要在 dealing、verify、decrypt 和 aggregation 中复用同一 `PublicParameters`、
+//! player index、权重配置、threshold、DST 和 session id。
+
 use crate::pvss::signed::GenericSigning;
 use ark_ec::pairing::Pairing;
 
 pub mod chunked_elgamal;
 pub mod chunked_elgamal_pp;
-pub mod chunked_scalar_mul; // needs to be `pub` for tests
+pub mod chunked_scalar_mul; // 测试需要直接访问该模块。
 pub mod chunks;
 mod hkzg_chunked_elgamal;
 mod hkzg_chunked_elgamal_commit;

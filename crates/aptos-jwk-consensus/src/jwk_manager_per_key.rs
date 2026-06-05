@@ -37,28 +37,32 @@ use std::{
 };
 use tokio_retry::strategy::ExponentialBackoff;
 
-/// Similar to `JWKManager`, but executing per-key JWK consensus.
+/// 执行 per-key JWK consensus session 的 manager。
+///
+/// 与 per-issuer 模式不同，本模式为每个 `(issuer, kid)` 独立认证 upsert/delete 更新。它会把
+/// key-level update 临时转换为 issuer-level `ProviderJWKs` 表示以复用 reliable broadcast 和
+/// quorum certificate 格式；认证边界仍然是 validator 对同一观测结果的签名聚合。
 pub struct KeyLevelConsensusManager {
-    /// Some useful metadata.
+    /// 当前 validator 与 epoch 元数据。
     my_addr: AccountAddress,
     epoch_state: Arc<EpochState>,
 
-    /// Used to sign JWK observations before sharing them with peers.
+    /// 在与 peer 分享 JWK observation 前用于签名的 consensus key。
     consensus_key: Arc<PrivateKey>,
 
-    /// The sub-process that collects JWK updates from peers and aggregate them into a quorum-certified JWK update.
+    /// 收集 peer key-level JWK observation 并聚合成 quorum-certified update 的子流程。
     update_certifier: Arc<dyn TUpdateCertifier<PerKeyMode>>,
 
-    /// When a quorum-certified JWK update is available, use this to put it into the validator transaction pool.
+    /// quorum-certified JWK update 可用后，用它写入 validator transaction pool。
     vtxn_pool: VTxnPoolState,
 
-    /// The last seen on-chain JWKs are cached here.
+    /// 最近一次链上 JWK 状态，按 issuer/kid 建索引。
     onchain_jwks: HashMap<Issuer, ProviderJWKsIndexed>,
 
-    /// The JWK consensus states of all (issuer,kid)s.
+    /// 所有 `(issuer, kid)` 的 JWK consensus 状态。
     states_by_key: HashMap<(Issuer, KID), ConsensusState<ObservedKeyLevelUpdate>>,
 
-    /// Whether a CLOSE command has been received.
+    /// 是否已经收到 CLOSE 命令；收到后退出事件循环并关闭 observer。
     stopped: bool,
 
     qc_update_tx: aptos_channel::Sender<(Issuer, KID), QuorumCertifiedUpdate>,
@@ -105,7 +109,10 @@ impl KeyLevelConsensusManager {
         Ok(())
     }
 
-    /// Triggered by an observation thread periodically.
+    /// 由 observer 周期性触发，按 key 比较本地观测和链上缓存。
+    ///
+    /// 对每个 `kid` 独立判断 no-op、upsert 或 delete；相同 key 的相同目标更新不会重复启动
+    /// consensus。
     pub fn process_new_observation(&mut self, issuer: Issuer, jwks: Vec<JWK>) -> Result<()> {
         debug!(
             epoch = self.epoch_state.epoch,
@@ -131,10 +138,10 @@ impl KeyLevelConsensusManager {
             match (onchain, observed) {
                 (Some(x), Some(y)) => {
                     if x == y {
-                        // No change, drop any in-progress consensus.
+                        // 没有变化，丢弃该 key 还在进行中的本地 consensus 状态。
                         self.states_by_key.remove(&(issuer.clone(), kid.clone()));
                     } else {
-                        // Update detected.
+                        // 检测到已有 key 的 upsert 更新。
                         let update = KeyLevelUpdate {
                             issuer: issuer.clone(),
                             base_version: effectively_onchain.version,
@@ -146,7 +153,7 @@ impl KeyLevelConsensusManager {
                     }
                 },
                 (None, Some(y)) => {
-                    // Insert detected.
+                    // 检测到新 key 的 insert 更新。
                     let update = KeyLevelUpdate {
                         issuer: issuer.clone(),
                         base_version: effectively_onchain.version,
@@ -157,7 +164,7 @@ impl KeyLevelConsensusManager {
                         .context("process_new_observation failed at upsert consensus init")?;
                 },
                 (Some(_), None) => {
-                    // Delete detected.
+                    // 检测到已有 key 的 delete 更新。
                     let update = KeyLevelUpdate {
                         issuer: issuer.clone(),
                         base_version: effectively_onchain.version,
@@ -230,7 +237,10 @@ impl KeyLevelConsensusManager {
         Ok(())
     }
 
-    /// Invoked on start, or on on-chain JWK updated event.
+    /// 在启动或收到 on-chain JWK updated event 时调用。
+    ///
+    /// 新链上状态会成为后续 per-key diff 的基线；若某 issuer 的链上 version 变化，则该 issuer
+    /// 下已有 in-flight key-level certification 会被丢弃，避免基于旧 base_version 继续提交。
     pub fn reset_with_on_chain_state(&mut self, on_chain_state: AllProvidersJWKs) -> Result<()> {
         info!(
             epoch = self.epoch_state.epoch,
@@ -240,7 +250,7 @@ impl KeyLevelConsensusManager {
         let new_onchain_jwks = on_chain_state.indexed().context(
             "KeyLevelJWKManager::reset_with_on_chain_state failed at onchain state indexing",
         )?;
-        // for an existing state entry (iss, kid) -> state, discard it unless `new_onchain_jwks[iss].version == self.onchain_jwks[iss].version`.
+        // 对已有 `(issuer, kid) -> state`，只有 issuer 的链上 version 未变化时才保留。
         self.states_by_key.retain(|(issuer, _), _| {
             new_onchain_jwks
                 .get(issuer)
@@ -308,7 +318,10 @@ impl KeyLevelConsensusManager {
         }
     }
 
-    /// Triggered once the `update_certifier` produced a certified key-level update.
+    /// `update_certifier` 产出 certified key-level update 后触发。
+    ///
+    /// 只有对应 key 处于 `InProgress` 时才接受该结果；成功后写入 per-key topic 的 validator
+    /// transaction pool 并转为 `Finished`。
     pub fn process_quorum_certified_update(
         &mut self,
         issuer_level_repr: QuorumCertifiedUpdate,

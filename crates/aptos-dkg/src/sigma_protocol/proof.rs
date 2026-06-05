@@ -14,11 +14,11 @@ where
     H::Domain: Witness<F>,
     H::CodomainNormalized: Statement,
 {
-    /// The “first item” recorded in the proof, which can be either:
-    /// - the prover's commitment (H::Codomain)
-    /// - the verifier's challenge (E::ScalarField)
+    /// proof 中记录的第一项，可以是：
+    /// - prover commitment (`H::Codomain`)
+    /// - verifier challenge (`E::ScalarField`)
     pub first_proof_item: FirstProofItem<F, H>,
-    /// Prover's second message (response)
+    /// prover 的第二条消息，也就是 response。
     pub z: H::Domain,
 }
 
@@ -27,9 +27,9 @@ where
     H::Domain: Witness<F>,
     H::CodomainNormalized: Statement,
 {
-    /// Reference to the prover's first message (commitment) when the proof stores a commitment.
-    /// Returns `None` when the first proof item is the challenge (non-batchable proof). (Obviously
-    /// it can be recomputed in this setting)
+    /// 当 proof 存储 commitment 时，返回 prover 第一条消息的引用。
+    /// 如果第一项是 challenge，则返回 `None`；这种 proof 不适合当前 Fiat-Shamir
+    /// batch 验证路径，虽然在交互式视角下 commitment 可重算。
     pub fn prover_commitment(&self) -> Option<&H::CodomainNormalized> {
         match &self.first_proof_item {
             FirstProofItem::Commitment(a) => Some(a),
@@ -37,7 +37,8 @@ where
         }
     }
 
-    /// No-op (semantically): circumvents the fact that proofs inherit the homomorphism's lifetime. This method should do nothing at runtime.
+    /// 语义上的 no-op，用于绕开 proof 继承 homomorphism lifetime 的限制。
+    /// 该方法在运行时不应改变任何 proof 内容，只替换类型层面的 homomorphism 参数。
     #[allow(non_snake_case)]
     pub fn change_lifetime<H2>(self) -> Proof<F, H2>
     where
@@ -55,9 +56,8 @@ where
     }
 }
 
-// Manual implementation of PartialEq and Eq is required here because deriving PartialEq/Eq would
-// automatically require `H` itself to implement PartialEq and Eq, which is undesirable.
-// Workaround would be to make `Proof` generic over `H::Domain` and `H::Codomain` instead of `H`
+// 这里手写 PartialEq/Eq，避免 derive 自动要求 `H` 本身实现 PartialEq/Eq。
+// 另一种方案是让 `Proof` 直接泛型化到 `H::Domain` 和 `H::Codomain`，但当前设计保留 `H`。
 impl<F: Field, H: homomorphism::Trait> PartialEq for Proof<F, H>
 where
     H::Domain: Witness<F>,
@@ -68,7 +68,7 @@ where
     }
 }
 
-// Empty because it simply asserts reflexivity
+// 空实现只声明 reflexivity。
 impl<F: Field, H: homomorphism::Trait> Eq for Proof<F, H>
 where
     H::Domain: Witness<F>,
@@ -76,21 +76,22 @@ where
 {
 }
 
-/// The “first item” recorded in a Σ-proof, which is one of:
-/// - The first message of the protocol, which is the commitment from the prover. This leads to a more compact proof.
-/// - The second message of the protocol, which is the challenge from the verifier. This leads to a proof which is amenable to batch verification.
-/// TODO: Better name? In https://github.com/sigma-rs/sigma-proofs these would be called "compact" and "batchable" proofs
+/// sigma proof 中记录的第一项：
+/// - 协议第一条消息，也就是 prover commitment，用于更紧凑的 proof。
+/// - 协议第二条消息，也就是 verifier challenge，用于另一类更容易批量处理的 proof。
+///
+/// TODO: 需要更准确的命名；在 https://github.com/sigma-rs/sigma-proofs 中类似概念称为
+/// "compact" 和 "batchable" proof。
 #[derive(Clone, Debug, Eq)]
 pub enum FirstProofItem<F: Field, H: homomorphism::Trait>
 where
     H::CodomainNormalized: Statement,
 {
     Commitment(H::CodomainNormalized),
-    Challenge(F), // In more generality, this should be H::Domain::Scalar
+    Challenge(F), // 更一般地说，这里应是 H::Domain::Scalar。
 }
 
-// Manual implementation of PartialEq is required here because deriving PartialEq would
-// automatically require `H` itself to implement PartialEq, which is undesirable.
+// 手写 PartialEq，避免 derive 自动要求 `H` 本身实现 PartialEq。
 impl<F: Field, H: homomorphism::Trait> PartialEq for FirstProofItem<F, H>
 where
     H::CodomainNormalized: Statement,
@@ -104,8 +105,8 @@ where
     }
 }
 
-// The natural CanonicalSerialize/Deserialize implementations for `FirstProofItem`; we follow the usual approach for enums.
-// CanonicalDeserialize needs Valid.
+// `FirstProofItem` 的自然 CanonicalSerialize/Deserialize 实现，按 enum 常规方式写入 tag。
+// CanonicalDeserialize 需要 Valid。
 impl<F: Field, H: homomorphism::Trait> Valid for FirstProofItem<F, H>
 where
     H::Domain: Witness<F>,
@@ -159,7 +160,7 @@ where
         compress: Compress,
         validate: Validate,
     ) -> Result<Self, SerializationError> {
-        // Read the discriminant tag
+        // 读取 enum discriminant tag。
         let tag = u8::deserialize_with_mode(&mut reader, compress, validate)?;
 
         let item = match tag {
@@ -174,7 +175,7 @@ where
             _ => return Err(SerializationError::InvalidData),
         };
 
-        // Run validity check if requested
+        // 如调用方要求，则执行有效性检查。
         if validate == Validate::Yes {
             item.check()?;
         }

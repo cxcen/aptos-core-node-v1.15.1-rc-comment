@@ -9,7 +9,9 @@ use aptos_types::jwks::{Issuer, KeyLevelUpdate, ProviderJWKs, QuorumCertifiedUpd
 pub struct PerKeyMode {}
 
 impl TConsensusMode for PerKeyMode {
+    /// per-key session key 是 `(issuer, kid)`。
     type ConsensusSessionKey = (Issuer, KID);
+    /// reliable broadcast 请求询问 peer 对某 `(issuer, kid)` 的最新观测。
     type ReliableBroadcastRequest = ObservedKeyLevelUpdateRequest;
 
     fn log_certify_start(epoch: u64, payload: &ProviderJWKs) {

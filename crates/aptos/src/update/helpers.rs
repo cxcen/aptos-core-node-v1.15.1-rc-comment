@@ -3,9 +3,8 @@
 
 use std::path::PathBuf;
 
-/// Some functionality of the Aptos CLI relies on some additional binaries. This is
-/// where we install them by default. These paths align with the installation script,
-/// which is generally how the Linux and Windows users install the CLI.
+/// 部分 Aptos CLI 功能依赖额外 binary。这里是默认安装位置。
+/// 这些路径与安装脚本保持一致，Linux 和 Windows 用户通常通过该脚本安装 CLI。
 pub fn get_additional_binaries_dir() -> PathBuf {
     #[cfg(windows)]
     {

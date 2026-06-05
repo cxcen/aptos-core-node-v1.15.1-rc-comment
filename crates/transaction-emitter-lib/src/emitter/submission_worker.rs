@@ -41,7 +41,7 @@ const ALLOWED_EARLY: Duration = Duration::from_micros(500);
 pub struct SubmissionWorker {
     pub(crate) accounts: Vec<Arc<LocalAccount>>,
     clients: Arc<Vec<RestClient>>,
-    /// Main one is used to submit requests, all are used for querying/latency
+    /// 主 client 用于提交请求；所有 client 可用于查询和延迟统计。
     main_client_index: usize,
     stop: Arc<AtomicBool>,
     params: EmitModeParams,
@@ -128,8 +128,8 @@ impl SubmissionWorker {
                         },
                     };
                 }
-                // Some transaction generators use burner accounts, and will have different
-                // number of accounts per transaction, so useful to very rarely log.
+                // 某些 generator 使用 burner account，单笔交易涉及的账户数可能不同；
+                // 低频日志用于确认当前 worker 实际覆盖的 sender 分布。
                 sample!(
                     SampleRate::Duration(Duration::from_secs(300)),
                     info!(
@@ -176,8 +176,8 @@ impl SubmissionWorker {
                 }
 
                 if self.skip_latency_stats {
-                    // we also don't want to be stuck waiting for txn_expiration_time_secs
-                    // after stop is called, so we sleep until time or stop is set.
+                    // 跳过延迟统计时也不能在 stop 后一直等到 txn_expiration_time_secs；
+                    // 因此 sleep_check_done 会在到点或 stop 被设置时返回。
                     self.sleep_check_done(
                         Instant::now()
                             + Duration::from_secs(self.params.txn_expiration_time_secs + 3),
@@ -190,14 +190,12 @@ impl SubmissionWorker {
                     txn_offset_time.load(Ordering::Relaxed) / (requests.len() as u64),
                     account_to_start_and_end_seq_num,
                     account_to_orderless_txns,
-                    // skip latency if asked to check seq_num only once
-                    // even if we check more often due to stop (to not affect sampling)
+                    // 如果该 worker 被分配为只检查一次 seq_num，则跳过延迟统计；
+                    // 即使 stop 导致更频繁检查，也不改变采样含义。
                     self.skip_latency_stats,
                     txn_expiration_time,
-                    // if we don't care about latency, we can recheck less often.
-                    // generally, we should never need to recheck, as we wait enough time
-                    // before calling here, but in case of shutdown/or client we are talking
-                    // to being stale (having stale transaction_version), we might need to wait.
+                    // 不关心延迟时可降低重查频率。正常情况下，进入这里前已经等待足够久；
+                    // 但在 shutdown 或连接到 ledger 信息落后的 client 时，仍可能需要继续等。
                     if self.skip_latency_stats {
                         (10 * self.params.check_account_sequence_sleep).max(Duration::from_secs(3))
                     } else {
@@ -209,8 +207,8 @@ impl SubmissionWorker {
             }
 
             if wait_duration.as_secs() > 0 {
-                // always add expected cycle duration, to not drift from expected pace,
-                // irrespectively of how long our iteration lasted.
+                // 始终按预期周期推进下一次启动时间，而不是按本轮耗时累加；
+                // 这样开环 ConstTps/WaveTps 模式不会随单轮耗时漂移。
                 wait_until += wait_duration;
                 self.sleep_check_done(wait_until).await;
             }
@@ -222,9 +220,9 @@ impl SubmissionWorker {
             .collect()
     }
 
-    // returns true if it returned early
+    // 如果因为 stop 或已到达目标时间而提前返回，则直接结束等待。
     async fn sleep_check_done(&self, sleep_until_time: Instant) {
-        // sleep has millisecond granularity - so round the sleep
+        // Tokio sleep 以毫秒级粒度为主，因此用短轮询避免长 sleep 阻塞 stop。
         let sleep_poll_interval = Duration::from_secs(1);
         loop {
             if self.stop.load(Ordering::Relaxed) {
@@ -283,13 +281,12 @@ impl SubmissionWorker {
         }
     }
 
-    /// This function assumes that num_requests == num_accounts, which is
-    /// precisely how gen_requests works. If this changes, this code will
-    /// need to be fixed.
+    /// 等待本轮提交的交易达到终态，并把结果累计到当前 phase 的统计中。
     ///
-    /// Note, the latency values are not accurate if --check-stats-at-end
-    /// is used. There is no easy way around this accurately. As such, we
-    /// don't update latency at all if that flag is set.
+    /// 该函数依赖 `gen_requests` 当前的约定：`num_requests == num_accounts`。
+    /// 如果生成逻辑改为一个账户生成不同数量交易，这里的 sequence number 范围和延迟统计需要同步调整。
+    ///
+    /// 使用 `--check-stats-at-end` 时延迟样本不准确，因此会完全跳过 latency 更新。
     async fn wait_and_update_stats(
         &mut self,
         start_time: Instant,
@@ -335,7 +332,7 @@ impl SubmissionWorker {
             failed_orderless_txns,
         );
 
-        // Record Prometheus metrics for commit stats
+        // 记录 Prometheus commit/expired 指标。
         record_commit_stats(num_committed as u64, num_expired as u64);
 
         if num_expired > 0 {
@@ -376,7 +373,7 @@ impl SubmissionWorker {
                     .latencies
                     .record_data_point(avg_latency, num_committed as u64);
 
-                // Record Prometheus latency metric (once per committed txn for accurate percentiles)
+                // 按已 commit 交易数记录 Prometheus 延迟样本，保证分位数按交易加权。
                 record_latency_ms(avg_latency, num_committed as u64);
             }
         }
@@ -517,7 +514,7 @@ pub(crate) async fn submit_transactions(
             stats
                 .failed_submission
                 .fetch_add(failed_count, Ordering::Relaxed);
-            // Record Prometheus metrics
+            // 记录 Prometheus 提交失败指标。
             record_submission_stats(submitted_count, failed_count);
             sample!(
                 SampleRate::Duration(Duration::from_secs(60)),
@@ -536,7 +533,7 @@ pub(crate) async fn submit_transactions(
                 .failed_submission
                 .fetch_add(failed_count, Ordering::Relaxed);
 
-            // Record Prometheus metrics
+            // 记录 Prometheus 提交结果指标。
             record_submission_stats(submitted_count, failed_count);
 
             let by_error = failures

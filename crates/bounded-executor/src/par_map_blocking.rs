@@ -1,23 +1,22 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Parallel map via [`tokio::task::spawn_blocking`], as a drop-in for rayon's
-//! `par_iter().map()` pattern.
+//! 通过 [`tokio::task::spawn_blocking`] 实现的并行 map，可作为 rayon
+//! `par_iter().map()` 模式的轻量替代。
 //!
-//! Items are divided into roughly equal chunks, each chunk is processed
-//! sequentially on its own blocking thread, and results are collected in
-//! order.  This gives fork-join parallelism without rayon's permanent
-//! thread pools and work-stealing overhead.
+//! 输入元素会被切成大致相等的 chunk，每个 chunk 在自己的 blocking task 中顺序处理，
+//! 最终结果按原输入顺序收集。这样能获得 fork-join 式并行能力，同时避免引入 rayon
+//! 常驻线程池和 work-stealing 开销。
 
 use std::sync::Arc;
 
-/// Apply `func` to every item in `items`, in parallel, preserving order.
+/// 对 `items` 中的每个元素并行应用 `func`，并保持输出顺序与输入一致。
 ///
-/// The work is spread across at most `parallelism` blocking tokio tasks.
-/// Each task processes a contiguous chunk of items sequentially, so per-item
-/// overhead is near zero.
+/// 工作最多分摊到 `parallelism` 个 tokio blocking task。每个 task 顺序处理一个连续
+/// chunk，因此单元素调度开销接近零。
 ///
-/// Must be called from within a tokio runtime context.
+/// 必须在 tokio runtime 上下文中调用。`spawn_blocking` task panic 时会通过
+/// `JoinHandle::expect` 向调用者传播，而不是被当成成功结果。
 pub async fn par_map_blocking<T, F, R>(items: Vec<T>, parallelism: usize, func: F) -> Vec<R>
 where
     T: Send + 'static,
@@ -32,7 +31,7 @@ where
     let chunk_size = items.len().div_ceil(parallelism);
     let func = Arc::new(func);
 
-    // Partition into owned chunks.
+    // 切分为拥有所有权的 chunk，方便移动到 blocking task 中执行。
     let mut chunks: Vec<Vec<T>> = Vec::with_capacity(parallelism);
     let mut iter = items.into_iter();
     for _ in 0..parallelism {
@@ -85,7 +84,7 @@ mod tests {
         par_map_blocking(items, 4, |x| {
             let prev = CURRENT.fetch_add(1, Ordering::SeqCst);
             MAX_CONCURRENT.fetch_max(prev + 1, Ordering::SeqCst);
-            // Simulate some work.
+            // 模拟一小段阻塞工作，便于观察并行度。
             std::thread::sleep(std::time::Duration::from_millis(1));
             CURRENT.fetch_sub(1, Ordering::SeqCst);
             x

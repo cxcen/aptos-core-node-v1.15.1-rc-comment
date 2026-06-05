@@ -1,17 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// Persistent checking is a mechanism to increase tolerancy to eventual consistency issues. In our
-// earlier tests we have observed that parallel runs of the flows returned higher failure rates
-// than serial runs, and these extra failures displayed the following pattern: 1) the flow submits
-// a transaction to the API (such as account creation), 2) the flow reads the state from the API,
-// and gets a result that does not include the transaction. We attribute this to the second call
-// ending up on a different node which is not yet up to sync. Therefore, for state checks, we
-// repeat the whole check for a period of time until it is successful, and throw a failure only if
-// it fails to succeed. Note that every time a check fails we will still get a failure log.
+// 持久检查用于提高测试工具对最终一致性问题的容忍度。早期测试观察到，并行运行流程
+// 比串行运行更容易失败，额外失败通常符合以下模式：1) 流程向 API 提交交易（如创建账户），
+// 2) 流程随后从 API 读取状态，但读到的结果还不包含该交易。我们将其归因于第二次调用落到
+// 尚未同步到最新状态的不同节点。因此，对状态检查会在一段时间内重复执行，直到成功；只有
+// 一直未成功时才报告失败。注意，每次检查失败仍会产生失败日志。
 
-// TODO: The need for having a different persistent check wrapper for each function signature is
-// due to a lack of overloading in Rust. Consider using macros to reduce code duplication.
+// TODO: 每种函数签名都需要一个不同的持久检查 wrapper，是因为 Rust 没有重载；
+// 可考虑使用 macros 减少重复代码。
 
 use crate::{
     consts::{PERSISTENCY_TIMEOUT, SLEEP_PER_CYCLE},
@@ -37,11 +34,11 @@ where
     F: Fn(&'a Client, &'b LocalAccount) -> Fut,
     Fut: Future<Output = Result<(), TestFailure>>,
 {
-    // set a default error in case checks never start
+    // 设置默认错误，防止检查从未开始。
     let mut result: Result<(), TestFailure> = Err(could_not_check(step));
     let timer = Instant::now();
 
-    // try to get a good result
+    // 在超时前重复尝试，直到得到成功结果。
     while Instant::now().duration_since(timer) < *PERSISTENCY_TIMEOUT {
         result = f(client, account).await;
         if result.is_ok() {
@@ -50,7 +47,7 @@ where
         sleep(*SLEEP_PER_CYCLE).await;
     }
 
-    // return last failure if no good result occurs
+    // 如果没有成功结果，则返回最后一次失败。
     result
 }
 
@@ -64,11 +61,11 @@ where
     F: Fn(&'a Client, AccountAddress) -> Fut,
     Fut: Future<Output = Result<(), TestFailure>>,
 {
-    // set a default error in case checks never start
+    // 设置默认错误，防止检查从未开始。
     let mut result: Result<(), TestFailure> = Err(could_not_check(step));
     let timer = Instant::now();
 
-    // try to get a good result
+    // 在超时前重复尝试，直到得到成功结果。
     while Instant::now().duration_since(timer) < *PERSISTENCY_TIMEOUT {
         result = f(client, address).await;
         if result.is_ok() {
@@ -77,7 +74,7 @@ where
         sleep(*SLEEP_PER_CYCLE).await;
     }
 
-    // return last failure if no good result occurs
+    // 如果没有成功结果，则返回最后一次失败。
     result
 }
 
@@ -92,11 +89,11 @@ where
     F: Fn(&'a Client, AccountAddress, AccountAddress) -> Fut,
     Fut: Future<Output = Result<(), TestFailure>>,
 {
-    // set a default error in case checks never start
+    // 设置默认错误，防止检查从未开始。
     let mut result: Result<(), TestFailure> = Err(could_not_check(step));
     let timer = Instant::now();
 
-    // try to get a good result
+    // 在超时前重复尝试，直到得到成功结果。
     while Instant::now().duration_since(timer) < *PERSISTENCY_TIMEOUT {
         result = f(client, address, address2).await;
         if result.is_ok() {
@@ -105,7 +102,7 @@ where
         sleep(*SLEEP_PER_CYCLE).await;
     }
 
-    // return last failure if no good result occurs
+    // 如果没有成功结果，则返回最后一次失败。
     result
 }
 
@@ -120,11 +117,11 @@ where
     F: Fn(&'a Client, AccountAddress, &'b HexEncodedBytes) -> Fut,
     Fut: Future<Output = Result<(), TestFailure>>,
 {
-    // set a default error in case checks never start
+    // 设置默认错误，防止检查从未开始。
     let mut result: Result<(), TestFailure> = Err(could_not_check(step));
     let timer = Instant::now();
 
-    // try to get a good result
+    // 在超时前重复尝试，直到得到成功结果。
     while Instant::now().duration_since(timer) < *PERSISTENCY_TIMEOUT {
         result = f(client, address, bytes).await;
         if result.is_ok() {
@@ -133,7 +130,7 @@ where
         sleep(*SLEEP_PER_CYCLE).await;
     }
 
-    // return last failure if no good result occurs
+    // 如果没有成功结果，则返回最后一次失败。
     result
 }
 
@@ -148,11 +145,11 @@ where
     F: Fn(&'a Client, AccountAddress, u64) -> Fut,
     Fut: Future<Output = Result<(), TestFailure>>,
 {
-    // set a default error in case checks never start
+    // 设置默认错误，防止检查从未开始。
     let mut result: Result<(), TestFailure> = Err(could_not_check(step));
     let timer = Instant::now();
 
-    // try to get a good result
+    // 在超时前重复尝试，直到得到成功结果。
     while Instant::now().duration_since(timer) < *PERSISTENCY_TIMEOUT {
         result = f(client, address, version).await;
         if result.is_ok() {
@@ -161,7 +158,7 @@ where
         sleep(*SLEEP_PER_CYCLE).await;
     }
 
-    // return last failure if no good result occurs
+    // 如果没有成功结果，则返回最后一次失败。
     result
 }
 
@@ -175,11 +172,11 @@ where
     F: Fn(&'a TokenClient<'a>, AccountAddress) -> Fut,
     Fut: Future<Output = Result<(), TestFailure>>,
 {
-    // set a default error in case checks never start
+    // 设置默认错误，防止检查从未开始。
     let mut result: Result<(), TestFailure> = Err(could_not_check(step));
     let timer = Instant::now();
 
-    // try to get a good result
+    // 在超时前重复尝试，直到得到成功结果。
     while Instant::now().duration_since(timer) < *PERSISTENCY_TIMEOUT {
         result = f(token_client, address).await;
         if result.is_ok() {
@@ -188,7 +185,7 @@ where
         sleep(*SLEEP_PER_CYCLE).await;
     }
 
-    // return last failure if no good result occurs
+    // 如果没有成功结果，则返回最后一次失败。
     result
 }
 
@@ -203,11 +200,11 @@ where
     F: Fn(&'a TokenClient<'a>, AccountAddress, AccountAddress) -> Fut,
     Fut: Future<Output = Result<(), TestFailure>>,
 {
-    // set a default error in case checks never start
+    // 设置默认错误，防止检查从未开始。
     let mut result: Result<(), TestFailure> = Err(could_not_check(step));
     let timer = Instant::now();
 
-    // try to get a good result
+    // 在超时前重复尝试，直到得到成功结果。
     while Instant::now().duration_since(timer) < *PERSISTENCY_TIMEOUT {
         result = f(token_client, address, address2).await;
         if result.is_ok() {
@@ -216,11 +213,11 @@ where
         sleep(*SLEEP_PER_CYCLE).await;
     }
 
-    // return last failure if no good result occurs
+    // 如果没有成功结果，则返回最后一次失败。
     result
 }
 
-// Utils
+// 工具函数。
 
 fn could_not_check(step: &str) -> TestFailure {
     anyhow!(format!("{} in step: {}", ERROR_COULD_NOT_CHECK, step)).into()

@@ -9,9 +9,9 @@ pub mod emitter;
 mod instance;
 mod wrappers;
 
-// These are the top level things you should need to run the emitter.
+// 运行 emitter 的常用顶层入口。
 pub use args::{ClusterArgs, CoinSourceArgs, CreateAccountsArgs, EmitArgs};
-// We export these if you want finer grained control.
+// 需要更细粒度控制时使用的底层类型和 helper。
 pub use cluster::Cluster;
 pub use emitter::{
     query_sequence_number, query_sequence_numbers,

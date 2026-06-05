@@ -21,7 +21,7 @@ use aptos_types::{
 use async_trait::async_trait;
 use clap::Parser;
 
-/// Tool for manipulating stake and stake pools
+/// 用于操作质押和质押池的工具
 ///
 #[derive(Parser)]
 pub enum StakeTool {
@@ -57,12 +57,12 @@ impl StakeTool {
     }
 }
 
-/// Add APT to a stake pool
+/// 向质押池添加 APT
 ///
-/// This command allows stake pool owners to add APT to their stake.
+/// 此命令允许质押池所有者向自己的质押中添加 APT。
 #[derive(Parser)]
 pub struct AddStake {
-    /// Amount of Octas (10^-8 APT) to add to stake
+    /// 要添加到质押中的 Octas (10^-8 APT) 数量
     #[clap(long)]
     pub amount: u64,
 
@@ -118,12 +118,12 @@ impl CliCommand<Vec<TransactionSummary>> for AddStake {
     }
 }
 
-/// Unlock staked APT in a stake pool
+/// 解锁质押池中已质押的 APT
 ///
-/// APT coins can only be unlocked if they no longer have an applied lockup period
+/// 只有不再受锁定期约束的 APT coin 才能解锁
 #[derive(Parser)]
 pub struct UnlockStake {
-    /// Amount of Octas (10^-8 APT) to unlock
+    /// 要解锁的 Octas (10^-8 APT) 数量
     #[clap(long)]
     pub amount: u64,
 
@@ -179,15 +179,15 @@ impl CliCommand<Vec<TransactionSummary>> for UnlockStake {
     }
 }
 
-/// Withdraw unlocked staked APT from a stake pool
+/// 从质押池提取已解锁的已质押 APT
 ///
-/// This allows users to withdraw stake back into their CoinStore.
-/// Before calling `WithdrawStake`, `UnlockStake` must be called first.
+/// 这允许用户将质押提回自己的 CoinStore。
+/// 调用 `WithdrawStake` 前必须先调用 `UnlockStake`。
 #[derive(Parser)]
 pub struct WithdrawStake {
-    /// Amount of Octas (10^-8 APT) to withdraw.
-    /// This only applies to stake pools owned directly by the owner account, instead of via
-    /// a staking contract. In the latter case, when withdrawal is issued, all coins are distributed
+    /// 要提取的 Octas (10^-8 APT) 数量。
+    /// 这只适用于所有者账户直接拥有的质押池，而不适用于通过 staking contract
+    /// 持有的质押池。后一种情况下，发起提取时会分发所有 coin
     #[clap(long)]
     pub amount: u64,
 
@@ -244,9 +244,9 @@ impl CliCommand<Vec<TransactionSummary>> for WithdrawStake {
     }
 }
 
-/// Increase lockup of all staked APT in a stake pool
+/// 延长质押池中所有已质押 APT 的锁定期
 ///
-/// Lockup may need to be increased in order to vote on a proposal.
+/// 为了对提案投票，可能需要延长锁定期。
 #[derive(Parser)]
 pub struct IncreaseLockup {
     #[clap(flatten)]
@@ -304,21 +304,21 @@ impl CliCommand<Vec<TransactionSummary>> for IncreaseLockup {
     }
 }
 
-/// Initialize a stake pool owner
+/// 初始化质押池所有者
 ///
-/// Initializing stake owner adds the capability to delegate the
-/// stake pool to an operator, or delegate voting to a different account.
+/// 初始化质押所有者会增加能力：可将质押池委托给 operator，
+/// 或将投票权委托给其他账户。
 #[derive(Parser)]
 pub struct InitializeStakeOwner {
-    /// Initial amount of Octas (10^-8 APT) to be staked
+    /// 初始质押的 Octas (10^-8 APT) 数量
     #[clap(long)]
     pub initial_stake_amount: u64,
 
-    /// Account Address of delegated operator
+    /// 被委托 operator 的 Account Address
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub operator_address: Option<AccountAddress>,
 
-    /// Account address of delegated voter
+    /// 被委托 voter 的 Account address
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub voter_address: Option<AccountAddress>,
 
@@ -345,15 +345,15 @@ impl CliCommand<TransactionSummary> for InitializeStakeOwner {
     }
 }
 
-/// Delegate operator capability to another account
+/// 将 operator 能力委托给其他账户
 ///
-/// This changes the operator capability from its current operator to a different operator.
-/// By default, the operator of a stake pool is the owner of the stake pool
+/// 这会把 operator 能力从当前 operator 改为另一个 operator。
+/// 默认情况下，质押池的 operator 是质押池所有者
 #[derive(Parser)]
 pub struct SetOperator {
-    /// Account Address of delegated operator
+    /// 被委托 operator 的 Account Address
     ///
-    /// If not specified, it will be the same as the owner
+    /// 如果未指定，则与所有者相同
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub operator_address: AccountAddress,
 
@@ -421,15 +421,15 @@ impl CliCommand<Vec<TransactionSummary>> for SetOperator {
     }
 }
 
-/// Delegate voting capability to another account
+/// 将投票能力委托给其他账户
 ///
-/// Delegates voting capability from its current voter to a different voter.
-/// By default, the voter of a stake pool is the owner of the stake pool
+/// 将投票能力从当前 voter 委托给另一个 voter。
+/// 默认情况下，质押池的 voter 是质押池所有者
 #[derive(Parser)]
 pub struct SetDelegatedVoter {
-    /// Account Address of delegated voter
+    /// 被委托 voter 的 Account Address
     ///
-    /// If not specified, it will be the same as the owner
+    /// 如果未指定，则与所有者相同
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub voter_address: AccountAddress,
 
@@ -493,24 +493,24 @@ impl CliCommand<Vec<TransactionSummary>> for SetDelegatedVoter {
     }
 }
 
-/// Create a staking contract stake pool
+/// 创建 staking contract 质押池
 ///
 ///
 #[derive(Parser)]
 pub struct CreateStakingContract {
-    /// Account Address of operator
+    /// 该 operator 的账户地址
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub operator: AccountAddress,
 
-    /// Account Address of delegated voter
+    /// 被委托 voter 的 Account Address
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub voter: AccountAddress,
 
-    /// Amount to create the staking contract with
+    /// 创建 staking contract 时使用的数量
     #[clap(long)]
     pub amount: u64,
 
-    /// Percentage of accumulated rewards to pay the operator as commission
+    /// 支付给 operator 作为佣金的累计奖励百分比
     #[clap(long)]
     pub commission_percentage: u64,
 
@@ -550,13 +550,12 @@ impl CliCommand<TransactionSummary> for CreateStakingContract {
     }
 }
 
-/// Distribute fully unlocked coins from vesting
+/// 从 vesting 中分发已完全解锁的 coin
 ///
-/// Distribute fully unlocked coins (rewards and/or vested coins) from the vesting contract
-/// to shareholders.
+/// 将 vesting contract 中已完全解锁的 coin（奖励和/或已归属 coin）分发给股东。
 #[derive(Parser)]
 pub struct DistributeVestedCoins {
-    /// Address of the vesting contract's admin.
+    /// 该 vesting contract 管理员的地址。
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub admin_address: AccountAddress,
 
@@ -579,17 +578,16 @@ impl CliCommand<TransactionSummary> for DistributeVestedCoins {
     }
 }
 
-/// Unlock vested coins
+/// 解锁已归属 coin
 ///
-/// Unlock vested coins according to the vesting contract's schedule.
-/// This also unlocks any accumulated staking rewards and pays commission to the operator of the
-/// vesting contract's stake pool first.
+/// 根据 vesting contract 的计划解锁已归属 coin。
+/// 这也会解锁所有累计质押奖励，并先向 vesting contract 质押池的 operator 支付佣金。
 ///
-/// The unlocked vested tokens and staking rewards are still subject to the staking lockup and
-/// cannot be withdrawn until after the lockup expires.
+/// 已解锁的归属 token 和质押奖励仍受质押锁定期约束，
+/// 必须等锁定期到期后才能提取。
 #[derive(Parser)]
 pub struct UnlockVestedCoins {
-    /// Address of the vesting contract's admin.
+    /// 该 vesting contract 管理员的地址。
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub admin_address: AccountAddress,
 
@@ -612,18 +610,18 @@ impl CliCommand<TransactionSummary> for UnlockVestedCoins {
     }
 }
 
-/// Request commission from running a stake pool
+/// 请求领取运行质押池产生的佣金
 ///
-/// Allows operators or owners to request commission from running a stake pool (only if there's a
-/// staking contract set up with the staker).  The commission will be withdrawable at the end of the
-/// stake pool's current lockup period.
+/// 允许 operator 或所有者请求领取运行质押池产生的佣金
+/// （仅当 staker 设置了 staking contract 时）。
+/// 该佣金会在质押池当前锁定期结束后变为可提取。
 #[derive(Parser)]
 pub struct RequestCommission {
-    /// Address of the owner of the stake pool
+    /// 质押池所有者的地址
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub owner_address: AccountAddress,
 
-    /// Address of the operator of the stake pool
+    /// 质押池 operator 的地址
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub operator_address: AccountAddress,
 
@@ -643,7 +641,7 @@ impl CliCommand<TransactionSummary> for RequestCommission {
             .rest_options
             .client(&self.txn_options.profile_options)?;
 
-        // If this is a vesting stake pool, retrieve the associated vesting contract
+        // 如果这是 vesting 质押池，则取回关联的 vesting contract
         let vesting_admin_store = client
             .get_account_resource_bcs::<VestingAdminStore>(
                 self.owner_address,
@@ -651,8 +649,7 @@ impl CliCommand<TransactionSummary> for RequestCommission {
             )
             .await;
 
-        // Note: this only works if the vesting contract has exactly one staking contract
-        // associated
+        // 注意：这只在该 vesting contract 恰好只关联一个 staking contract 时有效
         let staker_address = if let Ok(vesting_admin_store) = vesting_admin_store {
             vesting_admin_store.into_inner().vesting_contracts[0]
         } else {

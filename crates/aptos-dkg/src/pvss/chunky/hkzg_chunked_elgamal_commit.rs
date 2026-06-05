@@ -33,14 +33,14 @@ pub type Homomorphism<'a, E> = TupleHomomorphism<
 pub type Proof<'a, E> = sigma_protocol::Proof<<E as Pairing>::ScalarField, Homomorphism<'a, E>>;
 
 impl<'a, E: Pairing> Proof<'a, E> {
-    /// Generates a random looking proof (but not a valid one).
-    /// Useful for testing and benchmarking.
+    /// 生成外形随机但不保证有效的 proof。
+    /// 仅用于测试和 benchmark。
     pub fn generate<R: rand::Rng + rand::CryptoRng>(
         sc: &WeightedConfigArkworks<E::ScalarField>,
         number_of_chunks_per_share: usize,
         rng: &mut R,
     ) -> Self {
-        // or should number_of_chunks_per_share be a const?
+        // `number_of_chunks_per_share` 是否应为 const 需要后续确认。
         let hkzg_chunked_elgamal::Proof::<E> {
             first_proof_item,
             z,
@@ -74,23 +74,23 @@ impl<'a, E: Pairing> Homomorphism<'a, E> {
         base: E::G2Affine,
         ell: usize,
     ) -> Self {
-        // Set up the HKZG-EG homomorphism, and use a projection map to lift it to HkzgElgamalCommitWitness
+        // 设置 HKZG-EG homomorphism，并用 projection map 将其 lift 到 HkzgElgamalCommitWitness。
         let hkzg_el_hom = hkzg_chunked_elgamal::Homomorphism::<E>::new(lagr_g1, xi_1, pp, eks);
 
-        // Set up the lifted commit homomorphism
+        // 设置 lifted commit homomorphism。
         let lifted_commit_hom = LiftedCommitHomomorphism::<'a, E::G2> {
             hom: chunked_scalar_mul::Homomorphism {
                 base,
                 table: G2_table,
                 ell,
             },
-            // The projection map simply unchunks the chunks
+            // projection map 只负责 unchunk chunks。
             projection: |dom: &HkzgElgamalWitness<E::ScalarField>| chunked_scalar_mul::Witness {
                 chunked_values: dom.chunked_plaintexts.iter().flatten().cloned().collect(),
             },
         };
 
-        // Combine the two lifted homomorphisms just constructed, into the required `TupleHomomorphism`
+        // 将刚构造的两个 lifted homomorphism 组合成所需的 `TupleHomomorphism`。
         Self {
             hom1: hkzg_el_hom,
             hom2: lifted_commit_hom,

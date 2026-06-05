@@ -38,27 +38,24 @@ use std::ops::{Add, Mul, Neg, Sub};
 
 pub const DAS_SK_IN_G1: &'static str = "das_sk_in_g1";
 
-/// Domain-separator tag (DST) for the Fiat-Shamir hashing used to derive randomness from the transcript.
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, BCSCryptoHash, CryptoHasher)]
 #[allow(non_snake_case)]
 pub struct Transcript {
-    /// Proofs-of-knowledge (PoKs) for the dealt secret committed in $c = g_2^{p(0)}$.
-    /// Since the transcript could have been aggregated from other transcripts with their own
-    /// committed secrets in $c_i = g_2^{p_i(0)}$, this is a vector of PoKs for all these $c_i$'s
-    /// such that $\prod_i c_i = c$.
+    /// dealt secret commitment $c = g_2^{p(0)}$ 的 proof-of-knowledge (PoK) 集合。
+    /// transcript 可能由多个 transcript 聚合而来，每个输入 transcript 有自己的
+    /// $c_i = g_2^{p_i(0)}$；这里保存所有 $c_i$ 的 PoK，且要求 $\prod_i c_i = c$。
     ///
-    /// Also contains BLS signatures from each player $i$ on that player's contribution $c_i$, the
-    /// player ID $i$ and auxiliary information `aux[i]` provided during dealing.
+    /// 同时包含每个 player $i$ 对其 contribution $c_i$、player ID 和 dealing 时传入的
+    /// auxiliary information `aux[i]` 的 BLS signature。
     soks: Vec<SoK<G2Projective>>,
-    /// ElGamal encryption randomness $g_2^r \in G_2$
+    /// ElGamal encryption randomness commitment $g_2^r \in G_2$。
     hat_w: G2Projective,
-    /// First $n$ elements are commitments to the evaluations of $p(X)$: $g_2^{p(\omega^i)}$,
-    /// where $i \in [n]$. Last element is $g_2^{p(0)}$ (i.e., the dealt public key).
+    /// 前 $n$ 个元素是 polynomial evaluation commitment: $g_2^{p(\omega^i)}$，
+    /// 其中 $i \in [n]$。最后一个元素是 $g_2^{p(0)}$，即 dealt public key。
     V: Vec<G2Projective>,
-    /// ElGamal encryptions of the shares $h_1^{p(\omega^i)} ek^r$.
+    /// shares 的 ElGamal encryption: $h_1^{p(\omega^i)} ek^r$。
     C: Vec<G1Projective>,
-    /// Ciphertext randomness commitment $g_1^r$.
+    /// ciphertext randomness commitment $g_1^r$。
     C_0: G1Projective,
 }
 
@@ -74,8 +71,8 @@ impl TryFrom<&[u8]> for Transcript {
     type Error = CryptoMaterialError;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        // NOTE: The `serde` implementation in `blstrs` already performs the necessary point validation
-        // by ultimately calling `GroupEncoding::from_bytes`.
+        // NOTE: `blstrs` 的 serde 实现最终会调用 `GroupEncoding::from_bytes`，
+        // 已执行必要的 point validation。
         bcs::from_bytes::<Transcript>(bytes).map_err(|_| CryptoMaterialError::DeserializationError)
     }
 }
@@ -110,7 +107,7 @@ impl traits::TranscriptCore for Transcript {
         _pp: &Self::PublicParameters,
     ) -> (Self::DealtSecretKeyShare, Self::DealtPubKeyShare) {
         let ctxt = self.C[player.id]; // C_i = h_1^m \ek_i^r = h_1^m g_1^{r sk_i}
-        let ephemeral_key = self.C_0.mul(dk.dk); // (g_1^r)^{sk_i} = ek_i^r
+        let ephemeral_key = self.C_0.mul(dk.dk); // (g_1^r)^{sk_i} = ek_i^r。
         let dealt_secret_key_share = ctxt.sub(ephemeral_key);
         let dealt_pub_key_share = self.V[player.id]; // g_2^{f(\omega^i})
 
@@ -150,7 +147,7 @@ impl traits::Transcript for Transcript {
 
         let (f, f_evals) = shamir_secret_share(sc, s, rng);
 
-        // Pick ElGamal randomness
+        // 采样 ElGamal randomness。
         let r = random_scalar(&mut rng);
         let g_1 = pp.get_encryption_public_params().pubkey_base();
         let g_2 = pp.get_commitment_base();
@@ -170,13 +167,13 @@ impl traits::Transcript for Transcript {
             })
             .collect::<Vec<G1Projective>>();
 
-        // Compute PoK of input secret committed in V[n]
+        // 计算 V[n] 中 input secret commitment 的 PoK。
         let pok = schnorr::pok_prove(&f[0], g_2, &V[sc.n], rng);
 
         debug_assert_eq!(V.len(), sc.n + 1);
         debug_assert_eq!(C.len(), sc.n);
 
-        // Sign the secret commitment, player ID and `aux`
+        // 签名 secret commitment、player ID 和 `aux`。
         let sig = Transcript::sign_contribution(ssk, dealer, aux, &V[sc.n]);
 
         Transcript {
@@ -250,11 +247,12 @@ impl AggregatableTranscript for Transcript {
             );
         }
 
-        // Deriving challenges by flipping coins: less complex to implement & less likely to get wrong. Creates bad RNG risks but we deem that acceptable.
+        // 当前通过本地 RNG 生成 batching challenges，未完整实现 Fiat-Shamir transcript 绑定。
+        // 该路径实现较简单但带来 RNG 风险；调用方不能把它解释为完整 transcript 安全边界。
         let mut rng = thread_rng();
         let extra = random_scalars(2, &mut rng);
 
-        // Verify signature(s) on the secret commitment, player ID and `aux`
+        // 验证 secret commitment、player ID 和 `aux` 上的 signature。
         let g_2 = *pp.get_commitment_base();
         batch_verify_soks::<G2Projective, A>(
             self.soks.as_slice(),
@@ -265,7 +263,7 @@ impl AggregatableTranscript for Transcript {
             &extra[0],
         )?;
 
-        // Verify the committed polynomial is of the right degree
+        // 验证 committed polynomial 的 degree 满足 threshold 配置。
         let ldt = LowDegreeTest::random(
             &mut rng,
             sc.t,
@@ -276,18 +274,18 @@ impl AggregatableTranscript for Transcript {
         ldt.low_degree_test_on_g2(&self.V)?;
 
         //
-        // Correctness of encryptions check
+        // encryption correctness check。
         //
-        // (see [WVUF Overleaf](https://www.overleaf.com/project/63a1c2c222be94ece7c4b862) for
-        //  explanation of how batching works)
+        // batching 工作方式见 WVUF Overleaf：
+        // https://www.overleaf.com/project/63a1c2c222be94ece7c4b862
         //
 
-        // TODO(Performance): Change the Fiat-Shamir transform to use 128-bit random exponents.
+        // TODO(Performance): 将 Fiat-Shamir transform 改为使用 128-bit random exponents。
         // r_i = \tau^i, \forall i \in [n]
-        // TODO: benchmark this
+        // TODO: benchmark 该路径。
         let taus = get_nonzero_powers_of_tau(&extra[1], sc.n);
 
-        // Compute the multiexps from above.
+        // 计算上面 batching equation 需要的 multiexp。
         let v = g2_multi_exp(&self.V[..self.V.len() - 1], taus.as_slice());
         let ek = g1_multi_exp(
             eks.iter()
@@ -298,13 +296,13 @@ impl AggregatableTranscript for Transcript {
         );
         let c = g1_multi_exp(self.C.as_slice(), taus.as_slice());
 
-        // Fetch some public parameters
+        // 取出 public parameters。
         let h_1 = *pp.get_encryption_public_params().message_base();
         let g_1_inverse = pp.get_encryption_public_params().pubkey_base().neg();
 
-        // The vector of left-hand-side ($\mathbb{G}_1$) inputs to each pairing in the multi-pairing.
+        // multi-pairing 中每一项的 left-hand-side ($\mathbb{G}_1$) 输入。
         let lhs = [h_1, ek.add(g_1_inverse), self.C_0.add(c.neg())];
-        // The vector of right-hand-side ($\mathbb{G}_2$) inputs to each pairing in the multi-pairing.
+        // multi-pairing 中每一项的 right-hand-side ($\mathbb{G}_2$) 输入。
         let rhs = [v, self.hat_w, g_2];
 
         let res = multi_pairing(lhs.iter(), rhs.iter());

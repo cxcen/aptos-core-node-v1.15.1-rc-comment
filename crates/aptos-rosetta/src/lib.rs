@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Aptos Rosetta API
+//! Aptos Rosetta API。
 //!
 //! [Rosetta API Spec](https://www.rosetta-api.org/docs/Reference.html)
 
@@ -38,16 +38,17 @@ mod test;
 pub const NODE_VERSION: &str = "0.1";
 pub const ROSETTA_VERSION: &str = "1.4.12";
 
-/// Rosetta API context for use on all APIs
+/// 所有 Rosetta API 共享的请求上下文。这里保存的是代理层需要的外部网络、
+/// fullnode client、block 查询器和对外 currency 列表，不是 VM/storage 上下文。
 #[derive(Clone, Debug)]
 pub struct RosettaContext {
-    /// A rest client to connect to a fullnode
+    /// 连接 fullnode 的 REST client；offline 模式为空。
     rest_client: Option<Arc<aptos_rest_client::Client>>,
-    /// ChainId of the chain to connect to
+    /// 当前 Rosetta 实例接受的 chain id。
     pub chain_id: ChainId,
-    /// Block index cache
+    /// block 查询器；名称保留为 cache，但当前实现主要负责按 height 拉取 block。
     pub block_cache: Option<Arc<BlockRetriever>>,
-    /// Set of supported currencies
+    /// 该 Rosetta 实例对外支持的 currency 集合。
     pub currencies: HashSet<Currency>,
 }
 
@@ -58,10 +59,10 @@ impl RosettaContext {
         block_cache: Option<Arc<BlockRetriever>>,
         mut currencies: HashSet<Currency>,
     ) -> Self {
-        // Always add APT
+        // APT 始终是基础支持 currency。
         currencies.insert(native_coin());
 
-        // Depending on the chain add appropriate USDC
+        // 根据网络自动加入对应 USDC currency。
         if chain_id.is_mainnet() {
             currencies.insert(usdc_currency());
         } else if chain_id.is_testnet() {
@@ -93,7 +94,7 @@ impl RosettaContext {
     }
 }
 
-/// Creates HTTP server (warp-based) for Rosetta
+/// 创建并启动基于 warp 的 Rosetta HTTP server runtime。
 pub fn bootstrap(
     chain_id: ChainId,
     api_config: ApiConfig,
@@ -113,7 +114,7 @@ pub fn bootstrap(
     Ok(runtime)
 }
 
-/// Creates HTTP server for Rosetta in an async context
+/// 在已有 async runtime 中创建 Rosetta HTTP server。
 pub async fn bootstrap_async(
     chain_id: ChainId,
     api_config: ApiConfig,
@@ -137,10 +138,10 @@ pub async fn bootstrap_async(
 
     let api = WebServer::from(api_config.clone());
     let handle = tokio::spawn(async move {
-        // If it's Online mode, add the block cache
+        // online 模式才有 fullnode client，因此也才创建 block 查询器。
         let rest_client = rest_client.map(Arc::new);
 
-        // TODO: The BlockRetriever has no cache, and should probably be renamed from block_cache
+        // TODO: BlockRetriever 当前没有真正缓存，`block_cache` 名称后续应调整。
         let block_cache = rest_client.as_ref().map(|rest_client| {
             Arc::new(BlockRetriever::new(
                 api_config.max_transactions_page_size,

@@ -30,7 +30,8 @@ impl AuthTokenBypasser {
 #[async_trait]
 impl BypasserTrait for AuthTokenBypasser {
     async fn request_can_bypass(&self, data: CheckerData) -> Result<bool> {
-        // Don't check if the request has X_IS_JWT_HEADER set.
+        // 带有 X_IS_JWT_HEADER 的请求走 Firebase JWT 语义，避免把 JWT 当作
+        // 普通 allowlist auth token 处理。
         if data.headers.contains_key(X_IS_JWT_HEADER) {
             return Ok(false);
         }

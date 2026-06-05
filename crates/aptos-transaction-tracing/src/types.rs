@@ -5,7 +5,7 @@ use aptos_crypto::HashValue;
 use aptos_types::account_address::AccountAddress;
 use std::sync::Arc;
 
-/// Lifecycle stages a transaction passes through.
+/// tracing 中记录的交易生命周期阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::AsRefStr)]
 pub enum TransactionStage {
     MempoolInsert,
@@ -13,9 +13,9 @@ pub enum TransactionStage {
     QsBatchCreated,
     QsProofOfStore,
     BlockProposed,
-    /// Local-clock timestamp when this node received the block proposal.
-    /// Compared with BlockProposed (leader's block_timestamp) to measure
-    /// clock skew + network delay from leader to this node.
+    /// 本节点收到 block proposal 时的本地时钟时间戳。
+    ///
+    /// 与 `BlockProposed` 中 leader 写入的 block timestamp 对比，可估算时钟偏差和网络延迟。
     BlockReceived,
     BlockOrdered,
     ExecutionStart,
@@ -27,7 +27,7 @@ pub enum TransactionStage {
     MempoolReject,
 }
 
-/// Batch inclusion type in a block proposal.
+/// block proposal 中 batch 被包含的方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::AsRefStr)]
 pub enum BatchInclusionType {
     Proof,
@@ -35,7 +35,7 @@ pub enum BatchInclusionType {
     Inline,
 }
 
-/// Execution outcome for a transaction.
+/// 单笔交易在执行阶段的结果分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::AsRefStr)]
 pub enum ExecutionStatus {
     Keep,
@@ -43,86 +43,83 @@ pub enum ExecutionStatus {
     Discard,
 }
 
-/// A single batch creation event (one per pull round that produced batches)
-/// with its timestamp, batch count, back-pressure state, and gas bucket breakdown.
+/// 一次 batch 创建事件。
+///
+/// 每个产生 batch 的 pull round 记录一条，包含时间戳、创建的 batch 数、backpressure
+/// 状态以及 gas bucket 分布，用于解释交易为何等待。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchCreationRecord {
-    /// Wall-clock timestamp (usecs) when batches were created in this pull round.
+    /// 该 pull round 创建 batch 时的墙钟时间，单位为微秒。
     pub timestamp_usecs: u64,
-    /// Number of batch objects created in this pull round (one per gas bucket).
+    /// 该 pull round 创建的 batch 对象数量，通常每个 gas bucket 一个。
     pub num_batches: u64,
-    /// Number of txns pulled from mempool in this round.
+    /// 该 round 从 mempool 拉取的交易数量。
     pub pulled_txn_count: u64,
-    /// Max txns allowed in this pull round (dynamic back-pressure limit).
+    /// 当前 round 允许拉取的最大交易数，即动态 backpressure 限制。
     pub pull_max_txn: u64,
-    /// Whether txn-count back-pressure was active at creation time.
+    /// 创建时交易数 backpressure 是否处于激活状态。
     pub bp_txn: bool,
-    /// Whether proof-count back-pressure was active at creation time.
+    /// 创建时 proof 数量 backpressure 是否处于激活状态。
     pub bp_proof: bool,
-    /// Gas bucket breakdown: (bucket_start, txn_count) for non-empty buckets.
-    /// Buckets are from `batch_buckets` config (e.g. [0, 150, 300, 500, ...]).
-    /// Shows the gas price distribution of txns that got pulled into batches.
+    /// 非空 gas bucket 的 `(bucket_start, txn_count)` 分布。
+    ///
+    /// bucket 来自 `batch_buckets` 配置，用于展示被拉入 batch 的交易 gas price 分布。
     pub gas_bucket_txn_counts: Vec<(u64, u64)>,
-    /// Full bucket boundaries from config (e.g. [0, 150, 300, 500, ...]).
-    /// Arc-wrapped since this is the same static config for every record.
+    /// 配置中的完整 bucket 边界；所有记录共享同一份静态配置，因此用 `Arc` 避免重复复制。
     pub bucket_boundaries: std::sync::Arc<Vec<u64>>,
 }
 
-/// Context captured at each QS batch pull for diagnosing pull latency.
+/// 每次 QS batch pull 捕获的上下文，用于诊断 pull 延迟。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchPullInfo {
-    /// Monotonic counter: how many pull rounds have fired since the batch
-    /// generator started. Comparing the first pull_round for a txn against
-    /// MempoolInsert time shows how many rounds elapsed before this txn
-    /// was picked up.
-    pub pull_round: u64,
-    /// Total batches created by this generator since start. Comparing with
-    /// the value at MempoolInsert time shows how many batches were created
-    /// before this txn was first included — i.e., the txn "missed" that many
-    /// batches while sitting in mempool.
-    pub total_batches_created: u64,
-    /// Number of transactions returned in this pull round.
-    pub pulled_txn_count: u64,
-    /// Max transactions allowed in this pull round (dynamic back-pressure limit).
-    pub pull_max_txn: u64,
-    /// Number of transactions already in-flight (excluded from this pull).
-    pub excluded_txn_count: u64,
-    /// Whether txn-count back-pressure is active.
-    pub bp_txn: bool,
-    /// Whether proof-count back-pressure is active.
-    pub bp_proof: bool,
-    /// Recent batch creation events, capped at 500 entries (~37s at 75ms/round).
-    /// Each entry = one pull round that produced batches, with gas bucket breakdown,
-    /// BP state, and pull capacity info. Windowed to the gap between prev stage
-    /// and this pull to compute wait() diagnostics.
+    /// batch generator 启动后的单调 pull round 计数。
     ///
-    /// Arc-wrapped so that cloning into multiple traced txns in the same pull round
-    /// is O(1) ref-count increment instead of ~60KB deep copy.
+    /// 将交易首次命中的 `pull_round` 与 `MempoolInsert` 时间对比，可判断交易在被选中前错过了多少轮。
+    pub pull_round: u64,
+    /// generator 启动后累计创建的 batch 数。
+    ///
+    /// 与 `MempoolInsert` 时的值比较，可看出交易在 mempool 中等待期间错过了多少 batch。
+    pub total_batches_created: u64,
+    /// 该 pull round 返回的交易数量。
+    pub pulled_txn_count: u64,
+    /// 该 pull round 的最大允许交易数，即动态 backpressure 上限。
+    pub pull_max_txn: u64,
+    /// 已在 flight 中并因此从本次 pull 排除的交易数量。
+    pub excluded_txn_count: u64,
+    /// 交易数 backpressure 是否激活。
+    pub bp_txn: bool,
+    /// proof 数量 backpressure 是否激活。
+    pub bp_proof: bool,
+    /// 最近的 batch 创建事件，最多保留 500 条。
+    ///
+    /// 每条对应一个产生 batch 的 pull round，包含 gas bucket、BP 状态和 pull 容量信息。
+    /// 输出 `wait()` 诊断时会截取上一阶段到本次 pull 之间的窗口。
+    ///
+    /// 同一 pull round 中多个 traced txn 共享该上下文；`Arc` 使 clone 只增加引用计数。
     pub recent_batches: std::sync::Arc<Vec<BatchCreationRecord>>,
 }
 
-/// Block proposal context: who proposed and at what round.
+/// block proposal 的共识上下文：由谁在第几轮提出。
 #[derive(Debug, Clone)]
 pub struct BlockProposalInfo {
-    /// Short hex prefix of the proposer's peer ID.
+    /// proposer peer ID 的短十六进制前缀。
     pub proposer: String,
-    /// Consensus round number.
+    /// consensus round 编号。
     pub round: u64,
 }
 
-/// Additional metadata for specific stages.
+/// 某些 stage 附带的额外诊断元数据。
 #[derive(Debug, Clone)]
 pub enum StageMetadata {
     BatchInclusion(BatchInclusionType),
     Execution(ExecutionStatus),
-    /// Arc-wrapped to avoid cloning the inner Vecs when the same pull info
-    /// is recorded for multiple traced txns in the same pull round.
+    /// 同一 pull round 的多笔 traced txn 共享 pull 信息，避免复制内部 Vec。
     BatchPull(Arc<BatchPullInfo>),
-    /// Block proposal context (proposer + round).
+    /// block proposal 上下文，包括 proposer 和 round。
     BlockProposal(BlockProposalInfo),
 }
 
-/// A single recorded stage in a transaction's lifecycle.
+/// 交易生命周期中的一条 stage 记录。
 #[derive(Debug, Clone)]
 pub struct StageRecord {
     pub stage: TransactionStage,
@@ -131,18 +128,18 @@ pub struct StageRecord {
     pub metadata: Option<StageMetadata>,
 }
 
-/// Complete trace of a transaction's lifecycle across attempts.
+/// 跨 attempt 的完整交易生命周期 trace。
 #[derive(Debug, Clone)]
 pub struct TransactionTrace {
     pub hash: HashValue,
     pub sender: AccountAddress,
-    /// Pre-computed sender hex string to avoid repeated allocations in
-    /// `observe_stage_latency` (called ~10 times per trace lifecycle).
+    /// 预先计算的 sender 十六进制字符串，避免 `observe_stage_latency` 多次分配。
     pub sender_str: String,
     pub insertion_time_usecs: u64,
     pub current_attempt: u32,
-    /// Gas unit price of this transaction, recorded at first QsBatchPull.
-    /// Used to diagnose prioritization: mempool sorts by gas price descending.
+    /// 交易的 gas unit price，在首次 `QsBatchPull` 时记录。
+    ///
+    /// 该字段用于诊断优先级，因为 mempool 按 gas price 降序排序。
     pub gas_unit_price: Option<u64>,
     pub stages: Vec<StageRecord>,
 }

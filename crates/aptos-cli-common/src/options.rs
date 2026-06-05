@@ -1,8 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Common CLI option structs (key input, encoding, gas, REST, profile, prompt)
-//! shared by `aptos` and `aptos-move-cli` commands.
+//! `aptos` 与 `aptos-move-cli` 共用的 CLI 选项定义。
+//!
+//! 本模块只负责把命令行参数、`.aptos/config.yaml` profile 和默认值解析成
+//! 客户端侧配置；profile、`--url`、`--faucet-url`、`--encoding`、gas 与交易选项
+//! 最终仍会交给具体命令或 REST client 使用，不在这里替代链上验证。
 
 use crate::{
     CliConfig, CliError, CliTypedResult, ConfigSearchMode, Network, ProfileConfig,
@@ -21,11 +24,11 @@ use move_core_types::account_address::AccountAddress;
 use serde::Serialize;
 use std::{fmt::Display, fs::OpenOptions, path::PathBuf, str::FromStr, time::Duration};
 
-// Custom header value to identify the client
+// 用于 REST 请求的客户端标识 header 值，便于节点端区分 `aptos-cli` 流量。
 const X_APTOS_CLIENT_VALUE: &str = concat!("aptos-cli/", env!("CARGO_PKG_VERSION"));
 
 // ────────────────────────────────────────────────────────────────────────────
-// ReplayProtectionType (from transactions.rs)
+// ReplayProtectionType（来自 transactions.rs 的交易重放保护选项）
 // ────────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, Default, Parser, PartialEq, clap::ValueEnum)]
@@ -50,12 +53,12 @@ impl Display for ReplayProtectionType {
 
 #[derive(Debug, Default, Parser)]
 pub struct ProfileOptions {
-    /// Profile to use from the CLI config
+    /// 从 CLI 配置中选择要使用的 profile。
     ///
-    /// This will be used to override associated settings such as
-    /// the REST URL, the Faucet URL, and the private key arguments.
+    /// 指定后会覆盖默认 profile，并作为解析 REST URL、Faucet URL、私钥、
+    /// 公钥、账号地址和硬件钱包派生路径等字段的配置入口。
     ///
-    /// Defaults to "default"
+    /// 未指定时默认使用 "default"。
     #[clap(long)]
     pub profile: Option<String>,
 }
@@ -117,11 +120,10 @@ impl ProfileOptions {
 
 #[derive(Clone, Debug, Parser)]
 pub struct RngArgs {
-    /// The seed used for key generation, should be a 64 character hex string and only used for testing
+    /// 用于生成密钥的 seed，应为 64 字符十六进制字符串且只应在测试中使用。
     ///
-    /// If a predictable random seed is used, the key that is produced will be insecure and easy
-    /// to reproduce.  Please do not use this unless sufficient randomness is put into the random
-    /// seed.
+    /// 可预测 seed 会生成可复现且不安全的密钥；除非输入本身具有足够随机性，
+    /// 否则不要在真实 profile 或交易签名路径中使用。
     #[clap(long)]
     random_seed: Option<String>,
 }
@@ -146,10 +148,10 @@ impl RngArgs {
         }
     }
 
-    /// Returns a key generator with the seed if given
+    /// 根据 `--random-seed` 返回确定性 `KeyGen`，否则使用系统随机源。
     pub fn key_generator(&self) -> CliTypedResult<KeyGen> {
         if let Some(ref seed) = self.random_seed {
-            // Strip 0x
+            // 允许用户输入带 `0x` 前缀的十六进制 seed。
             let seed = seed.strip_prefix("0x").unwrap_or(seed);
             let mut seed_slice = [0u8; 32];
 
@@ -165,13 +167,13 @@ impl RngArgs {
 // PromptOptions
 // ────────────────────────────────────────────────────────────────────────────
 
-/// An insertable option for use with prompts.
+/// 可嵌入其它命令的交互确认选项。
 #[derive(Clone, Copy, Debug, Default, Parser, PartialEq, Eq)]
 pub struct PromptOptions {
-    /// Assume yes for all yes/no prompts
+    /// 对所有 yes/no 提示默认回答 yes。
     #[clap(short = 'y', long, group = "prompt_options")]
     pub assume_yes: bool,
-    /// Assume no for all yes/no prompts
+    /// 对所有 yes/no 提示默认回答 no。
     #[clap(long, group = "prompt_options")]
     pub assume_no: bool,
 }
@@ -196,10 +198,10 @@ impl PromptOptions {
 // EncodingOptions
 // ────────────────────────────────────────────────────────────────────────────
 
-/// An insertable option for use with encodings.
+/// 可嵌入其它命令的输入编码选项。
 #[derive(Debug, Default, Parser, Clone, Copy)]
 pub struct EncodingOptions {
-    /// Encoding of data as one of [base64, bcs, hex]
+    /// 数据编码格式，可选 [base64, bcs, hex] 之一。
     #[clap(long, default_value_t = EncodingType::Hex)]
     pub encoding: EncodingType,
 }
@@ -210,11 +212,11 @@ pub struct EncodingOptions {
 
 #[derive(Debug, Parser)]
 pub struct AuthenticationKeyInputOptions {
-    /// Authentication Key file input
+    /// 从文件读取 Authentication Key。
     #[clap(long, group = "authentication_key_input", value_parser)]
     auth_key_file: Option<PathBuf>,
 
-    /// Authentication key input
+    /// 直接从命令行读取 Authentication Key。
     #[clap(long, group = "authentication_key_input")]
     auth_key: Option<String>,
 }
@@ -261,14 +263,14 @@ pub trait ExtractEd25519PublicKey {
 
 #[derive(Debug, Parser)]
 pub struct PublicKeyInputOptions {
-    /// Ed25519 Public key input file name
+    /// Ed25519 公钥输入文件。
     ///
-    /// Mutually exclusive with `--public-key`
+    /// 与 `--public-key` 互斥。
     #[clap(long, group = "public_key_input", value_parser)]
     public_key_file: Option<PathBuf>,
-    /// Ed25519 Public key encoded in a type as shown in `encoding`
+    /// 使用 `--encoding` 指定格式编码的 Ed25519 公钥。
     ///
-    /// Mutually exclusive with `--public-key-file`
+    /// 与 `--public-key-file` 互斥。
     #[clap(long, group = "public_key_input")]
     public_key: Option<String>,
 }
@@ -339,16 +341,16 @@ pub trait ParseEd25519PrivateKey {
 
 #[derive(Debug, Default, Parser)]
 pub struct HardwareWalletOptions {
-    /// BIP44 derivation path of hardware wallet account, e.g. `m/44'/637'/0'/0'/0'`
+    /// 硬件钱包账号的 BIP44 派生路径，例如 `m/44'/637'/0'/0'/0'`。
     ///
-    /// Note you may need to escape single quotes in your shell, for example
-    /// `m/44'/637'/0'/0'/0'` would be `m/44\'/637\'/0\'/0\'/0\'`
+    /// 某些 shell 中需要转义单引号，例如
+    /// `m/44'/637'/0'/0'/0'` 可能需要写成 `m/44\'/637\'/0\'/0\'/0\'`。
     #[clap(long, conflicts_with = "derivation_index")]
     pub derivation_path: Option<String>,
 
-    /// BIP44 account index of hardware wallet account, e.g. `0`
+    /// 硬件钱包账号的 BIP44 account index，例如 `0`。
     ///
-    /// Given index `n` maps to BIP44 derivation path `m/44'/637'/n'/0'/0`
+    /// index `n` 会映射到 BIP44 派生路径 `m/44'/637'/n'/0'/0`。
     #[clap(long, conflicts_with = "derivation_path")]
     pub derivation_index: Option<String>,
 }
@@ -376,16 +378,14 @@ impl HardwareWalletOptions {
 
 #[derive(Debug, Default, Parser)]
 pub struct PrivateKeyInputOptions {
-    /// Signing Ed25519 private key file path
+    /// 用于签名的 Ed25519 私钥文件路径。
     ///
-    /// Encoded with type from `--encoding`
-    /// Mutually exclusive with `--private-key`
+    /// 文件内容按 `--encoding` 指定的格式解码；与 `--private-key` 互斥。
     #[clap(long, group = "private_key_input", value_parser)]
     pub private_key_file: Option<PathBuf>,
-    /// Signing Ed25519 private key
+    /// 用于签名的 Ed25519 私钥。
     ///
-    /// Encoded with type from `--encoding`
-    /// Mutually exclusive with `--private-key-file`
+    /// 输入内容按 `--encoding` 指定的格式解码；与 `--private-key-file` 互斥。
     #[clap(long, group = "private_key_input")]
     pub private_key: Option<String>,
 }
@@ -426,23 +426,20 @@ impl PrivateKeyInputOptions {
         self.private_key.is_some() || self.private_key_file.is_some()
     }
 
-    /// Extract public key from CLI args with fallback to config
-    /// This will first try to extract public key from private_key from CLI args
-    /// With fallback to profile
-    /// NOTE: Use this function instead of 'extract_private_key_and_address' if this is HardwareWallet profile
-    /// HardwareWallet profile does not have private key in config
+    /// 从 CLI 参数或 profile 中解析 Ed25519 公钥和账号地址。
+    ///
+    /// 优先使用 `--private-key` / `--private-key-file` 派生公钥；没有显式输入时回退到
+    /// profile 的 `public_key` 和 `account`。硬件钱包 profile 不保存私钥，因此这条路径
+    /// 应优先于 `extract_private_key_and_address`。
     pub fn extract_ed25519_public_key_and_address(
         &self,
         encoding: EncodingType,
         profile: &ProfileOptions,
         maybe_address: Option<AccountAddress>,
     ) -> CliTypedResult<(Ed25519PublicKey, AccountAddress)> {
-        // Order of operations
-        // 1. CLI inputs
-        // 2. Profile
-        // 3. Derived
+        // 解析顺序：1. CLI 显式输入；2. profile；3. 由公钥派生账号地址。
         if let Some(private_key) = self.extract_private_key_cli(encoding)? {
-            // If we use the CLI inputs, then we should derive or use the address from the input
+            // 使用 CLI 私钥输入时，账号地址来自 `--sender-account` 或从公钥派生。
             if let Some(address) = maybe_address {
                 Ok((private_key.public_key(), address))
             } else {
@@ -470,23 +467,20 @@ impl PrivateKeyInputOptions {
         }
     }
 
-    /// Extract address
+    /// 解析账号地址，优先使用显式传入值，其次使用 profile，最后尝试由公钥派生。
     pub fn extract_address(
         &self,
         encoding: EncodingType,
         profile: &ProfileOptions,
         maybe_address: Option<AccountAddress>,
     ) -> CliTypedResult<AccountAddress> {
-        // Order of operations
-        // 1. CLI inputs
-        // 2. Profile
-        // 3. Derived
+        // 解析顺序：1. CLI 显式输入；2. profile；3. 由公钥派生账号地址。
         if let Some(address) = maybe_address {
             return Ok(address);
         }
 
         if let Some(private_key) = self.extract_private_key_cli(encoding)? {
-            // If we use the CLI inputs, then we should derive or use the address from the input
+            // 使用 CLI 私钥输入时，只能从该私钥公钥派生账号地址。
             let address = account_address_from_public_key(&private_key.public_key());
             Ok(address)
         } else if let Some((Some(public_key), maybe_config_address)) = CliConfig::load_profile(
@@ -508,19 +502,16 @@ impl PrivateKeyInputOptions {
         }
     }
 
-    /// Extract private key from CLI args with fallback to config
+    /// 从 CLI 参数解析私钥和账号地址，缺省时回退到 profile 中保存的私钥。
     pub fn extract_private_key_and_address(
         &self,
         encoding: EncodingType,
         profile: &ProfileOptions,
         maybe_address: Option<AccountAddress>,
     ) -> CliTypedResult<(Ed25519PrivateKey, AccountAddress)> {
-        // Order of operations
-        // 1. CLI inputs
-        // 2. Profile
-        // 3. Derived
+        // 解析顺序：1. CLI 显式输入；2. profile；3. 由私钥公钥派生账号地址。
         if let Some(key) = self.extract_private_key_cli(encoding)? {
-            // If we use the CLI inputs, then we should derive or use the address from the input
+            // 使用 CLI 私钥输入时，账号地址来自 `--sender-account` 或从公钥派生。
             if let Some(address) = maybe_address {
                 Ok((key, address))
             } else {
@@ -548,7 +539,7 @@ impl PrivateKeyInputOptions {
         }
     }
 
-    /// Extract private key from CLI args with fallback to config
+    /// 从 CLI 参数解析私钥，缺省时回退到 profile 中保存的私钥。
     pub fn extract_private_key(
         &self,
         encoding: EncodingType,
@@ -570,7 +561,7 @@ impl PrivateKeyInputOptions {
         }
     }
 
-    /// Extract private key from CLI args
+    /// 只从 CLI 参数解析私钥，不读取 profile。
     pub fn extract_private_key_cli(
         &self,
         encoding: EncodingType,
@@ -595,18 +586,17 @@ impl PrivateKeyInputOptions {
     }
 }
 
-// Extract the public key by deriving private key, fall back to public key from profile
-// Order of operations
-// 1. Get the private key (either from CLI input or profile), and derive the public key from it
-// 2. Else get the public key directly from the config profile
-// 3. Else error
+// 解析公钥的顺序：
+// 1. 读取 CLI 输入或 profile 私钥并派生公钥。
+// 2. 否则直接读取 profile 中的公钥。
+// 3. 两者都不存在时报错。
 impl ExtractEd25519PublicKey for PrivateKeyInputOptions {
     fn extract_public_key(
         &self,
         encoding: EncodingType,
         profile: &ProfileOptions,
     ) -> CliTypedResult<Ed25519PublicKey> {
-        // 1. Get the private key, and derive the public key
+        // 先尝试拿到私钥并派生公钥。
         let private_key = if let Some(key) = self.extract_private_key_cli(encoding)? {
             Some(key)
         } else if let Some(Some(private_key)) = CliConfig::load_profile(
@@ -620,8 +610,7 @@ impl ExtractEd25519PublicKey for PrivateKeyInputOptions {
             None
         };
 
-        // 2. Get the public key from the config profile
-        // 3. Else error
+        // 没有私钥时，再读取 profile 中保存的公钥；仍不存在则报错。
         if let Some(key) = private_key {
             Ok(key.public_key())
         } else if let Some(Some(public_key)) = CliConfig::load_profile(
@@ -658,7 +647,7 @@ pub fn account_address_from_auth_key(auth_key: &AuthenticationKey) -> AccountAdd
 
 #[derive(Debug, Parser, Clone)]
 pub struct SaveFile {
-    /// Output file path
+    /// 输出文件路径。
     #[clap(long, value_parser)]
     pub output_file: PathBuf,
 
@@ -667,17 +656,17 @@ pub struct SaveFile {
 }
 
 impl SaveFile {
-    /// Check if the `output_file` exists already
+    /// 检查 `output_file` 是否已存在，并根据 prompt 选项决定是否允许覆盖。
     pub fn check_file(&self) -> CliTypedResult<()> {
         crate::check_if_file_exists(self.output_file.as_path(), self.prompt_options)
     }
 
-    /// Save to the `output_file`
+    /// 将字节写入 `output_file`。
     pub fn save_to_file(&self, name: &str, bytes: &[u8]) -> CliTypedResult<()> {
         crate::write_to_file(self.output_file.as_path(), name, bytes)
     }
 
-    /// Save to the `output_file` with restricted permissions (mode 0600)
+    /// 以受限权限（mode 0600）将敏感字节写入 `output_file`。
     pub fn save_to_file_confidential(&self, name: &str, bytes: &[u8]) -> CliTypedResult<()> {
         let mut opts = OpenOptions::new();
         #[cfg(unix)]
@@ -693,22 +682,23 @@ impl SaveFile {
 // RestOptions
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Options specific to using the Rest endpoint
+/// 使用 fullnode REST endpoint 的通用选项。
 #[derive(Debug, Parser)]
 pub struct RestOptions {
-    /// URL to a fullnode on the network
+    /// 网络中 fullnode 的 REST URL。
     ///
-    /// Defaults to the URL in the `default` profile
+    /// `--url` 优先级高于 profile 中的 `rest_url`；未提供时从当前 profile 读取。
     #[clap(long)]
     pub url: Option<reqwest::Url>,
 
-    /// Connection timeout in seconds, used for the REST endpoint of the fullnode
+    /// fullnode REST endpoint 的连接超时时间，单位为秒。
     #[clap(long, default_value_t = DEFAULT_EXPIRATION_SECS, alias = "connection-timeout-s")]
     pub connection_timeout_secs: u64,
 
-    /// Key to use for ratelimiting purposes with the node API. This value will be used
-    /// as `Authorization: Bearer <key>`. You may also set this with the NODE_API_KEY
-    /// environment variable.
+    /// 节点 API 限流使用的 key。
+    ///
+    /// 该值会作为 `Authorization: Bearer <key>` 发送，也可通过 NODE_API_KEY
+    /// 环境变量设置。
     #[clap(long, env)]
     pub node_api_key: Option<String>,
 }
@@ -732,7 +722,7 @@ impl RestOptions {
         }
     }
 
-    /// Retrieve the URL from the profile or the command line
+    /// 按 `--url`、当前 profile 的 `rest_url` 顺序解析 REST URL。
     pub fn url(&self, profile: &ProfileOptions) -> CliTypedResult<reqwest::Url> {
         if let Some(ref url) = self.url {
             Ok(url.clone())
@@ -764,7 +754,7 @@ impl RestOptions {
 // AccountAddressWrapper
 // ────────────────────────────────────────────────────────────────────────────
 
-/// A wrapper around `AccountAddress` to be more flexible from strings than AccountAddress
+/// `AccountAddress` 包装类型，允许命令参数直接引用 profile 名称。
 #[derive(Clone, Copy, Debug)]
 pub struct AccountAddressWrapper {
     pub account_address: AccountAddress,
@@ -784,7 +774,7 @@ impl FromStr for AccountAddressWrapper {
 // load_account_arg
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Loads an account arg and allows for naming based on profiles
+/// 解析账号参数：先按地址解析，再按 profile 名称查找账号或私钥派生地址。
 pub fn load_account_arg(str: &str) -> Result<AccountAddress, CliError> {
     if let Ok(account_address) = AccountAddress::from_str(str) {
         Ok(account_address)
@@ -810,7 +800,7 @@ pub fn load_account_arg(str: &str) -> Result<AccountAddress, CliError> {
 // MoveManifestAccountWrapper / load_manifest_account_arg
 // ────────────────────────────────────────────────────────────────────────────
 
-/// A wrapper around `AccountAddress` to allow for "_"
+/// Move manifest 账号包装类型，额外允许 "_" 表示占位账号。
 #[derive(Clone, Copy, Debug)]
 pub struct MoveManifestAccountWrapper {
     pub account_address: Option<AccountAddress>,
@@ -826,7 +816,7 @@ impl FromStr for MoveManifestAccountWrapper {
     }
 }
 
-/// Loads an account arg and allows for naming based on profiles and "_"
+/// 解析 Move manifest 账号参数：支持 "_"、字面地址以及 profile 私钥派生地址。
 pub fn load_manifest_account_arg(str: &str) -> Result<Option<AccountAddress>, CliError> {
     if str == "_" {
         Ok(None)
@@ -851,12 +841,11 @@ pub fn load_manifest_account_arg(str: &str) -> Result<Option<AccountAddress>, Cl
 
 #[derive(Debug, Default, Parser)]
 pub struct FaucetOptions {
-    /// URL for the faucet endpoint e.g. `https://faucet.devnet.aptoslabs.com`
+    /// Faucet endpoint URL，例如 `https://faucet.devnet.aptoslabs.com`。
     #[clap(long)]
     pub faucet_url: Option<reqwest::Url>,
 
-    /// Auth token to bypass faucet ratelimits. You can also set this as an environment
-    /// variable with FAUCET_AUTH_TOKEN.
+    /// 用于绕过 faucet ratelimits 的认证 token，也可通过 FAUCET_AUTH_TOKEN 设置。
     #[clap(long, env)]
     pub faucet_auth_token: Option<String>,
 }
@@ -904,7 +893,10 @@ impl FaucetOptions {
         }
     }
 
-    /// Fund an account with the faucet.
+    /// 通过 faucet 为账号充值。
+    ///
+    /// 这里仅调用 faucet 服务并等待其提交的交易完成；实际铸币、账号创建和额度限制
+    /// 仍由 faucet 服务及链上逻辑决定。
     pub async fn fund_account(
         &self,
         rest_client: Client,
@@ -927,36 +919,31 @@ impl FaucetOptions {
 // GasOptions
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Gas price options for manipulating how to prioritize transactions
+/// 调整交易 gas 价格、gas 上限和过期时间的选项。
 #[derive(Debug, Clone, Eq, Parser, PartialEq)]
 pub struct GasOptions {
-    /// Gas multiplier per unit of gas
+    /// 每个 gas unit 的价格。
     ///
-    /// The amount of Octas (10^-8 APT) used for a transaction is equal
-    /// to (gas unit price * gas used).  The gas_unit_price can
-    /// be used as a multiplier for the amount of Octas willing
-    /// to be paid for a transaction.  This will prioritize the
-    /// transaction with a higher gas unit price.
+    /// 交易消耗的 Octas（10^-8 APT）等于 `gas_unit_price * gas_used`；
+    /// 更高的 `gas_unit_price` 通常会提升交易优先级。
     ///
-    /// Without a value, it will determine the price based on the current estimated price
+    /// 未设置时会通过 REST 估算当前 gas 价格。
     #[clap(long)]
     pub gas_unit_price: Option<u64>,
-    /// Maximum amount of gas units to be used to send this transaction
+    /// 本次交易允许消耗的最大 gas unit 数量。
     ///
-    /// The maximum amount of gas units willing to pay for the transaction.
-    /// This is the (max gas in Octas / gas unit price).
+    /// 它表示愿意为交易支付的 gas unit 上限，可理解为
+    /// `max gas in Octas / gas unit price`。
     ///
-    /// For example if I wanted to pay a maximum of 100 Octas, I may have the
-    /// max gas set to 100 if the gas unit price is 1.  If I want it to have a
-    /// gas unit price of 2, the max gas would need to be 50 to still only have
-    /// a maximum price of 100 Octas.
+    /// 例如最大愿意支付 100 Octas 且 `gas_unit_price` 为 1 时，`max_gas` 可设为 100；
+    /// 若 `gas_unit_price` 为 2，则 `max_gas` 需设为 50 才仍保持 100 Octas 上限。
     ///
-    /// Without a value, it will determine the price based on simulating the current transaction
+    /// 未设置时会通过模拟当前交易估算 gas 上限。
     #[clap(long)]
     pub max_gas: Option<u64>,
-    /// Number of seconds to expire the transaction
+    /// 交易过期秒数。
     ///
-    /// This is the number of seconds from the current local computer time.
+    /// 该值从本机当前时间开始计算，并在构造交易时写入过期时间。
     #[clap(long, default_value_t = DEFAULT_EXPIRATION_SECS)]
     pub expiration_secs: u64,
 }
@@ -985,13 +972,13 @@ pub enum AccountType {
 // TransactionOptions
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Common options for interacting with an account for a validator
+/// 构造、模拟或提交交易时共用的账号与交易选项。
 #[derive(Debug, Default, Parser)]
 pub struct TransactionOptions {
-    /// Sender account address
+    /// 发送方账号地址。
     ///
-    /// This allows you to override the account address from the derived account address
-    /// in the event that the authentication key was rotated or for a resource account
+    /// 当账号经历 authentication key rotation，或需要代表 resource account 发送交易时，
+    /// 可用该参数覆盖由公钥派生出的地址。
     #[clap(long, value_parser = crate::load_account_arg)]
     pub sender_account: Option<AccountAddress>,
 
@@ -1008,45 +995,43 @@ pub struct TransactionOptions {
     #[clap(flatten)]
     pub prompt_options: PromptOptions,
 
-    /// If this option is set, simulate the transaction locally.
+    /// 设置后在本地模拟交易，不提交到链上。
     #[clap(long)]
     pub local: bool,
 
-    /// If this option is set, benchmark the transaction locally.
+    /// 设置后在本地对交易执行路径做 benchmark，不提交到链上。
     #[clap(long)]
     pub benchmark: bool,
 
-    /// If this option is set, simulate the transaction locally using the debugger and generate
-    /// flamegraphs that reflect the gas usage.
+    /// 设置后使用 debugger 本地模拟交易，并生成反映 gas 使用情况的 flamegraph。
     #[clap(long)]
     pub profile_gas: bool,
 
-    /// If set, fold the call graph by unique stack traces before generating the gas profile report.
-    /// This helps reduce the size of large reports by aggregating identical call paths.
+    /// 设置后在生成 gas profile 报告前按唯一 stack trace 折叠调用图。
+    /// 这会聚合同样的调用路径，减少大型报告体积。
     #[clap(long, requires("profile_gas"))]
     pub fold_unique_stack: bool,
 
-    /// If set, bypass the gas profiler's internal consistency check. The check failing
-    /// indicates a bug in the gas profiler itself; use this flag to still produce a
-    /// (possibly incomplete) gas report instead of aborting.
+    /// 设置后绕过 gas profiler 的内部一致性检查。
+    /// 检查失败通常表示 gas profiler 自身存在问题；该 flag 允许仍然产出可能不完整的报告。
     #[clap(long, requires("profile_gas"))]
     pub skip_gas_profiler_consistency_check: bool,
 
-    /// If this option is set, simulate the transaction using a local session.
+    /// 设置后使用本地 session 文件模拟交易，不访问远端链状态提交交易。
     #[clap(long)]
     pub session: Option<PathBuf>,
 
-    /// Replay protection mechanism to use when generating the transaction.
+    /// 生成交易时使用的 replay protection 机制。
     ///
-    /// When "nonce" is chosen, the transaction will be an orderless transaction and contains a replay protection nonce.
+    /// 选择 "nonce" 时会生成 orderless transaction，并包含 replay protection nonce。
     ///
-    /// When "seqnum" is chosen, the transaction will contain a sequence number that matches with the sender's onchain sequence number.
+    /// 选择 "seqnum" 时，交易会包含与发送方链上 sequence number 匹配的序列号。
     #[clap(long, default_value_t = ReplayProtectionType::Seqnum)]
     pub replay_protection_type: ReplayProtectionType,
 }
 
 impl TransactionOptions {
-    /// Builds a rest client
+    /// 使用解析后的 REST URL、超时和可选 API key 构建 REST client。
     pub fn rest_client(&self) -> CliTypedResult<Client> {
         self.rest_options.client(&self.profile_options)
     }
@@ -1073,8 +1058,8 @@ impl TransactionOptions {
         }
     }
 
-    /// Retrieves the private key and the associated address
-    /// TODO: Cache this information
+    /// 获取私钥和对应发送方地址。
+    /// TODO: 缓存这部分信息。
     pub fn get_key_and_address(&self) -> CliTypedResult<(Ed25519PrivateKey, AccountAddress)> {
         self.private_key_options.extract_private_key_and_address(
             self.encoding_options.encoding,
@@ -1108,16 +1093,16 @@ impl TransactionOptions {
 
 #[derive(Parser)]
 pub struct OptionalPoolAddressArgs {
-    /// Address of the Staking pool
+    /// Staking pool 地址。
     ///
-    /// Defaults to the profile's `AccountAddress`
+    /// 未设置时默认使用 profile 中的 `AccountAddress`。
     #[clap(long, value_parser = crate::load_account_arg)]
     pub pool_address: Option<AccountAddress>,
 }
 
 #[derive(Parser)]
 pub struct PoolAddressArgs {
-    /// Address of the Staking pool
+    /// Staking pool 地址。
     #[clap(long, value_parser = crate::load_account_arg)]
     pub pool_address: AccountAddress,
 }
@@ -1126,10 +1111,10 @@ pub struct PoolAddressArgs {
 // MultisigAccount / MultisigAccountWithSequenceNumber
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Common options for interactions with a multisig account.
+/// 与 multisig account 交互时共用的账号参数。
 #[derive(Clone, Debug, Parser, Serialize)]
 pub struct MultisigAccount {
-    /// The address of the multisig account to interact with
+    /// 要交互的 multisig account 地址。
     #[clap(long, value_parser = crate::load_account_arg)]
     pub multisig_address: AccountAddress,
 }
@@ -1138,7 +1123,7 @@ pub struct MultisigAccount {
 pub struct MultisigAccountWithSequenceNumber {
     #[clap(flatten)]
     pub multisig_account: MultisigAccount,
-    /// Multisig account sequence number to interact with
+    /// 要交互的 multisig account sequence number。
     #[clap(long)]
     pub sequence_number: u64,
 }
@@ -1147,7 +1132,7 @@ pub struct MultisigAccountWithSequenceNumber {
 // get_mint_site_url
 // ────────────────────────────────────────────────────────────────────────────
 
-/// For minting testnet APT.
+/// 返回领取 testnet APT 的网页 URL。
 pub fn get_mint_site_url(address: Option<AccountAddress>) -> String {
     let params = match address {
         Some(address) => format!("?address={}", address.to_standard_string()),

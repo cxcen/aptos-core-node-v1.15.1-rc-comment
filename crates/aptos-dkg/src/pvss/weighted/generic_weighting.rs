@@ -1,10 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-/// A generic transformation from an unweighted PVSS to a weighted PVSS.
+/// 从 unweighted PVSS 到 weighted PVSS 的通用转换。
 ///
-/// WARNING: This will **NOT** necessarily be secure for any PVSS scheme, since it will reuse encryption
-/// keys, which might not be safe depending on the PVSS scheme.
+/// WARNING: 该转换不一定对任意 PVSS scheme 都安全，因为它会按权重重复使用同一个 player 的
+/// encryption key。某些 PVSS scheme 不允许这种 key reuse；调用方必须确认底层 scheme 的安全假设。
 use crate::pvss::{
     traits::{
         transcript::{Aggregatable, AggregatableTranscript, Aggregated, MalleableTranscript},
@@ -21,9 +21,10 @@ use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, CryptoHasher, BCSCryptoHash)]
-/// A weighting wrapper around a `Transcript` type `T`. Given an implementation of an [unweighted
-/// PVSS] `Transcript` for `T`, this wrapper can be used to easily obtain a *weighted* PVSS abiding
-/// by the same `Transcript` trait.
+/// `Transcript` 类型 `T` 的 weighted wrapper。
+/// 给定一个 unweighted PVSS `Transcript` 实现，该 wrapper 通过 virtual player 展开获得
+/// 遵循同一 `Transcript` trait 的 weighted PVSS。权重和 threshold 的语义来自
+/// `WeightedConfigBlstrs`，不是从 transcript 自动推导。
 pub struct GenericWeighting<T> {
     trx: T,
 }
@@ -49,8 +50,7 @@ impl<T: Transcript> GenericWeighting<T> {
         sc: &WeightedConfigBlstrs,
         eks: &[T::EncryptPubKey],
     ) -> Vec<T::EncryptPubKey> {
-        // Re-organize the encryption key vector so that we deal multiple shares to each player,
-        // proportional to their weight.
+        // 按权重重排 encryption key，使每个真实 player 获得与其权重成比例的 virtual share。
         let mut duplicated_eks = Vec::with_capacity(sc.get_total_weight());
 
         for (player_id, ek) in eks.iter().enumerate() {
@@ -73,8 +73,8 @@ impl<T: Transcript + TranscriptCore<SecretSharingConfig = ThresholdConfigBlstrs>
     type DealtPubKey = T::DealtPubKey;
     type DealtPubKeyShare = Vec<T::DealtPubKeyShare>;
     type DealtSecretKey = T::DealtSecretKey;
-    /// In a weighted PVSS, an SK share is represented as a vector of SK shares in the unweighted
-    /// PVSS, whose size is proportional to the weight of the owning player.
+    /// 在 weighted PVSS 中，某个真实 player 的 SK share 表示为多个 unweighted SK share。
+    /// 向量长度等于该 player 的权重，元素顺序对应 `WeightedConfigBlstrs` 的 virtual player 映射。
     type DealtSecretKeyShare = Vec<T::DealtSecretKeyShare>;
     type DecryptPrivKey = T::DecryptPrivKey;
     type EncryptPubKey = T::EncryptPubKey;
@@ -171,7 +171,7 @@ impl<T: Transcript + TranscriptCore<SecretSharingConfig = ThresholdConfigBlstrs>
         dealer: &Player,
         rng: &mut R,
     ) -> Self {
-        // WARNING: This duplication of encryption keys will NOT be secure in some PVSS schemes.
+        // WARNING: 某些 PVSS scheme 中重复 encryption key 不安全；调用方必须确认底层 scheme 允许。
         let duplicated_eks = GenericWeighting::<T>::to_weighted_encryption_keys(sc, eks);
 
         GenericWeighting {
@@ -260,15 +260,15 @@ where
         sc: &WeightedConfig<ThresholdConfigBlstrs>,
         other: &GenericWeighting<T>,
     ) -> anyhow::Result<()> {
-        // self.trx is T::Aggregated, other.trx is T
-        // Aggregate other.trx into self.trx
+        // `self.trx` 是 `T::Aggregated`，`other.trx` 是 `T`。
+        // 将 `other.trx` 聚合进 `self.trx`。
         self.trx
             .aggregate_with(sc.get_threshold_config(), &other.trx)?;
         Ok(())
     }
 
     fn normalize(self) -> GenericWeighting<T> {
-        // Convert T::Aggregated back to T
+        // 将 `T::Aggregated` 转回 `T`。
         GenericWeighting {
             trx: self.trx.normalize(),
         }

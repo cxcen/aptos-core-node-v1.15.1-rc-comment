@@ -1,26 +1,25 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module implements the Validate trait for BLS12-381 public keys, which enables library users
-//! to make sure public keys used for verifying normal (non-aggregated) signatures lie in the prime-order
-//! subgroup of the BLS12-381 group.
+//! 该模块为 BLS12-381 public key 实现 Validate trait，使库用户能够确保用于验证普通
+//!（non-aggregated）signature 的 public key 位于 BLS12-381 群的 prime-order subgroup 中。
 //!
-//! NOTE: For public keys used to verify multisignatures, aggregate signatures and signature shares,
-//! library users need NOT rely on this `Validatable<PublicKey>` wrapper and should instead verify
-//! the proof-of-possession (PoP) of a public key, which implicitly guarantees the PK lies in the
-//! prime-order subgroup. (See `bls12381_pop.rs` and `mod.rs` for details.)
+//! NOTE: 对用于验证 multisignatures、aggregate signatures 和 signature shares 的 public key，
+//! 库用户不需要依赖这个 `Validatable<PublicKey>` wrapper，而应验证 public key 的
+//! proof-of-possession (PoP)；这会隐式保证 PK 位于 prime-order subgroup 中。
+//! （详见 `bls12381_pop.rs` 和 `mod.rs`。）
 
 use crate::{bls12381::PublicKey, validatable::Validate, CryptoMaterialError, ValidCryptoMaterial};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::{convert::TryFrom, hash::Hash};
 
-/// An unvalidated `PublicKey`
+/// 未验证的 `PublicKey`。
 #[derive(Debug, Clone, Eq)]
 pub struct UnvalidatedPublicKey(pub(crate) [u8; PublicKey::LENGTH]);
 
 impl UnvalidatedPublicKey {
-    /// Return key as bytes
+    /// 以字节形式返回 key。
     pub fn to_bytes(&self) -> [u8; PublicKey::LENGTH] {
         self.0
     }
@@ -29,11 +28,10 @@ impl UnvalidatedPublicKey {
 impl TryFrom<&[u8]> for UnvalidatedPublicKey {
     type Error = CryptoMaterialError;
 
-    /// Deserializes an UnvalidatedPublicKey from a sequence of bytes.
+    /// 从字节序列反序列化 UnvalidatedPublicKey。
     ///
-    /// WARNING: Does NOT do any checks whatsoever on these bytes beyond checking the length.
-    /// The returned `UnvalidatedPublicKey` can only be used to create a `Validatable::<PublicKey>`
-    /// via `Validatable::<PublicKey>::from_unvalidated`.
+    /// WARNING: 除长度检查外，不会对这些字节执行任何检查。返回的 `UnvalidatedPublicKey`
+    /// 只能用于通过 `Validatable::<PublicKey>::from_unvalidated` 创建 `Validatable::<PublicKey>`。
     fn try_from(bytes: &[u8]) -> std::result::Result<Self, CryptoMaterialError> {
         if bytes.len() != PublicKey::LENGTH {
             Err(CryptoMaterialError::DeserializationError)
@@ -60,7 +58,7 @@ impl Serialize for UnvalidatedPublicKey {
             let encoded = ::hex::encode(self.0);
             serializer.serialize_str(&format!("0x{}", encoded))
         } else {
-            // See comment in deserialize_key.
+            // 见 deserialize_key 中的注释。
             serializer
                 .serialize_newtype_struct("PublicKey", serde_bytes::Bytes::new(self.0.as_ref()))
         }
@@ -81,9 +79,7 @@ impl<'de> Deserialize<'de> for UnvalidatedPublicKey {
                 .map(UnvalidatedPublicKey)
                 .map_err(D::Error::custom)
         } else {
-            // In order to preserve the Serde data model and help analysis tools,
-            // make sure to wrap our value in a container with the same name
-            // as the original type.
+            // 为了保留 Serde 数据模型并帮助分析工具，确保把值包装在与原始类型同名的容器中。
             #[derive(Deserialize)]
             #[serde(rename = "PublicKey")]
             struct Value<'a>(&'a [u8]);
@@ -150,9 +146,9 @@ mod test {
             prop_assert_eq!(&unvalidated, &UnvalidatedPublicKey(valid.to_bytes()));
             prop_assert_eq!(&valid, &PublicKey::validate(&unvalidated).unwrap());
 
-            // Ensure Serialize and Deserialize are implemented the same
+            // 确保 Serialize 和 Deserialize 的实现保持一致。
 
-            // BCS - A non-human-readable format
+            // BCS - 非人类可读格式。
             {
                 let serialized_valid = bcs::to_bytes(&valid).unwrap();
                 let serialized_unvalidated = bcs::to_bytes(&unvalidated).unwrap();
@@ -165,7 +161,7 @@ mod test {
                 prop_assert_eq!(&unvalidated, &deserialized_unvalidated_from_valid);
             }
 
-            // JSON A human-readable format
+            // JSON - 人类可读格式。
             {
                 let serialized_valid = serde_json::to_string(&valid).unwrap();
                 let serialized_unvalidated = serde_json::to_string(&unvalidated).unwrap();
@@ -179,7 +175,7 @@ mod test {
             }
 
 
-            // Ensure Hash is implemented the same
+            // 确保 Hash 的实现保持一致。
             let valid_hash = {
                 let mut hasher = DefaultHasher::new();
                 valid.hash(&mut hasher);

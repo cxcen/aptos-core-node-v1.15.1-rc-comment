@@ -4,6 +4,10 @@
 use crate::constants::GCP_SERVICE_PROJECT_ID_ENV;
 use std::env;
 
+/// 从当前 tracing span 和 GCP project 环境变量构造 Cloud Trace 资源名。
+///
+/// 没有 trace_id 字段或缺少 GCP_METADATA_PROJECT_ID 时返回 None，日志仍会正常写出，
+/// 只是不会附带 `logging.googleapis.com/trace` 字段。
 pub fn gcp_trace_id() -> Option<String> {
     let current_span = tracing::Span::current();
     current_span
@@ -12,7 +16,7 @@ pub fn gcp_trace_id() -> Option<String> {
         .map(|(trace_id, project_id)| format!("projects/{}/traces/{}", project_id, trace_id))
 }
 
-/// Log at the `trace` level
+/// 以 `trace` 级别写日志，并在可用时附加 GCP Cloud Trace 字段。
 #[macro_export]
 macro_rules! trace {
     ($($arg:tt)+) => {
@@ -20,7 +24,7 @@ macro_rules! trace {
     };
 }
 
-/// Log at the `debug` level
+/// 以 `debug` 级别写日志，并在可用时附加 GCP Cloud Trace 字段。
 #[macro_export]
 macro_rules! debug {
     ($($arg:tt)+) => {
@@ -28,7 +32,7 @@ macro_rules! debug {
     };
 }
 
-/// Log at the `info` level
+/// 以 `info` 级别写日志，并在可用时附加 GCP Cloud Trace 字段。
 #[macro_export]
 macro_rules! info {
     ($($arg:tt)+) => {
@@ -36,7 +40,7 @@ macro_rules! info {
     };
 }
 
-/// Log at the `warn` level
+/// 以 `warn` 级别写日志，并在可用时附加 GCP Cloud Trace 字段。
 #[macro_export]
 macro_rules! warn {
     ($($arg:tt)+) => {
@@ -44,7 +48,7 @@ macro_rules! warn {
     };
 }
 
-/// Log at the `error` level
+/// 以 `error` 级别写日志，并在可用时附加 GCP Cloud Trace 字段。
 #[macro_export]
 macro_rules! error {
     ($($arg:tt)+) => {
@@ -52,10 +56,13 @@ macro_rules! error {
     };
 }
 
-/// Log at the given level, it's recommended to use a specific level macro instead
+/// 按指定级别写日志，推荐业务代码优先使用具体级别宏。
+///
+/// 每次调用都会读取当前 span，并在存在 trace_id 时尝试读取 GCP_METADATA_PROJECT_ID；
+/// 因此热路径应保持日志级别过滤和采样策略合理，避免额外环境变量读取成本。
 #[macro_export]
 macro_rules! log {
-    // Entry, Log Level + stuff
+    // 入口形式：日志级别加结构化字段/格式化参数。
     ($level:expr, $($args:tt)+) => {{
         if let Some(trace_id) = $crate::gcp_logger::gcp_trace_id() {
             aptos_logger::log!($level, "logging.googleapis.com/trace"=%trace_id, $($args)+)

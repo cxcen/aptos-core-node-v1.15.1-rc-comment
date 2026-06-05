@@ -10,7 +10,7 @@ use tracing::{
 };
 use tracing_subscriber::{layer::Context, registry::LookupSpan, Layer};
 
-/// A layer that translates tracing events into aptos-logger events.
+/// 将 tracing 事件转换为 aptos-logger 事件的 layer。
 pub struct TracingToAptosDataLayer;
 
 fn translate_level(level: &Level) -> Option<dl::Level> {
@@ -121,15 +121,14 @@ where
 
         let prefix = {
             if let Some(parent) = span.parent() {
-                // first, load the parent's span's, if present, to avoid
-                // clobbering key/value pairs in the output.
+                // 如果存在父 span，先加载父 span，避免输出中的 key-value 被覆盖。
                 let parent_ext = parent.extensions();
 
                 let data = parent_ext
                     .get::<SpanData>()
                     .expect("Parent does not have scuba data; this is a bug");
 
-                // an unfortunate clone.
+                // 这里需要 clone 前缀，避免持有 parent extensions 的借用跨过后续写入。
                 Some(data.prefix.clone())
             } else {
                 None
@@ -170,10 +169,9 @@ where
         let values = acc;
         let data = SpanValues { pairs: values };
 
-        // `tracing::Event` contains an implicit field named "message".
-        // However I couldn't figure out a way to convert it to `fmt::Arguments` due to lifetime issues.
-        // Therefore I'm omitting message argument to `Event::dispatch`.
-        // This should generally be fine since the message will be translated as a normal record.
+        // `tracing::Event` 含有名为 "message" 的隐式字段。
+        // 由于生命周期限制，这里不把它转换成 `fmt::Arguments` 传给 `Event::dispatch`。
+        // 该 message 仍会作为普通结构化字段被翻译，避免额外格式化路径和借用复杂度。
         if dl::logger::enabled(&metadata) {
             dl::Event::dispatch(&metadata, None, &[&EventKeyValueAdapter { event }, &data]);
         }

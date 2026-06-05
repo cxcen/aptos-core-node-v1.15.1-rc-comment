@@ -22,7 +22,7 @@ const NAME_LABEL: &str = "name";
 const TYPE_LABEL: &str = "type";
 const FILE_SYSTEM_LABEL: &str = "file_system";
 
-/// A Collector for exposing Disk metrics
+/// 暴露磁盘观测指标的 Collector。
 pub(crate) struct DiskMetricsCollector {
     system: Arc<Mutex<System>>,
 

@@ -114,8 +114,9 @@ pub struct KeylessAccountGenerator {
     uid_key: String,
     uid_val: String,
     jwt_header_json: String,
-    /// We assume the on-chain keyless config won't change and cache it here.
-    /// Needed by nonce generation.
+    /// 缓存链上 keyless config，供 nonce 生成使用。
+    ///
+    /// 压测期间假设该配置不会变化；如果链上配置变更，需要重新创建 generator 才能使用新配置。
     keyless_config: keyless::Configuration,
 }
 
@@ -149,7 +150,7 @@ impl LocalAccountGenerator for KeylessAccountGenerator {
             let zk_sig_bytes = hex::decode(serialized_proof)?;
             let zk_sig = ZeroKnowledgeSig::try_from(zk_sig_bytes.as_slice())?;
 
-            // Cloning is disabled outside #[cfg(test)]
+            // `Ed25519PrivateKey` 在非 #[cfg(test)] 下禁用 Clone，因此通过序列化字节重建一份。
             let serialized: &[u8] = &(self.ephemeral_secret_key.to_bytes());
             let esk = EphemeralPrivateKey::Ed25519 {
                 inner_private_key: Ed25519PrivateKey::try_from(serialized)?,

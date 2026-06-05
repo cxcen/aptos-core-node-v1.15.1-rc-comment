@@ -20,20 +20,21 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum TxnEmitterCommand {
-    /// This is the primary use of the transaction emitter, specifically where
-    /// we mint many accounts and then hit the target peer(s) with transactions,
-    /// recording stats as we go.
+    /// transaction emitter 的主要模式。
+    ///
+    /// 该模式会先准备/充值大量测试账户，再向目标 peer 持续提交交易，并在过程中统计提交、
+    /// commit、过期和延迟数据。
     EmitTx(EmitTx),
 
-    /// Create test accounts, for use with EmitTx
+    /// 创建供 `EmitTx` 后续复用的测试账户。
     CreateAccounts(CreateAccounts),
 
-    /// This runs the transaction emitter in diag mode, where the focus is on
-    /// FullNodes instead of ValidatorNodes. This performs a simple health check.
+    /// 以 diag 模式运行 emitter。
+    ///
+    /// 该模式侧重 FullNode 而不是 ValidatorNode，仅做简单健康检查和连通性排障。
     Diag(Diag),
 
-    /// Just pings a set of end points and determines if they are reachable and have
-    /// up to date ledger information
+    /// ping 一组 endpoint，检查它们是否可达且 ledger 信息是否足够新。
     PingEndPoints(PingEndPoints),
 }
 
@@ -77,7 +78,7 @@ pub async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    // TODO: Check if I need DisplayChain here in the error case.
+    // TODO: 检查错误路径是否需要 DisplayChain。
     match args.command {
         TxnEmitterCommand::EmitTx(args) => {
             let stats = emit_transactions(

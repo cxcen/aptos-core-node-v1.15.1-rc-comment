@@ -1,8 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Weighted chunky PVSS transcript: SCRAPE LDT + PoK with G2-side MSM merge
-//! and no pairing in verify, consistency check is part of the sigma protocol.
+//! weighted chunky PVSS transcript v2。
+//! 该版本将 SCRAPE LDT 与 SoK 的 G2-side MSM 合并，verify 主路径不直接执行 pairing
+//! （range proof 内部仍可能使用 pairing），share consistency check 是 sigma protocol 的一部分。
+//! 调用方仍需保证 player index、权重、threshold、session id、DST、`eks`、`spks`
+//! 和 public parameters 一致。
 
 use crate::{
     delegate_transcript_core_to_subtrs,
@@ -51,32 +54,34 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 
-/// Domain-separation tag (DST) used to ensure that all cryptographic hashes and
-/// transcript operations within the protocol are uniquely namespaced
+/// 协议内 cryptographic hash 和 transcript 操作使用的 domain-separation tag。
 pub const DST: &[u8; 42] = b"APTOS_WEIGHTED_CHUNKY_FIELD_PVSS_v2_FS_DST";
 
-/// Weighted chunky PVSS transcript, does not use pairings in the verifier (only indirectly in the range proof).
+/// weighted chunky PVSS transcript；verifier 除 range proof 间接路径外不使用 pairing。
 #[allow(non_snake_case)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Transcript<E: Pairing> {
     dealer: Player,
-    /// This is the aggregatable subtranscript
+    /// 可聚合 subtranscript。
     #[serde(serialize_with = "ark_se", deserialize_with = "ark_de")]
     pub subtrs: Subtranscript<E>,
-    /// Proof (of knowledge) showing that the s_{i,j}'s in C are base-B representations (of the s_i's in V, but this is not part of the proof), and that the r_j's in R are used in C
+    /// sharing proof，证明 `C` 中的 `s_{i,j}` 是 base-radix chunk 表示，并证明 `R`
+    /// 中的 `r_j` 确实用于 `C`；v2 还把 `Vs` consistency 放入 sigma statement。
     #[serde(serialize_with = "ark_se", deserialize_with = "ark_de")]
     pub sharing_proof: SharingProof<E>,
 }
 
-/// Proof that chunked ciphertexts and commitments are consistent (SoK + batched range proof).
+/// chunked ciphertext 与 commitments 一致性的 proof，由 SoK 与 batched range proof 组成。
 #[allow(non_snake_case)]
 #[derive(CanonicalSerialize, CanonicalDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SharingProof<E: Pairing> {
-    /// SoK: the SK is knowledge of `witnesses` s_{i,j} yielding the commitment and the C and the R, their image is the PK, and the signed message is a certain context `cntxt`
-    pub SoK: hkzg_chunked_elgamal_commit::Proof<'static, E>, // static because we don't want the lifetime of the Proof to depend on the Homomorphism TODO: try removing it?
-    /// A batched range proof showing that all committed values s_{i,j} lie in some range
-    pub range_proof: dekart_univariate_v2::Proof<E>, // TODO: make an affine version of this
-    /// A KZG-style commitment to the values s_{i,j} going into the range proof
+    /// SoK: 证明 prover 知道 witness `s_{i,j}` 和 randomness，使其 image 等于
+    /// range proof commitment、chunked ElGamal ciphertext、randomness 和 G2 share commitments，
+    /// 并把 `cntxt` 绑定进 Fiat-Shamir transcript。
+    pub SoK: hkzg_chunked_elgamal_commit::Proof<'static, E>, // static 是为了避免 proof lifetime 依赖 Homomorphism。TODO: 尝试移除。
+    /// batched range proof，证明所有 committed `s_{i,j}` 位于 `ell` 指定的 range。
+    pub range_proof: dekart_univariate_v2::Proof<E>, // TODO: 增加 affine 版本。
+    /// KZG-style commitment，承诺 range proof 使用的 `s_{i,j}` 值。
     pub range_proof_commitment:
         <dekart_univariate_v2::Proof<E> as BatchedRangeProof<E>>::CommitmentNormalised,
 }
@@ -85,7 +90,8 @@ impl<E: Pairing> ValidCryptoMaterial for Transcript<E> {
     const AIP_80_PREFIX: &'static str = "";
 
     fn to_bytes(&self) -> Vec<u8> {
-        // TODO: using `Result<Vec<u8>>` and `.map_err(|_| CryptoMaterialError::DeserializationError)` would be more consistent here?
+        // TODO: 返回 `Result<Vec<u8>>` 并映射到 `CryptoMaterialError::DeserializationError`
+        // 可能更一致。
         bcs::to_bytes(&self).expect("Unexpected error during PVSS transcript serialization")
     }
 }
@@ -110,7 +116,7 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>> traits:
         "chunky_v2".to_string()
     }
 
-    /// Fetches the domain-separation tag (DST)
+    /// 返回 domain-separation tag (DST)。
     fn dst() -> Vec<u8> {
         DST.to_vec()
     }
@@ -133,14 +139,14 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>> traits:
             "Number of encryption keys must equal total number of players"
         );
 
-        // Initialize the PVSS SoK context
+        // 初始化 PVSS SoK context，把 dealer signing key、session id、dealer id 和 DST 绑定进 proof。
         let sok_cntxt = SokContext::new(spk.clone(), session_id, dealer.id, Self::dst());
 
         let (f, f_evals) = sc
             .get_threshold_config()
             .sample_polynomial_and_compute_shares(*s.get_secret_a(), rng);
 
-        // Encrypt the chunked shares and generate the sharing proof
+        // 加密 chunked shares 并生成 sharing proof。
         let (Cs, Rs, Vs, sharing_proof) =
             Self::encrypt_chunked_shares(&f_evals, eks, pp, sc, sok_cntxt, rng)
                 .expect("encrypt_chunked_shares");
@@ -150,7 +156,7 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>> traits:
         Transcript {
             dealer: *dealer,
             subtrs: Subtranscript {
-                V0: V0_proj.into_affine(), // TODO: the Vs were already affine this time because they're serialized as a statement; ideally should do this all together
+                V0: V0_proj.into_affine(), // TODO: Vs 已因 statement 序列化而是 affine；理想情况下应统一处理。
                 Vs,
                 Cs,
                 Rs,
@@ -186,14 +192,15 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>> traits:
 }
 
 impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>> Transcript<E> {
-    /// Encrypts chunked shares and builds the sharing proof (SoK + range proof).
-    /// Panics if `pp.pk_range_proof.ck_S` is not a Lagrange SRS basis (same requirement as verify).
+    /// 加密 chunked shares 并构造 sharing proof (SoK + range proof)。
+    /// 若 `pp.pk_range_proof.ck_S` 不是 Lagrange SRS basis 会 panic；verify 路径也有相同要求。
+    /// 调用方必须保证 `f_evals`、`eks`、`pp`、`sc` 和 `sok_cntxt` 来自同一 transcript。
     #[allow(non_snake_case)]
     pub fn encrypt_chunked_shares<'a, A: Serialize + Clone, R: RngCore + CryptoRng>(
         f_evals: &[E::ScalarField],
         eks: &[keys::EncryptPubKey<E>],
         pp: &PublicParameters<E>,
-        sc: &<Self as traits::TranscriptCore>::SecretSharingConfig, // only for debugging purposes?
+        sc: &<Self as traits::TranscriptCore>::SecretSharingConfig, // 主要用于维度/debug 检查。
         sok_cntxt: SokContext<'a, A>,
         rng: &mut R,
     ) -> Result<(
@@ -207,8 +214,8 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>> Transcr
             f_evals_chunked_flat,
         } = hkzg_chunked_elgamal::prepare_chunked_witness(f_evals, pp, sc, rng);
 
-        // Set up the tuple homomorphism and produce the SoK
-        let eks_inner: Vec<_> = eks.iter().map(|ek| ek.ek).collect(); // TODO: this is a bit ugly
+        // 设置 tuple homomorphism 并生成 SoK。
+        let eks_inner: Vec<_> = eks.iter().map(|ek| ek.ek).collect(); // TODO: 该转换略显笨重。
         let lagr_g1: &[E::G1Affine] = match &pp.pk_range_proof.ck_S.msm_basis {
             SrsBasis::Lagrange { lagr: lagr_g1 } => lagr_g1,
             SrsBasis::PowersOfTau { .. } => {
@@ -224,13 +231,13 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>> Transcr
             pp.get_commitment_base(),
             pp.ell,
         );
-        //   (2b) Compute its image (the public statement), so the range proof commitment and chunked_elgamal encryptions
-        let statement = hom.apply(&witness)?; // hmm slightly inefficient that we're unchunking here, so might be better to set up a "small" hom just for this part
-                                              //   (2c) Produce the SoK
+        // (2b) 计算 image，也就是 public statement，其中包含 range proof commitment 和 chunked_elgamal encryptions。
+        let statement = hom.apply(&witness)?; // 这里会 unchunk，略低效；可考虑为该部分设置更小的 hom。
+                                              // (2c) 生成 SoK。
         let (SoK, normalized_statement) = hom.prove(&witness, statement, &sok_cntxt, rng)?;
-        let SoK = SoK.change_lifetime(); // Make sure the lifetime of the proof is not coupled to `hom` which has references
+        let SoK = SoK.change_lifetime(); // 避免 proof lifetime 绑定到持有引用的 `hom`。
 
-        // Destructure the "public statement" of the above sigma protocol
+        // 解构上述 sigma protocol 的 public statement。
         let TupleCodomainShape(
             TupleCodomainShape(
                 range_proof_commitment,
@@ -242,11 +249,11 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>> Transcr
             chunked_scalar_mul::CodomainShape(Vs_flat),
         ) = normalized_statement;
 
-        // Group Vs by player (convert flat Vec<E::G2> to Vec<Vec<E::G2>>)
-        // Vs_flat is the inner Vec<E::G2> from CodomainShape
+        // 按 player 分组 Vs，将 flat `Vec<E::G2>` 转为 `Vec<Vec<E::G2>>`。
+        // `Vs_flat` 是 CodomainShape 中的内部 `Vec<E::G2>`。
         let Vs: Vec<Vec<E::G2Affine>> = sc.group_by_player(&Vs_flat);
 
-        // Generate the batch range proof, given the `range_proof_commitment` produced in the PoK
+        // 使用 SoK 中生成的 `range_proof_commitment` 构造 batch range proof。
         let range_proof_projective = dekart_univariate_v2::Proof::prove(
             &pp.pk_range_proof,
             &f_evals_chunked_flat,
@@ -256,16 +263,16 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>> Transcr
             rng,
         );
 
-        // Assemble the sharing proof
+        // 组装 sharing proof。
         let sharing_proof = SharingProof {
             SoK,
-            range_proof: range_proof_projective.into(), // Doing G1 normalisation here
+            range_proof: range_proof_projective.into(), // 这里执行 G1 normalisation。
             range_proof_commitment: univariate_hiding_kzg::CommitmentNormalised(
                 range_proof_commitment.0.clone(),
             ),
         };
 
-        // Vs_flat from homomorphism codomain was grouped by player into Vs above.
+        // homomorphism codomain 中的 Vs_flat 已在上面按 player 分组为 Vs。
 
         Ok((Cs, Rs, Vs, sharing_proof))
     }
@@ -302,7 +309,7 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>>
         )?;
 
         {
-            // Verify the range proof
+            // 验证 range proof。
             if let Err(err) = self.sharing_proof.range_proof.verify(
                 &pp.pk_range_proof.vk,
                 sc.get_total_weight() * num_chunks_per_scalar::<E::ScalarField>(pp.ell),
@@ -314,7 +321,7 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>>
             }
         }
 
-        // Do the SCRAPE LDT
+        // 执行 SCRAPE LDT。
         let ldt = LowDegreeTest::random(
             rng,
             sc.get_threshold_weight(),
@@ -408,7 +415,7 @@ impl<const N: usize, P: FpConfig<N>, E: Pairing<ScalarField = Fp<P, N>>> Malleab
         _aux: &A,
         _player: &Player,
     ) {
-        // TODO: We're not using this; it would probably mean recomputing almost the entire transcript... but then that would require eks and pp
+        // TODO: 当前未使用；若要实现，可能需要几乎重算整个 transcript，且需要 `eks` 和 `pp`。
         panic!("Doesn't work for this PVSS, at least for now");
     }
 }

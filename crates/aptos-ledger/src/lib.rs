@@ -3,7 +3,7 @@
 
 //! # aptos-ledger
 //!
-//! `aptos-ledger` provides convenience methods to communicate with the Aptos app on ledger
+//! `aptos-ledger` 提供与 Ledger 上 Aptos app 通信的便捷方法
 
 #![deny(missing_docs)]
 
@@ -25,17 +25,17 @@ use std::{
 };
 use thiserror::Error;
 
-/// Derivation path template
-/// A piece of data which tells a wallet how to derive a specific key within a tree of keys
-/// 637 is the key for Aptos
+/// 派生路径模板
+/// 该数据会告诉 wallet 如何在 key tree 中派生特定 key
+/// 637 是 Aptos 对应的 key
 pub const DERIVATION_PATH: &str = "m/44'/637'/{index}'/0'/0'";
 
-const CLA_APTOS: u8 = 0x5B; // Aptos CLA Instruction class
-const INS_GET_VERSION: u8 = 0x03; // Get version instruction code
-const INS_GET_APP_NAME: u8 = 0x04; // Get app name instruction code
-const INS_GET_PUB_KEY: u8 = 0x05; // Get public key instruction code
-const INS_SIGN_TXN: u8 = 0x06; // Sign the transaction
-const APDU_CODE_SUCCESS: u16 = 36864; // Success code for transport.exchange
+const CLA_APTOS: u8 = 0x5B; // Aptos CLA 指令类别
+const INS_GET_VERSION: u8 = 0x03; // 获取 version 的 instruction code
+const INS_GET_APP_NAME: u8 = 0x04; // 获取 app name 的 instruction code
+const INS_GET_PUB_KEY: u8 = 0x05; // 获取 public key 的 instruction code
+const INS_SIGN_TXN: u8 = 0x06; // 签名 transaction
+const APDU_CODE_SUCCESS: u16 = 36864; // transport.exchange 的 success code
 
 const MAX_APDU_LEN: usize = 255;
 const P1_NON_CONFIRM: u8 = 0x00;
@@ -45,17 +45,17 @@ const P2_MORE: u8 = 0x80;
 const P2_LAST: u8 = 0x00;
 
 #[derive(Debug, Error)]
-/// Aptos Ledger Error
+/// 与 Aptos Ledger 相关的 error
 pub enum AptosLedgerError {
-    /// Error when trying to open a connection to the Ledger device
+    /// 尝试打开到 Ledger device 的连接时出错
     #[error("Device not found")]
     DeviceNotFound,
 
-    /// Error when communicating with Aptos app on Ledger
+    /// 与 Ledger 上的 Aptos app 通信时出错
     #[error("Error - {0}")]
     AptosError(AptosLedgerStatusCode),
 
-    /// Unexpected error, the `Option<u16>` is the retcode received from ledger transport
+    /// 意外错误，`Option<u16>` 是从 ledger transport 收到的 retcode
     #[error("Unexpected Error: {0} (StatusCode {1:?})")]
     UnexpectedError(String, Option<u16>),
 }
@@ -68,68 +68,68 @@ impl From<LedgerHIDError> for AptosLedgerError {
 
 #[derive(Debug, Copy, Clone)]
 #[repr(u16)]
-/// Status code returned when communicating with ledger
-/// Most Aptos ones defined here <https://github.com/aptos-labs/ledger-app-aptos/blob/main/doc/COMMANDS.md#status-words>
-/// Some of the ledger status code defined here - <https://www.eftlab.com/knowledge-base/complete-list-of-apdu-responses>
+/// 与 ledger 通信时返回的 status code
+/// 大多数 Aptos 相关 code 定义在这里 <https://github.com/aptos-labs/ledger-app-aptos/blob/main/doc/COMMANDS.md#status-words>
+/// 部分 ledger status code 定义在这里 - <https://www.eftlab.com/knowledge-base/complete-list-of-apdu-responses>
 pub enum AptosLedgerStatusCode {
-    /// Aptos ledger app related status code
+    /// 与 Aptos ledger app 相关的 status code
 
-    /// Rejected by user
+    /// 被用户拒绝
     Deny = 0x6985,
 
-    /// Either P1 or P2 is incorrect
+    /// 参数 P1 或 P2 不正确
     WrongPip2 = 0x6A86,
 
-    /// Lc or minimum APDU length is incorrect
+    /// 参数 Lc 或最小 APDU length 不正确
     WrongDataLength = 0x6A87,
 
-    /// No command exists with INS
+    /// 没有与 INS 对应的命令
     InsNotSupported = 0x6D00,
 
-    /// Bad CLA used for this application
+    /// 此 application 使用了错误 CLA
     ClaNotSupported = 0x6E00,
 
-    /// Wrong response length (buffer size problem)
+    /// 返回的 response length 错误（buffer size 问题）
     WrongResponseLength = 0xB000,
 
-    /// BIP32 path conversion to string failed
+    /// 将 BIP32 path 转换为 string 失败
     DisplayBip32PathFail = 0xB001,
 
-    /// Address conversion to string failed
+    /// 将 Address 转换为 string 失败
     DisplayAddressFail = 0xB002,
 
-    /// Amount conversion to string failed
+    /// 将 Amount 转换为 string 失败
     DisplayAmountFail = 0xB003,
 
-    /// Wrong raw transaction length
+    /// 原始 raw transaction length 错误
     WrongTxnLength = 0xB004,
 
-    /// Failed to parse raw transaction
+    /// 解析 raw transaction 失败
     TxnParsingFail = 0xB005,
 
-    /// Failed to compute hash digest of raw transaction
+    /// 计算 raw transaction 的 hash digest 失败
     TxnHashFail = 0xB006,
 
-    /// Security issue with bad state
+    /// 错误的 bad state 导致 security issue
     BadState = 0xB007,
 
-    /// Signature of raw transaction failed
+    /// 原始 raw transaction 签名失败
     SignatureFail = 0xB008,
 
-    /// Success
+    /// 成功
     Success = 0x9000,
 
-    /// Ledger device related general status code
+    /// 与 Ledger device 相关的通用 status code
 
-    /// There are more status code, but we only list the most common ones
-    /// Ledger device is locked
+    /// 还有更多 status code，但这里仅列出最常见的 code
+    /// 该 Ledger device 已锁定
     LedgerLocked = 0x5515,
 
-    /// Aptos ledger app is not opened
+    /// 该 Aptos ledger app 未打开
     AppNotOpen = 0x6E01,
 
-    /// Self Defined status code for Unknown code
-    /// Unknown status code
+    /// 为 unknown code 自定义的 status code
+    /// 未知 status code
     Unknown = 0x0000,
 }
 
@@ -189,7 +189,7 @@ impl Display for AptosLedgerStatusCode {
     }
 }
 
-/// Aptos version in format major.minor.patch
+/// 版本格式为 Aptos major.minor.patch
 #[derive(Debug)]
 pub struct Version {
     major: u8,
@@ -203,7 +203,7 @@ impl Display for Version {
     }
 }
 
-/// Validate the input derivation path to check if it's valid
+/// 验证输入 derivation path 是否有效
 pub fn validate_derivation_path(input: &str) -> bool {
     let prefix = "m/44'/637'/";
     let suffix = "'";
@@ -211,7 +211,7 @@ pub fn validate_derivation_path(input: &str) -> bool {
     if input.starts_with(prefix) && input.ends_with(suffix) {
         let inner_input = &input[prefix.len()..input.len()];
 
-        // Sample: 0'/0'/0'
+        // 示例：0'/0'/0'
         let sections: Vec<&str> = inner_input.split('/').collect();
         if sections.len() != 3 {
             return false;
@@ -234,9 +234,9 @@ pub fn validate_derivation_path(input: &str) -> bool {
     false
 }
 
-/// Returns the current version of the Aptos app on Ledger
+/// 返回 Ledger 上 Aptos app 的当前 version
 pub fn get_app_version() -> Result<Version, AptosLedgerError> {
-    // Open connection to ledger
+    // 打开到 ledger 的连接
     let transport = open_ledger_transport()?;
 
     match transport.exchange(&APDUCommand {
@@ -247,7 +247,7 @@ pub fn get_app_version() -> Result<Version, AptosLedgerError> {
         data: vec![],
     }) {
         Ok(response) => {
-            // Received response from Ledger
+            // 已从 Ledger 收到 response
             if response.retcode() == APDU_CODE_SUCCESS {
                 let major = response.data()[0];
                 let minor = response.data()[1];
@@ -266,9 +266,9 @@ pub fn get_app_version() -> Result<Version, AptosLedgerError> {
     }
 }
 
-/// Returns the official app name register in Ledger
+/// 返回 Ledger 中注册的官方 app name
 pub fn get_app_name() -> Result<String, AptosLedgerError> {
-    // Open connection to ledger
+    // 打开到 ledger 的连接
     let transport = open_ledger_transport()?;
 
     match transport.exchange(&APDUCommand {
@@ -294,12 +294,12 @@ pub fn get_app_name() -> Result<String, AptosLedgerError> {
     }
 }
 
-/// Returns the batch/HashMap of the accounts for the account index in index_range
-/// Note: We only allow a range of 10 for performance purpose
+/// 返回 index_range 中 account index 对应的 account batch/HashMap
+/// 注意：出于性能考虑，只允许范围为 10
 ///
 /// # Arguments
 ///
-/// * `index_range` - start(inclusive) - end(exclusive) acounts, that you want to fetch, if None default to 0-10
+/// * `index_range` - 要获取的 account，start（含）到 end（不含）；如果为 None，默认 0-10
 pub fn fetch_batch_accounts(
     index_range: Option<Range<u32>>,
 ) -> Result<BTreeMap<String, AccountAddress>, AptosLedgerError> {
@@ -309,7 +309,7 @@ pub fn fetch_batch_accounts(
         0..10
     };
 
-    // Make sure the range is within 10 counts
+    // 确保范围不超过 10 个
     if range.end - range.start > 10 {
         return Err(AptosLedgerError::UnexpectedError(
             "Unexpected Error: Make sure the range is less than or equal to 10".to_string(),
@@ -317,7 +317,7 @@ pub fn fetch_batch_accounts(
         ));
     }
 
-    // Open connection to ledger
+    // 打开到 ledger 的连接
     let transport = open_ledger_transport()?;
 
     let mut accounts = BTreeMap::new();
@@ -333,15 +333,15 @@ pub fn fetch_batch_accounts(
             data: cdata,
         }) {
             Ok(response) => {
-                // Got the response from ledger after user has confirmed on the ledger wallet
+                // 用户在 ledger wallet 上确认后，收到了 ledger response
                 if response.retcode() == APDU_CODE_SUCCESS {
-                    // Extract the Public key from the response data
+                    // 从 response data 中提取 Public key
                     let mut offset = 0;
                     let response_buffer = response.data();
                     let pub_key_len: usize = (response_buffer[offset] - 1).into();
                     offset += 1;
 
-                    // Skipping weird 0x04 - because of how the Aptos Ledger parse works when return pub key
+                    // 跳过特殊的 0x04，因为 Aptos Ledger 返回 pub key 时的解析方式如此
                     offset += 1;
 
                     let pub_key_buffer = response_buffer[offset..offset + pub_key_len].to_vec();
@@ -367,19 +367,19 @@ pub fn fetch_batch_accounts(
     Ok(accounts)
 }
 
-/// Returns the public key of your Aptos account in Ledger device at index 0
+/// 返回 Ledger device 中 index 0 处 Aptos account 的 public key
 ///
 /// # Arguments
 ///
-/// * `display` - If true, the public key will be displayed on the Ledger device, and confirmation is needed
+/// * `display` - 如果为 true，public key 会显示在 Ledger device 上，并且需要确认
 pub fn get_public_key(path: &str, display: bool) -> Result<Ed25519PublicKey, AptosLedgerError> {
-    // Open connection to ledger
+    // 打开到 ledger 的连接
     let transport = open_ledger_transport()?;
 
-    // Serialize the derivation path
+    // 序列化 derivation path
     let cdata = serialize_bip32(path);
 
-    // APDU command's instruction parameter 1 or p1
+    // 该 APDU command 的 instruction parameter 1，即 p1
     let p1: u8 = match display {
         true => P1_CONFIRM,
         false => P1_NON_CONFIRM,
@@ -393,15 +393,15 @@ pub fn get_public_key(path: &str, display: bool) -> Result<Ed25519PublicKey, Apt
         data: cdata,
     }) {
         Ok(response) => {
-            // Got the response from ledger after user has confirmed on the ledger wallet
+            // 用户在 ledger wallet 上确认后，收到了 ledger response
             if response.retcode() == APDU_CODE_SUCCESS {
-                // Extract the Public key from the response data
+                // 从 response data 中提取 Public key
                 let mut offset = 0;
                 let response_buffer = response.data();
                 let pub_key_len: usize = (response_buffer[offset] - 1).into();
                 offset += 1;
 
-                // Skipping weird 0x04 - because of how the Aptos Ledger parse works when return pub key
+                // 跳过特殊的 0x04，因为 Aptos Ledger 返回 pub key 时的解析方式如此
                 offset += 1;
 
                 let pub_key_buffer = response_buffer[offset..offset + pub_key_len].to_vec();
@@ -419,20 +419,20 @@ pub fn get_public_key(path: &str, display: bool) -> Result<Ed25519PublicKey, Apt
     }
 }
 
-/// Returns the signed signature of the raw transaction user provided
+/// 返回用户提供的 raw transaction 的签名结果
 ///
 /// # Arguments
 ///
-/// * `path` - derivation path of the ledger account
-/// * `raw_message` - the raw message that need to be signed
+/// * `path` - ledger account 的 derivation path
+/// * `raw_message` - 需要签名的 raw message
 pub fn sign_message(path: &str, raw_message: &[u8]) -> Result<Ed25519Signature, AptosLedgerError> {
-    // open connection to ledger
+    // 打开到 ledger 的连接
     let transport = open_ledger_transport()?;
 
-    // Serialize the derivation path
+    // 序列化 derivation path
     let derivation_path_bytes = serialize_bip32(path);
 
-    // Send the derivation path over as first message
+    // 将 derivation path 作为第一条 message 发送
     let sign_start = transport.exchange(&APDUCommand {
         cla: CLA_APTOS,
         ins: INS_SIGN_TXN,
@@ -458,7 +458,7 @@ pub fn sign_message(path: &str, raw_message: &[u8]) -> Result<Ed25519Signature, 
             data: chunk.to_vec(),
         }) {
             Ok(response) => {
-                // success response
+                // 成功 response
                 if response.retcode() == APDU_CODE_SUCCESS {
                     if is_last_chunk {
                         let response_buffer = response.data();
@@ -483,7 +483,7 @@ pub fn sign_message(path: &str, raw_message: &[u8]) -> Result<Ed25519Signature, 
     ))
 }
 
-/// This is the Rust version of the serialization of BIP32 from Petra Wallet
+/// 这是 Petra Wallet 中 BIP32 序列化逻辑的 Rust 版本
 fn serialize_bip32(path: &str) -> Vec<u8> {
     let parts: Vec<u32> = path
         .split('/')
@@ -508,14 +508,14 @@ fn serialize_bip32(path: &str) -> Vec<u8> {
 }
 
 fn open_ledger_transport() -> Result<TransportNativeHID, AptosLedgerError> {
-    // open connection to ledger
-    // NOTE: ledger has to be unlocked
+    // 打开到 ledger 的连接
+    // 注意：ledger 必须已解锁
     let hidapi = match HidApi::new() {
         Ok(hidapi) => hidapi,
         Err(_err) => return Err(AptosLedgerError::DeviceNotFound),
     };
 
-    // Open transport to the first device
+    // 打开到第一个 device 的 transport
     let transport = match TransportNativeHID::new(&hidapi) {
         Ok(transport) => transport,
         Err(_err) => return Err(AptosLedgerError::DeviceNotFound),

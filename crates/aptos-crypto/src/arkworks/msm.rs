@@ -1,11 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Utilities for representing inputs to multi-scalar multiplications (MSMs).
+//! 用于表示 multi-scalar multiplication (MSM) 输入的辅助工具。
 //!
-//! An MSM takes a collection of bases and corresponding scalars and computes
-//! their linear combination. This module defines a simple container for such
-//! inputs.
+//! MSM 接收一组 bases 和对应 scalars，并计算它们的线性组合。本模块定义这类输入的简单容器；
+//! 调用方必须保证 base/scalar 的配对语义来自同一个协议上下文。
 
 use crate::{arkworks::random::sample_field_element, utils};
 use anyhow::{bail, Result};
@@ -15,23 +14,22 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand::Rng;
 use std::{collections::HashMap, fmt::Debug};
 
-/// Input to a (not necessarily fixed-base) multi-scalar multiplication (MSM).
+/// multi-scalar multiplication (MSM) 的输入；不要求 fixed-base。
 ///
-/// An MSM input consists of:
-/// * a list of base elements, and
-/// * a list of scalar elements,
-/// which are coupled pairwise.
+/// MSM 输入包含：
+/// * base elements 列表，以及
+/// * scalar elements 列表，
+/// 二者按位置一一配对。
 ///
-/// Implementations that construct an `MsmInput` should ensure that
-/// `bases.len() == scalars.len()`
+/// 构造 `MsmInput` 的实现必须保证 `bases.len() == scalars.len()`。
 #[derive(CanonicalSerialize, CanonicalDeserialize, Clone, PartialEq, Eq, Debug)]
 pub struct MsmInput<
     B: CanonicalSerialize + CanonicalDeserialize,
     S: CanonicalSerialize + CanonicalDeserialize,
 > {
-    /// The bases of the MSM.
+    /// MSM 的 bases。
     pub bases: Vec<B>,
-    /// The scalars of the MSM.
+    /// MSM 的 scalars。
     pub scalars: Vec<S>,
 }
 
@@ -40,21 +38,21 @@ where
     B: CanonicalSerialize + CanonicalDeserialize + Clone + Eq + Debug,
     S: CanonicalSerialize + CanonicalDeserialize + Clone + Eq + Debug,
 {
-    /// Returns a reference to the slice of base elements in this MSM input.
+    /// 返回该 MSM 输入中 base elements 的切片引用。
     #[inline]
     pub fn bases(&self) -> &[B] {
         &self.bases
     }
 
-    /// Returns a reference to the slice of scalar elements in this MSM input.
+    /// 返回该 MSM 输入中 scalar elements 的切片引用。
     #[inline]
     pub fn scalars(&self) -> &[S] {
         &self.scalars
     }
 
-    /// Constructs a new MSM input from the provided bases and scalars.
+    /// 从给定 bases 和 scalars 构造新的 MSM 输入。
     ///
-    /// Returns an error if the lengths of `bases` and `scalars` do not match.
+    /// 如果 `bases` 和 `scalars` 长度不匹配，则返回错误。
     pub fn new(bases: Vec<B>, scalars: Vec<S>) -> Result<Self> {
         if bases.len() != scalars.len() {
             bail!(
@@ -67,10 +65,10 @@ where
     }
 }
 
-/// Merges multiple `MsmInput`s into one by scaling the i-th input by `scales[i]` and aggregating.
-/// Same base across inputs is combined (scalars summed). Terms with zero scalar are dropped.
+/// 将多个 `MsmInput` 合并为一个：第 i 个输入先乘以 `scales[i]`，再聚合。
+/// 跨输入出现的相同 base 会合并（scalar 求和），scalar 为零的项会被丢弃。
 ///
-/// Returns an error if `inputs.len() != scales.len()` or if the merged MSM input is invalid.
+/// 如果 `inputs.len() != scales.len()`，或合并后的 MSM 输入无效，则返回错误。
 pub fn merge_msm_inputs_with_scales<A: AffineRepr>(
     inputs: &[MsmInput<A, A::ScalarField>],
     scales: &[A::ScalarField],
@@ -93,8 +91,9 @@ pub fn merge_msm_inputs_with_scales<A: AffineRepr>(
     MsmInput::new(bases, scalars)
 }
 
-/// Merges multiple `MsmInput`s into one by sampling a random `beta`, using
-/// `[1, beta, beta^2, ...]` as scales, and calling `merge_msm_inputs_with_scales`.
+/// 采样随机 `beta`，使用 `[1, beta, beta^2, ...]` 作为 scales，并调用
+/// `merge_msm_inputs_with_scales` 将多个 `MsmInput` 合并为一个。
+/// 这里的 soundness 依赖调用方为批处理提供合适随机性。
 pub fn merge_msm_inputs<A: AffineRepr, R: Rng>(
     inputs: &[MsmInput<A, A::ScalarField>],
     rng: &mut R,
@@ -104,21 +103,21 @@ pub fn merge_msm_inputs<A: AffineRepr, R: Rng>(
     merge_msm_inputs_with_scales(inputs, &scales)
 }
 
-/// Multi-scalar multiplication with boolean scalars.
+/// 使用 boolean scalars 的 MSM。
 ///
-/// Treats each `bool` as 0 or 1 and returns
+/// 将每个 `bool` 视为 0 或 1，并返回
 /// `sum_i scalars[i] * bases[i]`.
 ///
 /// # Arguments
-/// * `bases` – curve points (affine).
-/// * `scalars` – one boolean per base; `true` means include that base, `false` means skip it.
+/// * `bases` - curve points (affine)。
+/// * `scalars` - 每个 base 对应一个 boolean；`true` 表示包含该 base，`false` 表示跳过。
 ///
 /// # Panics
-/// In debug builds, panics if `bases.len() != scalars.len()`.
+/// 在 debug builds 中，如果 `bases.len() != scalars.len()` 则 panic。
 ///
-/// Probably won't be needed in future versions of `arkworks`.
+/// 未来版本的 `arkworks` 可能不再需要这个 helper。
 pub fn msm_bool<A: AffineRepr>(bases: &[A], scalars: &[bool]) -> A::Group {
-    // Bases and scalars must have the same length for multi-scalar multiplication.
+    // MSM 要求 bases 和 scalars 长度相同。
     debug_assert_eq!(
         bases.len(),
         scalars.len(),

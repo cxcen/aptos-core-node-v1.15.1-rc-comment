@@ -1,11 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Structured Reference String (SRS) utilities.
+//! Structured Reference String (SRS) 辅助工具。
 //!
-//! This module defines data structures and helpers for working with
-//! Structured Reference Strings (SRS) used in pairing-based and
-//! polynomial-commitment–style cryptographic protocols.
+//! 本模块定义在 pairing-based 和 polynomial-commitment 风格密码学协议中使用
+//! Structured Reference String (SRS) 的数据结构与 helper。
 
 use crate::utils;
 use ark_ec::CurveGroup;
@@ -17,38 +16,37 @@ use ark_serialize::{
 };
 use std::ops::Sub;
 
-/// Represents the type of Structured Reference String (SRS) basis.
+/// 表示 Structured Reference String (SRS) 的 basis 类型。
 ///
-/// This enum is a lightweight discriminator for *selecting* which SRS construction to use.
+/// 该枚举是轻量级 discriminator，用于 *selecting* 要使用的 SRS 构造。
 pub enum SrsType {
-    /// The SRS should use a Lagrange basis.
+    /// SRS 使用 Lagrange basis。
     Lagrange,
-    /// The SRS should use a Powers-of-Tau basis.
+    /// SRS 使用 Powers-of-Tau basis。
     PowersOfTau,
 }
 
-/// A concrete representation of a Structured Reference String (SRS).
+/// Structured Reference String (SRS) 的具体表示。
 ///
-/// This enum stores the actual group elements defining an SRS, parameterized
-/// by an affine curve representation. Each variant corresponds to a different
-/// basis commonly used in e.g. polynomial commitment schemes.
+/// 该枚举保存定义 SRS 的实际 group elements，并由曲线 group 表示参数化。
+/// 每个 variant 对应一种常见于 polynomial commitment schemes 的 basis。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SrsBasis<C: CurveGroup> {
-    /// The SRS is represented in the Lagrange basis.
+    /// SRS 以 Lagrange basis 表示。
     Lagrange {
-        /// The vector `[G·ℓ_0(τ), G·ℓ_1(τ), G·ℓ_2(τ), …]`, where `G` is a fixed generator.
+        /// 向量 `[G·ℓ_0(τ), G·ℓ_1(τ), G·ℓ_2(τ), …]`，其中 `G` 是固定 generator。
         lagr: Vec<C::Affine>,
     },
 
-    /// The SRS is represented in the Powers-of-Tau basis.
+    /// SRS 以 Powers-of-Tau basis 表示。
     PowersOfTau {
-        /// The vector `[G, G·τ, G·τ², …]`, where `G` is a fixed generator.
+        /// 向量 `[G, G·τ, G·τ², …]`，其中 `G` 是固定 generator。
         tau_powers: Vec<C::Affine>,
     },
 }
 
 impl<C: CurveGroup> SrsBasis<C> {
-    /// Size of basis
+    /// basis 大小。
     pub fn size(&self) -> usize {
         match self {
             SrsBasis::Lagrange { lagr } => lagr.len(),
@@ -57,7 +55,7 @@ impl<C: CurveGroup> SrsBasis<C> {
     }
 }
 
-// Enums need to be (de)serialised manually
+// 枚举需要手写 (de)serialization。
 impl<C: CurveGroup> CanonicalSerialize for SrsBasis<C> {
     fn serialize_with_mode<W: Write>(
         &self,
@@ -66,13 +64,13 @@ impl<C: CurveGroup> CanonicalSerialize for SrsBasis<C> {
     ) -> Result<(), SerializationError> {
         match self {
             SrsBasis::Lagrange { lagr: lagr_g1 } => {
-                0u8.serialize_with_mode(&mut writer, compress)?; // variant tag
+                0u8.serialize_with_mode(&mut writer, compress)?; // variant tag。
                 lagr_g1.serialize_with_mode(&mut writer, compress)?;
             },
             SrsBasis::PowersOfTau {
                 tau_powers: tau_powers_g1,
             } => {
-                1u8.serialize_with_mode(&mut writer, compress)?; // variant tag
+                1u8.serialize_with_mode(&mut writer, compress)?; // variant tag。
                 tau_powers_g1.serialize_with_mode(&mut writer, compress)?;
             },
         }
@@ -115,18 +113,18 @@ impl<C: CurveGroup> CanonicalDeserialize for SrsBasis<C> {
         compress: Compress,
         validate: Validate,
     ) -> Result<Self, SerializationError> {
-        // Read the variant tag first
+        // 先读取 variant tag。
         let tag = u8::deserialize_with_mode(&mut reader, compress, validate)?;
 
         match tag {
             0 => {
-                // Lagrange variant
+                // Lagrange variant。
                 let lagr =
                     Vec::<C::Affine>::deserialize_with_mode(&mut reader, compress, validate)?;
                 Ok(SrsBasis::Lagrange { lagr })
             },
             1 => {
-                // Powers-of-Tau variant
+                // Powers-of-Tau variant。
                 let tau_powers =
                     Vec::<C::Affine>::deserialize_with_mode(&mut reader, compress, validate)?;
                 Ok(SrsBasis::PowersOfTau { tau_powers })
@@ -136,11 +134,12 @@ impl<C: CurveGroup> CanonicalDeserialize for SrsBasis<C> {
     }
 }
 
-/// Constructs a Structured Reference String (SRS) in the Lagrange basis.
+/// 构造 Lagrange basis 下的 Structured Reference String (SRS)。
 ///
-/// This function generates the sequence:
+/// 该函数生成序列：
 /// `[G·ℓ_0(τ), G·ℓ_1(τ), G·ℓ_2(τ), …, G·ℓ_{n - 1}(τ)]`,
-/// returning the result in affine form.
+/// 并以 affine form 返回结果。
+/// 调用方负责保证 `tau` 的来源满足协议的可信设置/不可知性要求。
 #[allow(non_snake_case)]
 pub fn lagrange_basis<C: CurveGroup>(
     group_generator: C,
@@ -155,20 +154,20 @@ pub fn lagrange_basis<C: CurveGroup>(
     group_generator.batch_mul(&lagr_basis_scalars)
 }
 
-/// Constructs a Structured Reference String (SRS) in the Powers-of-Tau basis.
+/// 构造 Powers-of-Tau basis 下的 Structured Reference String (SRS)。
 ///
-/// This function generates the sequence:
+/// 该函数生成序列：
 /// `[G, G·τ, G·τ², …, G·τ^(n - 1)]`,
-/// returning the result in affine form.
+/// 并以 affine form 返回结果。这里的常量/τ 幂不是运行时可随意调节的安全参数；
+/// 其安全性由外层 SRS 生成流程决定。
 #[allow(non_snake_case)]
 pub fn powers_of_tau<C: CurveGroup>(
     group_generator: C,
     tau: C::ScalarField,
     n: usize,
 ) -> Vec<C::Affine> {
-    // We have to work over `CurveGroup` instead of `AffineRepr` here and in the above function `lagrange_basis()`
-    // because for some reason only the former has `batch_mul()` implemented for its elements, and this is much
-    // faster than doing the naive approach:
+    // 这里和上面的 `lagrange_basis()` 必须在 `CurveGroup` 而不是 `AffineRepr` 上工作，
+    // 因为目前只有前者为其元素实现了 `batch_mul()`，并且它明显快于朴素做法：
     //
     // let mut proj = Vec::with_capacity(n);
     // proj.push(base.into_group());
@@ -182,7 +181,7 @@ pub fn powers_of_tau<C: CurveGroup>(
     group_generator.batch_mul(&powers_of_tau)
 }
 
-/// Converts a SRS in coefficient basis to one in Lagrange basis.
+/// 将 coefficient basis 下的 SRS 转换为 Lagrange basis。
 pub fn convert_to_lagrange_basis<C: CurveGroup>(
     powers_of_tau: &[C::Affine],
     eval_dom: Radix2EvaluationDomain<C::ScalarField>,

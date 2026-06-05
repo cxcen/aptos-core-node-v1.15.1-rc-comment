@@ -10,7 +10,7 @@ use std::sync::{
 
 pub struct PhasedTxnMixGenerator {
     rng: StdRng,
-    // for each phase, list of transaction mixes.
+    // 每个 phase 对应一组带权重的 transaction mix。
     txn_mix_per_phase: Vec<Vec<(Box<dyn TransactionGenerator>, usize)>>,
     total_weight_per_phase: Vec<usize>,
     phase: Arc<AtomicUsize>,
@@ -42,7 +42,7 @@ impl TransactionGenerator for PhasedTxnMixGenerator {
         num_to_create: usize,
     ) -> Vec<SignedTransaction> {
         let phase = if self.txn_mix_per_phase.len() == 1 {
-            // when only single txn_mix is passed, use it for all phases, for simplicity
+            // 只传入一个 txn_mix 时，所有 phase 共用它，简化常见单阶段配置。
             0
         } else {
             self.phase.load(Ordering::Relaxed)

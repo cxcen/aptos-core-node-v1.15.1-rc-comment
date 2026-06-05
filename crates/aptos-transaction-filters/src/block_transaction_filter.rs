@@ -7,12 +7,11 @@ use aptos_types::transaction::SignedTransaction;
 use move_core_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
 
-/// A block transaction filter that applies a set of rules to determine
-/// if a transaction in a block should be allowed or denied.
+/// block transaction filter 会按规则判断某个 block 中的 transaction 在客户端/工具层是否
+/// 应被保留或排除。
 ///
-/// Rules are applied in the order they are defined, and the first
-/// matching rule determines the outcome for the transaction.
-/// If no rules match, the transaction is allowed by default.
+/// 规则按定义顺序应用，第一条匹配规则决定结果；如果没有规则匹配，默认允许。这里的
+/// allow/deny 只影响本地筛选结果，不代表执行、mempool、共识或 validator 规则。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BlockTransactionFilter {
     block_transaction_rules: Vec<BlockTransactionRule>,
@@ -25,7 +24,7 @@ impl BlockTransactionFilter {
         }
     }
 
-    /// Returns true iff the filter allows the transaction in the block
+    /// 当该客户端/工具层 filter 允许 block 中的 transaction 通过时返回 true。
     pub fn allows_transaction(
         &self,
         block_id: HashValue,
@@ -34,12 +33,12 @@ impl BlockTransactionFilter {
         block_timestamp: u64,
         signed_transaction: &SignedTransaction,
     ) -> bool {
-        // If the filter is empty, allow the transaction by default
+        // 空 filter 默认允许 transaction 通过。
         if self.is_empty() {
             return true;
         }
 
-        // Check if any rule matches the block transaction
+        // 检查是否有规则匹配该 block transaction。
         for block_transaction_rule in &self.block_transaction_rules {
             if block_transaction_rule.matches(
                 block_id,
@@ -55,18 +54,18 @@ impl BlockTransactionFilter {
             }
         }
 
-        true // No rules match (allow the block transaction by default)
+        true // 没有规则匹配时默认允许该 block transaction。
     }
 
-    /// Returns an empty block transaction filter with no rules
+    /// 返回不包含任何规则的空 block transaction filter。
     pub fn empty() -> Self {
         Self {
             block_transaction_rules: Vec::new(),
         }
     }
 
-    /// Identifies the transactions in the given block that are denied by the filter.
-    /// Note: this returns the inverse of `filter_block_transactions`.
+    /// 找出给定 block 中被 filter 排除的 transactions。
+    /// 注意：该结果与 `filter_block_transactions` 互为补集。
     pub fn get_denied_block_transactions(
         &self,
         block_id: HashValue,
@@ -89,7 +88,7 @@ impl BlockTransactionFilter {
             .collect()
     }
 
-    /// Filters the transactions in the given block and returns only those that are allowed
+    /// 筛选给定 block 中的 transactions，仅返回客户端/工具层允许的项。
     pub fn filter_block_transactions(
         &self,
         block_id: HashValue,
@@ -112,18 +111,18 @@ impl BlockTransactionFilter {
             .collect()
     }
 
-    /// Returns true iff the filter is empty (i.e., has no rules)
+    /// 当 filter 为空（即没有规则）时返回 true。
     pub fn is_empty(&self) -> bool {
         self.block_transaction_rules.is_empty()
     }
 
-    /// Adds a filter that matches all block transactions
+    /// 添加一条匹配所有 block transactions 的 filter。
     pub fn add_all_filter(self, allow: bool) -> Self {
         let block_matcher = BlockTransactionMatcher::Block(BlockMatcher::All);
         self.add_multiple_matchers_filter(allow, vec![block_matcher])
     }
 
-    /// Adds a filter rule containing multiple matchers
+    /// 添加一条包含多个 matchers 的 filter rule。
     pub fn add_multiple_matchers_filter(
         mut self,
         allow: bool,
@@ -140,42 +139,42 @@ impl BlockTransactionFilter {
     }
 }
 
-// These are useful test-only methods for creating and testing filters
+// 这些方法便于测试中创建和验证 filters。
 #[cfg(any(test, feature = "fuzzing"))]
 impl BlockTransactionFilter {
-    /// Adds a block author matcher to the filter
+    /// 向 filter 添加 block author matcher。
     pub fn add_block_author_filter(self, allow: bool, block_author: AccountAddress) -> Self {
         let block_matcher = BlockTransactionMatcher::Block(BlockMatcher::Author(block_author));
         self.add_multiple_matchers_filter(allow, vec![block_matcher])
     }
 
-    /// Adds a block ID matcher to the filter
+    /// 向 filter 添加 block ID matcher。
     pub fn add_block_id_filter(self, allow: bool, block_id: HashValue) -> Self {
         let block_matcher = BlockTransactionMatcher::Block(BlockMatcher::BlockId(block_id));
         self.add_multiple_matchers_filter(allow, vec![block_matcher])
     }
 
-    /// Adds a block epoch greater than matcher to the filter
+    /// 向 filter 添加 block epoch greater than matcher。
     pub fn add_block_epoch_greater_than_filter(self, allow: bool, epoch: u64) -> Self {
         let block_matcher =
             BlockTransactionMatcher::Block(BlockMatcher::BlockEpochGreaterThan(epoch));
         self.add_multiple_matchers_filter(allow, vec![block_matcher])
     }
 
-    /// Adds a block epoch less than matcher to the filter
+    /// 向 filter 添加 block epoch less than matcher。
     pub fn add_block_epoch_less_than_filter(self, allow: bool, epoch: u64) -> Self {
         let block_matcher = BlockTransactionMatcher::Block(BlockMatcher::BlockEpochLessThan(epoch));
         self.add_multiple_matchers_filter(allow, vec![block_matcher])
     }
 
-    /// Adds a block timestamp greater than matcher to the filter
+    /// 向 filter 添加 block timestamp greater than matcher。
     pub fn add_block_timestamp_greater_than_filter(self, allow: bool, timestamp: u64) -> Self {
         let block_matcher =
             BlockTransactionMatcher::Block(BlockMatcher::BlockTimeStampGreaterThan(timestamp));
         self.add_multiple_matchers_filter(allow, vec![block_matcher])
     }
 
-    /// Adds a block timestamp less than matcher to the filter
+    /// 向 filter 添加 block timestamp less than matcher。
     pub fn add_block_timestamp_less_than_filter(self, allow: bool, timestamp: u64) -> Self {
         let block_matcher =
             BlockTransactionMatcher::Block(BlockMatcher::BlockTimeStampLessThan(timestamp));
@@ -183,9 +182,8 @@ impl BlockTransactionFilter {
     }
 }
 
-/// A block transaction rule that defines whether to allow or deny
-/// transactions in a block based on a set of matchers. All matchers
-/// must match for the rule to apply.
+/// 基于一组 matchers 定义 block transaction 在客户端/工具层 allow 或 deny 行为的规则。
+/// 只有所有 matchers 都匹配时，该规则才生效。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum BlockTransactionRule {
     Allow(Vec<BlockTransactionMatcher>),
@@ -193,8 +191,7 @@ pub enum BlockTransactionRule {
 }
 
 impl BlockTransactionRule {
-    /// Returns true iff the rule matches the given block transaction. This
-    /// requires that all matchers in the rule match the block transaction.
+    /// 当该规则匹配给定 block transaction 时返回 true；规则内所有 matchers 都必须匹配。
     pub fn matches(
         &self,
         block_id: HashValue,
@@ -219,7 +216,7 @@ impl BlockTransactionRule {
     }
 }
 
-/// A matcher that defines the criteria for matching blocks or transactions
+/// 定义 block 或 transaction 匹配条件的 matcher；仅用于本地筛选判断。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum BlockTransactionMatcher {
     Block(BlockMatcher),
@@ -227,7 +224,7 @@ pub enum BlockTransactionMatcher {
 }
 
 impl BlockTransactionMatcher {
-    /// Returns true iff the matcher matches the given block transaction
+    /// 当 matcher 匹配给定 block transaction 时返回 true。
     pub fn matches(
         &self,
         block_id: HashValue,
@@ -247,20 +244,20 @@ impl BlockTransactionMatcher {
     }
 }
 
-/// A matcher that defines the criteria for matching blocks
+/// 定义 block 信息匹配条件的 matcher。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum BlockMatcher {
-    All,                            // Matches any block
-    Author(AccountAddress),         // Matches blocks proposed by the specified author
-    BlockId(HashValue),             // Matches blocks with the specified ID
-    BlockEpochGreaterThan(u64),     // Matches blocks with epochs greater than the specified value
-    BlockEpochLessThan(u64),        // Matches blocks with epochs less than the specified value
-    BlockTimeStampGreaterThan(u64), // Matches blocks with timestamps greater than the specified value
-    BlockTimeStampLessThan(u64),    // Matches blocks with timestamps less than the specified value
+    All,                            // 匹配任意 block。
+    Author(AccountAddress),         // 匹配指定 author 提议的 block。
+    BlockId(HashValue),             // 匹配指定 ID 的 block。
+    BlockEpochGreaterThan(u64),     // 匹配 epoch 大于指定值的 block。
+    BlockEpochLessThan(u64),        // 匹配 epoch 小于指定值的 block。
+    BlockTimeStampGreaterThan(u64), // 匹配 timestamp 大于指定值的 block。
+    BlockTimeStampLessThan(u64),    // 匹配 timestamp 小于指定值的 block。
 }
 
 impl BlockMatcher {
-    /// Returns true iff the matcher matches the given block information
+    /// 当 matcher 匹配给定 block 信息时返回 true。
     fn matches(
         &self,
         block_id: HashValue,
@@ -290,8 +287,8 @@ impl BlockMatcher {
     }
 }
 
-/// Returns true iff the block author matches the target author.
-/// Note: if the block author is None, it does not match the target author.
+/// 当 block author 匹配目标 author 时返回 true。
+/// 注意：如果 block author 为 None，则不匹配目标 author。
 fn matches_block_author(
     block_author: Option<AccountAddress>,
     target_author: &AccountAddress,
@@ -302,27 +299,27 @@ fn matches_block_author(
     }
 }
 
-/// Returns true iff the block ID matches the target block ID
+/// 当 block ID 匹配目标 block ID 时返回 true。
 fn matches_block_id(block_id: HashValue, target_block_id: &HashValue) -> bool {
     block_id == *target_block_id
 }
 
-/// Returns true iff the block epoch is greater than the target epoch
+/// 当 block epoch 大于目标 epoch 时返回 true。
 fn matches_epoch_greater_than(block_epoch: u64, target_epoch: &u64) -> bool {
     block_epoch > *target_epoch
 }
 
-/// Returns true iff the block epoch is less than the target epoch
+/// 当 block epoch 小于目标 epoch 时返回 true。
 fn matches_epoch_less_than(block_epoch: u64, target_epoch: &u64) -> bool {
     block_epoch < *target_epoch
 }
 
-/// Returns true iff the block timestamp is greater than the target timestamp
+/// 当 block timestamp 大于目标 timestamp 时返回 true。
 fn matches_timestamp_greater_than(block_timestamp: u64, target_timestamp: &u64) -> bool {
     block_timestamp > *target_timestamp
 }
 
-/// Returns true iff the block timestamp is less than the target timestamp
+/// 当 block timestamp 小于目标 timestamp 时返回 true。
 fn matches_timestamp_less_than(block_timestamp: u64, target_timestamp: &u64) -> bool {
     block_timestamp < *target_timestamp
 }
@@ -333,16 +330,16 @@ mod test {
 
     #[test]
     fn test_matches_block_author() {
-        // Create a block author
+        // 创建 block author。
         let block_author = AccountAddress::random();
 
-        // Verify that a missing block author does not match
+        // 验证缺失的 block author 不匹配。
         assert!(!matches_block_author(None, &block_author));
 
-        // Verify that the block author matches itself
+        // 验证 block author 能匹配自身。
         assert!(matches_block_author(Some(block_author), &block_author));
 
-        // Verify that a different block author does not match
+        // 验证不同 block author 不匹配。
         let different_block_author = AccountAddress::random();
         assert!(!matches_block_author(
             Some(block_author),
@@ -352,96 +349,96 @@ mod test {
 
     #[test]
     fn test_matches_block_id() {
-        // Create a block ID
+        // 创建 block ID。
         let block_id = HashValue::random();
 
-        // Verify that the block ID matches itself
+        // 验证 block ID 能匹配自身。
         verify_matches_block_id(block_id, &block_id, true);
 
-        // Verify that a different block ID does not match
+        // 验证不同 block ID 不匹配。
         let different_block_id = HashValue::random();
         verify_matches_block_id(block_id, &different_block_id, false);
     }
 
     #[test]
     fn test_matches_epoch_greater_than() {
-        // Create an epoch
+        // 创建 epoch。
         let epoch = 10;
 
-        // Verify that a greater epoch matches
+        // 验证更大的 epoch 可以匹配。
         verify_matches_epoch_greater_than(epoch + 1, &epoch, true);
 
-        // Verify that an equal epoch does not match
+        // 验证相等的 epoch 不匹配。
         verify_matches_epoch_greater_than(epoch, &epoch, false);
 
-        // Verify that a lesser epoch does not match
+        // 验证更小的 epoch 不匹配。
         verify_matches_epoch_greater_than(epoch - 1, &epoch, false);
     }
 
     #[test]
     fn test_matches_epoch_less_than() {
-        // Create an epoch
+        // 创建 epoch。
         let epoch = 10;
 
-        // Verify that a lesser epoch matches
+        // 验证更小的 epoch 可以匹配。
         verify_matches_epoch_less_than(epoch - 1, &epoch, true);
 
-        // Verify that an equal epoch does not match
+        // 验证相等的 epoch 不匹配。
         verify_matches_epoch_less_than(epoch, &epoch, false);
 
-        // Verify that a greater epoch does not match
+        // 验证更大的 epoch 不匹配。
         verify_matches_epoch_less_than(epoch + 1, &epoch, false);
     }
 
     #[test]
     fn test_matches_timestamp_greater_than() {
-        // Create a timestamp
+        // 创建 timestamp。
         let timestamp = 100;
 
-        // Verify that a greater timestamp matches
+        // 验证更大的 timestamp 可以匹配。
         verify_matches_timestamp_greater_than(timestamp + 1, &timestamp, true);
 
-        // Verify that an equal timestamp does not match
+        // 验证相等的 timestamp 不匹配。
         verify_matches_timestamp_greater_than(timestamp, &timestamp, false);
 
-        // Verify that a lesser timestamp does not match
+        // 验证更小的 timestamp 不匹配。
         verify_matches_timestamp_greater_than(timestamp - 1, &timestamp, false);
     }
 
     #[test]
     fn test_matches_timestamp_less_than() {
-        // Create a timestamp
+        // 创建 timestamp。
         let timestamp = 100;
 
-        // Verify that a lesser timestamp matches
+        // 验证更小的 timestamp 可以匹配。
         verify_matches_timestamp_less_than(timestamp - 1, &timestamp, true);
 
-        // Verify that an equal timestamp does not match
+        // 验证相等的 timestamp 不匹配。
         verify_matches_timestamp_less_than(timestamp, &timestamp, false);
 
-        // Verify that a greater timestamp does not match
+        // 验证更大的 timestamp 不匹配。
         verify_matches_timestamp_less_than(timestamp + 1, &timestamp, false);
     }
 
-    /// Verifies that the block ID matches the target block ID
+    /// 验证 block ID 是否匹配目标 block ID。
     fn verify_matches_block_id(block_id: HashValue, target_block_id: &HashValue, matches: bool) {
         let result = matches_block_id(block_id, target_block_id);
         assert_eq!(matches, result);
     }
 
-    /// Verifies that the block epoch is greater than the target epoch
+    /// 验证 block epoch 是否大于目标 epoch。
     fn verify_matches_epoch_greater_than(block_epoch: u64, target_epoch: &u64, matches: bool) {
         let result = matches_epoch_greater_than(block_epoch, target_epoch);
         assert_eq!(matches, result);
     }
 
-    /// Verifies that the block epoch is less than the target epoch
+    /// 验证 block epoch 是否小于目标 epoch。
     fn verify_matches_epoch_less_than(block_epoch: u64, target_epoch: &u64, matches: bool) {
         let result = matches_epoch_less_than(block_epoch, target_epoch);
         assert_eq!(matches, result);
     }
 
-    /// Verifies that the block timestamp is greater than the target timestamp
+    /// 验证 block timestamp 是否大于目标 timestamp。
     fn verify_matches_timestamp_greater_than(
         block_timestamp: u64,
         target_timestamp: &u64,
@@ -451,7 +448,7 @@ mod test {
         assert_eq!(matches, result);
     }
 
-    /// Verifies that the block timestamp is less than the target timestamp
+    /// 验证 block timestamp 是否小于目标 timestamp。
     fn verify_matches_timestamp_less_than(
         block_timestamp: u64,
         target_timestamp: &u64,

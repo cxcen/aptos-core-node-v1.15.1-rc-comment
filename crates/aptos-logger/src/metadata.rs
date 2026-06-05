@@ -4,22 +4,22 @@
 use serde::{Deserialize, Serialize};
 use strum_macros::{Display, EnumString, FromRepr};
 
-/// Associated metadata with every log to identify what kind of log and where it came from
+/// 每条日志关联的元数据，用于标识日志类型和来源位置。
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Metadata {
-    /// The level of verbosity of the event
+    /// 事件的详细程度级别。
     #[serde(skip_serializing)]
     level: Level,
 
-    /// The part of the system where the event occurred
+    /// 事件发生的系统组件或包。
     package: &'static str,
 
-    /// The name of the Rust module where the event occurred
-    // do not emit this field into the json logs since source.location is already more useful
+    /// 事件发生的 Rust 模块名。
+    // 不把该字段写入 JSON 日志，因为 source.location 已经提供了更有用的位置。
     #[serde(skip)]
     module_path: &'static str,
 
-    /// The source code file path and line number together as 'file_path:line'
+    /// 源码文件路径和行号，格式为 'file_path:line'。
     file: &'static str,
 }
 
@@ -59,7 +59,7 @@ impl Metadata {
     }
 }
 
-/// Logging levels, used for stratifying logs, and disabling less important ones for performance reasons
+/// 日志级别，用于对日志分层，并可出于性能考虑关闭低优先级日志。
 #[repr(usize)]
 #[derive(
     Copy,
@@ -78,33 +78,33 @@ impl Metadata {
 )]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Level {
-    /// The "error" level.
+    /// "error" 级别。
     ///
-    /// Designates very serious errors.
+    /// 表示非常严重的错误。
     #[strum(ascii_case_insensitive)]
     #[strum(to_string = "ERROR")]
     Error = 0,
-    /// The "warn" level.
+    /// "warn" 级别。
     ///
-    /// Designates hazardous situations.
+    /// 表示有风险的情况。
     #[strum(ascii_case_insensitive)]
     #[strum(to_string = "WARN")]
     Warn = 1,
-    /// The "info" level.
+    /// "info" 级别。
     ///
-    /// Designates useful information.
+    /// 表示有用信息。
     #[strum(ascii_case_insensitive)]
     #[strum(to_string = "INFO")]
     Info = 2,
-    /// The "debug" level.
+    /// "debug" 级别。
     ///
-    /// Designates lower priority information.
+    /// 表示较低优先级的信息。
     #[strum(ascii_case_insensitive)]
     #[strum(to_string = "DEBUG")]
     Debug = 3,
-    /// The "trace" level.
+    /// "trace" 级别。
     ///
-    /// Designates very low priority, often extremely verbose, information.
+    /// 表示很低优先级、通常非常详细的信息。
     #[strum(ascii_case_insensitive)]
     #[strum(to_string = "TRACE")]
     Trace = 4,

@@ -13,17 +13,19 @@ use clap::Parser;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-// TODO: Add ability to transfer non-APT coins
-// TODO: Add ability to not create account by default
-/// Transfer APT between accounts
+// TODO: 增加转账非 APT coin 的能力。
+// TODO: 增加默认不创建接收账号的选项。
+/// 在账号之间转移 APT。
 ///
+/// 该命令只构造 `aptos_account_transfer` payload 并通过 `TransactionOptions`
+/// 模拟或提交交易；余额、接收方账号创建和权限检查由链上执行决定。
 #[derive(Debug, Parser)]
 pub struct TransferCoins {
-    /// Address of account to send APT to
+    /// 接收 APT 的账号地址。
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub(crate) account: AccountAddress,
 
-    /// Amount of Octas (10^-8 APT) to transfer
+    /// 要转移的 Octas（10^-8 APT）数量。
     #[clap(long)]
     pub(crate) amount: u64,
 
@@ -50,7 +52,7 @@ impl CliCommand<TransferSummary> for TransferCoins {
 
 const SUPPORTED_COINS: [&str; 1] = ["0x1::coin::CoinStore<0x1::aptos_coin::AptosCoin>"];
 
-/// A shortened transaction output
+/// 精简后的转账交易输出。
 #[derive(Clone, Debug, Serialize)]
 pub struct TransferSummary {
     pub gas_unit_price: u64,

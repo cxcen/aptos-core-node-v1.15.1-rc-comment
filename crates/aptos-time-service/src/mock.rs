@@ -14,27 +14,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// TODO(philiphayes): Use `Duration::MAX` once it stabilizes.
+/// TODO(philiphayes): 等 `Duration::MAX` 稳定后改用标准常量。
 #[inline]
 #[allow(clippy::arithmetic_side_effects)]
 fn duration_max() -> Duration {
     Duration::new(u64::MAX, 1_000_000_000 - 1)
 }
 
-/// Each waiter in the pending queue has a unique index to distinguish waiters
-/// with the same deadline.
+/// pending 队列中的每个 waiter 都有唯一 index，用于区分 deadline 相同的 waiter。
 type SleepIndex = usize;
 
-/// A [`TimeService`](crate::TimeService) that simulates time and allows for
-/// fine-grained control over advancing time and waking up sleeping tasks.
+/// 模拟时间的 [`TimeService`](crate::TimeService)，允许测试精确推进时间并 wake sleeping task。
 ///
-/// ### Auto Advance
+/// ### Auto Advance 自动推进
 ///
-/// `MockTimeService` has the option to auto advance time when new `Sleep`s are
-/// crated. When we're auto advancing, new `Sleep`s are immediately resolved and
-/// the simulation time is advanced to the wait deadline. New `Sleep`s whose deadlines
-/// are after the auto advance deadline will be pending and must be manually
-/// woken by the `MockTimeService::advance_{..}` methods.
+/// `MockTimeService` 可以在创建新 `Sleep` 时自动推进时间。启用 auto advance 时，deadline
+/// 不超过 auto advance deadline 的新 `Sleep` 会立即 resolve，同时模拟时间推进到该等待
+/// deadline。超过 auto advance deadline 的新 `Sleep` 会进入 pending 状态，必须由
+/// `MockTimeService::advance_{..}` 方法手动 wake。
 #[derive(Clone, Debug)]
 pub struct MockTimeService {
     inner: Arc<Mutex<Inner>>,
@@ -42,40 +39,38 @@ pub struct MockTimeService {
 
 #[derive(Debug)]
 struct Inner {
-    /// The time anchor that we offset from to return [`Instant`]s.
+    /// 用于生成 [`Instant`] 的时间锚点。
     ///
-    /// In theory, using an [`Instant`] makes this non-deterministic (since
-    /// `base_time` will be a different value every time); however, the
-    /// [`Instant`] type is opaque. So long as nothing leaks, we should maintain
-    /// determinism.
+    /// 理论上，使用 [`Instant`] 会引入非确定性，因为每次运行的 `base_time` 不同；但
+    /// [`Instant`] 是不透明类型，只要不泄漏具体值，就能维持测试中的确定性比较。
     base_time: Instant,
-    /// The current simulated time, offset from the `base_time`.
+    /// 当前模拟时间，表示相对 `base_time` 的偏移。
     now: Duration,
-    /// If `Some`, then auto advance until the simulation time passes the deadline.
+    /// 如果为 `Some`，则持续 auto advance，直到模拟时间经过该 deadline。
     auto_advance_deadline: Option<Duration>,
-    /// The next unique index that we can allocate to a new waiter.
+    /// 下一个可分配给新 waiter 的唯一 index。
     next_sleep_index: SleepIndex,
-    /// A queue of pending `MockSleep`s. The entries are stored in a `BTreeMap`
-    /// ordered by the wait deadline (and entry index, meaning ties are broken by
-    /// insertion order). Rather than store the `MockSleep`s themselves, we store
-    /// a `Waker` to alert the `MockSleep` future when it's complete.
+    /// pending `MockSleep` 队列。
     ///
-    /// Note that we store an `Option<Waker>` since there is a gap between when
-    /// a `MockSleep` is created + registered and when it's first polled (and
-    /// has a `Waker` that it can register).
+    /// 条目存放在 `BTreeMap` 中，按等待 deadline 和 entry index 排序；deadline 相同时，
+    /// index 也就是插入顺序。这里不直接保存 `MockSleep`，而是保存 `Waker`，用于 sleep
+    /// 完成时唤醒对应 future。
+    ///
+    /// 值是 `Option<Waker>`，因为 `MockSleep` 创建并注册后，到它第一次被 poll 并提供可登记
+    /// waker 之间存在时间窗口。
     pending: BTreeMap<(Duration, SleepIndex), Option<Waker>>,
 }
 
-/// A [`Future`] that resolves when the simulated time in the [`MockTimeService`]
-/// advances past its deadline. When these are pending, they have an entry in the
-/// `MockTimeService`'s `pending` queue.
+/// 当 [`MockTimeService`] 中的模拟时间推进过自身 deadline 后 resolve 的 [`Future`]。
+///
+/// 处于 pending 状态时，它在 `MockTimeService` 的 `pending` 队列中有一条登记项。
 #[derive(Debug)]
 pub struct MockSleep {
-    /// A handle to the `MockTimeService` so we can get the underlying sleep entry.
+    /// 指向 `MockTimeService` 的句柄，用于访问底层 sleep 登记项。
     time_service: MockTimeService,
-    /// Wait until the simulated time has at least passed this `deadline`.
+    /// 等待到模拟时间至少经过该 `deadline`。
     deadline: Duration,
-    /// This waiter's unique index.
+    /// 该 waiter 的唯一 index。
     index: SleepIndex,
 }
 
@@ -84,8 +79,9 @@ pub struct MockSleep {
 /////////////////////
 
 impl MockTimeService {
-    /// Create a new `MockTimeService` with no auto advance. Time will only advance
-    /// by manually calling the `MockTimeService::advance_{..}` methods.
+    /// 创建不启用 auto advance 的 `MockTimeService`。
+    ///
+    /// 时间只会在调用 `MockTimeService::advance_{..}` 方法时推进。
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -98,13 +94,12 @@ impl MockTimeService {
         }
     }
 
-    /// Create a new `MockTimeService` that will auto advance forever.
+    /// 创建会永久 auto advance 的 `MockTimeService`。
     pub fn new_auto_advance() -> Self {
         Self::new_auto_advance_for(duration_max())
     }
 
-    /// Create a new `MockTimeService` that will auto advance until the simulation
-    /// time passes `deadline`.
+    /// 创建会 auto advance 到模拟时间经过 `deadline` 为止的 `MockTimeService`。
     pub fn new_auto_advance_for(deadline: Duration) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -121,67 +116,67 @@ impl MockTimeService {
         self.inner.lock()
     }
 
-    /// Return the number of pending `Sleep` waiters.
+    /// 返回 pending `Sleep` waiter 数量。
     pub fn num_waiters(&self) -> usize {
         self.lock().pending.len()
     }
 
-    /// Advance time to the next pending waiter, wake it up, and return the wake
-    /// time, or `None` if there are no waiters.
+    /// 将时间推进到下一个 pending waiter，wake 它，并返回 wake 时间。
+    ///
+    /// 如果没有 waiter，则返回 `None`。
     pub fn advance_next(&self) -> Option<Duration> {
         self.lock().advance_next()
     }
 
-    /// Advance time by `duration` and wake any pending waiters whose sleep has
-    /// expired. Return the number of waiters that we woke up.
+    /// 将时间推进 `duration`，并 wake 所有已经到期的 pending waiter。
+    ///
+    /// 返回被 wake 的 waiter 数量。
     pub fn advance(&self, duration: Duration) -> usize {
         self.lock().advance(duration)
     }
 
-    /// Advance time by `duration` seconds. See [`advance`](#method.advance).
+    /// 将时间推进 `duration` 秒。参见 [`advance`](#method.advance)。
     pub fn advance_secs(&self, duration: u64) -> usize {
         self.lock().advance(Duration::from_secs(duration))
     }
 
-    /// Advance time by `duration` milliseconds. See [`advance`](#method.advance).
+    /// 将时间推进 `duration` 毫秒。参见 [`advance`](#method.advance)。
     pub fn advance_ms(&self, duration: u64) -> usize {
         self.lock().advance(Duration::from_millis(duration))
     }
 
-    /// Advance time to the next pending waiter, wake it up, and return the wake
-    /// time, or `None` if there are no waiters.
+    /// 将时间推进到下一个 pending waiter，wake 它，并返回 wake 时间。
     ///
-    /// Yields to the executor to run any freshly awoken tasks (which might also
-    /// create more `Sleep` futures).
+    /// 如果没有 waiter，则返回 `None`。
+    ///
+    /// 随后让出给 executor，使刚被 wake 的 task 有机会运行；这些 task 可能继续创建新的
+    /// `Sleep` future。
     pub async fn advance_next_async(&self) -> Option<Duration> {
         let wake_time = self.lock().advance_next();
-        // Imporant: don't hold the lock while yielding. We don't want to block
-        // creating new `Sleep`s or letting existing `Sleep`s run.
+        // 重要：yield 时不能持有锁，否则会阻塞新 `Sleep` 创建，也会阻塞已有 `Sleep` 继续运行。
         tokio::task::yield_now().await;
         wake_time
     }
 
-    /// Advance time by `duration` and wake any pending waiters whose sleep has
-    /// expired. Return the number of waiters that we woke up.
+    /// 将时间推进 `duration`，并 wake 所有已经到期的 pending waiter。
     ///
-    /// Yields to the executor to run any freshly awoken tasks (which might also
-    /// create more `Sleep` futures).
+    /// 返回被 wake 的 waiter 数量。
+    ///
+    /// 随后让出给 executor，使刚被 wake 的 task 有机会运行；这些 task 可能继续创建新的
+    /// `Sleep` future。
     pub async fn advance_async(&self, duration: Duration) -> usize {
         let num_woken = self.lock().advance(duration);
-        // Imporant: don't hold the lock while yielding. We don't want to block
-        // creating new `Sleep`s or letting existing `Sleep`s run.
+        // 重要：yield 时不能持有锁，否则会阻塞新 `Sleep` 创建，也会阻塞已有 `Sleep` 继续运行。
         tokio::task::yield_now().await;
         num_woken
     }
 
-    /// Advance time by `duration` seconds.
-    /// See [`advance_async`](#method.advance_async).
+    /// 将时间推进 `duration` 秒。参见 [`advance_async`](#method.advance_async)。
     pub async fn advance_secs_async(&self, duration: u64) -> usize {
         self.advance_async(Duration::from_secs(duration)).await
     }
 
-    /// Advance time by `duration` milliseconds.
-    /// See [`advance_async`](#method.advance_async).
+    /// 将时间推进 `duration` 毫秒。参见 [`advance_async`](#method.advance_async)。
     pub async fn advance_ms_async(&self, duration: u64) -> usize {
         self.advance_async(Duration::from_millis(duration)).await
     }
@@ -219,31 +214,29 @@ impl TimeServiceTrait for MockTimeService {
 
 impl Inner {
     fn advance_next(&mut self) -> Option<Duration> {
-        // Find the next entry with the smallest deadline. Exit early without
-        // advancing if there are no pending waiters.
+        // 找到 deadline 最早的条目；如果没有 pending waiter，则不推进时间并直接返回。
         let deadline = self.trigger_min_sleep()?;
 
-        // If the deadline was in the past, don't actually advance the time.
+        // 如果该 deadline 已在当前模拟时间之前，则不回退时间。
         self.now = max(self.now, deadline);
 
         Some(self.now)
     }
 
     fn advance(&mut self, duration: Duration) -> usize {
-        // Advance the simulated time.
+        // 推进模拟时间。
         self.now += duration;
 
         let num_waiters = self.pending.len();
 
-        // Get the number of now-expired waiters, also the index of the first
-        // still-pending waiter.
+        // 计算现在已经到期的 waiter 数量，也就是第一个仍 pending waiter 的位置。
         let num_expired = self
             .pending
             .keys()
             .position(|&(deadline, _index)| deadline > self.now)
             .unwrap_or(num_waiters);
 
-        // Wake up and unregister all the expired waiters.
+        // wake 并注销所有到期 waiter。
         for _ in 0..num_expired {
             self.trigger_min_sleep()
                 .expect("must be at least num_expired waiters");
@@ -273,8 +266,8 @@ impl Inner {
         self.pending.contains_key(&(deadline, index))
     }
 
-    // Register a new waiter that will sleep for `duration`. Return an index that
-    // can be used to query, trigger, or unregister this waiter later on.
+    // 注册一个会 sleep `duration` 的新 waiter，并返回之后可用于查询、触发或注销它的
+    // deadline 与 index。
     fn register_sleep(
         &mut self,
         duration: Duration,
@@ -283,14 +276,13 @@ impl Inner {
         let deadline = self.now + duration;
         let index = self.next_sleep_index();
 
-        // When we're auto advancing, immediately resolve sleeps under the auto
-        // deadline and advance the simulation time.
+        // 启用 auto advance 时，立即 resolve 未超过 auto deadline 的 sleep，并推进模拟时间。
         if let Some(auto_advance_deadline) = self.auto_advance_deadline {
             if deadline <= auto_advance_deadline {
                 self.now += duration;
                 return (deadline, index);
             } else {
-                // Turn off auto advancing when we've passed the deadline.
+                // 一旦新 deadline 超过 auto deadline，就关闭 auto advance。
                 self.now = max(self.now, auto_advance_deadline);
                 self.auto_advance_deadline = None;
             }
@@ -304,23 +296,21 @@ impl Inner {
         (deadline, index)
     }
 
-    // Unregister a specific waiter with the given `deadline` and `index` and
-    // return its waker (if there is one).
+    // 注销指定 `deadline` 和 `index` 的 waiter，并返回其 waker（如果已有）。
     fn unregister_sleep(&mut self, deadline: Duration, index: SleepIndex) -> Option<Option<Waker>> {
         self.pending.remove(&(deadline, index))
     }
 
-    // Unregister and return the next waiter with the earliest deadline.
+    // 注销并返回 deadline 最早的下一个 waiter。
     fn unregister_min_sleep(&mut self) -> Option<((Duration, SleepIndex), Option<Waker>)> {
-        // TODO(philiphayes): use `BTreeMap::pop_first()` when that stabilizes.
+        // TODO(philiphayes): 等 `BTreeMap::pop_first()` 稳定后改用它。
         let (deadline, index) = self.pending.keys().next()?;
         let deadline = *deadline;
         let index = *index;
         self.pending.remove_entry(&(deadline, index))
     }
 
-    // Wake up the next waiter with the earliest deadline and return the wake
-    // time. Return `None` if there are no waiters.
+    // wake deadline 最早的下一个 waiter，并返回 wake 时间；没有 waiter 时返回 `None`。
     fn trigger_min_sleep(&mut self) -> Option<Duration> {
         self.unregister_min_sleep()
             .map(|((deadline, _index), maybe_waker)| {
@@ -358,11 +348,10 @@ impl SleepTrait for MockSleep {
         let this = self.get_mut();
         let mut inner = this.time_service.lock();
 
-        // Unregister us from the time service (if we're not triggered yet)
-        // and pull out our waker (if it's there).
+        // 如果当前 sleep 尚未触发，先从 time service 注销，并取出已登记的 waker。
         let maybe_waker = inner.unregister_sleep(this.deadline, this.index).flatten();
 
-        // Register us with the time service with our new deadline.
+        // 用新的 deadline 重新注册到 time service。
         let (deadline, index) = inner.register_sleep(duration, maybe_waker);
         this.deadline = deadline;
         this.index = index;
@@ -384,11 +373,11 @@ impl Future for MockSleep {
         let maybe_entry = inner.get_mut_sleep(self.deadline, self.index);
         match maybe_entry {
             Some(maybe_waker) => {
-                // We're still waiting. Update our `Waker` so we can get notified.
+                // 仍在等待；更新 `Waker`，以便到期时能被通知。
                 maybe_waker.replace(cx.waker().clone());
                 Poll::Pending
             },
-            // If we're not in the queue then we are done!
+            // 不在 pending 队列中表示 sleep 已完成。
             None => Poll::Ready(()),
         }
     }
@@ -396,7 +385,7 @@ impl Future for MockSleep {
 
 impl Drop for MockSleep {
     fn drop(&mut self) {
-        // Be sure to unregister us from the pending queue if we get dropped/canceled.
+        // drop/cancel 时必须从 pending 队列注销，避免留下无法触发的 waiter。
         self.time_service
             .lock()
             .unregister_sleep(self.deadline, self.index);
@@ -419,7 +408,7 @@ mod test {
     async fn test_sleep() {
         let time = MockTimeService::new();
 
-        // Initial pending queue should be empty. Advancing time wakes nothing.
+        // 初始 pending 队列应为空；推进时间不会 wake 任何 waiter。
         assert_eq!(time.num_waiters(), 0);
         assert_eq!(time.advance_next_async().await, None);
         let start = time.now();
@@ -428,37 +417,36 @@ mod test {
         assert_eq!(time.now() - start, ms(10));
         assert_eq!(time.now_unix_time() - start_unix, ms(10));
 
-        // Create a new sleep future. Check that it's registered in the queue.
+        // 创建新的 sleep future，并确认它已注册进 pending 队列。
         let mut sleep = task::spawn(time.sleep(ms(10)));
         assert!(!sleep.is_woken());
         assert_eq!(time.num_waiters(), 1);
         assert_pending!(sleep.poll());
 
-        // It won't wake up until we pass its deadline.
+        // 在模拟时间越过 deadline 前，它不会被 wake。
         assert_eq!(time.advance_async(ms(5)).await, 0);
         assert!(!sleep.is_woken());
         assert_pending!(sleep.poll());
 
-        // When we pass the deadline, the sleep future should be unregistered,
-        // woken, and resolved.
+        // 越过 deadline 后，sleep future 应被注销、wake，并 resolve。
         assert_eq!(time.advance_async(ms(5)).await, 1);
         assert_eq!(time.num_waiters(), 0);
         assert!(sleep.is_woken());
         assert_ready!(sleep.poll());
 
-        // Resetting the sleep future should register it again.
+        // reset sleep future 应重新注册 pending waiter。
         sleep.enter(|_c, sleep| sleep.reset(ms(5)));
         assert!(!sleep.is_woken());
         assert_eq!(time.num_waiters(), 1);
         assert_pending!(sleep.poll());
 
-        // Passing the deadline of a reset sleep future should also work.
+        // reset 后再次越过 deadline 也应正常触发。
         assert_eq!(time.advance_async(ms(5)).await, 1);
         assert_eq!(time.num_waiters(), 0);
         assert!(sleep.is_woken());
         assert_ready!(sleep.poll());
 
-        // Should still work if we don't poll the sleep future before advance.
+        // 即使 advance 前没有先 poll sleep future，也应正常触发。
         sleep.enter(|_c, sleep| sleep.reset(ms(5)));
         assert!(!sleep.is_woken());
 
@@ -474,32 +462,31 @@ mod test {
 
         assert_eq!(time.num_waiters(), 0);
 
-        // Should still work with instants and deadlines.
+        // 使用 Instant 和 deadline 的路径也应正常工作。
         let start = time.now();
         let mut sleep = task::spawn(time.sleep_until(start + ms(10)));
         assert!(!sleep.is_woken());
         assert_eq!(time.num_waiters(), 1);
         assert_pending!(sleep.poll());
 
-        // It won't wake up until we pass its deadline.
+        // 在模拟时间越过 deadline 前，它不会被 wake。
         assert_eq!(time.advance_async(ms(5)).await, 0);
         assert!(!sleep.is_woken());
         assert_pending!(sleep.poll());
 
-        // When we pass the deadline, the sleep future should be unregistered,
-        // woken, and resolved.
+        // 越过 deadline 后，sleep future 应被注销、wake，并 resolve。
         assert_eq!(time.advance_async(ms(5)).await, 1);
         assert_eq!(time.num_waiters(), 0);
         assert!(sleep.is_woken());
         assert_ready!(sleep.poll());
 
-        // Resetting the sleep future should register it again.
+        // reset sleep future 应重新注册 pending waiter。
         sleep.enter(|_c, sleep| sleep.reset_until(time.now() + ms(5)));
         assert!(!sleep.is_woken());
         assert_eq!(time.num_waiters(), 1);
         assert_pending!(sleep.poll());
 
-        // Passing the deadline of a reset sleep future should also work.
+        // reset 后再次越过 deadline 也应正常触发。
         assert_eq!(time.advance_async(ms(5)).await, 1);
         assert_eq!(time.num_waiters(), 0);
         assert!(sleep.is_woken());
@@ -512,7 +499,7 @@ mod test {
 
         assert_eq!(time.num_waiters(), 0);
 
-        // Make a bunch of sleep futures.
+        // 创建多个 sleep future，用于验证 deadline 排序和批量 wake。
         let mut sleep_5ms = task::spawn(time.sleep(ms(5)));
         let mut sleep_10ms_1 = task::spawn(time.sleep(ms(10)));
         let mut sleep_10ms_2 = task::spawn(time.sleep(ms(10)));
@@ -529,7 +516,7 @@ mod test {
         assert_pending!(sleep_15ms.poll());
         assert_pending!(sleep_20ms.poll());
 
-        // Advance 10ms leaving just the 15ms and 20ms waiters.
+        // 推进 10ms 后，只应留下 15ms 和 20ms 的 waiter。
         assert_eq!(time.advance_async(ms(10)).await, 4);
         assert_eq!(time.num_waiters(), 2);
 
@@ -540,14 +527,14 @@ mod test {
         assert_pending!(sleep_15ms.poll());
         assert_pending!(sleep_20ms.poll());
 
-        // Advance to next, triggering the 15ms waiter.
+        // 推进到下一个 deadline，触发 15ms waiter。
         assert_eq!(time.advance_next_async().await, Some(ms(15)));
         assert_eq!(time.num_waiters(), 1);
 
         assert_ready!(sleep_15ms.poll());
         assert_pending!(sleep_20ms.poll());
 
-        // Advance to next, triggering the final 20ms waiter.
+        // 再推进到下一个 deadline，触发最后的 20ms waiter。
         assert_eq!(time.advance_next_async().await, Some(ms(20)));
         assert_eq!(time.num_waiters(), 0);
 
@@ -563,18 +550,18 @@ mod test {
         assert_pending!(interval.poll_next());
         assert!(!interval.is_woken());
 
-        // Interval should trigger immediately.
+        // interval 第一个 tick 应立即触发。
         assert_eq!(time.advance_next_async().await, Some(ms(0)));
         assert!(interval.is_woken());
         assert_ready_eq!(interval.poll_next(), Some(()));
         assert_pending!(interval.poll_next());
 
-        // Interval won't trigger until we pass the period.
+        // 在经过完整 period 前，interval 不应再次触发。
         assert_eq!(time.advance_async(ms(5)).await, 0);
         assert!(!interval.is_woken());
         assert_pending!(interval.poll_next());
 
-        // Interval should trigger again.
+        // 经过完整 period 后，interval 应再次触发。
         assert_eq!(time.advance_async(ms(5)).await, 1);
         assert!(interval.is_woken());
         assert_ready_eq!(interval.poll_next(), Some(()));
@@ -583,12 +570,12 @@ mod test {
 
     #[tokio::test]
     async fn test_timeout() {
-        // Timeout with a future that's immediately ready.
+        // future 立即 ready 时，timeout 应返回成功。
         let time = MockTimeService::new();
         let mut timeout = task::spawn(time.timeout(ms(10), async {}));
         assert_ready_ok!(timeout.poll());
 
-        // Timeout with future and deadline: future wins.
+        // future 与 deadline 竞争时，future 先完成则成功。
         let time = MockTimeService::new();
         let (tx, rx) = oneshot::channel();
         let mut timeout = task::spawn(time.timeout(ms(10), rx));
@@ -602,7 +589,7 @@ mod test {
         assert!(timeout.is_woken());
         assert_ready_ok!(timeout.poll()).unwrap();
 
-        // Timeout with future and deadline: timeout wins.
+        // future 与 deadline 竞争时，timeout 先到期则失败。
         let time = MockTimeService::new();
         let (_tx, rx) = oneshot::channel::<()>();
         let mut timeout = task::spawn(time.timeout(ms(10), rx));
@@ -619,8 +606,7 @@ mod test {
         let time = MockTimeService::new_auto_advance_for(ms(100));
         assert_eq!(time.now_unix_time(), ms(0));
 
-        // While we're under the limit, sleeps should resolve immediately and time
-        // should advance.
+        // 未超过 auto advance 限制时，sleep 应立即 resolve，且模拟时间同步推进。
         let mut sleep = task::spawn(time.sleep(ms(20)));
         assert_eq!(time.now_unix_time(), ms(20));
         assert_ready!(sleep.poll());
@@ -631,11 +617,11 @@ mod test {
         assert_ready!(sleep.poll());
         assert_eq!(time.now_unix_time(), ms(50));
 
-        // advance still works.
+        // 手动 advance 仍然有效。
         assert_eq!(time.advance_async(ms(30)).await, 0);
         assert_eq!(time.now_unix_time(), ms(80));
 
-        // The sleep should be pending if it goes over the limit.
+        // 超过 auto advance 限制的 sleep 应进入 pending。
         let mut sleep = task::spawn(time.sleep(ms(90)));
         assert_pending!(sleep.poll());
         assert_eq!(time.now_unix_time(), ms(100));
@@ -653,7 +639,7 @@ mod test {
     fn test_auto_advance_blocking() {
         let time = MockTimeService::new_auto_advance();
 
-        // Sleep for a long time so we'll timeout unless auto advance is working.
+        // sleep 很长时间；如果 auto advance 没生效，测试会超时。
         time.sleep_blocking(secs(10_000));
         assert_eq!(time.now_unix_time(), secs(10_000));
     }

@@ -31,18 +31,17 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 #[derive(Clone, Debug, Default, Object)]
 pub struct FundRequest {
-    /// If not set, the default is the preconfigured max funding amount. If set,
-    /// we will use this amount instead assuming it is < than the maximum,
-    /// otherwise we'll just use the maximum.
+    /// 请求注资数量。未设置时使用 Funder/asset 的默认数量；设置后会与配置的
+    /// 最大值取较小者。
     pub amount: Option<u64>,
 
-    /// Either this or `address` / `pub_key` must be provided.
+    /// 与 `address` / `pub_key` 三选一，用于推导接收账户。
     pub auth_key: Option<String>,
 
-    /// Either this or `auth_key` / `pub_key` must be provided.
+    /// 与 `auth_key` / `pub_key` 三选一，用于指定接收账户地址。
     pub address: Option<String>,
 
-    /// Either this or `auth_key` / `address` must be provided.
+    /// 与 `auth_key` / `address` 三选一，用于通过公钥推导接收账户。
     pub pub_key: Option<String>,
 }
 
@@ -87,12 +86,11 @@ pub struct FundApi {
 
 #[OpenApi]
 impl FundApi {
-    /// Funds an account
+    /// 给账户注资。
     ///
-    /// With this endpoint a user can create and fund an account. Depending on
-    /// the configured funding backend, this may do different things under the
-    /// hood (e.g. minting vs transferring) and have different funding semantics
-    /// (e.g. whether it will fund an account if it already exists).
+    /// 该端点先解析源 IP、header 和接收账户，再运行 Bypasser/Checker，最后
+    /// 调用配置的 Funder。Funder 类型决定真实行为：FakeFunder 不提交交易，
+    /// MintFunder 提交 mint 交易，TransferFunder 提交转账交易。
     #[oai(
         path = "/fund",
         method = "post",
@@ -103,10 +101,10 @@ impl FundApi {
         &self,
         fund_request: Json<FundRequest>,
         asset: poem_openapi::param::Query<Option<String>>,
-        // This automagically uses FromRequest to get this data from the request.
-        // It takes into things like X-Forwarded-IP and X-Real-IP.
+        // Poem 通过 FromRequest 自动解析真实源 IP，会考虑 X-Forwarded-IP
+        // 和 X-Real-IP。
         source_ip: RealIp,
-        // Same thing, this uses FromRequest.
+        // 同样通过 FromRequest 取得请求 header。
         header_map: &HeaderMap,
     ) -> poem::Result<Json<FundResponse>, AptosTapErrorResponse> {
         let txns = self
@@ -118,12 +116,11 @@ impl FundApi {
         }))
     }
 
-    /// Check whether a given requester is eligible to be funded
+    /// 检查请求是否具备注资资格。
     ///
-    /// This function runs only the various eligibility checks that we perform
-    /// in `fund` without actually funding the account or writing anything to
-    /// storage. If the request is valid it returns an empty 200. If it is invalid
-    /// it returns a 400 or 403 with an explanation in the response body.
+    /// 该端点复用 `/fund` 的预处理和 checker 流程，但以 `dry_run`/`check_only`
+    /// 执行，不写入限流/存储状态，也不会提交真实交易。请求有效时返回空 200，
+    /// 无效时返回带原因的 400/403。
     #[oai(
         path = "/is_eligible",
         method = "post",
@@ -134,10 +131,10 @@ impl FundApi {
         &self,
         fund_request: Json<FundRequest>,
         asset: poem_openapi::param::Query<Option<String>>,
-        // This automagically uses FromRequest to get this data from the request.
-        // It takes into things like X-Forwarded-IP and X-Real-IP.
+        // Poem 通过 FromRequest 自动解析真实源 IP，会考虑 X-Forwarded-IP
+        // 和 X-Real-IP。
         source_ip: RealIp,
-        // Same thing, this uses FromRequest.
+        // 同样通过 FromRequest 取得请求 header。
         header_map: &HeaderMap,
     ) -> poem::Result<(), AptosTapErrorResponse> {
         let (checker_data, bypass, _semaphore_permit) = self
@@ -149,9 +146,8 @@ impl FundApi {
             return Ok(());
         }
 
-        // Call Funder.fund with `check_only` set, meaning it only does the
-        // initial set of checks without actually submitting any transactions
-        // to fund the account. Pass asset directly, funder will use its configured default if None.
+        // 以 `check_only` 调用 Funder，只执行 Funder 自身前置检查，不提交交易；
+        // asset 直接透传，未设置时由 Funder 使用默认 asset。
         self.components
             .funder
             .fund(
@@ -168,32 +164,29 @@ impl FundApi {
 }
 
 pub struct FundApiComponents {
-    /// If any of the allowers say yes, the request is allowed unconditionally
-    /// and we never write anything to storage.
+    /// Bypasser 列表先于 Checker 运行；任意一个返回 true，请求就无条件跳过
+    /// Checker 和 checker 存储写入。
     pub bypassers: Vec<Bypasser>,
 
-    /// If any of the checkers say no, the request is rejected.
+    /// Checker 列表按 `cost()` 排序运行；任意 Checker 返回拒绝原因，请求会
+    /// 根据配置立即返回或继续收集更多拒绝原因。
     pub checkers: Vec<Checker>,
 
-    /// The component that funds accounts.
+    /// 真正执行 Fake/Mint/Transfer 注资语义的组件。
     pub funder: Arc<Funder>,
 
-    /// See the comment in `RunConfig`.
+    /// 是否在首个 Checker 返回拒绝原因后立即停止后续 Checker。
     pub return_rejections_early: bool,
 
-    /// This semaphore is used to ensure we only process a certain number of
-    /// requests concurrently.
+    /// 并发请求上限；拿不到 permit 时直接返回 `ServerOverloaded`。
     pub concurrent_requests_semaphore: Option<Arc<Semaphore>>,
 }
 
 impl FundApiComponents {
-    /// Preprocesses the request to return the source IP, receiver account
-    /// address and requested amount taking into account Funder configuration
-    /// (i.e. max amount). It also ensures the request passes checkers.
-    /// This function mostly exists to reduce duplication between the `fund`
-    /// and `is_eligible` endpoints. This function also runs the Bypassers.
-    /// If any of them said yes, this will return true as the last element
-    /// of the output of this function.
+    /// `/fund` 和 `/is_eligible` 共用的预处理：获取并校验源 IP、解析接收账户、
+    /// 获取并发 permit，随后先运行 Bypasser，再运行 Checker。返回值中的
+    /// bool 表示是否被 Bypasser 短路；短路后不会再执行 Checker 或写 checker
+    /// 状态。
     async fn preprocess_request(
         &self,
         fund_request: &FundRequest,
@@ -241,7 +234,7 @@ impl FundApiComponents {
             time_request_received_secs: get_current_time_secs(),
         };
 
-        // See if this request meets the criteria to bypass checkers / storage.
+        // 先判断是否满足绕过条件；一旦命中，后续 checker 和存储写入全部跳过。
         for bypasser in &self.bypassers {
             if bypasser
                 .request_can_bypass(checker_data.clone())
@@ -258,7 +251,7 @@ impl FundApiComponents {
             }
         }
 
-        // Ensure request passes checkers.
+        // 未绕过时按启动期排序后的顺序执行 checker，收集业务拒绝原因。
         let mut rejection_reasons = Vec::new();
         for checker in &self.checkers {
             rejection_reasons.extend(checker.check(checker_data.clone(), dry_run).await.map_err(
@@ -283,10 +276,10 @@ impl FundApiComponents {
     async fn fund_inner(
         &self,
         fund_request: FundRequest,
-        // This automagically uses FromRequest to get this data from the request.
-        // It takes into things like X-Forwarded-IP and X-Real-IP.
+        // Poem 通过 FromRequest 自动解析真实源 IP，会考虑 X-Forwarded-IP
+        // 和 X-Real-IP。
         source_ip: RealIp,
-        // Same thing, this uses FromRequest.
+        // 同样通过 FromRequest 取得请求 header。
         header_map: &HeaderMap,
         dry_run: bool,
         asset: Option<String>,
@@ -295,7 +288,7 @@ impl FundApiComponents {
             .preprocess_request(&fund_request, source_ip, header_map, dry_run)
             .await?;
 
-        // Fund the account - pass asset directly, funder will use its configured default if None
+        // 进入真实注资路径；asset 未设置时由 Funder 使用配置的默认 asset。
         let asset_for_logging = asset.clone();
         let fund_result = self
             .funder
@@ -308,14 +301,13 @@ impl FundApiComponents {
             )
             .await;
 
-        // This might be empty if there is an error and we never got to the
-        // point where we could submit a transaction.
+        // 如果错误发生在构造/提交交易之前，交易哈希列表可能为空。
         let txn_hashes = match &fund_result {
             Ok(txns) => transaction_hashes(&txns.iter().collect::<Vec<&SignedTransaction>>()),
             Err(e) => e.txn_hashes.to_vec(),
         };
 
-        // Include some additional logging that the logging middleware doesn't do.
+        // 记录 middleware 拿不到的业务字段，例如 JWT sub、接收账户和交易哈希。
         info!(
             source_ip = checker_data.source_ip,
             jwt_sub = jwt_sub(checker_data.headers.clone()).ok(),
@@ -326,9 +318,8 @@ impl FundApiComponents {
             success = fund_result.is_ok(),
         );
 
-        // Give all Checkers the chance to run the completion step. We should
-        // monitor for failures in these steps because they could lead to an
-        // unintended data state.
+        // 未 bypass 的请求才执行 checker complete。complete 失败可能导致限流
+        // 或存储状态不一致，因此作为 CheckerError 返回。
         if !bypass {
             let response_is_500 = match &fund_result {
                 Ok(_) => false,
@@ -351,7 +342,7 @@ impl FundApiComponents {
 }
 
 /////////////////////////////////////////////////////////////////
-/// Legacy /mint endpoint stuff.
+/// legacy `/mint` 端点相关类型。
 /////////////////////////////////////////////////////////////////
 
 #[derive(serde::Deserialize)]
@@ -363,19 +354,19 @@ pub struct MintRequest {
     return_txns: Option<bool>,
 }
 
-// This is only for the legacy /mint endpoint.
+// 仅供 legacy `/mint` 端点使用。
 #[derive(Debug, ApiResponse)]
 pub enum MintResponse {
     #[oai(status = "200")]
     SubmittedTxnHashes(Json<Vec<String>>),
 
-    // This is a hex string representation of BCS serialization of Vec<SignedTransaction>
+    // `Vec<SignedTransaction>` BCS 序列化后的十六进制字符串。
     #[oai(status = "200")]
     SubmittedTxns(PlainText<String>),
 }
 
-/// This is for backwards compatibility with the old faucet. As such we define
-/// it outside of the OpenAPI spec and handle it in its own route.
+/// 为兼容旧 faucet 保留的 `/mint` 端点；它不进入 OpenAPI spec，而是在路由中
+/// 单独挂载。
 #[poem::handler]
 pub async fn mint(
     fund_api_components: poem::web::Data<&Arc<FundApiComponents>>,
@@ -386,16 +377,14 @@ pub async fn mint(
         pub_key,
         return_txns,
     }): poem::web::Query<MintRequest>,
-    // This automagically uses FromRequest to get this data from the request.
-    // It takes into things like X-Forwarded-IP and X-Real-IP.
+    // Poem 通过 FromRequest 自动解析真实源 IP，会考虑 X-Forwarded-IP
+    // 和 X-Real-IP。
     source_ip: RealIp,
-    // Same thing, this uses FromRequest.
+    // 同样通过 FromRequest 取得请求 header。
     header_map: &HeaderMap,
 ) -> poem::Result<MintResponse> {
-    // We take the AptosTapError and convert it into an anyhow error with just the
-    // message so this endpoint returns a plaintext response like the faucet does.
-    // We still return the intended status code though, but not any headers that
-    // the /mint endpoint would, e.g. Retry-After.
+    // legacy `/mint` 期望 plaintext 错误，因此只保留 AptosTapError message
+    // 转成 anyhow；HTTP 状态码仍保留，但不会带 `/fund` 的 Retry-After 等 header。
     let fund_request = FundRequest {
         amount,
         auth_key,
@@ -419,7 +408,7 @@ pub async fn mint(
     }
 }
 
-/// This returns long hashes with no 0x in front.
+/// 返回不带 `0x` 前缀的长交易哈希，兼容旧 faucet 响应格式。
 fn get_hashes(txns: &[SignedTransaction]) -> Vec<String> {
     txns.iter().map(|t| t.committed_hash().to_hex()).collect()
 }

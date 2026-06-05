@@ -1,9 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// A lot of this code is copy-pasted from `jolt-core`. TODO: benchmark them against each other
+// 这里大量代码来自 `jolt-core`。TODO: 需要与原实现做 benchmark 对比。
 
-// WARNING: THIS CODE HAS NOT BEEN PROPERLY VETTED, ONLY USE FOR BENCHMARKING PURPOSES!!!!!
+// WARNING: 该代码尚未经过完整审计，只应用于 benchmark 或实验路径。
 
 use crate::{
     fiat_shamir::PolynomialCommitmentScheme as _,
@@ -42,8 +42,9 @@ use std::{iter, marker::PhantomData};
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
 pub struct ZeromorphProverKey<P: Pairing> {
     pub hiding_kzg_pp: univariate_hiding_kzg::CommitmentKey<P>,
-    /// Offset for opening the batched polynomial f (original `jolt-core` code
-    /// has a copy of the pp called `open_pp` but with basis at offset).
+    /// 打开 batched polynomial `f` 时使用的 offset。
+    /// 原 `jolt-core` 代码里有一份名为 `open_pp` 的 public parameters copy，
+    /// 其中 basis 已经平移到该 offset。
     pub open_offset: usize,
 }
 
@@ -58,12 +59,12 @@ pub struct ZeromorphVerifierKey<P: Pairing> {
 pub struct ZeromorphCommitment<P: Pairing>(P::G1);
 
 impl<P: Pairing> ZeromorphCommitment<P> {
-    /// Reference to the inner G1 element (e.g. for combining in batch verify).
+    /// 返回内部 G1 element 的引用，例如 batch verify 合并时使用。
     pub fn as_inner(&self) -> &P::G1 {
         &self.0
     }
 
-    /// Build a commitment from a G1 element (e.g. combined commitment in batch verify).
+    /// 从 G1 element 构造 commitment，例如 batch verify 中的 combined commitment。
     pub fn from_g1(g: P::G1) -> Self {
         Self(g)
     }
@@ -75,7 +76,7 @@ impl<P: Pairing> Default for ZeromorphCommitment<P> {
     }
 }
 
-/// Verifier input type; same as commitment for Zeromorph (no MSM merging).
+/// verifier 输入类型；Zeromorph 当前不做 MSM merging，因此与 commitment 相同。
 #[derive(Clone, Debug, PartialEq, CanonicalSerialize, CanonicalDeserialize)]
 pub struct ZeromorphVerifierCommitment<P: Pairing>(pub ZeromorphCommitment<P>);
 
@@ -88,8 +89,8 @@ impl<P: Pairing> From<ZeromorphCommitment<P>> for ZeromorphVerifierCommitment<P>
 #[derive(Clone, CanonicalSerialize, CanonicalDeserialize, Debug)]
 pub struct ZeromorphProofProjective<P: Pairing> {
     pub pi: univariate_hiding_kzg::OpeningProofProjective<P>,
-    pub q_hat_com: univariate_hiding_kzg::Commitment<P>, // KZG commitment to the batched, lifted-degree poly constructed out of the q_k
-    pub q_k_com: Vec<univariate_hiding_kzg::Commitment<P>>, // has type Vec<P::G1>, this is a vector of KZG commitments for the q_k
+    pub q_hat_com: univariate_hiding_kzg::Commitment<P>, // 由 `q_k` 构造的 batched lifted-degree polynomial 的 KZG commitment。
+    pub q_k_com: Vec<univariate_hiding_kzg::Commitment<P>>, // `q_k` 的 KZG commitments vector，底层类型为 `Vec<P::G1>`。
 }
 
 #[derive(Clone, CanonicalSerialize, CanonicalDeserialize, Debug)]
@@ -119,9 +120,9 @@ impl<P: Pairing> From<ZeromorphProofProjective<P>> for ZeromorphProof<P> {
     }
 }
 
-/// Batched instance produced by Zeromorph opening: the univariate polynomial `f`, opening point,
-/// claimed value, and randomness. Can be opened with `open_batched_instance_with_hkzg`, or combined
-/// with other instances before a single univariate KZG open.
+/// Zeromorph opening 产生的 batched instance：包含 univariate polynomial `f`、opening point、
+/// claimed value 和 randomness。可直接用 `open_batched_instance_with_hkzg` 打开，
+/// 也可先与其他 instances 合并，再执行一次 univariate KZG open。
 #[derive(Clone, Debug)]
 pub struct ZeromorphBatchedOpeningInstance<P: Pairing> {
     pub f_coeffs: Vec<P::ScalarField>,
@@ -131,17 +132,17 @@ pub struct ZeromorphBatchedOpeningInstance<P: Pairing> {
     pub s: CommitmentRandomness<P::ScalarField>,
 }
 
-/// Computes the multilinear quotient polynomials for a given polynomial and evaluation point.
+/// 为给定 polynomial 和 evaluation point 计算 multilinear quotient polynomials。
 ///
-/// Given a multilinear polynomial `poly` over `n` variables and a point `point = [x_0, ..., x_{n-1}]`,
-/// this function returns `(quotients, eval)`, where:
+/// 给定 `n` 个 variables 上的 multilinear polynomial `poly`，以及
+/// `point = [x_0, ..., x_{n-1}]`，该函数返回 `(quotients, eval)`：
 ///
-/// - `quotients` is a vector of univariate polynomials `[q_0, q_1, ..., q_{n-1}]`, each representing
-///   the quotient along one variable such that:
+/// - `quotients` 是 univariate polynomials `[q_0, q_1, ..., q_{n-1}]`，每个 polynomial
+///   表示某个 variable 方向上的 quotient，并满足：
 ///
 ///     poly(X) - poly(point) = sum_{k=0}^{n-1} (X_k - point_k) * q_k(X_0, ..., X_{k-1})
 ///
-/// - `eval` is the polynomial evaluated at the point, i.e., `poly(point)`.
+/// - `eval` 是 polynomial 在该 point 上的 evaluation，即 `poly(point)`。
 fn compute_multilinear_quotients<P: Pairing>(
     poly: &DenseMultilinearExtension<P::ScalarField>,
     point: &[P::ScalarField],
@@ -149,13 +150,13 @@ fn compute_multilinear_quotients<P: Pairing>(
     let num_vars = poly.num_vars;
     assert_eq!(num_vars, point.len());
 
-    // The algorithm processes variables from MSB to LSB (i=0 processes first variable with largest split).
-    // DenseMultilinearExtension::to_evaluations() returns evaluations with variable 0 as LSB.
-    // The original DensePolynomial.Z likely had variable 0 as MSB.
-    // We need to reverse the point to match the variable processing order (MSB to LSB).
+    // 该算法按 MSB 到 LSB 处理 variables（`i=0` 处理 split 最大的第一个 variable）。
+    // `DenseMultilinearExtension::to_evaluations()` 返回的 evaluations 中 variable 0 是 LSB。
+    // 原始 `DensePolynomial.Z` 很可能把 variable 0 当作 MSB。
+    // 因此需要反转 point，使其与 MSB 到 LSB 的处理顺序一致。
     let mut remainder = poly.to_evaluations();
 
-    // Reverse the point so that point[0] corresponds to the MSB (last variable in original order)
+    // 反转 point，使 `point[0]` 对应 MSB，也就是原始顺序中的最后一个 variable。
     let mut point_reversed = point.to_vec();
     point_reversed.reverse();
 
@@ -190,13 +191,13 @@ fn compute_multilinear_quotients<P: Pairing>(
     (quotients, remainder[0])
 }
 
-/// Compute the batched, lifted-degree quotient `\hat{q}`
+/// 计算 batched lifted-degree quotient `\hat{q}`。
 ///
-/// Example:
-/// num_vars = 3
-/// N = 1 << num_vars = 8
+/// 示例：
+/// `num_vars = 3`
+/// `N = 1 << num_vars = 8`
 ///
-/// q_hat has 8 coefficients:
+/// `q_hat` 有 8 个 coefficients：
 /// indices:   0 1 2 3 4 5 6 7
 /// q_hat:    [0 0 0 0 0 0 0 0]
 ///
@@ -212,13 +213,13 @@ fn compute_batched_lifted_degree_quotient<P: Pairing>(
 ) -> (UniPoly<P::ScalarField>, usize) {
     let num_vars = quotients.len();
 
-    // Compute \hat{q} = \sum_k y^k * X^{N - d_k - 1} * q_k
-    let mut scalar = P::ScalarField::one(); // y^k
+    // 计算 `hat_q = sum_k y^k * X^{N - d_k - 1} * q_k`。
+    let mut scalar = P::ScalarField::one(); // `y^k`。
 
-    // Rather than explicitly computing the shifts of q_k by N - d_k - 1 (i.e. multiplying q_k by X^{N - d_k - 1})
-    // then accumulating them, we simply accumulate y^k*q_k into \hat{q} at the index offset N - d_k - 1
+    // 不显式计算 `q_k` 平移 `N - d_k - 1`（即乘以 `X^{N - d_k - 1}`）后再累加；
+    // 这里直接在 `hat_q` 的 offset `N - d_k - 1` 处累加 `y^k*q_k`。
     let q_hat = quotients.iter().enumerate().fold(
-        vec![P::ScalarField::zero(); 1 << num_vars], // the coefficient vector
+        vec![P::ScalarField::zero(); 1 << num_vars], // coefficient vector。
         |mut q_hat, (k, q)| {
             let q_hat_iter = q_hat[(1 << num_vars) - (1 << k)..].par_iter_mut();
             q_hat_iter.zip(&q.coeffs).for_each(|(q_hat, q)| {
@@ -232,8 +233,8 @@ fn compute_batched_lifted_degree_quotient<P: Pairing>(
     (UniPoly::from_coefficients_vec(q_hat), 1 << (num_vars - 1))
 }
 
-/// Replay the Zeromorph verifier transcript to obtain challenges (y, x, z).
-/// Used by [`Zeromorph::verify`] and by higher-level protocols (e.g. Dekart) that batch Zeromorph with other openings.
+/// replay Zeromorph verifier transcript，获得 challenges `(y, x, z)`。
+/// 由 [`Zeromorph::verify`] 以及把 Zeromorph 与其他 openings 合并的上层协议（例如 Dekart）使用。
 pub fn replay_challenges<P: Pairing>(
     trs: &mut merlin::Transcript,
     q_k_com: &[P::G1Affine],
@@ -250,11 +251,12 @@ pub fn replay_challenges<P: Pairing>(
     (y_challenge, x_challenge, z_challenge)
 }
 
-/// Compute the zeta_z commitment for Zeromorph verification as an MSM input.
-/// `combined_comm` is the (possibly batched) commitment to the polynomial being opened as an MSM input;
-/// `eval` is its evaluation at the point. The layout matches the original single-point version:
-/// (q_hat_com, 1), (combined_comm terms scaled by z_challenge), (g1, eval_scalar*eval), (q_k_com, q_scalars).
-/// Used by [`Zeromorph::verify`] and by Dekart when it uses Zeromorph in a batched setting.
+/// 为 Zeromorph verification 计算 `zeta_z` commitment，并以 MSM input 形式返回。
+/// `combined_comm` 是被打开 polynomial 的（可能已 batch）commitment MSM input；
+/// `eval` 是该 polynomial 在 point 上的 evaluation。layout 与原 single-point 版本一致：
+/// `(q_hat_com, 1)`、`combined_comm` terms 乘以 `z_challenge`、
+/// `(g1, eval_scalar*eval)`、`(q_k_com, q_scalars)`。
+/// 由 [`Zeromorph::verify`] 以及 batch 场景中的 Dekart 使用。
 pub fn zeta_z_com<P: Pairing>(
     q_hat_com: P::G1Affine,
     combined_comm: MsmInput<P::G1Affine, P::ScalarField>,
@@ -272,8 +274,10 @@ pub fn zeta_z_com<P: Pairing>(
         .iter_mut()
         .zip(zmpoly_q_scalars)
         .for_each(|(s, zm)| *s += zm);
-    // Original layout: (q_hat_com, 1), (combined_comm, z_challenge), (g1, eval_scalar*eval), (q_k_com, q_scalars).
-    // With expanded combined_comm: each base gets (scalar * z_challenge); no standalone z_challenge.
+    // 原始 layout：`(q_hat_com, 1)`、`(combined_comm, z_challenge)`、
+    // `(g1, eval_scalar*eval)`、`(q_k_com, q_scalars)`。
+    // 展开 `combined_comm` 后，每个 base 都乘以 `(scalar * z_challenge)`，
+    // 不再保留单独的 `z_challenge` 项。
     let combined_scalars: Vec<P::ScalarField> = combined_comm
         .scalars()
         .iter()
@@ -293,7 +297,7 @@ pub fn zeta_z_com<P: Pairing>(
     MsmInput::new(bases, scalars).expect("Zeromorph zeta_z MSM input")
 }
 
-/// Used by Dekart multivariate verifier to replay Zeromorph and form zeta_z_com.
+/// 供 Dekart multivariate verifier replay Zeromorph，并构造 `zeta_z_com`。
 pub(crate) fn eval_and_quotient_scalars<P: Pairing>(
     y_challenge: P::ScalarField,
     x_challenge: P::ScalarField,
@@ -302,16 +306,16 @@ pub(crate) fn eval_and_quotient_scalars<P: Pairing>(
 ) -> (P::ScalarField, (Vec<P::ScalarField>, Vec<P::ScalarField>)) {
     let num_vars = challenges.len();
 
-    // squares of x = [x, x^2, .. x^{2^k}, .. x^{2^num_vars}]
+    // `x` 的平方序列：`[x, x^2, .., x^{2^k}, .., x^{2^num_vars}]`。
     let squares_of_x: Vec<_> = std::iter::successors(Some(x_challenge), |&x| Some(x * x))
         .take(num_vars + 1)
         .collect();
 
-    //    - These are cumulative products of powers of `x` in reverse order:
+    // 这些是 `x` 的 powers 的 reverse cumulative products：
     //      ```text
     //      offsets_of_x[k] = Π_{j=k+1}^{n-1} x^{2^j}
     //      ```
-    //    - Example: let `num_vars = 3` and `x_challenge = x`. Then
+    // 例如 `num_vars = 3` 且 `x_challenge = x` 时：
     //      ```text
     //      squares_of_x = [x, x^2, x^4, x^8]
     //      offsets_of_x = [x^7, x^6, x^4]
@@ -329,7 +333,7 @@ pub(crate) fn eval_and_quotient_scalars<P: Pairing>(
         offsets_of_x
     };
 
-    // vs[i] = (x^{2^n} - 1)/(x^{2^i} - 1)
+    // `vs[i] = (x^{2^n} - 1)/(x^{2^i} - 1)`。
     let vs = {
         let v_numer = squares_of_x[num_vars] - P::ScalarField::one();
         let mut v_denoms = squares_of_x
@@ -359,7 +363,7 @@ pub(crate) fn eval_and_quotient_scalars<P: Pairing>(
         )
     })
     .unzip();
-    // -vs[0] * z = -z * (x^(2^num_vars) - 1) / (x - 1) = -z Φ_n(x)
+    // `-vs[0] * z = -z * (x^(2^num_vars) - 1) / (x - 1) = -z * Phi_n(x)`。
     (-vs[0] * z_challenge, q_scalars)
 }
 
@@ -376,13 +380,13 @@ where
         b"Zeromorph"
     }
 
-    // Commits to the evaluations on the hypercube
+    // 对 hypercube 上的 evaluations 做 commitment。
     pub fn commit(
         pp: &ZeromorphProverKey<P>,
         poly: &DenseMultilinearExtension<P::ScalarField>,
         r: P::ScalarField,
     ) -> ZeromorphCommitment<P> {
-        // TODO: PUT THIS BACK IN
+        // TODO: 恢复 key length 检查。
         // if pp.commit_pp.g1_powers().len() < poly.len() {
         //     return Err(ProofVerifyError::KeyLengthError(
         //         pp.commit_pp.g1_powers().len(),
@@ -399,9 +403,9 @@ where
         )
     }
 
-    /// Produces the batched opening instance (and commitments) that would be opened by univariate
-    /// hiding KZG. Call `open_batched_instance_with_hkzg` to get the opening proof, or batch this
-    /// instance with others first.
+    /// 生成将由 univariate hiding KZG 打开的 batched opening instance（以及 commitments）。
+    /// 可调用 `open_batched_instance_with_hkzg` 获得 opening proof，也可以先把该 instance
+    /// 与其他 instances 合并。
     pub fn open_to_batched_instance<R: RngCore + CryptoRng>(
         pp: &ZeromorphProverKey<P>,
         poly: &DenseMultilinearExtension<P::ScalarField>,
@@ -417,7 +421,7 @@ where
     ) {
         trs.append_sep(Self::protocol_name());
 
-        // TODO: PUT THIS BACK IN
+        // TODO: 恢复 key length 检查。
         // if pp.commit_pp.msm_basis.len() < poly.len() {
         //     return Err(ProofVerifyError::KeyLengthError(
         //         pp.commit_pp.g1_powers().len(),
@@ -430,9 +434,9 @@ where
         let (quotients, _): (Vec<UniPoly<P::ScalarField>>, P::ScalarField) =
             compute_multilinear_quotients::<P>(poly, point);
         assert_eq!(quotients.len(), poly.num_vars);
-        // assert_eq!(remainder, *eval); TODO: put back in?
+        // TODO: 恢复 `remainder == eval` 的一致性断言。
 
-        // Step 1: commit to all of the q_k
+        // Step 1: 对所有 `q_k` 做 commitment。
         let rs: Vec<Scalar<P::ScalarField>> =
             Scalar::vec_from_inner(sample_field_elements::<P::ScalarField, _>(
                 quotients.len(),
@@ -452,19 +456,19 @@ where
             })
             .collect();
 
-        // Step 2: verifier challenge to aggregate degree bound proofs
+        // Step 2: verifier challenge，用于聚合 degree-bound proofs。
         q_k_com
             .iter()
             .for_each(|c| trs.append_point(&c.0.into_affine()));
         let y_challenge: P::ScalarField = trs.challenge_scalar();
 
-        // Step 3: Aggregate shifted q_k into \hat{q} and compute commitment
+        // Step 3: 将 shifted `q_k` 聚合为 `hat_q` 并计算 commitment。
 
-        // Compute the batched, lifted-degree quotient `\hat{q}`
-        // qq_hat = ∑_{i=0}^{num_vars-1} y^i * X^(2^num_vars - d_k - 1) * q_i(x)
+        // 计算 batched lifted-degree quotient `hat_q`：
+        // `q_hat = sum_{i=0}^{num_vars-1} y^i * X^(2^num_vars - d_k - 1) * q_i(x)`。
         let (q_hat, offset) = compute_batched_lifted_degree_quotient::<P>(&quotients, &y_challenge);
 
-        // Compute and absorb the commitment C_q = [\hat{q}]
+        // 计算并吸收 commitment `C_q = [hat_q]`。
         let r = Scalar(sample_field_element::<P::ScalarField, _>(rng));
         let q_hat_com = univariate_hiding_kzg::commit_with_randomness_and_offset(
             &pp.hiding_kzg_pp,
@@ -474,14 +478,15 @@ where
         );
         trs.append_point(&q_hat_com.0.into_affine());
 
-        // Step 4/6: Obtain x challenge to evaluate the polynomial, and z challenge to aggregate two challenges
+        // Step 4/6: 获取用于 evaluation 的 `x` challenge，以及用于聚合两个 challenges 的 `z` challenge。
         let x_challenge = trs.challenge_scalar();
         let z_challenge = trs.challenge_scalar();
 
-        // Step 5/7: Compute this batched poly
+        // Step 5/7: 计算该 batched polynomial。
 
-        // eval_and_quotient_scalars uses challenges.iter().rev(), so with challenges = point we get
-        // q_scalars[k] for variable n-1-k. Pass point in reversed order so we get q_scalars[k] for variable k, matching quotients[k].
+        // `eval_and_quotient_scalars` 使用 `challenges.iter().rev()`；若直接传 `point`，
+        // 得到的是 variable `n-1-k` 的 `q_scalars[k]`。这里传反转后的 point，使
+        // `q_scalars[k]` 对齐 variable `k`，从而匹配 `quotients[k]`。
         let point_reversed_for_scalars: Vec<P::ScalarField> = point.iter().rev().cloned().collect();
         let (eval_scalar, (degree_check_q_scalars, zmpoly_q_scalars)): (
             P::ScalarField,
@@ -492,7 +497,7 @@ where
             z_challenge,
             &point_reversed_for_scalars,
         );
-        // f = z * poly.Z + q_hat + (-z * Φ_n(x) * e) + ∑_k (q_scalars_k * q_k)
+        // `f = z * poly.Z + q_hat + (-z * Phi_n(x) * e) + sum_k (q_scalars_k * q_k)`。
         let mut f = UniPoly::from_coefficients_vec(poly.to_evaluations());
         f = f * z_challenge;
         f += &q_hat;
@@ -536,8 +541,8 @@ where
         (batched_instance, q_hat_com, q_k_com)
     }
 
-    /// Run univariate hiding KZG open on a batched instance (e.g. from `open_to_batched_instance`).
-    /// Use this to complete a single Zeromorph open or to open after batching with more instances.
+    /// 对 batched instance 运行 univariate hiding KZG open（例如来自 `open_to_batched_instance`）。
+    /// 可用于完成单个 Zeromorph open，也可在与更多 instances batch 后统一打开。
     pub fn open_batched_instance_with_hkzg(
         pp: &ZeromorphProverKey<P>,
         instance: &ZeromorphBatchedOpeningInstance<P>,
@@ -557,7 +562,7 @@ where
         pp: &ZeromorphProverKey<P>,
         poly: &DenseMultilinearExtension<P::ScalarField>,
         point: &[P::ScalarField],
-        eval: P::ScalarField, // Can be calculated
+        eval: P::ScalarField, // 可由调用方计算。
         s: CommitmentRandomness<P::ScalarField>,
         rng: &mut R,
         trs: &mut merlin::Transcript,
@@ -581,17 +586,17 @@ where
         trs: &mut merlin::Transcript,
         batch: bool,
     ) -> anyhow::Result<()> {
-        // Use the caller's transcript so verification is bound to the same protocol context as the
-        // prover; otherwise proofs could be replayed across contexts sharing the same DST.
+        // 使用调用方提供的 transcript，使 verification 绑定到与 prover 相同的 protocol context；
+        // 否则 proof 可能在共享同一 DST 的不同上下文间 replay。
         if batch {
-            let _gamma: P::ScalarField = trs.challenge_scalar(); // consume gamma so state matches batch_open
+            let _gamma: P::ScalarField = trs.challenge_scalar(); // 消耗 `gamma`，使状态与 `batch_open` 匹配。
         }
         let q_k_affine: Vec<P::G1Affine> = proof.q_k_com.iter().map(|c| c.0).collect();
-        let q_hat_affine = proof.q_hat_com.0; // TODO: this is a bit verbose now
+        let q_hat_affine = proof.q_hat_com.0; // TODO: 当前写法略冗长。
         let (y_challenge, x_challenge, z_challenge) =
             replay_challenges::<P>(trs, &q_k_affine, &q_hat_affine);
 
-        // Must match prover: use point in reversed order so q_scalars[k] aligns with quotients[k].
+        // 必须与 prover 匹配：使用反转后的 point，使 `q_scalars[k]` 与 `quotients[k]` 对齐。
         let point_reversed_for_scalars: Vec<P::ScalarField> = point.iter().rev().cloned().collect();
         let combined_comm = MsmInput::new(vec![comm.0.into_affine()], vec![P::ScalarField::one()])
             .expect("Zeromorph single commitment MSM input");
@@ -610,9 +615,10 @@ where
             .expect("Zeromorph zeta_z MSM")
             .into_affine();
 
-        // Delegate to standard hiding KZG verify: e(C - y*[1]_1, [1]_2) + e(-pi_1, [τ-x]_2) + e(-pi_2, ξ_2) = 0.
-        // TODO: when the offset is nonzero we need to account for it here...
-        // Commitment type is TrivialShape<P::G1>; y = 0 since the batched polynomial vanishes at x.
+        // 委托标准 hiding KZG verify：
+        // `e(C - y*[1]_1, [1]_2) + e(-pi_1, [tau-x]_2) + e(-pi_2, xi_2) = 0`。
+        // TODO: 当 offset 非零时，这里需要纳入 offset。
+        // commitment 类型是 `TrivialShape<P::G1>`；由于 batched polynomial 在 `x` 处为 0，因此 `y = 0`。
         let zeta_z_commitment = TrivialShape(zeta_z_com.into_group());
         univariate_hiding_kzg::CommitmentHomomorphism::verify(
             vk.hkzg_vk,
@@ -644,7 +650,7 @@ where
         let next_pow2 = len.next_power_of_two();
         let mut vec2 = vec.clone();
 
-        // Pad with zeros if needed
+        // 必要时补零，使 evaluation vector 长度达到 2 的幂。
         if len < next_pow2 {
             vec2.resize(next_pow2, Self::WitnessField::zero());
         }
@@ -654,7 +660,7 @@ where
         DenseMultilinearExtension::from_evaluations_vec(num_vars, vec2)
     }
 
-    // TODO: use a batch_mul algorith, like in ZK Samaritan
+    // TODO: 使用类似 ZK Samaritan 的 batch_mul 算法。
     fn setup<R: RngCore + CryptoRng>(
         degree_bounds: Vec<usize>,
         rng: &mut R,
@@ -666,10 +672,11 @@ where
             .next_power_of_two();
 
         let trapdoor = univariate_hiding_kzg::Trapdoor::<P>::rand(rng);
-        // setup_extra requires m to be a power of 2. number_of_coefficients is already a power of 2.
-        // Use m = N so that offset = 0 and tau_N_max_sub_2_N = g2_powers[0] = [1]_2, giving the
-        // standard hiding KZG check: e(zeta_z_com, [1]_2) = e(pi_1, [τ-x]_2) * e(pi_2, xi_2).
-        let m = number_of_coefficients; // will be the size of the SRS... in practice might not agree with number_of_coefficients
+        // setup_extra 要求 m 是 2 的幂；number_of_coefficients 此处已经是 2 的幂。
+        // 取 m = N 让 offset = 0，且 tau_N_max_sub_2_N = g2_powers[0] = [1]_2，
+        // 从而得到标准 hiding KZG check：
+        // e(zeta_z_com, [1]_2) = e(pi_1, [τ-x]_2) * e(pi_2, xi_2)。
+        let m = number_of_coefficients; // SRS 大小；实际部署中不一定总与 coefficient 数一致。
         let (hkzg_vk_pp, hkzg_commit_pp) = univariate_hiding_kzg::setup_extra(
             m,
             SrsType::PowersOfTau,
@@ -677,7 +684,7 @@ where
             trapdoor,
         );
 
-        let offset = m - number_of_coefficients; // this is 0; the point is that we're setting up the powers-of-tau with the exact max_degree
+        let offset = m - number_of_coefficients; // 这里为 0，表示按精确 max_degree 设置 powers-of-tau。
         let prover_key = ZeromorphProverKey {
             hiding_kzg_pp: hkzg_commit_pp,
             open_offset: offset,
@@ -713,7 +720,7 @@ where
         Zeromorph::open(&ck, &poly, &challenge, eval, s, rng, trs)
     }
 
-    // TODO: also implement this in dekart_univariate_v2... hmm or defer to hiding KZG?
+    // TODO: 在 dekart_univariate_v2 中也实现，或直接委托给 hiding KZG。
     fn batch_open<R: RngCore + CryptoRng>(
         ck: Self::CommitmentKey,
         polys: Vec<Self::Polynomial>,
@@ -785,46 +792,45 @@ mod test {
     use ark_std::{test_rng, UniformRand};
     use rand::{rngs::StdRng, SeedableRng};
 
-    // Evaluate Phi_k(x) = \sum_{i=0}^k x^i using the direct inefficient formula
+    // 用直接但低效的公式计算 Phi_k(x) = \sum_{i=0}^k x^i。
     fn phi<P: Pairing>(challenge: &P::ScalarField, subscript: usize) -> P::ScalarField {
         let len = (1 << subscript) as u64;
         (0..len).fold(P::ScalarField::zero(), |mut acc, i| {
-            //Note this is ridiculous DevX
+            // 这里故意保留直接求幂，便于测试中对照高效公式。
             acc += challenge.pow(BigInt::<1>::from(i));
             acc
         })
     }
 
-    /// Test for computing qk given multilinear f
-    /// Given 𝑓(𝑋₀, …, 𝑋ₙ₋₁), and `(𝑢, 𝑣)` such that \f(\u) = \v, compute `qₖ(𝑋₀, …, 𝑋ₖ₋₁)`
-    /// such that the following identity holds:
+    /// 测试给定 multilinear `f` 时 `q_k` 的构造。
+    ///
+    /// 给定 `𝑓(𝑋₀, …, 𝑋ₙ₋₁)`，以及满足 `f(u) = v` 的 `(𝑢, 𝑣)`，计算 `qₖ(𝑋₀, …, 𝑋ₖ₋₁)`，
+    /// 使下面的恒等式成立：
     ///
     /// `𝑓(𝑋₀, …, 𝑋ₙ₋₁) − 𝑣 = ∑ₖ₌₀ⁿ⁻¹ (𝑋ₖ − 𝑢ₖ) qₖ(𝑋₀, …, 𝑋ₖ₋₁)`
     #[test]
     fn quotient_construction() {
-        // Define size params
+        // 定义测试规模参数。
         let num_vars = 4;
         let n: u64 = 1 << num_vars;
 
-        // Construct a random multilinear polynomial f, and (u,v) such that f(u) = v
+        // 构造随机 multilinear polynomial f，以及满足 f(u) = v 的 (u, v)。
         let mut rng = test_rng();
         let evals: Vec<_> = (0..n).map(|_| Fr::rand(&mut rng)).collect();
-        // Use polynomial_from_vec which is the standard way to create polynomials in this codebase
+        // 使用本代码库创建 polynomial 的标准入口 polynomial_from_vec。
         let multilinear_f = Zeromorph::<Bn254>::polynomial_from_vec(evals.clone());
         let u_challenge = (0..num_vars)
             .map(|_| Fr::rand(&mut rng))
             .collect::<Vec<_>>();
         let v_evaluation = multilinear_f.evaluate(&u_challenge);
 
-        // Verify the polynomial was created correctly - check hypercube evaluations
-        // The evaluations should be in order: f(0,0,...,0), f(1,0,...,0), f(0,1,...,0), ..., f(1,1,...,1)
-        // For index i, the binary representation gives the hypercube point
-        // Bit j (LSB = 0) corresponds to variable j
+        // 校验 polynomial 创建正确：检查 hypercube evaluations 的顺序。
+        // evaluations 顺序应为 f(0,0,...,0), f(1,0,...,0), f(0,1,...,0), ..., f(1,1,...,1)。
+        // 对 index i，其二进制表示给出 hypercube point；bit j（LSB = 0）对应 variable j。
         let poly_evals = multilinear_f.to_evaluations();
         assert_eq!(poly_evals.len(), evals.len(), "Evaluation count mismatch");
         for (i, &expected_eval) in evals.iter().enumerate() {
-            // Reconstruct the hypercube point for index i
-            // LSB (bit 0) is variable 0, bit 1 is variable 1, etc.
+            // 为 index i 重建 hypercube point：LSB bit 0 是 variable 0，bit 1 是 variable 1，依此类推。
             let mut point = Vec::new();
             for j in 0..num_vars {
                 point.push(
@@ -836,7 +842,7 @@ mod test {
                 );
             }
             let computed_eval = multilinear_f.evaluate(&point);
-            // Check both that evaluate() works and that to_evaluations() returns the right order
+            // 同时检查 evaluate() 正确，以及 to_evaluations() 返回顺序正确。
             if expected_eval != computed_eval || poly_evals[i] != expected_eval {
                 panic!(
                     "Evaluation mismatch at index {}: expected={:?}, computed={:?}, to_evals={:?}, point={:?}",
@@ -845,12 +851,11 @@ mod test {
             }
         }
 
-        // Compute multilinear quotients `qₖ(𝑋₀, …, 𝑋ₖ₋₁)`
-        // The function now handles the variable ordering internally
+        // 计算 multilinear quotients `qₖ(𝑋₀, …, 𝑋ₖ₋₁)`；函数内部处理 variable 顺序。
         let (quotients, constant_term) =
             compute_multilinear_quotients::<Bn254>(&multilinear_f, &u_challenge);
 
-        // The constant term should equal the evaluation at u_challenge
+        // constant term 应等于 u_challenge 处的 evaluation。
         assert_eq!(
             constant_term, v_evaluation,
             "The constant term equal to the evaluation of the polynomial at challenge point. \
@@ -858,8 +863,8 @@ mod test {
             constant_term, v_evaluation
         );
 
-        //To demonstrate that q_k was properly constructed we show that the identity holds at a random multilinear challenge
-        // i.e. 𝑓(𝑧) − 𝑣 − ∑ₖ₌₀ᵈ⁻¹ (𝑧ₖ − 𝑢ₖ)𝑞ₖ(𝑧) = 0
+        // 为证明 q_k 构造正确，在随机 multilinear challenge 上验证恒等式：
+        // 𝑓(𝑧) − 𝑣 − ∑ₖ₌₀ᵈ⁻¹ (𝑧ₖ − 𝑢ₖ)𝑞ₖ(𝑧) = 0。
         let z_challenge = (0..num_vars)
             .map(|_| Fr::rand(&mut rng))
             .collect::<Vec<_>>();
@@ -867,40 +872,40 @@ mod test {
         let mut res = multilinear_f.evaluate(&z_challenge);
         res -= v_evaluation;
 
-        // After the fix in compute_multilinear_quotients, quotients[k] corresponds to variable k
-        // and depends on variables 0..k-1 (first k variables)
+        // quotients[k] 对应 variable k，并依赖 variables 0..k-1。
         for (k, q_k_uni) in quotients.iter().enumerate() {
-            // q_k depends on the first k variables: X_0, ..., X_{k-1}
+            // q_k 依赖前 k 个 variables：X_0, ..., X_{k-1}。
             let z_partial = if k > 0 {
                 &z_challenge[0..k]
             } else {
-                // k=0: q_0 is a constant, no variables to evaluate
+                // k=0 时 q_0 是常量，没有 variables 需要 evaluate。
                 &[]
             };
-            //This is a weird consequence of how things are done.. the univariate polys are of the multilinear commitment in lagrange basis. Therefore we evaluate as multilinear
-            // q_k_uni has 2^k coefficients representing evaluations on a k-variable hypercube
+            // 这些 univariate polynomials 实际来自 multilinear commitment 的 lagrange basis，
+            // 因此测试中把它们作为 multilinear polynomial evaluate。
+            // q_k_uni 有 2^k 个 coefficients，表示 k-variable hypercube 上的 evaluations。
             let q_k_ml = DenseMultilinearExtension::from_evaluations_vec(k, q_k_uni.coeffs.clone());
             let q_k_eval = if k > 0 {
                 q_k_ml.evaluate(&z_partial.to_vec())
             } else {
-                // k=0: q_0 is constant, just use the coefficient
+                // k=0 时 q_0 是常量，直接使用 coefficient。
                 q_k_uni.coeffs[0]
             };
 
-            // Multiply by (z_k - u_k) where k is the variable index
+            // 乘以 (z_k - u_k)，其中 k 是 variable index。
             res -= (z_challenge[k] - u_challenge[k]) * q_k_eval;
         }
         assert!(res.is_zero());
     }
 
-    /// Test for construction of batched lifted degree quotient:
+    /// 测试 batched lifted degree quotient 的构造：
     ///  ̂q = ∑ₖ₌₀ⁿ⁻¹ yᵏ Xᵐ⁻ᵈᵏ⁻¹ ̂qₖ, 𝑑ₖ = deg(̂q), 𝑚 = 𝑁
     #[test]
     fn batched_lifted_degree_quotient() {
         let num_vars = 3;
         let n = 1 << num_vars;
 
-        // Define mock qₖ with deg(qₖ) = 2ᵏ⁻¹
+        // 定义 mock qₖ，使 deg(qₖ) = 2ᵏ⁻¹。
         let q_0 = UniPoly::from_coefficients_vec(vec![Fr::one()]);
         let q_1 = UniPoly::from_coefficients_vec(vec![Fr::from(2u64), Fr::from(3u64)]);
         let q_2 = UniPoly::from_coefficients_vec(vec![
@@ -914,11 +919,11 @@ mod test {
         let mut rng = test_rng();
         let y_challenge = Fr::rand(&mut rng);
 
-        //Compute batched quptient  ̂q
+        // 计算 batched quotient ̂q。
         let (batched_quotient, _) =
             compute_batched_lifted_degree_quotient::<Bn254>(&quotients, &y_challenge);
 
-        //Explicitly define q_k_lifted = X^{N-2^k} * q_k and compute the expected batched result
+        // 显式定义 q_k_lifted = X^{N-2^k} * q_k，并计算期望的 batched 结果。
         let q_0_lifted = UniPoly::from_coefficients_vec(vec![
             Fr::zero(),
             Fr::zero(),
@@ -950,7 +955,7 @@ mod test {
             Fr::from(7u64),
         ]);
 
-        //Explicitly compute  ̂q i.e. RLC of lifted polys
+        // 显式计算 ̂q，也就是 lifted polynomials 的 RLC。
         let mut batched_quotient_expected = UniPoly::from_coefficients_vec(vec![Fr::zero(); n]);
 
         batched_quotient_expected += &q_0_lifted;
@@ -959,7 +964,7 @@ mod test {
         assert_eq!(batched_quotient, batched_quotient_expected);
     }
 
-    /// evaluated quotient \zeta_x
+    /// 测试 evaluated quotient `\zeta_x`。
     ///
     /// 𝜁 = 𝑓 − ∑ₖ₌₀ⁿ⁻¹𝑦ᵏ𝑥ʷˢ⁻ʷ⁺¹𝑓ₖ  = 𝑓 − ∑_{d ∈ {d₀, ..., dₙ₋₁}} X^{d* - d + 1}  − ∑{k∶ dₖ=d} yᵏ fₖ , where d* = lifted degree
     ///
@@ -979,7 +984,7 @@ mod test {
         let (_, (zeta_x_scalars, _)) =
             eval_and_quotient_scalars::<Bn254>(y_challenge, x_challenge, z_challenge, &challenges);
 
-        // To verify we manually compute zeta using the computed powers and expected
+        // 手工用计算出的 powers 验证 zeta 的首几项是否符合期望：
         // 𝜁 =  ̂q - ∑ₖ₌₀ⁿ⁻¹ yᵏ Xᵐ⁻ᵈᵏ⁻¹ ̂qₖ, m = N
         assert_eq!(
             zeta_x_scalars[0],
@@ -997,7 +1002,7 @@ mod test {
         );
     }
 
-    /// Test efficiently computing 𝛷ₖ(x) = ∑ᵢ₌₀ᵏ⁻¹xⁱ
+    /// 测试高效计算 𝛷ₖ(x) = ∑ᵢ₌₀ᵏ⁻¹xⁱ。
     /// 𝛷ₖ(𝑥) = ∑ᵢ₌₀ᵏ⁻¹𝑥ⁱ = (𝑥²^ᵏ − 1) / (𝑥 − 1)
     #[test]
     fn phi_n_x_evaluation() {
@@ -1014,7 +1019,7 @@ mod test {
         assert_eq!(efficient, expected);
     }
 
-    /// Test efficiently computing 𝛷ₖ(x) = ∑ᵢ₌₀ᵏ⁻¹xⁱ
+    /// 测试高效计算 𝛷ₖ(x) = ∑ᵢ₌₀ᵏ⁻¹xⁱ。
     /// 𝛷ₙ₋ₖ₋₁(𝑥²^ᵏ⁺¹) = (𝑥²^ⁿ − 1) / (𝑥²^ᵏ⁺¹ − 1)
     #[test]
     fn phi_n_k_1_x_evaluation() {
@@ -1036,13 +1041,13 @@ mod test {
         assert_eq!(efficient, expected);
     }
 
-    /// Test construction of 𝑍ₓ
+    /// 测试 𝑍ₓ 的构造。
     /// 𝑍ₓ =  ̂𝑓 − 𝑣 ∑ₖ₌₀ⁿ⁻¹(𝑥²^ᵏ𝛷ₙ₋ₖ₋₁(𝑥ᵏ⁺¹)− 𝑢ₖ𝛷ₙ₋ₖ(𝑥²^ᵏ)) ̂qₖ
     #[test]
     fn partially_evaluated_quotient_z_x() {
         let num_vars = 3;
 
-        // Construct a random multilinear polynomial f, and (u,v) such that f(u) = v.
+        // 构造随机 multilinear polynomial f，以及满足 f(u) = v 的 (u, v)。
         let mut rng = test_rng();
         let challenges: Vec<_> = (0..num_vars).map(|_| Fr::rand(&mut rng)).collect();
 
@@ -1056,14 +1061,14 @@ mod test {
         let y_challenge = Fr::rand(&mut rng);
         let z_challenge = Fr::rand(&mut rng);
 
-        // Construct Z_x scalars
+        // 构造 Z_x scalars。
         let (_, (_, z_x_scalars)) =
             eval_and_quotient_scalars::<Bn254>(y_challenge, x_challenge, z_challenge, &challenges);
 
         for k in 0..num_vars {
             let x_pow_2k = x_challenge.pow(BigInt::<1>::from((1 << k) as u64)); // x^{2^k}
             let x_pow_2kp1 = x_challenge.pow(BigInt::<1>::from((1 << (k + 1)) as u64)); // x^{2^{k+1}}
-                                                                                        // x^{2^k} * \Phi_{n-k-1}(x^{2^{k+1}}) - u_k *  \Phi_{n-k}(x^{2^k})
+                                                                                        // x^{2^k} * \Phi_{n-k-1}(x^{2^{k+1}}) - u_k * \Phi_{n-k}(x^{2^k})
             let mut scalar = x_pow_2k * phi::<Bn254>(&x_pow_2kp1, num_vars - k - 1)
                 - u_rev[k] * phi::<Bn254>(&x_pow_2k, num_vars - k);
             scalar *= z_challenge;
@@ -1084,14 +1089,14 @@ mod test {
                 .collect();
             let eval = poly.evaluate(&point);
 
-            // degree_bounds should be the degree, not the number of coefficients
-            // For a multilinear polynomial with num_vars variables, the degree is (1 << num_vars) - 1
+            // degree_bounds 应是 degree，而不是 coefficient 数量。
+            // 对含 num_vars 个 variables 的 multilinear polynomial，degree 是 (1 << num_vars) - 1。
             let degree = (1 << num_vars) - 1;
             let (pk, vk) = Zeromorph::<Bn254>::setup(vec![degree], &mut rng);
             let r = <Bn254 as Pairing>::ScalarField::rand(&mut ark_rng);
             let commitment = Zeromorph::<Bn254>::commit(&pk, &poly, r);
 
-            // Use the same DST as verify() when batch=false, so challenges match.
+            // batch=false 时使用与 verify() 相同的 DST，确保 challenges 匹配。
             let dst = <Zeromorph<Bn254> as crate::pcs::traits::PolynomialCommitmentScheme>::transcript_dst_for_single_open();
             let mut prover_transcript = merlin::Transcript::new(dst);
             let s = Scalar(r);
@@ -1105,7 +1110,7 @@ mod test {
                 &mut prover_transcript,
             );
 
-            // Verify proof (verifier derives challenges from an internal transcript with the same DST).
+            // 验证 proof；verifier 会从相同 DST 的内部 transcript 派生 challenges。
             let mut verifier_transcript = merlin::Transcript::new(dst);
             Zeromorph::<Bn254>::verify(
                 &vk,
@@ -1118,7 +1123,7 @@ mod test {
             )
             .unwrap();
 
-            // evaluate bad proof for soundness
+            // 修改 opening point/evaluation，确认错误 proof 会被拒绝，覆盖基本 soundness。
             let altered_verifier_point = point
                 .iter()
                 .map(|s| *s + <Bn254 as Pairing>::ScalarField::one())

@@ -26,18 +26,17 @@ impl MemoryRatelimitCheckerConfig {
     }
 }
 
-/// Simple in memory storage that rejects if we've ever seen a request from an
-/// IP that has succeeded. This does not support JWT-based ratelimiting.
+/// 基于进程内内存的限流器，按源 IP 统计当天已成功服务的非 500 请求数量。
+/// 该实现不跨实例共享状态，也不支持 JWT/Firebase UID 维度的限流。
 pub struct MemoryRatelimitChecker {
     pub max_requests_per_day: u32,
 
-    /// Map of IP to how many requests they've submitted today (where the
-    /// response wasn't a 500). To avoid OOMing the server, we set a limit
-    /// on how many entries we have in the table.
+    /// IP 到当天非 500 请求次数的映射。为避免恶意 IP 撑爆内存，底层 LRU
+    /// map 会限制条目数量。
     pub ip_to_requests_today: Mutex<LruCache<IpAddr, u32>>,
 
-    /// Used for tracking daily ratelimit. See the comment in RedisRatelimitChecker
-    /// for more information on how we track daily limits.
+    /// 当前限流日期，和 RedisRatelimitChecker 使用同一个 tap epoch 计算
+    /// 天数；跨天后清空内存计数。
     pub current_day: AtomicU64,
 }
 

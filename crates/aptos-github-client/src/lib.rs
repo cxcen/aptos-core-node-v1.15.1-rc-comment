@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
-/// Request timeout for github operations
+/// 用于 github 操作的 request timeout
 const ACCEPT_HEADER: &str = "Accept";
 const ACCEPT_VALUE: &str = "Accept: application/vnd.github.v3+json";
 const TIMEOUT: u64 = 10_000;
@@ -37,10 +37,10 @@ impl From<std::io::Error> for Error {
 impl From<ureq::Response> for Error {
     fn from(resp: ureq::Response) -> Self {
         if let Some(e) = resp.synthetic_error() {
-            // Local error
+            // 本地 error
             Error::InternalError(e.to_string())
         } else {
-            // Clear the buffer
+            // 清空 buffer
             let status = resp.status();
             let status_text = resp.status_text().to_string();
             match resp.into_string() {
@@ -57,12 +57,11 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-/// Client provides a client around the restful interface to GitHub API version 3. Learn more
-/// here: <https://developer.github.com/v3>
+/// 该 Client 围绕 GitHub API version 3 的 restful interface 提供 client。
+/// 详情见：<https://developer.github.com/v3>
 ///
-/// This is not intended for securely storing private data, though perhaps it could with a private
-/// repository. The tooling is intended to be used to exchange data in an authenticated fashion
-/// across multiple peers.
+/// 它不适合用于安全存储 private data，尽管 private repository 或许可以做到。
+/// 该工具的目标是在多个 peer 之间以 authenticated 方式交换数据。
 pub struct Client {
     branch: String,
     owner: String,
@@ -80,9 +79,9 @@ impl Client {
         }
     }
 
-    /// Delete a file from a GitHub repository
+    /// 从 GitHub repository 删除文件
     pub fn delete_file(&self, path: &str) -> Result<(), Error> {
-        // Occasionally GitHub sends us back delayed results and the file is already deleted.
+        // 有时 GitHub 会返回延迟结果，此时文件可能已经被删除。
         let hash = match self.get_sha(path) {
             Ok(hash) => hash,
             Err(Error::NotFound(_)) => return Ok(()),
@@ -101,7 +100,7 @@ impl Client {
         }
     }
 
-    /// Recursively delete all files, which as a by product will delete all folders
+    /// 递归删除所有文件，并顺带删除所有 folder
     pub fn delete_directory(&self, path: &str) -> Result<(), Error> {
         let files = self.get_directory(path.trim_end_matches('/'))?;
         for file in files {
@@ -114,7 +113,7 @@ impl Client {
         Ok(())
     }
 
-    /// Retrieve a list of branches, this is effectively a status check on the repository
+    /// 读取 branch 列表，这实质上是对 repository 的状态检查
     pub fn get_branches(&self) -> Result<Vec<String>, Error> {
         let url = format!("{}/repos/{}/{}/branches", URL, self.owner, self.repository);
         let resp = self.upgrade_request(ureq::get(&url)).call();
@@ -129,8 +128,8 @@ impl Client {
         }
     }
 
-    /// Retrieve the name of contents within a given directory, note, there are no such thing as
-    /// empty directories in git.
+    /// 读取给定 directory 中的 content 名称。
+    /// 注意，git 中不存在空 directory。
     pub fn get_directory(&self, path: &str) -> Result<Vec<String>, Error> {
         Ok(self
             .get_internal(path)?
@@ -145,7 +144,7 @@ impl Client {
             .collect())
     }
 
-    /// Retrieve the contents of a file.
+    /// 读取文件内容。
     pub fn get_file(&self, path: &str) -> Result<String, Error> {
         let value = self.get_internal(path)?;
         if value.len() == 1 && value[0].path == path {
@@ -153,8 +152,8 @@ impl Client {
                 .content
                 .as_ref()
                 .ok_or_else(|| Error::InternalError("No content found".into()))?;
-            // Apparently GitHub introduces newlines every 60 characters and at the end of content,
-            // this strips those characters out.
+            // 看起来 GitHub 会每 60 个字符以及在 content 末尾插入 newline；
+            // 这里会去掉这些字符。
             Ok(content.lines().collect::<Vec<_>>().join(""))
         } else {
             Err(Error::InternalError(format!(
@@ -164,7 +163,7 @@ impl Client {
         }
     }
 
-    /// Create or update a file.
+    /// 创建或更新文件。
     pub fn put(&self, path: &str, content: &str) -> Result<(), Error> {
         let json = match self.get_sha(path) {
             Ok(hash) => {
@@ -187,7 +186,7 @@ impl Client {
         }
     }
 
-    /// Simple wrapper around requests to add default parameters to the request
+    /// 该 request 的简单 wrapper，用于给 request 添加默认参数
     fn upgrade_request(&self, mut request: ureq::Request) -> ureq::Request {
         request
             .set("Authorization", &format!("token {}", self.token))
@@ -203,7 +202,7 @@ impl Client {
         request
     }
 
-    /// Get can read files or directories, this makes it easier to use
+    /// 内部 get 可读取 file 或 directory，这会让调用更方便
     fn get_internal(&self, path: &str) -> Result<Vec<GetResponse>, Error> {
         let resp = self.upgrade_request(ureq::get(&self.get_url(path))).call();
         match resp.status() {
@@ -229,13 +228,13 @@ impl Client {
         }
     }
 
-    /// Returns the sha hash of a file according to GitHub
+    /// 返回 GitHub 记录的文件 sha hash
     fn get_sha(&self, path: &str) -> Result<String, Error> {
         let value = self.get_internal(path)?;
         if let Some(value) = value.iter().find(|entry| entry.path == path) {
             Ok(value.sha.clone())
         } else {
-            // This is a directory
+            // 这是 directory
             Err(Error::InternalError(format!(
                 "get mismatch, found {} entries",
                 value.len()
@@ -272,14 +271,13 @@ struct GetResponse {
     content: Option<String>,
 }
 
-// This test suite depends on the developer providing an active repository, the account where that
-// repository is hosted, and a token that can modify that repository. Due to the nature of these
-// tests, they cannot be provided in this framework and the tests are labeled as ignored
+// 此测试套件依赖开发者提供 active repository、托管该 repository 的 account，
+// 以及可修改该 repository 的 token。由于这些测试的性质，
+// 该 framework 无法提供这些值，因此测试标记为 ignored
 //
-// GitHub updates can misbehave due to changes in file structure thus dependent operations can
-// fail, for example, an update of a file reads its hash and then updates. If another operation
-// happens after the hash retrieval but before the update, the hash will change resulting in a
-// failed update. Therefore these tests must be run in series via:
+// 当 GitHub update 因 file structure 变化而行为异常时，依赖操作也可能失败。
+// 例如，更新文件会先读取 hash 再更新；如果读取 hash 后、更新前发生其他操作，
+// 该 hash 会变化并导致更新失败。因此这些测试必须串行运行：
 // `cargo xtest -- --ignored --test-threads=1`
 #[cfg(test)]
 mod tests {
@@ -287,7 +285,7 @@ mod tests {
 
     const OWNER: &str = "OWNER";
     const REPOSITORY: &str = "REPOSITORY";
-    // This framework will not create branches, it must already exist!
+    // 此 framework 不会创建 branch，branch 必须已存在！
     const BRANCH: &str = "BRANCH";
     const TOKEN: &str = "TOKEN";
 
@@ -302,20 +300,20 @@ mod tests {
 
         let github = Client::new(OWNER.into(), REPOSITORY.into(), BRANCH.into(), TOKEN.into());
 
-        // Try a create
+        // 尝试创建
         github.get_file(path).unwrap_err();
         github.put(path, &value1_encoded).unwrap();
         let b64_value = base64::decode(github.get_file(path).unwrap()).unwrap();
         let value = std::str::from_utf8(&b64_value).unwrap();
         assert_eq!(value, value1);
 
-        // Try an update
+        // 尝试更新
         github.put(path, &value2_encoded).unwrap();
         let b64_value = base64::decode(github.get_file(path).unwrap()).unwrap();
         let value = std::str::from_utf8(&b64_value).unwrap();
         assert_eq!(value, value2);
 
-        // Verify delete_file
+        // 验证 delete_file
         github.delete_file(path).unwrap();
         github.get_file(path).unwrap_err();
     }
@@ -335,11 +333,11 @@ mod tests {
 
         let github = Client::new(OWNER.into(), REPOSITORY.into(), BRANCH.into(), TOKEN.into());
 
-        // Initialize two directories with a file each
+        // 初始化两个 directory，且各包含一个文件
         github.put(path1, &value1_encoded).unwrap();
         github.put(path2, &value2_encoded).unwrap();
 
-        // Verify the contents
+        // 验证内容
         let b64_value = base64::decode(github.get_file(path1).unwrap()).unwrap();
         let value = std::str::from_utf8(&b64_value).unwrap();
         assert_eq!(value, value1);
@@ -348,17 +346,17 @@ mod tests {
         let value = std::str::from_utf8(&b64_value).unwrap();
         assert_eq!(value, value2);
 
-        // Delete one of the directories
+        // 删除其中一个 directory
         github.delete_file(path1).unwrap();
 
-        // Verify one is good and the other is gone
+        // 验证一个仍然可用，另一个已经消失
         github.get_directory(path1_root).unwrap_err();
 
         let b64_value = base64::decode(github.get_file(path2).unwrap()).unwrap();
         let value = std::str::from_utf8(&b64_value).unwrap();
         assert_eq!(value, value2);
 
-        // Cleanup the rest
+        // 清理剩余内容
         github.delete_file(path2).unwrap();
         github.get_directory(path2_root).unwrap_err();
     }

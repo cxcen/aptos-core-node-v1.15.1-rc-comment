@@ -1,9 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides a generic set of traits for dealing with cryptographic primitives.
+//! 本模块提供一组处理 cryptographic primitives 的通用 trait。
 //!
-//! For examples on how to use these traits, see the implementations of the [`crate::ed25519`]
+//! 这些 trait 的用法示例可参考 [`crate::ed25519`] 的实现。
 
 use crate::{
     hash::{CryptoHash, CryptoHasher},
@@ -20,153 +20,140 @@ use std::{
 };
 use thiserror::Error;
 
-/// An error type for key and signature validation issues, see [`ValidCryptoMaterial`].
+/// key 与 signature 验证问题的错误类型，参见 [`ValidCryptoMaterial`]。
 ///
-/// This enum reflects there are two interesting causes of validation
-/// failure for the ingestion of key or signature material: deserialization errors
-/// (often, due to mangled material or curve equation failure for ECC) and
-/// validation errors (material recognizable but unacceptable for use,
-/// e.g. unsafe).
+/// 对 key 或 signature material 做接收验证时，失败通常有两类值得区分的原因：
+/// 反序列化错误（常见于材料被破坏，或 ECC 中不满足曲线方程）以及验证错误
+/// （材料可识别但不允许使用，例如不安全）。
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 #[error("{:?}", self)]
 pub enum CryptoMaterialError {
-    /// Struct to be signed does not serialize correctly.
+    /// 待签名结构无法正确序列化。
     SerializationError,
-    /// Key or signature material does not deserialize correctly.
+    /// key 或 signature material 无法正确反序列化。
     DeserializationError,
-    /// Key or signature material deserializes, but is otherwise not valid.
+    /// key 或 signature material 可以反序列化，但仍不是有效材料。
     ValidationError,
-    /// Key, threshold or signature material does not have the expected size.
+    /// key、threshold 或 signature material 的大小不符合预期。
     WrongLengthError,
-    /// Part of the signature or key is not canonical resulting to malleability issues.
+    /// signature 或 key 的某部分不是 canonical 表示，可能导致 malleability 问题。
     CanonicalRepresentationError,
-    /// A curve point (i.e., a public key) lies on a small group.
+    /// 曲线点（即 public key）位于 small group。
     SmallSubgroupError,
-    /// A curve point (i.e., a public key) does not satisfy the curve equation.
+    /// 曲线点（即 public key）不满足曲线方程。
     PointNotOnCurveError,
-    /// BitVec errors in accountable multi-sig schemes.
+    /// accountable multi-sig scheme 中的 BitVec 错误。
     BitVecError(String),
 }
 
-/// The serialized length of the data that enables macro derived serialization and deserialization.
+/// 数据的序列化长度，用于支持 macro 派生的序列化与反序列化。
 pub trait Length {
-    /// The serialized length of the data
+    /// 数据的序列化长度。
     fn length(&self) -> usize;
 }
 
-/// Key or more generally crypto material with a notion of byte validation.
+/// 带有字节级验证概念的 key，或更广义的 crypto material。
 ///
-/// A type family for material that knows how to serialize and
-/// deserialize, as well as validate byte-encoded material. The
-/// validation must be implemented as a [`TryFrom`] which
-/// classifies its failures against the above
-/// [`CryptoMaterialError`].
+/// 这是一类知道如何序列化、反序列化并验证字节编码材料的类型。验证必须通过
+/// [`TryFrom`] 实现，并将失败分类为上面的 [`CryptoMaterialError`]。
 ///
-/// This provides an implementation for a validation that relies on a
-/// round-trip to bytes and corresponding [`TryFrom`].
+/// 这里提供的验证实现依赖转换为字节后的 round-trip，以及对应的 [`TryFrom`]。
+/// 该 API 只表达材料自身的结构和编码约束，不替代调用方基于协议上下文的校验。
 pub trait ValidCryptoMaterial:
-    // The for<'a> exactly matches the assumption "deserializable from any lifetime".
+    // for<'a> 精确表达“可从任意 lifetime 反序列化”的假设。
     for<'a> TryFrom<&'a [u8], Error=CryptoMaterialError> + Serialize + DeserializeOwned
 {
-    /// Prefix for AIP-80 e.g. ed25519-priv
+    /// AIP-80 前缀，例如 ed25519-priv。
     const AIP_80_PREFIX: &'static str;
 
-    /// Convert the valid crypto material to bytes.
+    /// 将有效 crypto material 转换为字节。
     fn to_bytes(&self) -> Vec<u8>; // Using `Result<Vec<u8>>` and `.map_err(|_| CryptoMaterialError::SerializationError)` would be more consistent here?
 }
 
-/// An extension to/from Strings for [`ValidCryptoMaterial`].
+/// [`ValidCryptoMaterial`] 与 String 之间转换的扩展。
 ///
-/// Relies on [`hex`] for string encoding / decoding.
-/// No required fields, provides a default implementation.
+/// 依赖 [`hex`] 做字符串编码/解码。没有必需字段，提供默认实现。
 pub trait ValidCryptoMaterialStringExt: ValidCryptoMaterial {
-    /// When trying to convert from bytes, we simply decode the string into
-    /// bytes before checking if we can convert.
+    /// 尝试从字符串转换时，先将字符串解码为字节，再检查是否能转换。
     fn from_encoded_string(encoded_str: &str) -> std::result::Result<Self, CryptoMaterialError> {
         let mut str = encoded_str;
-        // First strip the AIP-80 prefix
+        // 先移除 AIP-80 前缀。
         str = str.strip_prefix(Self::AIP_80_PREFIX).unwrap_or(str);
 
-        // Strip 0x at beginning if there is one
+        // 如果开头有 0x，则移除它。
         str = str.strip_prefix("0x").unwrap_or(str);
 
         let bytes_out = ::hex::decode(str);
-        // We defer to `try_from` to make sure we only produce valid crypto materials.
+        // 延后到 `try_from`，确保只产生有效 crypto material。
         bytes_out
-            // We reinterpret a failure to serialize: key is mangled someway.
+            // 将解码失败重新解释为反序列化失败：key 以某种方式被破坏。
             .or(Err(CryptoMaterialError::DeserializationError))
             .and_then(|ref bytes| Self::try_from(bytes))
     }
 
-    /// A function to encode into hex-string after serializing.
+    /// 序列化后编码为 hex-string 的函数。
     fn to_encoded_string(&self) -> Result<String> {
         Ok(format!("0x{}", ::hex::encode(self.to_bytes())))
     }
 
-    /// Creates an AIP-80 formatted string for the crypto material
+    /// 为 crypto material 创建 AIP-80 格式字符串。
     fn to_aip_80_string(&self) -> Result<String> {
         let bytes = self.to_encoded_string()?;
         Ok(format!("{}{}", Self::AIP_80_PREFIX, bytes))
     }
 }
 
-// There's nothing required in this extension, so let's just derive it
-// for anybody that has a ValidCryptoMaterial.
+// 此扩展没有额外要求，因此为所有拥有 ValidCryptoMaterial 的类型派生实现。
 impl<T: ValidCryptoMaterial> ValidCryptoMaterialStringExt for T {}
 
-/// A type family for key material that should remain secret and has an
-/// associated type of the [`PublicKey`] family.
+/// 应保持私密的 key material 类型族，并关联 [`PublicKey`] 类型族中的类型。
 pub trait PrivateKey: Sized {
-    /// We require public / private types to be coupled, i.e. their
-    /// associated type is each other.
+    /// 要求 public/private 类型成对绑定，即它们的关联类型互相指向对方。
     type PublicKeyMaterial: PublicKey<PrivateKeyMaterial = Self>;
 
-    /// Returns the associated public key
+    /// 返回关联的 public key。
     fn public_key(&self) -> Self::PublicKeyMaterial {
         self.into()
     }
 }
 
-/// A type family of valid keys that know how to sign.
+/// 知道如何签名的有效 key 类型族。
 ///
-/// This trait has a requirement on a `pub(crate)` marker trait meant to
-/// specifically limit its implementations to the present crate.
+/// 此 trait 依赖一个 `pub(crate)` marker trait，用于将实现明确限制在当前 crate 内。
 ///
-/// A trait for a [`ValidCryptoMaterial`] which knows how to sign a
-/// message, and return an associated `Signature` type.
+/// 这是面向 [`ValidCryptoMaterial`] 的 trait，表示材料能签名消息并返回关联的
+/// `Signature` 类型。
 pub trait SigningKey:
     PrivateKey<PublicKeyMaterial = <Self as SigningKey>::VerifyingKeyMaterial>
     + ValidCryptoMaterial
     + private::Sealed
 {
-    /// The associated verifying key type for this signing key.
+    /// 此 signing key 关联的 verifying key 类型。
     type VerifyingKeyMaterial: VerifyingKey<SigningKeyMaterial = Self>;
-    /// The associated signature type for this signing key.
+    /// 此 signing key 关联的 signature 类型。
     type SignatureMaterial: Signature<SigningKeyMaterial = Self>;
 
-    /// Signs an object that has an distinct domain-separation hasher and
-    /// that we know how to serialize. There is no pre-hashing into a
-    /// `HashValue` to be done by the caller.
+    /// 对一个具备独立 domain-separation hasher 且可序列化的对象签名。
+    /// 调用方不需要、也不应该先预 hash 成 `HashValue`。
     ///
-    /// Note: this assumes serialization is infallible. See crates::bcs::ser
-    /// for a discussion of this assumption.
+    /// 注意：这里假设序列化不会失败。该假设的讨论见 crates::bcs::ser。
     fn sign<T: CryptoHash + Serialize>(
         &self,
         message: &T,
     ) -> Result<Self::SignatureMaterial, CryptoMaterialError>;
 
-    /// Signs a non-hash input message. For testing only.
+    /// 对未类型化 hash 的输入消息签名，仅用于测试。
     #[cfg(any(test, feature = "fuzzing"))]
     fn sign_arbitrary_message(&self, message: &[u8]) -> Self::SignatureMaterial;
 
-    /// Returns the associated verifying key
+    /// 返回关联的 verifying key。
     fn verifying_key(&self) -> Self::VerifyingKeyMaterial {
         self.public_key()
     }
 }
 
-/// Returns the signing message for the given message.
-/// It is used by `SigningKey#sign` function.
+/// 返回给定消息的签名消息。
+/// 由 `SigningKey#sign` 函数使用。
 pub fn signing_message<T: CryptoHash + Serialize>(
     message: &T,
 ) -> Result<Vec<u8>, CryptoMaterialError> {
@@ -176,46 +163,38 @@ pub fn signing_message<T: CryptoHash + Serialize>(
     Ok(bytes)
 }
 
-/// A type for key material that can be publicly shared, and in asymmetric
-/// fashion, can be obtained from a [`PrivateKey`]
-/// reference.
-/// This convertibility requirement ensures the existence of a
-/// deterministic, canonical public key construction from a private key.
+/// 可公开共享的 key material 类型，并且可通过非对称方式从 [`PrivateKey`] 引用获得。
+/// 这个可转换性要求确保存在从 private key 构造 public key 的 deterministic、canonical 路径。
 pub trait PublicKey: Sized + Clone + Eq + Hash + ValidCryptoMaterial +
-    // This unsightly turbofish type parameter is the precise constraint
-    // needed to require that there exists an
+    // 这个不太美观的 turbofish 类型参数，是精确要求存在以下实现所需的约束：
     //
     // ```
     // impl From<&MyPrivateKeyMaterial> for MyPublicKeyMaterial
     // ```
     //
-    // declaration, for any `MyPrivateKeyMaterial`, `MyPublicKeyMaterial`
-    // on which we register (respectively) `PublicKey` and `PrivateKey`
-    // implementations.
+    // 对任何我们分别注册 `PublicKey` 和 `PrivateKey` 实现的
+    // `MyPrivateKeyMaterial`、`MyPublicKeyMaterial`，都要求存在上述声明。
     for<'a> From<&'a <Self as PublicKey>::PrivateKeyMaterial> {
-    /// We require public / private types to be coupled, i.e. their
-    /// associated type is each other.
+    /// 要求 public/private 类型成对绑定，即它们的关联类型互相指向对方。
     type PrivateKeyMaterial: PrivateKey<PublicKeyMaterial = Self>;
 }
 
-/// A type family of public keys that are used for signing.
+/// 用于签名验证的 public key 类型族。
 ///
-/// This trait has a requirement on a `pub(crate)` marker trait meant to
-/// specifically limit its implementations to the present crate.
+/// 此 trait 依赖一个 `pub(crate)` marker trait，用于将实现明确限制在当前 crate 内。
 ///
-/// It is linked to a type of the Signature family, which carries the
-/// verification implementation.
+/// 它关联到 Signature 类型族中的某个类型，验证实现由该 signature 类型承载。
 pub trait VerifyingKey:
     PublicKey<PrivateKeyMaterial = <Self as VerifyingKey>::SigningKeyMaterial>
     + ValidCryptoMaterial
     + private::Sealed
 {
-    /// The associated signing key type for this verifying key.
+    /// 此 verifying key 关联的 signing key 类型。
     type SigningKeyMaterial: SigningKey<VerifyingKeyMaterial = Self>;
-    /// The associated signature type for this verifying key.
+    /// 此 verifying key 关联的 signature 类型。
     type SignatureMaterial: Signature<VerifyingKeyMaterial = Self>;
 
-    /// We provide the straightforward implementation which dispatches to the signature.
+    /// 提供直接分发到 signature 的实现。
     fn verify_struct_signature<T: CryptoHash + Serialize>(
         &self,
         message: &T,
@@ -224,7 +203,7 @@ pub trait VerifyingKey:
         signature.verify(message, self)
     }
 
-    /// We provide the implementation which dispatches to the signature.
+    /// 提供分发到 signature 的实现。
     fn batch_verify<T: CryptoHash + Serialize>(
         message: &T,
         keys_and_signatures: Vec<(Self, Self::SignatureMaterial)>,
@@ -233,21 +212,17 @@ pub trait VerifyingKey:
     }
 }
 
-/// A type family for signature material that knows which public key type
-/// is needed to verify it, and given such a public key, knows how to
-/// verify.
+/// signature material 类型族，知道验证自身需要哪种 public key，并能在给定该 public key
+/// 后执行验证。
 ///
-/// This trait simply requires an association to some type of the
-/// [`PublicKey`] family of which we are the `SignatureMaterial`.
+/// 此 trait 只要求关联到 [`PublicKey`] 类型族中的某个类型，并且当前类型是其
+/// `SignatureMaterial`。
 ///
-/// This trait has a requirement on a `pub(crate)` marker trait meant to
-/// specifically limit its implementations to the present crate.
+/// 此 trait 依赖一个 `pub(crate)` marker trait，用于将实现明确限制在当前 crate 内。
 ///
-/// It should be possible to write a generic signature function that
-/// checks signature material passed as `&[u8]` and only returns Ok when
-/// that material de-serializes to a signature of the expected concrete
-/// scheme. This would be done as an extension trait of
-/// [`Signature`].
+/// 可以编写泛型签名函数来检查以 `&[u8]` 传入的 signature material，并且只有当该材料
+/// 能反序列化为预期具体 scheme 的 signature 时才返回 Ok。这可以作为 [`Signature`]
+/// 的扩展 trait 实现。
 pub trait Signature:
     for<'a> TryFrom<&'a [u8], Error = CryptoMaterialError>
     + Sized
@@ -257,32 +232,30 @@ pub trait Signature:
     + Hash
     + private::Sealed
 {
-    /// The associated verifying key type for this signature.
+    /// 此 signature 关联的 verifying key 类型。
     type VerifyingKeyMaterial: VerifyingKey<SignatureMaterial = Self>;
-    /// The associated signing key type for this signature
+    /// 此 signature 关联的 signing key 类型。
     type SigningKeyMaterial: SigningKey<SignatureMaterial = Self>;
 
-    /// Verification for a struct we unabmiguously know how to serialize and
-    /// that we have a domain separation prefix for.
+    /// 对可无歧义序列化、且具备 domain separation 前缀的结构执行验证。
     fn verify<T: CryptoHash + Serialize>(
         &self,
         message: &T,
         public_key: &Self::VerifyingKeyMaterial,
     ) -> Result<()>;
 
-    /// Native verification function.
+    /// 原生验证函数。
     fn verify_arbitrary_msg(
         &self,
         message: &[u8],
         public_key: &Self::VerifyingKeyMaterial,
     ) -> Result<()>;
 
-    /// Convert the signature into a byte representation.
+    /// 将 signature 转换为字节表示。
     fn to_bytes(&self) -> Vec<u8>;
 
-    /// The implementer can override a batch verification implementation
-    /// that by default iterates over each signature. More efficient
-    /// implementations exist and should be implemented for many schemes.
+    /// 实现方可以覆盖 batch verification。默认实现会逐个遍历 signature。
+    /// 许多 scheme 存在更高效实现，应该在对应 scheme 中实现。
     fn batch_verify<T: CryptoHash + Serialize>(
         message: &T,
         keys_and_signatures: Vec<(Self::VerifyingKeyMaterial, Self)>,
@@ -294,15 +267,14 @@ pub trait Signature:
     }
 }
 
-/// A type family for schemes which know how to generate key material from
-/// a cryptographically-secure [`CryptoRng`].
+/// 能从 cryptographically-secure [`CryptoRng`] 生成 key material 的 scheme 类型族。
 pub trait Uniform {
-    /// Generate key material from a cryptographically-secure RNG.
+    /// 从 cryptographically-secure RNG 生成 key material。
     fn generate<R>(rng: &mut R) -> Self
     where
         R: RngCore + CryptoRng;
 
-    /// Generate a random key using the shared TEST_SEED
+    /// 使用共享的 TEST_SEED 生成随机 key。
     fn generate_for_testing() -> Self
     where
         Self: Sized,
@@ -312,15 +284,15 @@ pub trait Uniform {
     }
 }
 
-/// A type family with a by-convention notion of genesis private key.
+/// 按约定具备 genesis private key 概念的类型族。
 pub trait Genesis: PrivateKey {
-    /// Produces the genesis private key.
+    /// 生成 genesis private key。
     fn genesis() -> Self;
 }
 
-/// Trait defining the interface for secret sharing schemes.
+/// 定义 secret sharing scheme 接口的 trait。
 pub trait TSecretSharingConfig: Display {
-    /// Creates a new player ID; a number from 0 to `n-1`, where `n = get_total_num_players(&self)`.
+    /// 创建新的 player ID，范围为 0 到 `n-1`，其中 `n = get_total_num_players(&self)`。
     fn get_player(&self, i: usize) -> Player {
         let n = self.get_total_num_players();
         assert_lt!(i, n);
@@ -328,43 +300,42 @@ pub trait TSecretSharingConfig: Display {
         Player { id: i }
     }
 
-    /// Returns a vec of all player IDs.
+    /// 返回所有 player ID 的 vec。
     fn get_players(&self) -> Vec<Player> {
         (0..self.get_total_num_players())
             .map(|i| Player { id: i })
             .collect()
     }
 
-    /// Useful during testing.
+    /// 测试中使用。
     fn get_random_player<R>(&self, rng: &mut R) -> Player
     where
         R: rand_core::RngCore + rand_core::CryptoRng;
 
-    /// Returns a random subset of players who are capable of reconstructing the secret.
-    /// Useful during testing.
+    /// 返回能够重建 secret 的随机 player 子集。测试中使用。
     fn get_random_eligible_subset_of_players<R>(&self, rng: &mut R) -> Vec<Player>
     where
         R: rand_core::RngCore;
 
-    /// Returns the total number of players in the scheme.
+    /// 返回 scheme 中的 player 总数。
     fn get_total_num_players(&self) -> usize;
 
-    /// Returns the total number of shares in the scheme.
+    /// 返回 scheme 中的 share 总数。
     fn get_total_num_shares(&self) -> usize;
 }
 
-/// Trait for secret sharing schemes that expose a threshold `t`.
+/// 暴露 threshold `t` 的 secret sharing scheme trait。
 pub trait ThresholdConfig: TSecretSharingConfig + Sized {
-    /// Constructs a new threshold configuration given `t` (threshold) and `n` (number of players). Only used in `get_threshold_configs_for_testing()`, maybe not ideal here
+    /// 使用 `t`（threshold）和 `n`（player 数量）构造新的 threshold 配置。
+    /// 仅用于 `get_threshold_configs_for_testing()`，放在这里可能并不理想。
     fn new(t: usize, n: usize) -> anyhow::Result<Self>;
 
-    /// Returns the threshold `t` required to reconstruct the secret.
+    /// 返回重建 secret 所需的 threshold `t`。
     fn get_threshold(&self) -> usize;
 }
 
-/// A pub(crate) mod hiding a Sealed trait and its implementations, allowing
-/// us to make sure implementations are constrained to the crypto crate.
-// See https://rust-lang.github.io/api-guidelines/future-proofing.html#sealed-traits-protect-against-downstream-implementations-c-sealed
+/// 隐藏 Sealed trait 及其实现的 pub(crate) 模块，确保实现被限制在 crypto crate 内。
+// 参见 https://rust-lang.github.io/api-guidelines/future-proofing.html#sealed-traits-protect-against-downstream-implementations-c-sealed
 pub(crate) mod private {
     pub trait Sealed {}
 

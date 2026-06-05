@@ -1,19 +1,27 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! SHPLONKeD opening proof: generalized batch opening with optional hiding and homomorphism φ.
-//! See here: https://waamm.github.io/posts/shplonked/
+//! SHPLONKeD opening proof：支持 optional hiding 与 homomorphism `φ` 的 generalized batch opening。
+//! 参考：https://waamm.github.io/posts/shplonked/
 //!
-//! Implements PCS.BatchOpen and PCS.BatchVerify per the SHPLONKeD spec: batch opening of
-//! univariate polynomials f₁,…,fₙ over evaluation sets S_i = S_i^rev ⊔ S_i^hid, with
-//! revealed evaluations { y_i^rev }_i (one vector per polynomial), homomorphism image φ({ y_i }_i),
-//! and commitment C_{y^hid} to hidden evaluations. Proof π = (π_1, π_2, C_{y^hid}, C_eval, π_PoK).
-//! Notation: Z_S(X) = ∏_{s∈S}(X−s); y_i = (y_i^rev, y_i^hid); combined polynomial
-//! f = ∑_i c^{i-1} Z_{S\S_i}(x) f_i − Z_S(x) q − g with g = ∑_i c^{i-1} Z_{S\S_i}(x) f̃_i(x);
-//! opening at (x, 0); verifier computes C_f = ∑·C_i − Z_S·π_1 − C_eval + c^n·C_PoK.
-//! C_eval = g·τ_0 + ρ_eval·ξ_1 with g = ∑_i weight_i·f̃_i(x) (all evals, rev + hid).
+//! 按 SHPLONKeD spec 实现 `PCS.BatchOpen` 与 `PCS.BatchVerify`：对 univariate polynomials
+//! `f_1,...,f_n` 在 evaluation sets `S_i = S_i^rev ⊔ S_i^hid` 上做 batch opening。
+//! 输出包含 revealed evaluations `{ y_i^rev }_i`（每个 polynomial 一个 vector）、
+//! homomorphism image `φ({ y_i }_i)`，以及 hidden evaluations 的 commitment `C_{y^hid}`。
+//! proof `π = (π_1, π_2, C_{y^hid}, C_eval, π_PoK)`。
+//! 记号：`Z_S(X) = prod_{s in S}(X-s)`；`y_i = (y_i^rev, y_i^hid)`；
+//! combined polynomial 为
+//! `f = sum_i c^{i-1} Z_{S\S_i}(x) f_i - Z_S(x) q - g`，
+//! 其中 `g = sum_i c^{i-1} Z_{S\S_i}(x) f_tilde_i(x)`。opening 点是 `(x, 0)`；
+//! verifier 计算 `C_f = sum*C_i - Z_S*pi_1 - C_eval + c^n*C_PoK`。
+//! `C_eval = g*tau_0 + rho_eval*xi_1`，其中
+//! `g = sum_i weight_i*f_tilde_i(x)` 覆盖所有 evals（rev + hid）。
+//!
+//! 该模块只维护 PCS/SHPLONK batch opening 的本地 proof 结构和数学检查；调用方仍需保证
+//! public parameters、evaluation set 顺序、domain separator、Fiat-Shamir transcript、
+//! player index、权重/threshold 与外层 PVSS/weighted VUF session 一致。
 
-// WARNING: THIS CODE HAS NOT BEEN PROPERLY VETTED, ONLY USE FOR BENCHMARKING PURPOSES!!!!!
+// WARNING: 该代码尚未经过完整审计，只应用于 benchmark 或实验路径。
 
 use crate::{
     fiat_shamir::{PolynomialCommitmentScheme as _, SerializeForFiatShamirTranscript},
@@ -57,19 +65,19 @@ use std::fmt::Debug;
 #[cfg(feature = "range_proof_timing_multivariate")]
 use std::time::{Duration, Instant};
 
-/// Domain separation tag for the Shplonked opening sigma protocol (Fiat–Shamir context).
+/// Shplonked opening sigma protocol 使用的 domain separation tag，也就是 Fiat-Shamir context。
 pub const SHPLONKED_SIGMA_DST: &[u8; 19] = b"Shplonked_Sigma_Dst";
 
-/// Type marker for the Shplonked PCS (univariate, batch opening support).
+/// Shplonked PCS 的 type marker，表示 univariate batch opening 支持。
 pub struct Shplonked<E: Pairing>(core::marker::PhantomData<E>);
 
-/// Zero polynomial Z_S(X) = ∏_{s∈S}(X − s) for a set S.
+/// 给定集合 `S`，返回 zero polynomial `Z_S(X) = prod_{s in S}(X - s)`。
 #[allow(non_snake_case)]
 pub fn zero_poly_S<F: FftField>(s: &[F]) -> DensePolynomial<F> {
     vanishing_poly::from_roots(s)
 }
 
-/// Set-theoretic union of all points from the given evaluation sets (no duplicates).
+/// 对给定 evaluation sets 中全部 points 做 set-theoretic union，并去重。
 fn union_of_evaluation_sets<F: CanonicalSerialize + Eq + Clone>(
     sets: &[EvaluationSet<F>],
 ) -> Vec<F> {
@@ -85,9 +93,10 @@ fn union_of_evaluation_sets<F: CanonicalSerialize + Eq + Clone>(
     out
 }
 
-/// Returns Z_{S \ S_i}(x) for each i: i.e. Z_S(x) / Z_{S_i}(x).
-/// Uses direct evaluation: Z_S(x) once, then per i compute Z_{S_i}(x) = ∏_{s∈S_i}(x−s) and divide.
-/// Cost O(|S|) + O(∑_i |S_i|) instead of polynomial division per i.
+/// 对每个 `i` 返回 `Z_{S \ S_i}(x)`，即 `Z_S(x) / Z_{S_i}(x)`。
+/// 这里直接求值：先算一次 `Z_S(x)`，再对每个 `i` 计算
+/// `Z_{S_i}(x) = prod_{s in S_i}(x-s)` 并除以它。
+/// 成本为 `O(|S|) + O(sum_i |S_i|)`，避免对每个 `i` 做 polynomial division。
 #[allow(non_snake_case)]
 fn evaluate_z_S_minus_S_is<F: Field>(z_S_at_x: F, s_per_poly: &[impl AsRef<[F]>], x: F) -> Vec<F> {
     let mut z_S_i_vals: Vec<F> = s_per_poly
@@ -95,7 +104,7 @@ fn evaluate_z_S_minus_S_is<F: Field>(z_S_at_x: F, s_per_poly: &[impl AsRef<[F]>]
         .map(|s_i| {
             let s_i = s_i.as_ref();
             if s_i.is_empty() {
-                F::ONE // placeholder so batch_inversion does not invert zero
+                F::ONE // 占位，避免 batch_inversion 反转 zero。
             } else {
                 s_i.iter().map(|&s| x - s).product()
             }
@@ -105,7 +114,8 @@ fn evaluate_z_S_minus_S_is<F: Field>(z_S_at_x: F, s_per_poly: &[impl AsRef<[F]>]
     z_S_i_vals.into_iter().map(|inv| z_S_at_x * inv).collect()
 }
 
-/// Builds Lagrange basis polynomials given pre-inverted denominators (L_s = (Z_{S_i}(X)/(X-s)) * inv_s).
+/// 根据预先反转的 denominators 构造 Lagrange basis polynomials：
+/// `L_s = (Z_{S_i}(X)/(X-s)) * inv_s`。
 #[allow(non_snake_case)]
 fn lagrange_basis_polys_from_inverted_denoms<F: FftField>(
     s_i: &[F],
@@ -130,8 +140,8 @@ fn lagrange_basis_polys_from_inverted_denoms<F: FftField>(
         .collect()
 }
 
-/// Lagrange basis polynomials for multiple point sets with a single batch inversion across all denominators.
-/// Returns one `Vec<DensePolynomial<F>>` per set in `unique_sets`.
+/// 为多个 point sets 构造 Lagrange basis polynomials，并对全部 denominators 做一次 batch inversion。
+/// 返回值中每个 `unique_sets` 条目对应一个 `Vec<DensePolynomial<F>>`。
 #[allow(non_snake_case)]
 fn lagrange_basis_polys_batched<F: FftField>(unique_sets: &[&[F]]) -> Vec<Vec<DensePolynomial<F>>> {
     if unique_sets.is_empty() {
@@ -142,7 +152,7 @@ fn lagrange_basis_polys_batched<F: FftField>(unique_sets: &[&[F]]) -> Vec<Vec<De
         for &s in s_i.iter() {
             let denom = s_i
                 .iter()
-                .filter(|&&t| t != s) // Can we rule this out?
+                .filter(|&&t| t != s) // TODO: 可否通过前置条件排除重复点？
                 .fold(F::one(), |a, &t| a * (s - t));
             all_denoms.push(denom);
         }
@@ -160,8 +170,8 @@ fn lagrange_basis_polys_batched<F: FftField>(unique_sets: &[&[F]]) -> Vec<Vec<De
         .collect()
 }
 
-/// Default: φ(hidden_evals) = ∑_j hidden_evals_j (sum of all hidden evaluations).
-/// Domain is hidden evals only so φ is a homomorphism over the sigma witness.
+/// 默认 homomorphism：`φ(hidden_evals) = sum_j hidden_evals_j`，即所有 hidden evaluations 求和。
+/// domain 只包含 hidden evals，因此 `φ` 可作为 sigma witness 上的 homomorphism。
 #[derive(Clone, Debug, Default, CanonicalSerialize)]
 pub struct SumEvalHom<F>(core::marker::PhantomData<F>);
 
@@ -179,8 +189,8 @@ impl<F: Field> HomTrait for SumEvalHom<F> {
     }
 }
 
-/// Builds canonical indices and Lagrange basis cache for the given point sets (one per polynomial).
-/// Returns (canonical, lagrange_cache) where lagrange_cache[i] is Some(bases) when canonical[i] == i.
+/// 为给定 point sets（每个 polynomial 一个）构造 canonical indices 与 Lagrange basis cache。
+/// 返回 `(canonical, lagrange_cache)`；当 `canonical[i] == i` 时，`lagrange_cache[i]` 为 `Some(bases)`。
 #[allow(non_snake_case)]
 fn build_lagrange_cache<F: FftField>(
     s_per_poly: &[Vec<F>],
@@ -214,7 +224,8 @@ pub struct Srs<E: Pairing> {
     pub(crate) xi_2: E::G2Affine,
 }
 
-/// Minimal bytes for Fiat–Shamir: only first two tau powers plus G2 elements (no full `taus_1`).
+/// Fiat-Shamir transcript 使用的最小 public bytes：只写入前两个 tau powers 与 G2 elements，
+/// 不写入完整 `taus_1`。
 impl<E: Pairing> SerializeForFiatShamirTranscript for Srs<E> {
     fn serialize_compressed_for_transcript<W: std::io::Write>(
         &self,
@@ -231,36 +242,38 @@ impl<E: Pairing> SerializeForFiatShamirTranscript for Srs<E> {
     }
 }
 
-/// Type of the sigma protocol statement: (com_y_hid, C_eval, φ(y)).
+/// sigma protocol statement 的类型：`(com_y_hid, C_eval, φ(y))`。
 type ShplonkedSigmaStatement<E> =
     <shplonked_sigma::ShplonkedSigmaHom<'static, E> as HomTrait>::CodomainNormalized;
 
-/// Generalized batch opening proof per spec: π = (π_1, π_2, π_PoK).
-/// π_1 = commitment to q; π_2 = opening at x (quotient commitment and hiding compensation).
-/// C_{y^hid}, C_eval, φ(y) live in sigma_proof_statement.
+/// spec 中的 generalized batch opening proof：`π = (π_1, π_2, π_PoK)`。
+/// `π_1` 是 `q` 的 commitment；`π_2` 是在 `x` 处的 opening（quotient commitment
+/// 与 hiding compensation）。`C_{y^hid}`、`C_eval`、`φ(y)` 保存在 `sigma_proof_statement`。
 #[allow(non_snake_case)]
 #[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
 pub struct ShplonkedBatchProof<E: Pairing> {
-    /// π_1: commitment to quotient polynomial q (W in legacy naming).
+    /// `π_1`：quotient polynomial `q` 的 commitment（旧命名中为 `W`）。
     pub pi_1: E::G1Affine,
-    /// π_2: quotient commitment from PCS.Open (opening at x).
+    /// `π_2`：来自 `PCS.Open` 的 quotient commitment，即在 `x` 处打开。
     pub pi_2: (E::G1Affine, E::G1Affine),
-    /// π_PoK: sigma protocol proof (knowledge of y^hid). Statement is (com_y_hid, C_eval, φ(y)).
+    /// `π_PoK`：sigma protocol proof，证明知道 `y^hid`。statement 是
+    /// `(com_y_hid, C_eval, φ(y))`。
     pub sigma_proof: Proof<E::ScalarField, shplonked_sigma::ShplonkedSigmaHom<'static, E>>,
-    /// Sigma protocol statement (com_y_hid, C_eval, φ(y)).
+    /// sigma protocol statement：`(com_y_hid, C_eval, φ(y))`。
     pub sigma_proof_statement: ShplonkedSigmaStatement<E>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
 pub struct ShplonkedBatchProofProjective<E: Pairing> {
-    /// π_1: commitment to quotient polynomial q (W in legacy naming).
+    /// `π_1`：quotient polynomial `q` 的 commitment（旧命名中为 `W`）。
     pub pi_1: E::G1Affine,
-    /// π_2: quotient commitment from PCS.Open (opening at x).
+    /// `π_2`：来自 `PCS.Open` 的 quotient commitment，即在 `x` 处打开。
     pub pi_2: (E::G1, E::G1),
-    /// π_PoK: sigma protocol proof (knowledge of y^hid). Statement is (com_y_hid, C_eval, φ(y)).
+    /// `π_PoK`：sigma protocol proof，证明知道 `y^hid`。statement 是
+    /// `(com_y_hid, C_eval, φ(y))`。
     pub sigma_proof: Proof<E::ScalarField, shplonked_sigma::ShplonkedSigmaHom<'static, E>>,
-    /// Sigma protocol statement (com_y_hid, C_eval, φ(y)).
+    /// sigma protocol statement：`(com_y_hid, C_eval, φ(y))`。
     pub sigma_proof_statement: ShplonkedSigmaStatement<E>,
 }
 
@@ -285,39 +298,39 @@ impl<E: Pairing> From<ShplonkedBatchOpeningProjective<E>> for ShplonkedBatchOpen
     }
 }
 
-/// Batch opening: revealed evaluations plus the batch proof.
-/// Output is { y_i^rev }_i (one vector of revealed evals per polynomial).
+/// batch opening 输出：revealed evaluations 加 batch proof。
+/// 输出 `{ y_i^rev }_i`，即每个 polynomial 一个 revealed evals vector。
 #[allow(non_snake_case)]
 #[derive(Clone, Debug)]
 pub struct ShplonkedBatchOpening<E: Pairing> {
-    /// Revealed evaluations { y_i^rev }_i: for each polynomial i, the evaluations at S_i^rev.
+    /// revealed evaluations `{ y_i^rev }_i`：每个 polynomial `i` 在 `S_i^rev` 上的 evaluations。
     pub evals: Vec<Vec<E::ScalarField>>,
-    /// Batch opening proof π.
+    /// batch opening proof `π`。
     pub proof: ShplonkedBatchProof<E>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Clone, Debug)]
 pub struct ShplonkedBatchOpeningProjective<E: Pairing> {
-    /// Revealed evaluations { y_i^rev }_i: for each polynomial i, the evaluations at S_i^rev.
+    /// revealed evaluations `{ y_i^rev }_i`：每个 polynomial `i` 在 `S_i^rev` 上的 evaluations。
     pub evals: Vec<Vec<E::ScalarField>>,
-    /// Batch opening proof π.
+    /// batch opening proof `π`。
     pub proof: ShplonkedBatchProofProjective<E>,
 }
 
 impl<E: Pairing> ShplonkedBatchOpening<E> {
-    /// Returns the revealed evaluations per polynomial: { y_i^rev }_i.
+    /// 返回每个 polynomial 的 revealed evaluations：`{ y_i^rev }_i`。
     pub fn get_evals(&self) -> &[Vec<E::ScalarField>] {
         &self.evals
     }
 
-    /// Returns φ(y) (e.g. sum of all evaluations).
+    /// 返回 `φ(y)`，例如全部 evaluations 的和。
     pub fn get_phi_eval(&self) -> E::ScalarField {
         self.proof.sigma_proof_statement.1
     }
 }
 
-/// Builds a commitment key from the Shplonked SRS for use with PCS.Open (PowersOfTau basis).
+/// 从 Shplonked SRS 构造 `PCS.Open` 使用的 commitment key（PowersOfTau basis）。
 #[allow(non_snake_case)]
 fn commitment_key_from_srs<E: Pairing>(srs: &Srs<E>) -> univariate_hiding_kzg::CommitmentKey<E>
 where
@@ -341,11 +354,11 @@ where
     }
 }
 
-/// Single label for the whole batch statement so prover and verifier hash the same bytes.
+/// 整个 batch statement 使用单一 label，使 prover/verifier 哈希完全相同的 bytes。
 //const SHPLONKED_FS_STATEMENT_DST: &[u8] = b"shplonked-fs-statement-dst";
 
-/// Appends the batch-open statement to the transcript for Fiat–Shamir (Step 1b).
-/// Uses a single canonical blob so prover and verifier derive the same c and x.
+/// 将 batch-open statement 写入 Fiat-Shamir transcript（Step 1b）。
+/// 使用 canonical 顺序，使 prover/verifier 派生相同的 `c` 与 `x`。
 fn append_batch_statement_to_transcript<E: Pairing>(
     trs: &mut merlin::Transcript,
     sets: &[EvaluationSet<E::ScalarField>],
@@ -364,7 +377,8 @@ fn append_batch_statement_to_transcript<E: Pairing>(
     //trs.append_message(SHPLONKED_FS_STATEMENT_DST, &buf);
 }
 
-/// Computes g_rev = ∑_j weight_j · (∑_{i ∈ rev} L_{j,i}(x) · y_j^rev[i]) from weights, Lagrange cache, and y_rev.
+/// 根据 weights、Lagrange cache 与 `y_rev` 计算
+/// `g_rev = sum_j weight_j * (sum_{i in rev} L_{j,i}(x) * y_j^rev[i])`。
 #[allow(non_snake_case)]
 fn compute_g_rev<E: Pairing>(
     n: usize,
@@ -387,7 +401,7 @@ fn compute_g_rev<E: Pairing>(
         .sum()
 }
 
-/// Computes Z_S(x) and weights c_powers[i] * Z_{S\S_i}(x).
+/// 计算 `Z_S(x)` 以及 `weights[i] = c_powers[i] * Z_{S\S_i}(x)`。
 #[allow(non_snake_case)]
 fn compute_weights<E: Pairing>(
     z_S: &DensePolynomial<E::ScalarField>,
@@ -407,9 +421,11 @@ fn compute_weights<E: Pairing>(
     (z_S_val, weights)
 }
 
-/// Generalized batch open per spec: PCS.BatchOpen(prk, {S_i}, φ; {f_i}, {ρ_i}) → (y^rev, φ(y), π).
-/// Supports arbitrary evaluation sets S_i = S_i^rev ⊔ S_i^hid and homomorphism φ.
-/// Here S = ⋃_i S_i (spec: Z_S is the zero polynomial of S); typically S_i are disjoint.
+/// spec 中的 generalized batch open：
+/// `PCS.BatchOpen(prk, {S_i}, φ; {f_i}, {ρ_i}) -> (y^rev, φ(y), π)`。
+/// 支持任意 evaluation sets `S_i = S_i^rev ⊔ S_i^hid` 和 homomorphism `φ`。
+/// 这里 `S = union_i S_i`（spec 中 `Z_S` 是 `S` 的 zero polynomial）；通常 `S_i` 两两不相交。
+/// 该函数只构造 proof；调用方仍需把 transcript 绑定到正确的 PCS public parameters 与上层上下文。
 #[allow(non_snake_case)]
 pub fn batch_open_generalized<
     E: Pairing,
@@ -423,7 +439,7 @@ pub fn batch_open_generalized<
     srs: &Srs<E>,
     sets: &[EvaluationSet<E::ScalarField>],
     polys: &[DensePolynomial<E::ScalarField>],
-    rhos: &[E::ScalarField], // commitment randomness for each polynomial
+    rhos: &[E::ScalarField], // 每个 polynomial 的 commitment randomness。
     hom: &H,
     trs: &mut merlin::Transcript,
     rng: &mut R,
@@ -432,10 +448,11 @@ pub fn batch_open_generalized<
     assert_eq!(sets.len(), n);
     assert_eq!(rhos.len(), n);
 
-    // Step 1a: Compute { y_i }_i = (y_i^rev, y_i^hid) per polynomial, then φ(y_hid) and C_{y^hid}.
+    // Step 1a: 对每个 polynomial 计算 `{ y_i }_i = (y_i^rev, y_i^hid)`，
+    // 然后计算 `φ(y_hid)` 和 `C_{y^hid}`。
     let mut y_rev_per_poly: Vec<Vec<E::ScalarField>> = Vec::with_capacity(n);
     let mut y_hid_per_poly: Vec<Vec<E::ScalarField>> = Vec::with_capacity(n);
-    let mut evals_per_poly: Vec<Vec<E::ScalarField>> = Vec::with_capacity(n); // a bit inefficient constructing all three, but shoulnd't be an issue atm
+    let mut evals_per_poly: Vec<Vec<E::ScalarField>> = Vec::with_capacity(n); // 同时构造三份数据略低效，但当前路径影响可接受。
     for (set, poly) in sets.iter().zip(polys.iter()) {
         let s_i: Vec<_> = set.all_points().cloned().collect();
         let evals_i: Vec<_> = s_i.iter().map(|s| poly.evaluate(s)).collect();
@@ -459,28 +476,29 @@ pub fn batch_open_generalized<
         .0
         .into_affine();
 
-    // Step 1b: Add { S_i }_i, { y_i^rev }_i, φ({ y_i }_i), C_{y^hid} to transcript.
+    // Step 1b: 将 `{ S_i }_i`、`{ y_i^rev }_i`、`φ({ y_i }_i)` 和 `C_{y^hid}`
+    // 写入 transcript。
     append_batch_statement_to_transcript::<E>(trs, sets, &y_rev_per_poly, phi_y, &com_y_hid);
 
-    // Step 1c: Derive a challenge c from the Fiat-Shamir transcript.
+    // Step 1c: 从 Fiat-Shamir transcript 派生 challenge `c`。
     let c: E::ScalarField = trs.challenge_scalar();
     let c_powers = powers(c, n);
 
-    // Step 2a: Compute q(X) = ∑_{i=1}^n c^{i-1} (f_i(X) − f̃_i(X)) / Z_{S_i}(X).
-    // All evaluation sets S_i must be nonempty, for convenience.
+    // Step 2a: 计算 `q(X) = sum_{i=1}^n c^{i-1} (f_i(X) - f_tilde_i(X)) / Z_{S_i}(X)`。
+    // 为简化实现，所有 evaluation sets `S_i` 必须非空。
     for set in sets.iter() {
         assert!(!set.is_empty(), "all evaluation sets S_i must be nonempty");
     }
     let s_union = union_of_evaluation_sets(sets);
     let z_S = zero_poly_S(&s_union);
-    // One Vec per set (rev ∥ hid) so we have &[F] for from_roots, tilde_f_i_poly, etc.
-    // Same point data as in `sets`, just materialized as contiguous slices for convenience.
+    // 每个 set 一个 Vec（`rev || hid`），便于 `from_roots`、`tilde_f_i_poly` 等 helper 接收 `&[F]`。
+    // 数据与 `sets` 相同，只是物化为连续 slice。
     let S_is: Vec<Vec<E::ScalarField>> = sets
         .iter()
         .map(|set| set.all_points().cloned().collect())
         .collect();
 
-    // Canonical index per polynomial and Lagrange basis cache (one batch inversion for all denominators).
+    // 为每个 polynomial 建立 canonical index 与 Lagrange basis cache，并对全部 denominators 做一次 batch inversion。
     let (canonical, lagrange_cache) = build_lagrange_cache(&S_is);
 
     let tilde_f_is: Vec<DensePolynomial<E::ScalarField>> = (0..n)
@@ -504,7 +522,7 @@ pub fn batch_open_generalized<
         let z = if canonical[i] == i {
             vanishing_poly::from_roots(&S_is[i])
         } else {
-            z_S_is[canonical[i]].clone() // TODO: might not be necessary, just use canonical[..] again
+            z_S_is[canonical[i]].clone() // TODO: 这里可能不必 clone，可再次使用 `canonical[..]`。
         };
         z_S_is.push(z);
     }
@@ -520,10 +538,10 @@ pub fn batch_open_generalized<
         q_poly += &(q_i * c_powers[i]);
     }
 
-    // Step 2b: Sample commitment randomness rho_q.
+    // Step 2b: 采样 commitment randomness `rho_q`。
     let rho_q = sample_field_element(rng);
 
-    // Step 2c: Compute π_1 (commitment to q uses full SRS; q can have larger degree than h).
+    // Step 2c: 计算 `π_1`。`q` 的 commitment 使用完整 SRS，因为 `q` 的 degree 可能大于 `h`。
     let hom_commit_q = univariate_hiding_kzg::CommitmentHomomorphism::<E> {
         msm_basis: &srs.taus_1,
         xi_1: srs.xi_1,
@@ -537,24 +555,25 @@ pub fn batch_open_generalized<
         .0
         .into_affine();
 
-    // Step 2d: Add π_1 to the Fiat-Shamir transcript.
+    // Step 2d: 将 `π_1` 写入 Fiat-Shamir transcript。
     trs.append_point(&pi_1);
 
-    // Step 3: Derive a challenge x from the Fiat-Shamir transcript.
+    // Step 3: 从 Fiat-Shamir transcript 派生 challenge `x`。
     let x: E::ScalarField = trs.challenge_scalar();
 
-    // Step 4a: Sample commitment randomness ρ_eval.
+    // Step 4a: 采样 commitment randomness `rho_eval`。
     let rho_eval = sample_field_element(rng);
 
-    // Step 4b: Compute all weights c^{i-1} Z_{S\S_i}(x), then g
+    // Step 4b: 计算所有 `c^{i-1} Z_{S\S_i}(x)` weights，然后计算 `g`。
     let (z_S_val, weights) = compute_weights::<E>(&z_S, &S_is, x, &c_powers);
 
     let g_at_x: E::ScalarField = (0..n)
         .map(|i| weights[i] * tilde_f_is[i].evaluate(&x))
         .sum();
 
-    // Step 4c: C_eval = g·τ_0 + ρ_eval·ξ_1 where g = ∑_j weight_j·f̃_j(x) (all evals, rev + hid).
-    // Compute Lagrange-at-x for hidden indices (for sigma) and for revealed (for g_rev).
+    // Step 4c: `C_eval = g*tau_0 + rho_eval*xi_1`，其中
+    // `g = sum_j weight_j*f_tilde_j(x)` 覆盖所有 evals（rev + hid）。
+    // 为 hidden indices 计算 Lagrange-at-x（供 sigma 使用），并为 revealed 部分计算 `g_rev`。
     let lagrange_at_x_hid: Vec<Vec<E::ScalarField>> = (0..n)
         .map(|j| {
             let bases = lagrange_cache[canonical[j]].as_ref().unwrap();
@@ -601,7 +620,7 @@ pub fn batch_open_generalized<
         .expect("eval_point_commit_hom.apply")
         .0;
 
-    // Step 5a: f = ∑_i c^{i-1} Z_{S\S_i}(x) f_i − Z_S(x) q − g.
+    // Step 5a: `f = sum_i c^{i-1} Z_{S\S_i}(x) f_i - Z_S(x) q - g`。
     let mut f_poly = DensePolynomial::zero();
     for i in 0..n {
         f_poly += &(&f_is[i] * weights[i]);
@@ -609,7 +628,7 @@ pub fn batch_open_generalized<
     f_poly -= &(&q_poly * z_S_val);
     f_poly -= &DensePolynomial::from_coefficients_vec(vec![g_at_x]);
 
-    // Step 5b: ρ = ∑_i c^{i-1} Z_{S\S_i}(x) ρ_i − Z_S(x) ρ_q − ρ_eval.
+    // Step 5b: `rho = sum_i c^{i-1} Z_{S\S_i}(x) rho_i - Z_S(x) rho_q - rho_eval`。
     let mut rho = E::ScalarField::zero();
     for i in 0..n {
         rho += weights[i] * rhos[i];
@@ -617,7 +636,7 @@ pub fn batch_open_generalized<
     rho -= z_S_val * rho_q;
     rho -= rho_eval;
 
-    // Step 5c: π₂ ← PCS.Open(prk, f, x; ρ). Opening is at (x, 0) since f(x) = 0.
+    // Step 5c: `π_2 <- PCS.Open(prk, f, x; rho)`。由于 `f(x) = 0`，opening 点为 `(x, 0)`。
     let ck = commitment_key_from_srs::<E>(srs);
     let s = sample_field_element(rng);
     let opening = univariate_hiding_kzg::CommitmentHomomorphism::<E>::open(
@@ -630,7 +649,8 @@ pub fn batch_open_generalized<
         0,
     );
 
-    // Step 5d: sigma proof proves (com_y_hid, C_eval_hid) with C_eval_hid = g_hid·τ_0 + ρ·ξ_1.
+    // Step 5d: sigma proof 证明 `(com_y_hid, C_eval_hid)`，
+    // 其中 `C_eval_hid = g_hid*tau_0 + rho*xi_1`。
     let witness = ShplonkedSigmaWitness {
         C_y_hid_randomness: c_y_hid_randomness,
         hidden_evals: y_hid_per_poly.clone(),
@@ -641,7 +661,8 @@ pub fn batch_open_generalized<
         hom2: eval_point_commit_hom,
         _group: std::marker::PhantomData,
     };
-    // Use the caller's homomorphism φ so the sigma proof proves φ(y_hid) = phi_y (not just sum).
+    // 使用调用方提供的 homomorphism `φ`，使 sigma proof 证明 `φ(y_hid) = phi_y`，
+    // 而不是仅证明求和关系。
     let sum_hom = shplonked_sigma::EvalHomLifted::<E::ScalarField, H> { hom: hom.clone() };
     let full_hom = shplonked_sigma::ShplonkedSigmaHomWithEval::<E, H> {
         hom1: com_y_eval_hom,
@@ -660,7 +681,7 @@ pub fn batch_open_generalized<
     let sigma_proof =
         sigma_protocol_proof.change_lifetime::<shplonked_sigma::ShplonkedSigmaHom<'static, E>>();
 
-    // π_2 from PCS.Open: pi_2 = quotient commitment, pi_2_extra = hiding compensation.
+    // `π_2` 来自 `PCS.Open`：`pi_2` 是 quotient commitment，`pi_2_extra` 是 hiding compensation。
 
     let proof = ShplonkedBatchProofProjective {
         pi_1,
@@ -674,9 +695,10 @@ pub fn batch_open_generalized<
     }
 }
 
-/// Generalized batch verify per spec: PCS.BatchVerify(vk, {S_i}, φ, {C_i}; { y_i^rev }_i, φ(y), π) → {0,1}.
-/// Commitments C_i may be given as MSM representations (they are expanded into the equation).
-/// TODO: Isn't this method already part of the trait?
+/// spec 中的 generalized batch verify：
+/// `PCS.BatchVerify(vk, {S_i}, φ, {C_i}; { y_i^rev }_i, φ(y), π) -> {0,1}`。
+/// commitments `C_i` 可用 MSM 表示传入，verify 时会展开进同一个 equation。
+/// TODO: 该方法可能应该直接进入 trait。
 #[allow(non_snake_case)]
 pub fn batch_verify_generalized<
     E: Pairing,
@@ -713,7 +735,8 @@ pub fn batch_verify_generalized<
     Ok(())
 }
 
-/// Returns (g1_terms, g2_terms) for the pairing check so callers can merge with other checks if needed.
+/// 返回 pairing check 需要的 `(g1_terms, g2_terms)`，便于调用方与其他 pairing checks 合并。
+/// 该函数只生成当前 proof 的局部 pairing 输入，不会自动验证上层 transcript 或 session 一致性。
 #[allow(non_snake_case)]
 pub fn batch_pairing_for_verify_generalized<
     E: Pairing,
@@ -782,8 +805,8 @@ pub fn batch_pairing_for_verify_generalized<
         anyhow::ensure!(!set.is_empty(), "all evaluation sets S_i must be nonempty");
     }
 
-    // Validate proof's hidden_evals dimensions against sets before using h for SRS indexing.
-    // A malicious proof could otherwise set huge hidden_evals and cause srs.taus_1[..h] to panic.
+    // 使用 `h` 做 SRS indexing 前，先用 `sets` 验证 proof 中 `hidden_evals` 的维度。
+    // 否则恶意 proof 可设置巨大的 hidden_evals，导致 `srs.taus_1[..h]` panic。
     let expected_h: usize = sets.iter().map(|s| s.hid.len()).sum();
     anyhow::ensure!(
         sigma_proof.z.hidden_evals.len() == n,
@@ -840,7 +863,7 @@ pub fn batch_pairing_for_verify_generalized<
         .map(|v: &Vec<E::ScalarField>| v.len())
         .sum();
     let com_y_hom = shplonked_sigma::com_y_hom(&srs.taus_1[..h], srs.xi_1);
-    // One weight per polynomial. Lagrange at x: evaluate cached basis polys at x (Horner).
+    // 每个 polynomial 一个 weight。Lagrange at x 通过 cached basis polynomials 计算（Horner）。
     let (canonical, lagrange_cache) = build_lagrange_cache(&s_per_poly);
     let lagrange_at_x: Vec<Vec<E::ScalarField>> = (0..n)
         .map(|j| {
@@ -863,7 +886,7 @@ pub fn batch_pairing_for_verify_generalized<
         hom2: eval_point_commit_hom,
         _group: std::marker::PhantomData,
     };
-    // Use the same φ as the prover so the Fiat–Shamir challenge c_sigma matches.
+    // 使用与 prover 相同的 `φ`，确保 Fiat-Shamir challenge `c_sigma` 匹配。
     let sum_hom = shplonked_sigma::EvalHomLifted::<E::ScalarField, H> { hom: hom.clone() };
     let full_hom = shplonked_sigma::ShplonkedSigmaHomWithEval::<E, H> {
         hom1: first_tuple_hom,
@@ -905,15 +928,17 @@ pub fn batch_pairing_for_verify_generalized<
         c_sigma,
     )?;
     let hom1_merged = msm::merge_msm_inputs(&hom1_msm_terms, rng)?;
-    // C_eval = C_eval_hid + g_rev·τ_0 for the batch pairing check.
+    // batch pairing check 使用 `C_eval = C_eval_hid + g_rev*tau_0`。
     let c_eval = (c_eval_hid.into_group() + srs.taus_1[0].into_group() * g_rev_at_x).into_affine();
     #[cfg(feature = "range_proof_timing_multivariate")]
     print_cumulative("hom1_msm_terms + hom1_merged + c_eval", start.elapsed());
 
     #[cfg(feature = "range_proof_timing_multivariate")]
     let start = Instant::now();
-    // Spec Step 4: deferred G₁ MSM from π_PoK; Step 5a: C_f = ∑_i c^{i-1} Z_{S\S_i}(x)·C_i − Z_S(x)·π_1 − C_eval + c^n·C_PoK.
-    // Compute C_f as one MSM: merged_minus_pi1 (scale 1) + (-c_eval) (scale 1) + hom1_merged (scale c^n).
+    // Spec Step 4: 来自 `π_PoK` 的 deferred G1 MSM；Step 5a:
+    // `C_f = sum_i c^{i-1} Z_{S\S_i}(x)*C_i - Z_S(x)*pi_1 - C_eval + c^n*C_PoK`。
+    // 将 `C_f` 合成一个 MSM：`merged_minus_pi1`（scale 1）、
+    // `-c_eval`（scale 1）和 `hom1_merged`（scale `c^n`）。
     let c_n = (0..n).fold(E::ScalarField::ONE, |acc, _| acc * c);
     let msm_minus_c_eval =
         MsmInput::new(vec![c_eval], vec![-E::ScalarField::ONE]).expect("MSM -c_eval");
@@ -927,10 +952,10 @@ pub fn batch_pairing_for_verify_generalized<
     #[cfg(feature = "range_proof_timing_multivariate")]
     print_cumulative("C_f (single merged MSM)", start.elapsed());
 
-    // Step 5b: PCS.Verify(vk, x, C_f, 0, π_2) — opening at (x, 0).
+    // Step 5b: `PCS.Verify(vk, x, C_f, 0, π_2)`，也就是在 `(x, 0)` 处验证 opening。
     #[cfg(feature = "range_proof_timing_multivariate")]
     let start = Instant::now();
-    let g1_terms = E::G1::normalize_batch(&[C_f, -pi_2_W_prime.into_group(), -pi_2_Y.into_group()]); // TODO: by getting rid of the signs, we might need only one normalization here?
+    let g1_terms = E::G1::normalize_batch(&[C_f, -pi_2_W_prime.into_group(), -pi_2_Y.into_group()]); // TODO: 若消除符号处理，可能只需一次 normalization。
     let g2_terms = vec![
         srs.g_2,
         (srs.tau_2.into_group() - srs.g_2.into_group() * x).into_affine(),
@@ -942,14 +967,14 @@ pub fn batch_pairing_for_verify_generalized<
 }
 
 // ---------------------------------------------------------------------------
-// PolynomialCommitmentScheme trait implementation (univariate, single point)
+// `PolynomialCommitmentScheme` trait 实现（univariate, single point）
 // ---------------------------------------------------------------------------
 
-/// Commitment to a single univariate polynomial (one G1 element).
+/// 单个 univariate polynomial 的 commitment（一个 G1 element）。
 #[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
 pub struct ShplonkedCommitment<E: Pairing>(pub E::G1);
 
-/// Verifier input: MSM representation so it can be merged into one big MSM in verify.
+/// verifier 输入：MSM representation，便于 verify 时合并进一个大 MSM。
 pub type ShplonkedVerifierCommitment<E> =
     MsmInput<<E as Pairing>::G1Affine, <E as Pairing>::ScalarField>;
 
@@ -971,14 +996,15 @@ where
     type OpeningProofProjective = ShplonkedBatchProofProjective<E>;
     type Polynomial = DensePolynomial<E::ScalarField>;
     type VerificationKey = Srs<E>;
-    // This is not ideal, but we need some of the SRS in order to verify the sigma protocol proof.
+    // 这不理想，但验证 sigma protocol proof 需要使用 SRS 的一部分。
     type WitnessField = E::ScalarField;
 
     fn setup<R: rand_core::RngCore + rand_core::CryptoRng>(
         degree_bounds: Vec<usize>,
         rng: &mut R,
     ) -> (Self::CommitmentKey, Self::VerificationKey) {
-        // Need at least 5 tau powers: π_2 uses [1]_1,[τ]_1; commitments to q and quotient need degree+1 (e.g. degree 4 → 5).
+        // 至少需要 5 个 tau powers：`π_2` 使用 `[1]_1`、`[tau]_1`；
+        // `q` 与 quotient 的 commitments 需要 `degree+1`（例如 degree 4 -> 5）。
         let m = degree_bounds
             .iter()
             .map(|&d| d + 1)
@@ -1159,7 +1185,7 @@ mod tests {
     use ark_poly::Polynomial;
     use rand_core::OsRng;
 
-    /// Minimal batch open/verify: two polynomials, one or two hidden points per set.
+    /// 最小 batch open/verify：两个 polynomials，每个 set 含一个或两个 hidden points。
     #[test]
     fn test_batch_open_verify_generalized_single_point_per_poly() {
         let mut rng = OsRng;
@@ -1176,7 +1202,7 @@ mod tests {
                 sample_field_element(&mut rng),
             ]),
         ];
-        // First set: single point; second set: two points (so we don't only test singleton sets)
+        // 第一个 set 是单点；第二个 set 是两个点，避免只覆盖 singleton sets。
         let p0 = sample_field_element(&mut rng);
         let p10 = sample_field_element(&mut rng);
         let p11 = sample_field_element(&mut rng);
@@ -1235,14 +1261,14 @@ mod tests {
         assert!(ok.is_ok(), "batch verify: {:?}", ok.err());
     }
 
-    /// General batch open/verify test: more polynomials, multiple hidden points per set,
-    /// and varying set sizes (all hidden points).
+    /// 通用 batch open/verify 测试：更多 polynomials、每个 set 多个 hidden points，
+    /// 且 set size 不同（全部为 hidden points）。
     #[test]
     fn test_batch_open_verify_generalized_multi_point_per_poly() {
         let mut rng = OsRng;
         let (srs, _vk) = Shplonked::<Bn254>::setup(vec![8, 8, 8, 8], &mut rng);
 
-        // Four polynomials with different degrees
+        // 四个 degree 不同的 polynomials。
         let polys: Vec<DensePolynomial<Fr>> = vec![
             DensePolynomial::from_coefficients_vec(vec![
                 sample_field_element(&mut rng),
@@ -1265,7 +1291,7 @@ mod tests {
             ]),
         ];
 
-        // Evaluation sets: all hidden, but with 1, 2, 3, and 2 points per poly respectively
+        // evaluation sets 全部为 hidden，但每个 polynomial 分别有 1、2、3、2 个 points。
         let sets: Vec<EvaluationSet<Fr>> = vec![
             EvaluationSet {
                 rev: vec![],
@@ -1313,7 +1339,7 @@ mod tests {
 
         assert!(opening.get_evals().iter().all(|v| v.is_empty()));
 
-        // SumEvalHom: φ(y) = sum of all hidden evals
+        // `SumEvalHom`: `φ(y)` 等于所有 hidden evals 的和。
         let expected_phi_y: Fr = sets
             .iter()
             .zip(polys.iter())
@@ -1350,7 +1376,7 @@ mod tests {
         assert!(ok.is_ok(), "batch verify: {:?}", ok.err());
     }
 
-    /// Batch open/verify with mixed revealed and hidden evaluation sets (C_eval uses all evals).
+    /// mixed revealed/hidden evaluation sets 的 batch open/verify；`C_eval` 使用全部 evals。
     #[test]
     fn test_batch_open_verify_generalized_mixed_rev_hid() {
         let mut rng = OsRng;

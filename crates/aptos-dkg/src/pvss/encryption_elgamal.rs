@@ -1,8 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-/// Implements public parameters $(h, g) \in G$ for an ElGamal encryption scheme where $h$
-/// is the message base and $g$ is the PK base.
+/// 为 ElGamal encryption scheme 实现 public parameters $(h, g) \in G$。
+/// 其中 `h` 是 message base，`g` 是 public key base；调用方必须保证这些 bases 与 PVSS
+/// transcript、ciphertext 和 player encryption key 目录属于同一协议实例。
 macro_rules! encryption_elgamal_pp_impl {
     ($GT_PROJ_NUM_BYTES:ident, $gt_proj_from_bytes:ident, $GTProjective:ident) => {
         use aptos_crypto::{
@@ -13,23 +14,23 @@ macro_rules! encryption_elgamal_pp_impl {
         use blstrs::$GTProjective;
 
         //
-        // Constants
+        // 常量。
         //
 
-        /// The length in bytes of the public params struct.
+        /// public params struct 的字节长度。
         pub const PUBLIC_PARAMS_NUM_BYTES: usize = $GT_PROJ_NUM_BYTES * 2;
 
         //
-        // Structs
+        // 类型。
         //
 
-        /// The public parameters used in the encryption scheme.
+        /// encryption scheme 使用的 public parameters。
         #[derive(DeserializeKey, PartialEq, Clone, SerializeKey, Eq, Debug)]
         pub struct PublicParameters {
-            /// A group element $g \in G$, where $G$ is $G_1$, $G_2$ or $G_T$ used to exponentiate
-            /// both the (1) ciphertext randomness and the (2) the DSK when computing its EK.
+            /// group element $g \in G$，其中 $G$ 可以是 $G_1$、$G_2$ 或 $G_T$。
+            /// 它用于指数化 ciphertext randomness，也用于计算 EK 时指数化 DSK。
             g: $GTProjective,
-            /// A group element $h \in G$ that is raised to the encrypted message
+            /// group element $h \in G$，用于承载被加密 message 的指数。
             h: $GTProjective,
         }
 
@@ -41,10 +42,10 @@ macro_rules! encryption_elgamal_pp_impl {
             pub fn to_bytes(&self) -> [u8; 2 * $GT_PROJ_NUM_BYTES] {
                 let mut bytes = [0u8; 2 * $GT_PROJ_NUM_BYTES];
 
-                // Copy bytes from g.to_compressed() into the first half of the bytes array.
+                // 将 `g.to_compressed()` 写入字节数组前半段。
                 bytes[..$GT_PROJ_NUM_BYTES].copy_from_slice(&self.g.to_compressed());
 
-                // Copy bytes from h.to_compressed() into the second half of the bytes array.
+                // 将 `h.to_compressed()` 写入字节数组后半段。
                 bytes[$GT_PROJ_NUM_BYTES..].copy_from_slice(&self.h.to_compressed());
 
                 bytes
@@ -85,5 +86,5 @@ pub mod g1 {
 }
 
 pub mod g2 {
-    // Not needed, for now
+    // 当前不需要 G2 版本。
 }

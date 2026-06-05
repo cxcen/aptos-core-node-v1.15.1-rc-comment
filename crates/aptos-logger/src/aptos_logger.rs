@@ -3,8 +3,7 @@
 
 #![allow(unexpected_cfgs)]
 
-//! Implementation of writing logs to both local printers (e.g. stdout) and remote loggers
-//! (e.g. Logstash)
+//! 将日志写入本地输出器（例如 stdout）和远端 logger（例如 Logstash）的实现。
 
 use crate::{
     counters::{
@@ -40,13 +39,13 @@ use tokio::time;
 const RUST_LOG: &str = "RUST_LOG";
 pub const RUST_LOG_TELEMETRY: &str = "RUST_LOG_TELEMETRY";
 const RUST_LOG_FORMAT: &str = "RUST_LOG_FORMAT";
-/// Default size of log write channel, if the channel is full, logs will be dropped
+/// 日志写入通道的默认大小；通道满时会丢弃日志。
 pub const CHANNEL_SIZE: usize = 10000;
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const FILTER_REFRESH_INTERVAL: Duration =
     Duration::from_secs(5 /* minutes */ * 60 /* seconds */);
 
-/// Note: To disable length limits, set `RUST_LOG_FIELD_MAX_LEN` to -1.
+/// 注意：如需关闭长度限制，将 `RUST_LOG_FIELD_MAX_LEN` 设置为 -1。
 const RUST_LOG_FIELD_MAX_LEN_ENV_VAR: &str = "RUST_LOG_FIELD_MAX_LEN";
 static RUST_LOG_FIELD_MAX_LEN: Lazy<usize> = Lazy::new(|| {
     env::var(RUST_LOG_FIELD_MAX_LEN_ENV_VAR)
@@ -105,13 +104,12 @@ enum LogFormat {
     Text,
 }
 
-/// A single log entry emitted by a logging macro with associated metadata
+/// 日志宏输出的单条日志记录，包含关联元数据。
 #[derive(Debug)]
 pub struct LogEntry {
     metadata: Metadata,
     thread_name: Option<String>,
-    /// The program backtrace taken when the event occurred. Backtraces
-    /// are only supported for errors and must be configured.
+    /// 事件发生时采集的程序 backtrace。只有错误日志支持 backtrace，且必须显式配置。
     backtrace: Option<String>,
     hostname: Option<&'static str>,
     namespace: Option<&'static str>,
@@ -122,8 +120,8 @@ pub struct LogEntry {
     chain_id: Option<u8>,
 }
 
-// implement custom serializer for LogEntry since we want to promote the `metadata.level` field into a top-level `level` field
-// and prefix the remaining metadata attributes as `source.<metadata_field>` which can't be expressed with serde macros alone.
+// 为 LogEntry 实现自定义 serializer，因为需要把 `metadata.level` 提升为顶层 `level` 字段，
+// 并把其余 metadata 属性作为 `source.<metadata_field>` 前缀字段输出，单靠 serde 宏无法表达。
 impl Serialize for LogEntry {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -175,24 +173,24 @@ impl LogEntry {
                     },
                     Value::Serde(s) => match serde_json::to_value(s) {
                         Ok(value) => {
-                            // Check if the serialized JSON string is too long
+                            // 检查序列化后的 JSON 字符串是否过长。
                             let json_string = match serde_json::to_string(&value) {
                                 Ok(s) => s,
-                                Err(_) => return, // Skip if we can't serialize
+                                Err(_) => return, // 无法序列化时跳过该字段。
                             };
-                            // Only truncate if the string representation exceeds the limit
+                            // 只有字符串表示超过限制时才截断。
                             if json_string.len() > *RUST_LOG_FIELD_MAX_LEN {
-                                // Convert to truncated string to prevent excessive log size
+                                // 转成截断字符串，避免日志体积过大。
                                 serde_json::Value::String(
                                     TruncatedLogString::from(json_string).into(),
                                 )
                             } else {
-                                // Keep original value to preserve JSON types (numbers, booleans, etc.)
+                                // 保留原始值，维持 JSON 类型（数字、布尔值等）。
                                 value
                             }
                         },
                         Err(e) => {
-                            // Log and skip the value that can't be serialized
+                            // 记录无法序列化的字段并跳过。
                             eprintln!("error serializing structured log: {} for key {:?}", e, key);
                             return;
                         },
@@ -309,7 +307,7 @@ impl LogEntry {
     }
 }
 
-/// A builder for a `AptosData`, configures what, where, and how to write logs.
+/// `AptosData` builder，用于配置写入哪些日志、写到哪里以及如何写入。
 pub struct AptosDataBuilder {
     channel_size: usize,
     tokio_console_port: Option<u16>,
@@ -505,11 +503,11 @@ impl AptosDataBuilder {
     }
 }
 
-/// A combination of `Filter`s to control where logs are written
+/// 控制日志写入位置的一组 `Filter`。
 pub struct FilterTuple {
-    /// The local printer `Filter` to control what is logged in text output
+    /// 本地输出器 `Filter`，控制哪些日志写入文本输出。
     local_filter: Filter,
-    /// The logging `Filter` to control what is sent to telemetry service
+    /// 遥测 `Filter`，控制哪些日志发送到 telemetry service。
     telemetry_filter: Filter,
 }
 
@@ -539,14 +537,14 @@ impl AptosData {
     }
 
     pub fn init_for_testing() {
-        // Create the Aptos Data Builder
+        // 创建 Aptos Data builder。
         let mut builder = Self::builder();
         builder
             .is_async(false)
             .enable_backtrace()
             .printer(Box::new(StdoutWriter::new()));
 
-        // If RUST_LOG wasn't specified, default to Debug logging
+        // 未指定 `RUST_LOG` 时，默认启用 Debug 日志。
         if env::var(RUST_LOG).is_err() {
             builder.level(Level::Debug);
         }
@@ -621,8 +619,7 @@ enum LoggerServiceEvent {
     Flush(sync::mpsc::SyncSender<()>),
 }
 
-/// A service for running a log listener, that will continually export logs through a local printer
-/// or to a `AptosData` for external logging.
+/// 运行日志监听器的服务，持续把日志导出到本地输出器或外部 logging 管道。
 struct LoggerService {
     receiver: sync::mpsc::Receiver<LoggerServiceEvent>,
     printer: Option<Box<dyn Writer>>,
@@ -672,7 +669,7 @@ impl LoggerService {
                     }
                 },
                 LoggerServiceEvent::Flush(sender) => {
-                    // Flush is only done on TelemetryLogWriter
+                    // 刷新只作用于 TelemetryLogWriter。
                     if let Some(writer) = &mut telemetry_writer {
                         if self.facade.enable_telemetry_flush {
                             match writer.flush() {
@@ -700,16 +697,16 @@ impl LoggerService {
     }
 }
 
-/// A trait encapsulating the operations required for writing logs.
+/// 封装日志写入所需操作的 trait。
 pub trait Writer: Send + Sync {
-    /// Write the log.
+    /// 写入日志。
     fn write(&self, log: String);
 
-    /// Write the log in an async task.
+    /// 在异步 logger 服务中写入日志。
     fn write_buferred(&mut self, log: String);
 }
 
-/// A struct for writing logs to stdout
+/// 将日志写入 stdout 的 writer。
 struct StdoutWriter {
     buffer: std::io::BufWriter<Stdout>,
 }
@@ -721,7 +718,7 @@ impl StdoutWriter {
     }
 }
 impl Writer for StdoutWriter {
-    /// Write log to stdout
+    /// 将日志写入 stdout。
     fn write(&self, log: String) {
         println!("{}", log);
     }
@@ -733,7 +730,7 @@ impl Writer for StdoutWriter {
     }
 }
 
-/// A struct for writing logs to a file
+/// 将日志写入文件的 writer。
 pub struct FileWriter {
     log_file: RwLock<std::fs::File>,
 }
@@ -752,7 +749,7 @@ impl FileWriter {
 }
 
 impl Writer for FileWriter {
-    /// Write to file
+    /// 写入文件。
     fn write(&self, log: String) {
         if let Err(err) = writeln!(self.log_file.write(), "{}", log) {
             eprintln!("Unable to write to log file: {}", err);
@@ -764,9 +761,9 @@ impl Writer for FileWriter {
     }
 }
 
-/// Converts a record into a string representation:
+/// 将记录转换为文本表示：
 /// UNIX_TIMESTAMP LOG_LEVEL [thread_name] FILE:LINE MESSAGE JSON_DATA
-/// Example:
+/// 示例：
 /// 2020-03-07 05:03:03 INFO [thread_name] common/aptos-logger/src/lib.rs:261 Hello { "world": true }
 fn text_format(entry: &LogEntry) -> Result<String, fmt::Error> {
     use std::fmt::Write;
@@ -796,21 +793,21 @@ fn text_format(entry: &LogEntry) -> Result<String, fmt::Error> {
     Ok(w)
 }
 
-// converts a record into json format
+// 将记录转换为 JSON 格式。
 fn json_format(entry: &LogEntry) -> Result<String, fmt::Error> {
     match serde_json::to_string(&entry) {
         Ok(s) => Ok(s),
         Err(_) => {
-            // TODO: Improve the error handling here. Currently we're just increasing some misleadingly-named metric and dropping any context on why this could not be deserialized.
+            // TODO: 改进这里的错误处理。目前只递增一个名称不够准确的指标，
+            // 并丢失了无法反序列化原因的上下文。
             STRUCT_LOG_PARSE_ERROR_COUNT.inc();
             Err(fmt::Error)
         },
     }
 }
 
-/// Periodically rebuilds the filter and replaces the current logger filter.
-/// This is useful for dynamically changing log levels at runtime via existing
-/// environment variables such as `RUST_LOG_TELEMETRY`.
+/// 周期性重建 filter 并替换当前 logger filter。
+/// 这可通过 `RUST_LOG_TELEMETRY` 等现有环境变量在运行时动态调整日志级别。
 pub struct LoggerFilterUpdater {
     logger: Arc<AptosData>,
     logger_builder: AptosDataBuilder,
@@ -834,7 +831,7 @@ impl LoggerFilterUpdater {
     }
 
     fn update_filter(&self) {
-        // TODO: check for change to env var before rebuilding filter.
+        // TODO: 重建 filter 前检查环境变量是否真的发生变化。
         let filter = self.logger_builder.build_filter();
         self.logger.set_filter(filter);
     }
@@ -949,13 +946,13 @@ mod tests {
         receiver
     }
 
-    // TODO: Find a better mechanism for testing that allows setting the logger not globally
+    // TODO: 寻找更好的测试机制，允许非全局地设置 logger。
     #[test]
     fn basic() {
         let receiver = set_test_logger();
         let number = 12345;
 
-        // Send an info log
+        // 发送一条 info 日志。
         let before = Utc::now();
         let mut line_num = line!();
         info!(
@@ -973,7 +970,7 @@ mod tests {
 
         let mut entry = receiver.recv().unwrap();
 
-        // Ensure standard fields are filled
+        // 确保标准字段已填充。
         assert_eq!(entry.metadata.level(), Level::Info);
         assert_eq!(
             entry.metadata.target(),
@@ -982,8 +979,8 @@ mod tests {
         assert_eq!(entry.message.as_deref(), Some("This is a log"));
         assert!(entry.backtrace.is_none());
 
-        // Ensure json formatter works
-        // hardcoding a timestamp and hostname to make the tests deterministic and not depend on environment
+        // 确保 JSON formatter 可用。
+        // 固定 timestamp 和 hostname，让测试具备确定性且不依赖环境。
         let original_timestamp = entry.timestamp;
         entry.timestamp = String::from("2022-07-24T23:42:29.540278Z");
         entry.hostname = Some("test-host");
@@ -996,12 +993,12 @@ mod tests {
 
         entry.timestamp = original_timestamp;
 
-        // Log time should be the time the structured log entry was created
+        // 日志时间应当是结构化日志记录创建的时间。
         let timestamp = DateTime::parse_from_rfc3339(&entry.timestamp).unwrap();
         let timestamp: DateTime<Utc> = DateTime::from(timestamp);
         assert!(before <= timestamp && timestamp <= after);
 
-        // Ensure data stored is the right type
+        // 确保存储的数据类型正确。
         assert_eq!(
             entry.data.get(&Key::new("foo")).and_then(JsonValue::as_u64),
             Some(5)
@@ -1032,13 +1029,13 @@ mod tests {
             Some("name"),
         );
 
-        // Test error logs contain backtraces
+        // 测试 error 日志包含 backtrace。
         error!("This is an error log");
         let entry = receiver.recv().unwrap();
         assert!(entry.backtrace.is_some());
 
-        // Test all log levels work properly
-        // Tracing should be skipped because the Logger was setup to skip Tracing events
+        // 测试所有日志级别都能正常工作。
+        // 这里的 Logger 配置为跳过 Tracing 事件，因此应跳过 tracing。
         trace!("trace");
         debug!("debug");
         info!("info");
@@ -1052,7 +1049,7 @@ mod tests {
             assert_eq!(entry.metadata.level(), *level);
         }
 
-        // Verify that the thread name is properly included
+        // 验证线程名已正确包含。
         let handler = thread::Builder::new()
             .name("named thread".into())
             .spawn(|| info!("thread"))
@@ -1062,7 +1059,7 @@ mod tests {
         let entry = receiver.recv().unwrap();
         assert_eq!(entry.thread_name.as_deref(), Some("named thread"));
 
-        // Test Debug and Display inputs
+        // 测试 Debug 和 Display 输入。
         let debug_struct = DebugStruct {};
         let display_struct = DisplayStruct {};
 
@@ -1168,7 +1165,7 @@ mod tests {
             .telemetry_filter
             .enabled(debug_metadata));
 
-        // TODO: Audit that the environment access only happens in single-threaded code.
+        // TODO: 审计环境变量访问是否只发生在单线程代码中。
         unsafe {
             std::env::set_var(RUST_LOG_TELEMETRY, "debug");
         }
@@ -1182,7 +1179,7 @@ mod tests {
             .telemetry_filter
             .enabled(debug_metadata));
 
-        // TODO: Audit that the environment access only happens in single-threaded code.
+        // TODO: 审计环境变量访问是否只发生在单线程代码中。
         unsafe {
             std::env::set_var(RUST_LOG_TELEMETRY, "debug;hyper=off"); // log values should be separated by commas not semicolons.
         }
@@ -1194,7 +1191,7 @@ mod tests {
             .telemetry_filter
             .enabled(debug_metadata));
 
-        // TODO: Audit that the environment access only happens in single-threaded code.
+        // TODO: 审计环境变量访问是否只发生在单线程代码中。
         unsafe {
             std::env::set_var(RUST_LOG_TELEMETRY, "debug,hyper=off"); // log values should be separated by commas not semicolons.
         }

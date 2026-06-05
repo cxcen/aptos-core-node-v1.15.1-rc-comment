@@ -9,10 +9,9 @@ use aptos_types::account_address::AccountAddress;
 use clap::{Parser, Subcommand};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Construction commands
+/// Construction 命令。
 ///
-/// At a high level, this provides the full E2E commands provided by the construction API for
-/// Rosetta.  This can be used for testing to ensure everything works properly
+/// 提供 Rosetta construction API 的端到端客户端命令，用于诊断和验证构造流程。
 #[derive(Debug, Subcommand)]
 pub enum ConstructionCommand {
     CreateAccount(CreateAccountCommand),
@@ -37,30 +36,30 @@ impl ConstructionCommand {
 
 #[derive(Debug, Parser)]
 pub struct TransactionArgs {
-    /// Number of seconds from now to expire
+    /// 从当前时间起多少秒后过期。
     ///
-    /// If not provided, it will default to 60 seconds
+    /// 未提供时默认 60 秒。
     #[clap(long, default_value_t = 60)]
     expiry_offset_secs: i64,
-    /// Sequence number for transaction
+    /// transaction sequence number。
     ///
-    /// If not provided, the Rosetta server will pull from onchain
+    /// 未提供时由 Rosetta server 从链上读取。
     #[clap(long)]
     sequence_number: Option<u64>,
-    /// Maximum gas amount for a transaction
+    /// transaction 的最大 gas amount。
     ///
-    /// If not provided, the Rosetta server will estimate it
+    /// 未提供时由 Rosetta server 估算。
     #[clap(long)]
     max_gas: Option<u64>,
-    /// Gas price per unit of gas
+    /// 每个 gas unit 的 gas price。
     ///
-    /// If not provided, the Rosetta server will estimate it
+    /// 未提供时由 Rosetta server 估算。
     #[clap(long)]
     gas_price: Option<u64>,
 }
 
 impl TransactionArgs {
-    /// Calculate expiry time given the offset seconds
+    /// 根据 offset seconds 计算 expiry time。
     pub fn expiry_time(&self) -> anyhow::Result<u64> {
         let offset = self.expiry_offset_secs;
         if offset > 0 {
@@ -77,9 +76,9 @@ impl TransactionArgs {
     }
 }
 
-/// Creates an account using Rosetta, no funds will be transferred
+/// 通过 Rosetta 创建账户，不转移资金。
 ///
-/// EncodingOptions are here so we can allow using the BCS encoded mint key
+/// 这里保留 EncodingOptions，以便支持 BCS 编码的 mint key。
 #[derive(Debug, Parser)]
 pub struct CreateAccountCommand {
     #[clap(flatten)]
@@ -94,11 +93,10 @@ pub struct CreateAccountCommand {
     private_key_options: PrivateKeyInputOptions,
     #[clap(flatten)]
     txn_args: TransactionArgs,
-    /// The sending account, since the private key doesn't always match the
-    /// AccountAddress if it rotates
+    /// 发送账户；key rotation 后 private key 不一定匹配 AccountAddress。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     sender: Option<AccountAddress>,
-    /// The new account (TODO: Maybe we want to take in the public key instead)
+    /// 新账户。（TODO: 也许应改为接收公钥。）
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     new_account: AccountAddress,
 }
@@ -126,10 +124,9 @@ impl CreateAccountCommand {
     }
 }
 
-/// Transfer coins via Rosetta
+/// 通过 Rosetta 转账 coin。
 ///
-/// Only the native coin is allowed for now.  It will create the account if it
-/// does not exist
+/// 当前只允许 native coin；接收账户不存在时会创建账户。
 #[derive(Debug, Parser)]
 pub struct TransferCommand {
     #[clap(flatten)]
@@ -144,14 +141,13 @@ pub struct TransferCommand {
     private_key_options: PrivateKeyInputOptions,
     #[clap(flatten)]
     txn_args: TransactionArgs,
-    /// The sending account, since the private key doesn't always match the
-    /// AccountAddress if it rotates
+    /// 发送账户；key rotation 后 private key 不一定匹配 AccountAddress。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     sender: Option<AccountAddress>,
-    /// The receiving account
+    /// 接收账户。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     receiver: AccountAddress,
-    /// The amount of coins to send
+    /// 要发送的 coin 数量。
     #[clap(long)]
     amount: u64,
     #[clap(long, value_parser = parse_currency)]
@@ -187,7 +183,7 @@ impl TransferCommand {
     }
 }
 
-/// Set operator
+/// 设置 operator。
 ///
 ///
 #[derive(Debug, Parser)]
@@ -204,14 +200,13 @@ pub struct SetOperatorCommand {
     private_key_options: PrivateKeyInputOptions,
     #[clap(flatten)]
     txn_args: TransactionArgs,
-    /// The sending account, since the private key doesn't always match the
-    /// AccountAddress if it rotates
+    /// 发送账户；key rotation 后 private key 不一定匹配 AccountAddress。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     sender: Option<AccountAddress>,
-    /// The old operator of the stake pool
+    /// stake pool 的旧 operator。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     old_operator: Option<AccountAddress>,
-    /// The new operator of the stake pool
+    /// stake pool 的新 operator。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     new_operator: AccountAddress,
 }
@@ -240,7 +235,7 @@ impl SetOperatorCommand {
     }
 }
 
-/// Set voter
+/// 设置 voter。
 ///
 ///
 #[derive(Debug, Parser)]
@@ -257,14 +252,13 @@ pub struct SetVoterCommand {
     private_key_options: PrivateKeyInputOptions,
     #[clap(flatten)]
     txn_args: TransactionArgs,
-    /// The sending account, since the private key doesn't always match the
-    /// AccountAddress if it rotates
+    /// 发送账户；key rotation 后 private key 不一定匹配 AccountAddress。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     sender: Option<AccountAddress>,
-    /// The operator of the stake pool
+    /// stake pool 的 operator。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     operator: Option<AccountAddress>,
-    /// The new voter for the stake pool
+    /// stake pool 的新 voter。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     new_voter: AccountAddress,
 }
@@ -293,7 +287,7 @@ impl SetVoterCommand {
     }
 }
 
-/// Initialize stake amount
+/// 初始化 stake amount。
 ///
 ///
 #[derive(Debug, Parser)]
@@ -310,20 +304,19 @@ pub struct CreateStakePoolCommand {
     private_key_options: PrivateKeyInputOptions,
     #[clap(flatten)]
     txn_args: TransactionArgs,
-    /// The sending account, since the private key doesn't always match the
-    /// AccountAddress if it rotates
+    /// 发送账户；key rotation 后 private key 不一定匹配 AccountAddress。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     sender: Option<AccountAddress>,
-    /// Operator
+    /// operator。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     operator: Option<AccountAddress>,
-    /// Voter
+    /// voter。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     voter: Option<AccountAddress>,
-    /// Amount
+    /// stake amount。
     #[clap(long)]
     amount: Option<u64>,
-    /// Commission percentage
+    /// commission percentage。
     #[clap(long)]
     commission_percentage: Option<u64>,
 }

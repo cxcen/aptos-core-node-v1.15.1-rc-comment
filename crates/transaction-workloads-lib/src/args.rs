@@ -10,10 +10,13 @@ use aptos_transaction_generator_lib::{TransactionType, WorkflowProgress};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-/// Utility class for specifying transaction type with predefined configurations through CLI
+/// 通过 CLI 选择预定义 transaction workload 的枚举。
+///
+/// 每个变体只描述工具层要生成的交易类型，最终签名、顺序号和链上验证仍由
+/// transaction generator、emitter 和 VM 完成。
 #[derive(Debug, Copy, Clone, ValueEnum, Default, Deserialize, Parser, Serialize)]
 pub enum TransactionTypeArg {
-    // custom
+    // 自定义或基础 workload。
     #[default]
     CoinTransfer,
     AptFaTransfer,
@@ -25,7 +28,7 @@ pub enum TransactionTypeArg {
     Batch100Transfer,
     PublishPackage,
     RepublishAndCall,
-    // Simple EntryPoints
+    // simple package 中的 entry point workload。
     NoOp,
     NoOpOrderless,
     NoOpFeePayer,
@@ -42,7 +45,7 @@ pub enum TransactionTypeArg {
     ModifyGlobalFlagAggV2,
     ModifyGlobalBoundedAggV2,
     ModifyGlobalMilestoneAggV2,
-    // Complex EntryPoints
+    // 更复杂的 Move entry point workload。
     CreateObjects10,
     CreateObjects10WithPayload10k,
     CreateObjectsConflict10WithPayload10k,
@@ -61,7 +64,7 @@ pub enum TransactionTypeArg {
     TokenV1NFTMintAndTransferParallel,
     TokenV1FTMintAndStore,
     TokenV1FTMintAndTransfer,
-    // register if not registered already
+    // 如果链上还未注册，则先执行注册/初始化。
     CoinInitAndMint,
     FungibleAssetMint,
     TokenV2AmbassadorMint,
@@ -82,37 +85,37 @@ pub enum TransactionTypeArg {
     SimpleScript,
     APTTransferWithPermissionedSigner,
     APTTransferWithMasterSigner,
-    /// Basic market where sell and buy prices are in distinct ranges,
-    /// and there are no matches.
+    /// 基础市场场景，买卖价格区间不重叠，因此不会成交。
     OrderBookNoMatches1Market,
     OrderBookNoMatches50Markets,
-    /// Basic market where sell and buy prices are in distinct ranges,
-    /// and there are no matches.
-    /// Basic market, 25% of orders are in the "overlap" interval.
-    /// Half of the orders are buys, half sells, and both have same size ranges.
+    /// 基础市场场景，25% 订单位于买卖价格重叠区间。
+    ///
+    /// 买卖订单各占一半，买卖数量范围相同。
     OrderBookBalancedMatches25Pct1Market,
     OrderBookBalancedMatches25Pct50Markets,
-    /// Basic market, 80% of orders are in the "overlap" interval.
-    /// Half of the orders are buys, half sells, and both have same size ranges.
+    /// 基础市场场景，80% 订单位于买卖价格重叠区间。
+    ///
+    /// 买卖订单各占一半，买卖数量范围相同。
     OrderBookBalancedMatches80Pct1Market,
     OrderBookBalancedMatches80Pct50Markets,
-    /// Basic market, 80% of orders are in the "overlap" interval.
-    /// Sells are 99 times smaller, but are 99 times more frequent than buys.
-    /// That means we will match rarely, but single match will be creating ~100 positions
+    /// 基础市场场景，80% 订单位于买卖价格重叠区间。
+    ///
+    /// sell order 的单笔规模比 buy 小 99 倍，但频率高 99 倍；这会降低撮合频率，
+    /// 但单次撮合通常会创建约 100 个 position。
     OrderBookBalancedSizeSkewed80Pct1Market,
     OrderBookBalancedSizeSkewed80Pct50Markets,
-    // Monotonic counter throughput tests
+    // Monotonic counter 吞吐测试。
     MonotonicCounterSingle,
     MonotonicCounterMultiple10,
     MonotonicCounterMultiple100,
     MonotonicCounterMultiple1000,
 
-    // Fibonacci tests
+    // Fibonacci 计算 workload。
     FibonacciRecursive20,
     FibonacciTailRecursive20,
     FibonacciIterative20,
 
-    // Encrypted variants
+    // 加密交易 variant。
     EncryptedCoinTransfer,
     EncryptedAptFaTransfer,
 }
@@ -215,7 +218,7 @@ impl TransactionTypeArg {
                 call_custom_module(EntryPoints::IncGlobalAggV2)
             },
             TransactionTypeArg::ModifyGlobalFlagAggV2 => call_custom_module(
-                // 100 is max, so equivalent to flag
+                // 100 是 bounded counter 最大值，因此效果等价于设置 flag。
                 EntryPoints::ModifyGlobalBoundedAggV2 { step: 100 },
             ),
             TransactionTypeArg::ModifyGlobalBoundedAggV2 => {
@@ -606,18 +609,18 @@ pub struct EmitWorkloadArgs {
     )]
     pub transaction_type: Vec<TransactionTypeArg>,
 
-    /// Number of copies of the modules that will be published,
-    /// under separate accounts, creating independent contracts,
-    /// removing contention.
-    /// For example for NFT minting, setting to 1 will be equivalent
-    /// to minting from single collection,
-    /// setting to 20 means minting from 20 collections in parallel.
+    /// 要发布的 module 副本数量。
+    ///
+    /// 每个副本发布到不同账户下，形成彼此独立的 contract，从而降低共享资源竞争。
+    /// 例如 NFT minting 设置为 1 时等价于单 collection mint；设置为 20 时等价于
+    /// 并行使用 20 个 collection。
     #[clap(long)]
     pub module_working_set_size: Option<usize>,
 
-    /// Whether to use burner accounts for the sender.
-    /// For example when transaction can only be done once per account.
-    /// (pool needs to be populated by account-creation transactions)
+    /// sender 是否使用 burner account 池。
+    ///
+    /// 当某类交易每个账户只能执行一次，或失败后 sequence number 难以安全复用时，应启用该选项。
+    /// 账户池需要先通过 account-generation workload 填充。
     #[clap(long)]
     pub sender_use_account_pool: Option<bool>,
 

@@ -35,7 +35,7 @@ static REJECTION_REASONS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-// TODO: Consider using IntGaugeVec to attach the account address as a label.
+// TODO: 可以考虑改成 IntGaugeVec 并把账户地址作为 label。
 pub static TRANSFER_FUNDER_ACCOUNT_BALANCE: Lazy<IntGauge> = Lazy::new(|| {
     register_int_gauge!(
         "aptos_tap_transfer_funder_account_balance",

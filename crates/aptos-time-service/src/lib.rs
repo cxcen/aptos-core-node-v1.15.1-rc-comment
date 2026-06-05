@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-//! Abstract time service
+//! 抽象时间服务，用于在生产 runtime 和可控测试时间之间切换。
 
 use enum_dispatch::enum_dispatch;
 #[cfg(any(test, feature = "async"))]
@@ -33,37 +33,28 @@ pub use crate::real::RealTimeService;
 #[cfg(any(test, feature = "async"))]
 pub use crate::{interval::Interval, real::RealSleep, timeout::Timeout};
 
-// TODO(philiphayes): use Duration constants when those stabilize.
+// TODO(philiphayes): 等 Duration 常量稳定后改用标准常量。
 #[cfg(any(test, feature = "async"))]
 const ZERO_DURATION: Duration = Duration::from_nanos(0);
 
-/// `TimeService` abstracts all time-related operations in one place that can be
-/// easily mocked-out and controlled in tests or delegated to the actual
-/// underlying runtime (usually tokio). It's provided as an enum so we don't have
-/// to infect everything with a generic tag.
+/// `TimeService` 把所有时间相关操作集中到一个可替换入口。
 ///
-/// `TimeService` is async-focused: the `sleep`, `interval`, and `timeout` methods
-/// all return `Future`s and `Stream`s. That said, `TimeService` supports non-async
-/// clients as well; simply use the `sleep_blocking` method instead of `sleep`.
-/// Note that the blocking call will actually block the current thread until the
-/// sleep time has elapsed.
+/// 生产环境通常委托给底层 runtime（通常是 tokio）；测试环境可以使用 mock time，精确控制时间
+/// 推进和 sleeping task 的 wake。这里使用 enum 暴露服务，避免把 generic tag 传播到每个调用方。
 ///
-/// `TimeService` tries to mirror the API provided by [`tokio::time`] to an
-/// extent. The primary difference is that all time is expressed in relative
-/// [`Duration`]s. In other words, "sleep for 5s" vs "sleep until unix time
-/// 1607734460". Absolute time is provided by [`TimeService::now`] which returns
-/// the current unix time.
+/// `TimeService` 以 async 场景为主：`sleep`、`interval` 和 `timeout` 都返回 `Future` 或
+/// `Stream`。非 async 调用方可使用 `sleep_blocking`，但它会真实阻塞当前线程直到等待结束。
 ///
-/// Note: you must also include the [`TimeServiceTrait`] to use the actual
-/// time-related functionality.
+/// API 尽量贴近 [`tokio::time`]，主要差异是大多数接口使用相对 [`Duration`]，例如“睡眠 5s”；
+/// 需要绝对 Unix 时间时使用 [`TimeServiceTrait::now_unix_time`]。
 ///
-/// Note: we have to provide our own [`Timeout`] and [`Interval`] types that
-/// use the [`Sleep`] future, since tokio's implementations are coupled to its
-/// internal Sleep future.
+/// 使用实际时间功能时，还需要把 [`TimeServiceTrait`] 引入作用域。
 ///
-/// Note: `TimeService`'s should be free (or very cheap) to clone and send around
-/// between threads. In production (without test features), this enum is a
-/// zero-sized type.
+/// 本 crate 自定义 [`Timeout`] 和 [`Interval`]，因为 tokio 的实现绑定其内部 `Sleep` future，
+/// 无法直接套用 mock sleep。
+///
+/// `TimeService` 应该可以低成本 clone 并在线程间传递。生产构建且不启用测试 feature 时，该
+/// enum 是 zero-sized type。
 #[enum_dispatch(TimeServiceTrait)]
 #[derive(Clone, Debug)]
 pub enum TimeService {
@@ -74,18 +65,17 @@ pub enum TimeService {
 }
 
 impl TimeService {
-    /// Create a new real, production time service that actually uses the systemtime.
+    /// 创建使用真实系统时间的生产 `TimeService`。
     ///
-    /// See [`RealTimeService`].
+    /// 参见 [`RealTimeService`]。
     pub fn real() -> Self {
         RealTimeService::new().into()
     }
 
-    /// Create a mock, simulated time service that does not query the system time
-    /// and allows fine-grained control over advancing time and waking sleeping
-    /// tasks.
+    /// 创建不查询系统时间的 mock time service。
     ///
-    /// See [`MockTimeService`].
+    /// 调用方可以精确推进模拟时间，并控制 sleeping task 何时被 wake。参见
+    /// [`MockTimeService`]。
     #[cfg(any(test, feature = "testing"))]
     pub fn mock() -> Self {
         MockTimeService::new().into()
@@ -113,38 +103,27 @@ impl Default for TimeService {
 
 #[enum_dispatch]
 pub trait TimeServiceTrait: Send + Sync + Clone + Debug {
-    /// Query a monotonically nondecreasing clock. Returns an opaque type that
-    /// can only be compared to other [`Instant`]s, i.e., this is a monotonic
-    /// relative time whereas [`now_unix_time`](#method.now_unix_time) is a
-    /// non-monotonic absolute time.
+    /// 查询单调不减时钟。
     ///
-    /// On Linux, this is equivalent to
+    /// 返回值是只能与其他 [`Instant`] 比较的不透明类型。它表示单调相对时间；与之相对，
+    /// [`now_unix_time`](#method.now_unix_time) 是非单调的绝对 Unix 时间。
+    ///
+    /// 在 Linux 上，这等价于
     /// [`clock_gettime(CLOCK_MONOTONIC, _)`](https://linux.die.net/man/3/clock_gettime)
     ///
-    /// See [`Instant`] for more details.
+    /// 更多细节参见 [`Instant`]。
     fn now(&self) -> Instant;
 
-    /// Query the current unix timestamp as a [`Duration`].
+    /// 以 [`Duration`] 查询当前 Unix timestamp。
     ///
-    /// When used on a `TimeService::real()`, this is equivalent to
+    /// 在 `TimeService::real()` 上使用时，这等价于
     /// `SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)`.
     ///
-    /// Note: the [`Duration`] returned from this function is _NOT_ guaranteed to
-    /// be monotonic. Use [`now`](#method.now) if you need monotonicity.
+    /// 注意：该 [`Duration`] **不保证单调**。如果逻辑依赖单调性，请使用 [`now`](#method.now)。
+    /// 例如系统管理员可能通过 [`clock_settime`] 把系统时间调回过去，导致后发生的事件拥有更早
+    /// 的 [`SystemTime`]。
     ///
-    /// From the [`SystemTime`] docs:
-    ///
-    /// > Distinct from the [`Instant`] type, this time measurement is
-    /// > not monotonic. This means that you can save a file to the file system,
-    /// > then save another file to the file system, and the second file has a
-    /// > [`SystemTime`] measurement earlier than the first. In other words, an
-    /// > operation that happens after another operation in real time may have
-    /// > an earlier SystemTime!
-    ///
-    /// For example, the system administrator could [`clock_settime`] into the
-    /// past, breaking clock time monotonicity.
-    ///
-    /// On Linux, this is equivalent to
+    /// 在 Linux 上，这等价于
     /// [`clock_gettime(CLOCK_REALTIME, _)`](https://linux.die.net/man/3/clock_gettime).
     ///
     /// [`Duration`]: std::time::Duration
@@ -153,95 +132,89 @@ pub trait TimeServiceTrait: Send + Sync + Clone + Debug {
     /// [`clock_settime`]: https://linux.die.net/man/3/clock_settime
     fn now_unix_time(&self) -> Duration;
 
-    /// Query the current unix timestamp in seconds.
+    /// 查询当前 Unix timestamp 的秒数。
     ///
-    /// Equivalent to `self.now_unix_time().as_secs()`.
-    /// See [`now_unix_time`](#method.now_unix_time).
+    /// 等价于 `self.now_unix_time().as_secs()`。参见
+    /// [`now_unix_time`](#method.now_unix_time)。
     fn now_secs(&self) -> u64 {
         self.now_unix_time().as_secs()
     }
 
-    /// Return a [`Future`] that waits until `duration` has passed.
+    /// 返回一个等待 `duration` 后完成的 [`Future`]。
     ///
-    /// No work is performed while awaiting on the sleep future to complete. `Sleep`
-    /// operates at millisecond granularity and should not be used for tasks that
-    /// require high-resolution timers.
+    /// 等待该 sleep future 完成时不会执行额外工作。`Sleep` 以毫秒级粒度工作，不应用于需要
+    /// 高精度计时器的任务。
     ///
-    /// # Cancelation
+    /// # 取消
     ///
-    /// Canceling a sleep instance is done by dropping the returned future. No
-    /// additional cleanup work is required.
+    /// drop 返回的 future 即可取消 sleep；不需要额外清理。
     #[cfg(any(test, feature = "async"))]
     fn sleep(&self, duration: Duration) -> Sleep;
 
-    /// Return a [`Future`] that waits until the `deadline`.
+    /// 返回一个等待到 `deadline` 后完成的 [`Future`]。
     ///
-    /// If the deadline is in the past, the Sleep will trigger as soons as it's
-    /// polled.
+    /// 如果 deadline 已经过期，`Sleep` 在下一次被 poll 时会立即触发。
     ///
-    /// See [`sleep`](#method.sleep) for more details.
+    /// 更多细节参见 [`sleep`](#method.sleep)。
     #[cfg(any(test, feature = "async"))]
     fn sleep_until(&self, deadline: Instant) -> Sleep {
         let duration = deadline.saturating_duration_since(self.now());
         self.sleep(duration)
     }
 
-    /// Blocks the current thread until `duration` time has passed.
+    /// 阻塞当前线程，直到 `duration` 时间过去。
     fn sleep_blocking(&self, duration: Duration);
 
-    /// Creates a new [`Interval`] that yields with interval of `period`. The
-    /// first tick completes immediately. An interval will tick indefinitely.
+    /// 创建一个按 `period` 间隔产出 tick 的 [`Interval`]。
     ///
-    /// # Cancelation
+    /// 第一个 tick 会立即完成，之后会无限期持续 tick。
     ///
-    /// At any time, the [`Interval`] value can be dropped. This cancels the interval.
+    /// # 取消
     ///
-    /// # Panics
+    /// 任意时刻 drop [`Interval`] 都会取消后续 tick。
     ///
-    /// This function panics if `period` is zero.
+    /// # Panic 条件
+    ///
+    /// 如果 `period` 为 0，此函数会 panic。
     #[cfg(any(test, feature = "async"))]
     fn interval(&self, period: Duration) -> Interval {
         let delay = self.sleep(ZERO_DURATION);
         Interval::new(delay, period)
     }
 
-    /// Creates a new [`Interval`] that yields with interval of `period`. The
-    /// first tick completes after the `start` deadline. An interval will tick
-    /// indefinitely.
+    /// 创建一个按 `period` 间隔产出 tick 的 [`Interval`]。
     ///
-    /// See [`interval`](#method.interval) for more details.
+    /// 第一个 tick 会在 `start` deadline 后完成，之后会无限期持续 tick。
+    ///
+    /// 更多细节参见 [`interval`](#method.interval)。
     #[cfg(any(test, feature = "async"))]
     fn interval_at(&self, start: Instant, period: Duration) -> Interval {
         let delay = self.sleep_until(start);
         Interval::new(delay, period)
     }
 
-    /// Require a [`Future`] to complete before the specified duration has elapsed.
+    /// 要求一个 [`Future`] 在指定 duration 内完成。
     ///
-    /// If the future completes before the duration has elapsed, then the completed
-    /// value is returned. Otherwise, `Err(Elapsed)` is returned and the future is
-    /// canceled.
+    /// 如果 future 先完成，则返回其结果；如果 sleep 先到期，则返回 `Err(Elapsed)`，并取消被包装
+    /// future。
     ///
-    /// # Cancelation
+    /// # 取消
     ///
-    /// Cancelling a timeout is done by dropping the future. No additional cleanup
-    /// or other work is required.
+    /// drop 这个 timeout future 即可取消 timeout；不需要额外清理。
     ///
-    /// The original future may be obtained by calling [`Timeout::into_inner`]. This
-    /// consumes the [`Timeout`].
+    /// 可以调用 [`Timeout::into_inner`] 取回原始 future；这会消费 [`Timeout`]。
     #[cfg(any(test, feature = "async"))]
     fn timeout<F: Future>(&self, duration: Duration, future: F) -> Timeout<F> {
         let delay = self.sleep(duration);
         Timeout::new(future, delay)
     }
 
-    /// Require a [`Future`] to complete before the `deadline`.
+    /// 要求一个 [`Future`] 在 `deadline` 前完成。
     ///
-    /// If the future completes before the duration has elapsed, then the completed
-    /// value is returned. Otherwise, `Err(Elapsed)` is returned and the future is
-    /// canceled.
+    /// 如果 future 先完成，则返回其结果；如果 deadline 先到，则返回 `Err(Elapsed)`，并取消被包装
+    /// future。
     ///
-    /// See [`timeout`](#method.timeout) for more details.
+    /// 更多细节参见 [`timeout`](#method.timeout)。
     #[cfg(any(test, feature = "async"))]
     fn timeout_at<F: Future>(&self, deadline: Instant, future: F) -> Timeout<F> {
         let delay = self.sleep_until(deadline);
@@ -249,10 +222,10 @@ pub trait TimeServiceTrait: Send + Sync + Clone + Debug {
     }
 }
 
-/// A [`Future`] that resolves after some time has elapsed (either real or
-/// simulated, depending on the parent [`TimeService`]).
+/// 在一段时间过去后 resolve 的 [`Future`]。
 ///
-/// `Sleep` is modeled after [`tokio::time::Sleep`].
+/// 时间可以是真实时间，也可以是父 [`TimeService`] 控制的模拟时间。`Sleep` 的模型参考
+/// [`tokio::time::Sleep`]。
 #[pin_project(project = SleepProject)]
 #[derive(Debug)]
 #[cfg(any(test, feature = "async"))]
@@ -293,13 +266,13 @@ impl Future for Sleep {
 
 #[cfg(any(test, feature = "async"))]
 pub trait SleepTrait: Future<Output = ()> + Send + Sync + Debug {
-    /// Returns `true` if this `Sleep`'s requested wait duration has elapsed.
+    /// 如果该 `Sleep` 请求的等待时间已经过去，返回 `true`。
     fn is_elapsed(&self) -> bool;
 
-    /// Resets this `Sleep` to wait again for `duration`.
+    /// 重置该 `Sleep`，让它再次等待 `duration`。
     fn reset(self: Pin<&mut Self>, duration: Duration);
 
-    /// Reset this `Sleep` to wait again until the `deadline`.
+    /// 重置该 `Sleep`，让它再次等待到 `deadline`。
     fn reset_until(self: Pin<&mut Self>, deadline: Instant);
 }
 

@@ -1,10 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! CLI configuration management: profiles, network selection, and persistent settings.
+//! CLI 配置管理：profile、网络选择以及持久化设置。
 //!
-//! Handles loading and saving `CliConfig` profiles (stored in `.aptos/config.yaml`),
-//! including network endpoints, keys, and account addresses.
+//! 本模块负责读取和保存 `.aptos/config.yaml` 中的 `CliConfig` profile，
+//! 包含 network、REST endpoint、faucet endpoint、密钥和账号地址等字段。
+//! 它只管理本地配置文件，不会访问 REST，也不会验证链上账号状态。
 
 use crate::{
     create_dir_if_not_exist, current_dir, read_from_file,
@@ -27,9 +28,10 @@ use std::{
 
 // ── Network ──
 
-/// A simplified list of all networks supported by the CLI
+/// CLI 支持的简化网络列表。
 ///
-/// Any command using this, will be simpler to setup as profiles
+/// 这些枚举值主要用于 `aptos init` 和 profile 展示，让命令能从 profile 推断
+/// REST URL、faucet URL 或 explorer 网络。
 #[derive(Copy, Clone, Debug, Default, Serialize, DeserializeTrait, Eq, PartialEq)]
 pub enum Network {
     Mainnet,
@@ -74,13 +76,13 @@ impl FromStr for Network {
 
 // ── ProfileConfig ──
 
-/// An individual profile
+/// 单个 CLI profile。
 #[derive(Debug, Default, Serialize, DeserializeTrait)]
 pub struct ProfileConfig {
-    /// Name of network being used, if setup from aptos init
+    /// 由 `aptos init` 写入的网络名称。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
-    /// Private key for commands.
+    /// 命令使用的私钥。
     #[serde(
         skip_serializing_if = "Option::is_none",
         default,
@@ -88,33 +90,33 @@ pub struct ProfileConfig {
         deserialize_with = "deserialize_material_with_prefix"
     )]
     pub private_key: Option<Ed25519PrivateKey>,
-    /// Public key for commands
+    /// 命令使用的公钥。
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_material_with_prefix",
         deserialize_with = "deserialize_material_with_prefix"
     )]
     pub public_key: Option<Ed25519PublicKey>,
-    /// Account for commands
+    /// 命令默认使用的账号地址。
     #[serde(
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_address_str"
     )]
     pub account: Option<AccountAddress>,
-    /// URL for the Aptos rest endpoint
+    /// Aptos REST endpoint URL。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rest_url: Option<String>,
-    /// URL for the Faucet endpoint (if applicable)
+    /// Faucet endpoint URL（适用网络才会设置）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub faucet_url: Option<String>,
-    /// Derivation path index of the account on ledger
+    /// Ledger 硬件钱包账号的派生路径。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derivation_path: Option<String>,
 }
 
 // ── ProfileSummary ──
 
-/// ProfileConfig but without the private parts
+/// 去除私钥等敏感字段后的 `ProfileConfig` 摘要。
 #[derive(Debug, Serialize)]
 pub struct ProfileSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,10 +165,10 @@ pub enum ConfigSearchMode {
 const CONFIG_FILE: &str = "config.yaml";
 const LEGACY_CONFIG_FILE: &str = "config.yml";
 
-/// Config saved to `.aptos/config.yaml`
+/// 保存到 `.aptos/config.yaml` 的 CLI 配置。
 #[derive(Debug, Serialize, DeserializeTrait)]
 pub struct CliConfig {
-    /// Map of profile configs
+    /// profile 名称到 profile 配置的映射。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profiles: Option<BTreeMap<String, ProfileConfig>>,
 }
@@ -180,7 +182,7 @@ impl Default for CliConfig {
 }
 
 impl CliConfig {
-    /// Checks if the config exists in the current working directory
+    /// 检查当前配置模式下是否存在 `config.yaml` 或旧版 `config.yml`。
     pub fn config_exists(mode: ConfigSearchMode) -> bool {
         if let Ok(folder) = Self::aptos_folder(mode) {
             let config_file = folder.join(CONFIG_FILE);
@@ -191,7 +193,7 @@ impl CliConfig {
         }
     }
 
-    /// Loads the config from the current working directory or one of its parents.
+    /// 从当前目录或父目录加载配置，具体搜索范围由 `ConfigSearchMode` 决定。
     pub fn load(mode: ConfigSearchMode) -> CliTypedResult<Self> {
         let folder = Self::aptos_folder(mode)?;
 
@@ -223,7 +225,7 @@ impl CliConfig {
     ) -> CliTypedResult<Option<ProfileConfig>> {
         let mut config = Self::load(mode)?;
 
-        // If no profile was given, use `default`
+        // 未显式指定 profile 时使用 `default`。
         if let Some(profile) = profile {
             if let Some(account_profile) = config.remove_profile(profile) {
                 Ok(Some(account_profile))
@@ -246,16 +248,15 @@ impl CliConfig {
         }
     }
 
-    /// Saves the config to ./.aptos/config.yaml
+    /// 将配置保存到当前模式对应的 `.aptos/config.yaml`。
     pub fn save(&self) -> CliTypedResult<()> {
         let aptos_folder = Self::aptos_folder(ConfigSearchMode::CurrentDir)?;
 
-        // Create if it doesn't exist
+        // 目录不存在时先创建。
         let no_dir = !aptos_folder.exists();
         create_dir_if_not_exist(aptos_folder.as_path())?;
 
-        // If the `.aptos/` doesn't exist, we'll add a .gitignore in it to ignore the config file
-        // so people don't save their credentials...
+        // 首次创建 `.aptos/` 时写入 .gitignore，避免把本地凭据提交到仓库。
         if no_dir {
             write_to_user_only_file(
                 aptos_folder.join(GIT_IGNORE).as_path(),
@@ -264,14 +265,14 @@ impl CliConfig {
             )?;
         }
 
-        // Save over previous config file
+        // 覆盖写入当前 `config.yaml`。
         let config_file = aptos_folder.join(CONFIG_FILE);
         let config_bytes = serde_yaml::to_string(&self).map_err(|err| {
             CliError::UnexpectedError(format!("Failed to serialize config {}", err))
         })?;
         write_to_user_only_file(&config_file, CONFIG_FILE, config_bytes.as_bytes())?;
 
-        // As a cleanup, delete the old if it exists
+        // 清理旧版 `config.yml`，避免同一目录下出现两套配置来源。
         let legacy_config_file = aptos_folder.join(LEGACY_CONFIG_FILE);
         if legacy_config_file.exists() {
             eprintln!("Removing legacy config file {}", LEGACY_CONFIG_FILE);
@@ -280,7 +281,7 @@ impl CliConfig {
         Ok(())
     }
 
-    /// Finds the current directory's .aptos folder
+    /// 根据全局配置找到当前应使用的 `.aptos` 配置目录。
     fn aptos_folder(mode: ConfigSearchMode) -> CliTypedResult<PathBuf> {
         let global_config = GlobalConfig::load()?;
         global_config.get_config_location(mode)
@@ -291,19 +292,19 @@ impl CliConfig {
 
 const GLOBAL_CONFIG_FILE: &str = "global_config.yaml";
 
-/// A global configuration for global settings related to a user
+/// 面向当前系统用户的全局 CLI 设置。
 #[derive(Serialize, DeserializeTrait, Debug, Default)]
 pub struct GlobalConfig {
-    /// Whether to be using Global or Workspace mode
+    /// 使用 Global 还是 Workspace 配置模式。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_type: Option<ConfigType>,
-    /// Prompt response type
+    /// 默认 prompt 响应模式。
     #[serde(default)]
     pub default_prompt_response: PromptResponseType,
 }
 
 impl GlobalConfig {
-    /// Fill in defaults for display via the CLI
+    /// 为 CLI 展示填充默认值，不改变磁盘上的配置。
     pub fn display(mut self) -> CliTypedResult<Self> {
         if self.config_type.is_none() {
             self.config_type = Some(ConfigType::default());
@@ -318,15 +319,14 @@ impl GlobalConfig {
             serde_yaml::from_str(&String::from_utf8(read_from_file(path.as_path())?)?)
                 .map_err(|e| CliError::UnexpectedError(e.to_string()))
         } else {
-            // If we don't have a config, let's load the default
-            // Let's create the file if it doesn't exist
+            // 没有全局配置时创建默认配置文件，后续命令可直接读取。
             let config = GlobalConfig::default();
             config.save()?;
             Ok(config)
         }
     }
 
-    /// Get the config location based on the type
+    /// 根据 Global / Workspace 模式返回配置目录。
     pub fn get_config_location(&self, mode: ConfigSearchMode) -> CliTypedResult<PathBuf> {
         match self.config_type.unwrap_or_default() {
             ConfigType::Global => global_folder(),
@@ -334,12 +334,12 @@ impl GlobalConfig {
         }
     }
 
-    /// Get the prompt options from global config
+    /// 将全局 prompt 配置转换为命令执行时的默认回答。
     pub fn get_default_prompt_response(&self) -> Option<bool> {
         match self.default_prompt_response {
-            PromptResponseType::Prompt => None,    // prompt
-            PromptResponseType::Yes => Some(true), // assume_yes
-            PromptResponseType::No => Some(false), // assume_no
+            PromptResponseType::Prompt => None,    // 继续交互式 prompt
+            PromptResponseType::Yes => Some(true), // 等价于 assume_yes
+            PromptResponseType::No => Some(false), // 等价于 assume_no
         }
     }
 
@@ -354,7 +354,7 @@ impl GlobalConfig {
             "Global Config",
             yaml.as_bytes(),
         )?;
-        // Let's also write a .gitignore that ignores this folder
+        // 同步写入 .gitignore，避免全局配置目录中的敏感信息被误提交。
         write_to_user_only_file(
             global_folder.join(GIT_IGNORE).as_path(),
             ".gitignore",
@@ -388,7 +388,7 @@ pub fn find_workspace_config(
                 if current_path.is_dir() {
                     break Ok(current_path);
                 } else if !(current_path.pop() && current_path.pop()) {
-                    // If we aren't able to find the folder, we'll create a new one right here
+                    // 找不到现有 workspace 配置时，在起始目录下创建新的 `.aptos`。
                     break Ok(starting_path.join(CONFIG_FOLDER));
                 }
             }
@@ -401,15 +401,14 @@ pub fn find_workspace_config(
 const GLOBAL: &str = "global";
 const WORKSPACE: &str = "workspace";
 
-/// A configuration for where to place and use the config
+/// 决定 CLI 配置应放置并读取自哪个目录层级。
 ///
-/// Workspace allows for multiple configs based on location, where
-/// Global allows for one config for every part of the code
+/// Workspace 模式允许不同目录使用不同配置；Global 模式则为同一系统用户共享一份配置。
 #[derive(Debug, Copy, Clone, Default, Serialize, DeserializeTrait, ValueEnum)]
 pub enum ConfigType {
-    /// Per system user configuration put in `<HOME>/.aptos`
+    /// 每个系统用户一份配置，位于 `<HOME>/.aptos`。
     Global,
-    /// Per directory configuration put in `<CURRENT_DIR>/.aptos`
+    /// 每个工作目录一份配置，位于 `<CURRENT_DIR>/.aptos`。
     #[default]
     Workspace,
 }
@@ -443,13 +442,13 @@ const PROMPT: &str = "prompt";
 const ASSUME_YES: &str = "yes";
 const ASSUME_NO: &str = "no";
 
-/// A configuration for how to expect the prompt response
+/// 配置 CLI prompt 的默认回答方式。
 ///
-/// Option can be one of ["yes", "no", "prompt"], "yes" runs cli with "--assume-yes", where
-/// "no" runs cli with "--assume-no", default: "prompt"
+/// 可选值为 ["yes", "no", "prompt"]；"yes" 等价于带 `--assume-yes` 运行，
+/// "no" 等价于带 `--assume-no` 运行，默认值为 "prompt"。
 #[derive(Debug, Copy, Clone, Default, Serialize, DeserializeTrait, ValueEnum)]
 pub enum PromptResponseType {
-    /// normal prompt
+    /// 保持普通交互式 prompt。
     #[default]
     Prompt,
     /// `--assume-yes`

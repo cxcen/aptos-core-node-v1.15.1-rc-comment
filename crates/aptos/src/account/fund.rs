@@ -9,22 +9,21 @@ use aptos_types::account_address::AccountAddress;
 use async_trait::async_trait;
 use clap::Parser;
 
-/// Fund an account with tokens from a faucet
+/// 通过 faucet 为账号充值。
 ///
-/// This will create an account if it doesn't exist with the faucet.  This is mostly useful
-/// for local development and devnet.
+/// 该命令只向 faucet 服务发起请求并等待其交易完成；账号是否创建、实际发放数量和限流策略
+/// 由 faucet 服务和链上执行决定，主要用于 local development 和 devnet。
 #[derive(Debug, Default, Parser)]
 pub struct FundWithFaucet {
-    /// Address to fund
+    /// 要充值的账号地址。
     ///
-    /// If the account wasn't previously created, it will be created when being funded
+    /// 如果账号尚未创建，faucet 可能在充值交易中一并创建。
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub account: Option<AccountAddress>,
 
-    /// Number of Octas to fund the account from the faucet
+    /// 请求 faucet 发放的 Octas 数量。
     ///
-    /// The amount added to the account may be limited by the faucet, and may be less
-    /// than the amount requested.
+    /// 实际到账数量可能受 faucet 限制影响，可能小于请求值。
     #[clap(long, default_value_t = DEFAULT_FUNDED_COINS)]
     pub amount: u64,
 

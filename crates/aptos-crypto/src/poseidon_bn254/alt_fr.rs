@@ -4,7 +4,7 @@
 use ark_ff::{BigInteger, PrimeField as ArkPrimeField};
 use ff::PrimeField;
 
-/// Unfortunately, `neptune` is not compatible with the arkworks ff traits.
+/// `neptune` 与 arkworks 的 ff traits 不兼容，因此这里定义适配用的 field 表示。
 #[derive(PrimeField)]
 #[PrimeFieldModulus = "21888242871839275222246405745257275088548364400416034343698204186575808495617"]
 #[PrimeFieldGenerator = "5"]

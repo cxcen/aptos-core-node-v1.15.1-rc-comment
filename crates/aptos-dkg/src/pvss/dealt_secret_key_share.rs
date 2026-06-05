@@ -10,11 +10,12 @@ macro_rules! dealt_secret_key_share_impl {
         use aptos_crypto_derive::{DeserializeKey, SerializeKey, SilentDebug, SilentDisplay};
         use blstrs::$GTProjective;
 
-        /// The size of a serialized *dealt secret key share*.
+        /// 序列化 *dealt secret key share* 的字节长度。
         const DEALT_SK_SHARE_NUM_BYTES: usize = DEALT_SK_NUM_BYTES;
 
-        /// A player's *share* of the secret key that was dealt via the PVSS transcript. Wrapping around
-        /// `DealtSecretKey` ensures they have the same type; it is irrelevant otherwise
+        /// 某个 player 在 PVSS transcript 中获得的 secret key share。
+        /// 这里包一层 `DealtSecretKey` 只是为了保持相同的群元素类型；share 的 player index
+        /// 归属由调用方和 transcript 上下文保证。
         #[derive(DeserializeKey, SerializeKey, SilentDisplay, SilentDebug, PartialEq, Clone)]
         pub struct DealtSecretKeyShare(DealtSecretKey);
 
@@ -22,7 +23,7 @@ macro_rules! dealt_secret_key_share_impl {
         static_assertions::assert_not_impl_any!(DealtSecretKeyShare: Clone);
 
         //
-        // DealtSecretKeyShare implementation & traits
+        // `DealtSecretKeyShare` 的实现与 trait。
         //
 
         impl DealtSecretKeyShare {

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Utilities for computing Lagrange coefficients and related polynomials over FFT evaluation domains.
+//! 在 FFT evaluation domain 上计算 Lagrange 系数及相关多项式的工具。
 
 use crate::blstrs::{
     evaluation_domain::BatchEvaluationDomain,
@@ -13,18 +13,17 @@ use ff::{BatchInvert, Field};
 use more_asserts::{assert_gt, debug_assert_le};
 use std::ops::{Mul, MulAssign};
 
-const FFT_THRESH: usize = 64 * 2; // It was previously set to 64
+const FFT_THRESH: usize = 64 * 2; // 之前设为 64。
 
-/// Returns all the $N$ Lagrange coefficients for the interpolating set $T = \{\omega^0, \omega^1, \ldots, \omega^{N-1}\}$,
-/// where $\omega$ is an $N$th root of unity and $N$ is the size of `dom`.
+/// 返回插值集合 $T = \{\omega^0, \omega^1, \ldots, \omega^{N-1}\}$ 的全部 $N$ 个
+/// Lagrange 系数，其中 $\omega$ 是 $N$ 次单位根，$N$ 是 `dom` 的大小。
 ///
-/// Much faster than calling `lagrange_coefficients` on this set, since each Lagrange coefficient
-/// has a nice closed-form formula.
+/// 这比在该集合上调用 `lagrange_coefficients` 快得多，因为每个 Lagrange 系数都有简洁的闭式公式。
 ///
-/// Specifically, if $f(X) = \sum_{i = 0}^{N-1} \ell_i(X) f(\omega^i)$, then expanding $\ell_i(X)$
-/// gives $\ell_i(X) = \frac{(1-X^N) \omega^i}{N (\omega^i - X)}$.
+/// 具体而言，若 $f(X) = \sum_{i = 0}^{N-1} \ell_i(X) f(\omega^i)$，
+/// 展开 $\ell_i(X)$ 可得 $\ell_i(X) = \frac{(1-X^N) \omega^i}{N (\omega^i - X)}$。
 ///
-/// For $X = \alpha$ we get $\ell_i(\alpha) = \frac{(1-\alpha^N) N^{-1} \omega^i}{(\omega^i - \alpha)}$.
+/// 当 $X = \alpha$ 时，可得 $\ell_i(\alpha) = \frac{(1-\alpha^N) N^{-1} \omega^i}{(\omega^i - \alpha)}$。
 ///
 /// (See <https://ethresear.ch/t/kate-commitments-from-the-lagrange-basis-without-ffts/6950/2>)
 #[allow(non_snake_case)]
@@ -45,37 +44,36 @@ pub fn all_n_lagrange_coefficients(dom: &BatchEvaluationDomain, alpha: &Scalar) 
     let mut coeffs = Vec::with_capacity(dom.N());
 
     for i in 0..dom.N() {
-        // i.e., (1 - \alpha^N * \omega^i) / (N (\omega^i - \alpha))
+        // 也就是 (1 - \alpha^N * \omega^i) / (N (\omega^i - \alpha))。
         coeffs.push(lhs_numerator * omegas[i] * denominators[i])
     }
 
     coeffs
 }
 
-/// Let $b$ a bit indicating the `include_zero` truth value.
+/// 令 $b$ 表示 `include_zero` 的布尔取值。
 ///
-/// If `include_zero` is false, then:
+/// 如果 `include_zero` 为 false，则：
 ///
 ///    $$S = {\omega^0, ..., \omega^{n-1}}$$
 ///
-/// else
+/// 否则：
 ///
 ///    $$S = {\omega^0, ..., \omega^{n-1}, 0}$$
 ///
-/// Returns, for all $e \in S$ the multiplicative inverses of
+/// 对所有 $e \in S$，返回如下值的乘法逆元：
 ///
 ///    $$A'(e) = \prod_{e' \ne e, e' \in S} (e - e')$$,
 ///
-/// e.g., when `include_zero` is false:
+/// 例如，当 `include_zero` 为 false 时：
 ///
 ///    $$A'(\omega^i) = \prod_{j \ne i, j \in [0, n)} (\omega^i - \omega^j)$$
 ///
-/// For the `include_zero` is false case, as per Appendix A in [TAB+20e], there is a closed form
-/// formula for computing all evaluations: $A'(\omega^i) = n\omega^{-i}$.
+/// 当 `include_zero` 为 false 时，根据 [TAB+20e] 附录 A，可以用闭式公式计算所有 evaluation：
+/// $A'(\omega^i) = n\omega^{-i}$。
 ///
-/// But we cannot always assume `include_zero` is false, and even if we could, we cannot always assume
-/// an $n$th primitive root of unity in this algorithm (i.e., $n$ might not be a power of 2), so we
-/// instead do a multipoint evaluation of $A'(X)$ above.
+/// 但不能总是假设 `include_zero` 为 false；即使可以，也不能总是假设该算法中存在 $n$ 次本原单位根
+///（即 $n$ 可能不是 2 的幂），因此这里改为对上面的 $A'(X)$ 做多点求值。
 ///
 /// [TAB+20e] Aggregatable Subvector Commitments for Stateless Cryptocurrencies; by Alin Tomescu and
 /// Ittai Abraham and Vitalik Buterin and Justin Drake and Dankrad Feist and Dmitry Khovratovich;
@@ -102,15 +100,15 @@ pub fn all_lagrange_denominators(
     let mut denoms = fft(&A_prime, &batch_dom.get_subdomain(n));
     denoms.truncate(n);
 
-    // If `include_zero`, need to:
+    // 如果 `include_zero`，需要：
     if include_zero {
-        // 1. Augment A'(\omega_i) = A'(\omega_i) * \omega^i, for all i\ in [0, n)
+        // 1. 对所有 i\ in [0, n)，扩展 A'(\omega_i) = A'(\omega_i) * \omega^i。
         denoms
             .iter_mut()
             .enumerate()
             .for_each(|(i, d)| *d *= batch_dom.get_root_of_unity(i));
 
-        // 2. Compute A'(0) = \prod_{j \in [0, n)} (0 - \omega^j)
+        // 2. 计算 A'(0) = \prod_{j \in [0, n)} (0 - \omega^j)。
         denoms.push((0..n).map(|i| -batch_dom.get_root_of_unity(i)).product());
     }
 
@@ -119,15 +117,15 @@ pub fn all_lagrange_denominators(
     denoms
 }
 
-/// Returns the $|T|$ Lagrange coefficients
+/// 返回 $|T|$ 个 Lagrange 系数：
 /// $\ell_i(\alpha) = \prod_{j \in T, j \ne i} \frac{\alpha - \omega^j}{\omega^i - \omega_j}$
-/// using the $O(|T| \log^2{|T|})$ algorithm from [TCZ+20], where $\omega$ is an $N$th primitive
-/// root of unity (see below for $N$).
+/// 使用 [TCZ+20] 中的 $O(|T| \log^2{|T|})$ 算法，其中 $\omega$ 是 $N$ 次本原单位根
+///（$N$ 见下文）。
 ///
-/// Assumes that the batch evaluation domain in `dom` has all the $N$th roots of unity where $N = 2^k$.
+/// 假设 `dom` 中的 batch evaluation domain 拥有所有 $N$ 次单位根，其中 $N = 2^k$。
 ///
-/// $T$ contains player identifiers, which are numbers from 0 to $N - 1$ (inclusive).
-/// The player with identifier $i$ is associated with $\omega^i$.
+/// $T$ 包含 player 标识符，这些标识符是从 0 到 $N - 1$（含）的数字。
+/// 标识符为 $i$ 的 player 对应 $\omega^i$。
 ///
 /// [TCZ+20]: **Towards Scalable Threshold Cryptosystems**, by Alin Tomescu and Robert Chen and
 /// Yiming Zheng and Ittai Abraham and Benny Pinkas and Guy Golan Gueta and Srinivas Devadas,
@@ -142,38 +140,37 @@ pub fn lagrange_coefficients(
     let t = T.len();
     assert_gt!(N, 0);
 
-    // Technically, the accumulator poly has degree t, so we need to evaluate it on t+1 points, which
-    // will be a problem when t = N, because the evaluation domain will be of size N, not N+1. However,
-    // we handle this in `accumulator_poly_helper`
+    // 严格来说，accumulator poly 的次数为 t，因此需要在 t+1 个点上求值。
+    // 当 t = N 时这会有问题，因为 evaluation domain 的大小是 N 而不是 N+1。
+    // 不过 `accumulator_poly_helper` 会处理该情况。
     debug_assert_le!(t, N);
 
-    // The set of $\omega_i$'s for all $i\in [0, N)$.
+    // 所有 $i\in [0, N)$ 对应的 $\omega_i$ 集合。
     let omegas = dom.get_all_roots_of_unity();
     //println!("N = {N}, |T| = t = {t}, T = {:?}, omegas = {:?}", T, omegas);
 
-    // Let $Z(X) = \prod_{i \in T} (X - \omega^i)$
+    // 令 $Z(X) = \prod_{i \in T} (X - \omega^i)$。
     let mut Z = accumulator_poly_helper(dom, T);
 
     //println!("Z(0): {}", &Z[0]);
-    // Let $Z_i(X) = Z(X) / (X - \omega^i)$, for all $i \in T$.
-    // The variable below stores $Z_i(\alpha) = Z(\alpha) / (\alpha - \omega^i)$ for all $i\in T$.
+    // 对所有 $i \in T$，令 $Z_i(X) = Z(X) / (X - \omega^i)$。
+    // 下面的变量保存所有 $i\in T$ 对应的 $Z_i(\alpha) = Z(\alpha) / (\alpha - \omega^i)$。
     let Z_i_at_alpha = if alpha.is_zero_vartime() {
         compute_numerators_at_zero(omegas, T, &Z[0])
     } else {
         compute_numerators(&Z, omegas, T, alpha)
     };
 
-    // Compute Z'(X), in place, overwriting Z(X)
+    // 原地计算 Z'(X)，覆盖 Z(X)。
     poly_differentiate(&mut Z);
 
-    // Compute $Z'(\omega^i)$ for all $i\in [0, N)$, in place, overwriting $Z'(X)$.
-    // (We only need $t$ of them, but computing all of them via an FFT is faster than computing them
-    // via a multipoint evaluation.)
+    // 原地计算所有 $i\in [0, N)$ 的 $Z'(\omega^i)$，覆盖 $Z'(X)$。
+    // （只需要其中 $t$ 个，但通过 FFT 计算全部值比通过多点求值计算它们更快。）
     //
-    // NOTE: The FFT implementation could be parallelized, but only 17.7% of the time is spent here.
+    // NOTE: FFT 实现可以并行化，但这里只占总耗时的 17.7%。
     fft_assign(&mut Z, &dom.get_subdomain(N));
 
-    // Use batch inversion when computing the denominators 1 / Z'(\omega^i) (saves 3 ms)
+    // 计算分母 1 / Z'(\omega^i) 时使用批量求逆（节省 3 ms）。
     let mut denominators = Vec::with_capacity(T.len());
     for i in 0..T.len() {
         debug_assert_ne!(Z[T[i]], Scalar::ZERO);
@@ -190,41 +187,38 @@ pub fn lagrange_coefficients(
     Z
 }
 
-/// Computes $Z(X) = \prod_{i \in T} (X - \omega^i)$.
+/// 计算 $Z(X) = \prod_{i \in T} (X - \omega^i)$。
 #[allow(non_snake_case)]
 fn accumulator_poly_helper(dom: &BatchEvaluationDomain, T: &[usize]) -> Vec<Scalar> {
     let omegas = dom.get_all_roots_of_unity();
 
-    // Build the subset of $\omega_i$'s for all $i\in T$.
+    // 构建所有 $i\in T$ 对应的 $\omega_i$ 子集。
     let mut set = Vec::with_capacity(T.len());
     for &s in T {
         set.push(omegas[s]);
     }
 
-    // TODO(Performance): This is the performance bottleneck: 75.58% of the time is spent here.
+    // TODO(Performance): 这是性能瓶颈：75.58% 的时间花在这里。
     //
     // Let $Z(X) = \prod_{i \in T} (X - \omega^i)$
     //
-    // We handle a nasty edge case here: when doing N out of N interpolation, with N = 2^k, the batch
-    // evaluation domain will have N roots of unity, but the degree of the accumulator poly will be
-    // N as well which would require N + 1 roots of unity to do FFT.
-    // This will trigger an error inside `accumulator_poly` when doing the last FFT-based
-    // multiplication, which would require an FFT evaluation domain of size 2N which is not available.
+    // 这里处理一个麻烦的边界情况：做 N-out-of-N interpolation 且 N = 2^k 时，batch evaluation
+    // domain 有 N 个单位根，但 accumulator poly 的次数也是 N，因此做 FFT 需要 N + 1 个单位根。
+    // 这会在 `accumulator_poly` 执行最后一次基于 FFT 的乘法时触发错误，因为它需要大小为 2N 的
+    // FFT evaluation domain，而当前并没有这样的 domain。
     //
-    // To fix this, we handle this case separately by splitting the accumulator poly into an `lhs`
-    // of degree `N` which can be safely interpolated with `accumulator_poly` and an `rhs` of degree
-    // 1. We then multiply the two together. We do not care about any performance implications of this
-    // since we will never use N-out-of-N interpolation.
+    // 为修复该问题，这里单独处理这种情况：把 accumulator poly 拆成一个可由 `accumulator_poly`
+    // 安全插值的 `lhs`，以及一个次数为 1 的 `rhs`。随后将二者相乘。由于不会使用 N-out-of-N
+    // interpolation，这里的性能影响并不重要。
     //
-    // We do this to avoid complicating our Lagrange coefficients API and our BatchEvaluationDomain
-    // API (e.g., forbid N out of N Lagrange reconstruction by returning a `Result::Err`).
+    // 这样做是为了避免复杂化 Lagrange coefficients API 和 BatchEvaluationDomain API
+    //（例如通过返回 `Result::Err` 禁止 N-out-of-N Lagrange reconstruction）。
     if set.len() < dom.N() {
         accumulator_poly(&set, dom, FFT_THRESH)
     } else {
-        // We handle |set| = 1 manually, since the `else` branch would yield an empty `lhs` vector
-        // (i.e., a polynomial with zero coefficients) because `set` is empty after `pop()`'ing from
-        // it. This makes `poly_mul_slow` bork, since it does not have clear semantics for this case.
-        // TODO: Define polynomial multiplication semantics more carefully to avoid such issues.
+        // 手动处理 |set| = 1，因为 `else` 分支在从 `set` 执行 `pop()` 后会得到空的 `lhs` 向量
+        //（即零系数多项式）。这会让 `poly_mul_slow` 出错，因为该情况的语义并不清晰。
+        // TODO: 更仔细地定义多项式乘法语义，以避免这类问题。
         if set.len() == 1 {
             accumulator_poly(&set, dom, FFT_THRESH)
         } else {
@@ -238,8 +232,8 @@ fn accumulator_poly_helper(dom: &BatchEvaluationDomain, T: &[usize]) -> Vec<Scal
     }
 }
 
-/// Let $Z_i(X) = Z(X) / (X - \omega^i)$. Returns a vector of $Z_i(0)$'s, for all $i\in T$.
-/// Here, `Z_0` is $Z(0)$.
+/// 令 $Z_i(X) = Z(X) / (X - \omega^i)$。返回所有 $i\in T$ 对应的 $Z_i(0)$ 向量。
+/// 这里 `Z_0` 是 $Z(0)$。
 #[allow(non_snake_case)]
 fn compute_numerators_at_zero(omegas: &[Scalar], T: &[usize], Z_0: &Scalar) -> Vec<Scalar> {
     let N = omegas.len();
@@ -248,18 +242,17 @@ fn compute_numerators_at_zero(omegas: &[Scalar], T: &[usize], Z_0: &Scalar) -> V
 
     for &i in T {
         /*
-         * Recall that:
+         * 回忆：
          *
-         * When N is even and N > 1:
-         *  a) Inverses can be computed fast as: (\omega^k)^{-1} = \omega^{-k} = \omega^N \omega^{-k} = \omega^{N-k}
-         *  b) Negations can be computed fast as: -\omega^k = \omega^{k + N/2}
+         * 当 N 为偶数且 N > 1 时：
+         *  a) 逆元可快速计算为：(\omega^k)^{-1} = \omega^{-k} = \omega^N \omega^{-k} = \omega^{N-k}
+         *  b) 取负可快速计算为：-\omega^k = \omega^{k + N/2}
          *
          * So, (0 - \omega^i)^{-1} = (\omega^{i + N/2})^{-1} = \omega^{N - (i + N/2)} = \omega^{N/2 - i}
-         * If N/2 < i, then you wrap around to N + N/2 - i.
+         * 如果 N/2 < i，则环绕到 N + N/2 - i。
          *
-         * When N = 1 (and thus T = { 0 }), the formula above does not work: it just sets `idx` to
-         * N / 2 - i = 1/2 - 0 = 0, which leads to the function using \omega^0 itself instead of
-         * -\omega^0.
+         * 当 N = 1（因此 T = { 0 }）时，上面的公式不成立：它会把 `idx` 设为
+         * N / 2 - i = 1/2 - 0 = 0，导致函数使用 \omega^0 自身而不是 -\omega^0。
          */
         if N > 1 {
             let idx = if N / 2 < i { N + N / 2 - i } else { N / 2 - i };
@@ -278,7 +271,7 @@ fn compute_numerators_at_zero(omegas: &[Scalar], T: &[usize], Z_0: &Scalar) -> V
     numerators
 }
 
-/// Let $Z_i(X) = Z(X) / (X - \omega^i)$. Returns a vector of $Z_i(\alpha)$'s, for all $i\in T$.
+/// 令 $Z_i(X) = Z(X) / (X - \omega^i)$。返回所有 $i\in T$ 对应的 $Z_i(\alpha)$ 向量。
 #[allow(non_snake_case)]
 fn compute_numerators(
     Z: &Vec<Scalar>,

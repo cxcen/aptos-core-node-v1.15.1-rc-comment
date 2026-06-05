@@ -1,9 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Key-Value definitions for macros
+//! 日志宏使用的 key-value 定义。
 //!
-//! Example:
+//! 示例：
 //! ```
 //! use aptos_logger::info;
 //! info!(
@@ -14,7 +14,7 @@
 use serde::Serialize;
 use std::{borrow::Cow, fmt};
 
-/// The key part of a logging key value pair e.g. `info!(key = value)`
+/// 日志 key-value 对中的 key 部分，例如 `info!(key = value)`。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 pub struct Key(Cow<'static, str>);
 
@@ -32,7 +32,7 @@ impl Key {
     }
 }
 
-/// The value part of a logging key value pair e.g. `info!(key = value)`
+/// 日志 key-value 对中的 value 部分，例如 `info!(key = value)`。
 #[derive(Clone, Copy)]
 pub enum Value<'v> {
     Debug(&'v dyn fmt::Debug),
@@ -53,23 +53,23 @@ impl fmt::Debug for Value<'_> {
 }
 
 impl<'v> Value<'v> {
-    /// Get a value from a debuggable type.
+    /// 从可 serde 序列化的类型创建 value。
     pub fn from_serde<T: serde::Serialize>(value: &'v T) -> Self {
         Value::Serde(value)
     }
 
-    /// Get a value from a debuggable type.
+    /// 从可 Debug 输出的类型创建 value。
     pub fn from_debug<T: fmt::Debug>(value: &'v T) -> Self {
         Value::Debug(value)
     }
 
-    /// Get a value from a displayable type.
+    /// 从可 Display 输出的类型创建 value。
     pub fn from_display<T: fmt::Display>(value: &'v T) -> Self {
         Value::Display(value)
     }
 }
 
-/// The logging key value pair e.g. `info!(key = value)`
+/// 日志 key-value 对，例如 `info!(key = value)`。
 #[derive(Clone, Debug)]
 pub struct KeyValue<'v> {
     key: Key,
@@ -91,19 +91,18 @@ impl Schema for KeyValue<'_> {
     }
 }
 
-/// A schema of key-value pairs.
+/// 用于 key-value 对的 schema。
 ///
-/// The schema may be a single pair, a set of pairs, or a filter over a set of pairs.
-/// Use the [`Visitor`](trait.Visitor.html) trait to inspect the structured data
-/// in a schema.
+/// 该 schema 可以是单个 pair、一组 pair，或一组 pair 上的过滤器。
+/// 使用 [`Visitor`](trait.Visitor.html) trait 检查 schema 中的结构化数据。
 pub trait Schema {
-    /// Visit key-value pairs.
+    /// 访问 key-value 对。
     fn visit(&self, visitor: &mut dyn Visitor);
 }
 
-/// A visitor for the key-value pairs in a [`Schema`](trait.Schema.html).
+/// [`Schema`](trait.Schema.html) 中 key-value 对的 visitor。
 pub trait Visitor {
-    /// Visit a key-value pair.
+    /// 访问一个 key-value 对。
     fn visit_pair(&mut self, key: Key, value: Value<'_>);
 }
 

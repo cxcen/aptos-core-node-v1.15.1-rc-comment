@@ -1,8 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Implements the Poseidon hash function for BN-254, which hashes $\le$ 16 field elements and
-//! produces a single field element as output.
+//! 实现 BN-254 上的 Poseidon hash function：输入 $\le$ 16 个 field elements，
+//! 输出单个 field element。
 mod alt_fr;
 mod constants;
 pub mod keyless;
@@ -15,11 +15,11 @@ use keyless::{
 };
 use neptune::poseidon::{HashMode::OptimizedStatic, Poseidon};
 
-/// The maximum number of input scalars that can be hashed using the Poseidon-BN254 hash function
-/// exposed in `hash_scalars`.
+/// `hash_scalars` 暴露的 Poseidon-BN254 hash function 最多可接收的 input scalars 数。
+/// 该上限与预生成 Poseidon 参数/电路约束绑定，不是运行时可随意调节的配置。
 pub const MAX_NUM_INPUT_SCALARS: usize = 16;
 
-/// Macro for Poseidon-BN254-hashing a vector of scalars.
+/// 对 scalar 向量执行 Poseidon-BN254 hashing 的 macro。
 macro_rules! neptune_hash {
     ($elems:expr, $constants:expr) => {{
         let mut hasher = Poseidon::new(&$constants);
@@ -32,8 +32,8 @@ macro_rules! neptune_hash {
     }};
 }
 
-/// Given an array of up to `MAX_NUM_INPUT_SCALARS` field elements (in the BN254 scalar field), hashes
-/// them using Poseidon-BN254 into a single field element.
+/// 给定最多 `MAX_NUM_INPUT_SCALARS` 个 BN254 scalar field elements，
+/// 使用 Poseidon-BN254 将其 hash 为单个 field element。
 pub fn hash_scalars(inputs: Vec<ark_bn254::Fr>) -> anyhow::Result<ark_bn254::Fr> {
     if inputs.is_empty() || inputs.len() > MAX_NUM_INPUT_SCALARS {
         bail!(
@@ -69,43 +69,43 @@ pub fn hash_scalars(inputs: Vec<ark_bn254::Fr>) -> anyhow::Result<ark_bn254::Fr>
     Ok(result.into())
 }
 
-/// Given a string and `max_bytes`, it pads the byte array of the string with zeros up to size `max_bytes`,
-/// packs it to scalars, and returns the hash of the scalars.
+/// 给定字符串和 `max_bytes`，将该字符串的字节数组用零填充到 `max_bytes`，
+/// 再打包为 scalars，并返回这些 scalars 的 hash。
 pub fn pad_and_hash_string(str: &str, max_bytes: usize) -> anyhow::Result<ark_bn254::Fr> {
     pad_and_hash_bytes_with_len(str.as_bytes(), max_bytes)
 }
 
-/// Packs the bytes to a vector of scalars (see `pack_bytes_to_scalars`) and hashes the scalars via
-/// `hash_scalars`.
+/// 将 bytes 打包为 scalar 向量（见 `pack_bytes_to_scalars`），再通过 `hash_scalars` hash。
 ///
-/// Note: The byte packing encodes the length of the bytes properly so as to avoid collisions when
-/// hashing, say, 0x00 versus 0x0000.
+/// 注意：byte packing 会正确编码 bytes 长度，以避免例如 0x00 与 0x0000 在 hashing
+/// 时发生碰撞。
 ///
-/// Note: We do not expose this function to avoid unnecessary bugs, since for SNARK circuits we
-/// always have to hash padded byte arrays. If necessary, an expert developer can indirectly call
-/// this via `pad_and_hash_bytes(bytes, bytes.len())`.
+/// 注意：该函数不对输入语义做密码学验证，只是编码后 hash。为避免不必要 bug，尤其是
+/// SNARK circuits 总是需要 hash padded byte arrays，因此不暴露该函数。必要时，熟悉
+/// 约束的开发者可以通过 `pad_and_hash_bytes(bytes, bytes.len())` 间接调用。
 #[allow(unused)]
 fn hash_bytes(bytes: &[u8]) -> anyhow::Result<ark_bn254::Fr> {
     let scalars = pack_bytes_to_scalars(bytes)?;
     hash_scalars(scalars)
 }
 
-/// Given `bytes`, if the length of `bytes` is less than `max_bytes`, pads `bytes` with zeros to length `max_bytes`.
-/// Then it packs padded `bytes` and returns the hash of the scalars via `hash_scalars`.
+/// 给定 `bytes`，如果 `bytes` 长度小于 `max_bytes`，则用零填充到 `max_bytes`。
+/// 随后打包 padded `bytes`，并通过 `hash_scalars` 返回 scalars 的 hash。
 ///
-/// This is used when we know that `bytes` will not terminate in 0's and may skip encoding the length, for
-/// example ASCII strings. Otherwise, unexpected collisions can occur.
+/// 仅当调用方知道 `bytes` 不会以 0 结尾并且可以跳过长度编码时使用，例如 ASCII strings。
+/// 否则可能发生非预期碰撞。
 ///
-/// We do not expose this to minimize the risk of collisions due to improper use by the caller.
+/// 为降低调用方误用导致碰撞的风险，不暴露该函数。
 pub fn pad_and_hash_bytes_no_len(bytes: &[u8], max_bytes: usize) -> anyhow::Result<ark_bn254::Fr> {
     let scalars = pad_and_pack_bytes_to_scalars_no_len(bytes, max_bytes)?;
     hash_scalars(scalars)
 }
 
-/// Given `bytes`, if the length of `bytes` is less than `max_bytes`, pads `bytes` with zeros to length `max_bytes`.
-/// Then it packs these padded `bytes` and preserves the original length as the first scalar and returns the hash of the scalars via `hash_scalars`.
+/// 给定 `bytes`，如果 `bytes` 长度小于 `max_bytes`，则用零填充到 `max_bytes`。
+/// 随后打包这些 padded `bytes`，并把原始长度作为额外 scalar 保留，再通过
+/// `hash_scalars` 返回 scalars 的 hash。
 ///
-/// This is used when we want to preserve the length of the `bytes` to prevent collisions where `bytes` could terminate in 0's.
+/// 当需要保留 `bytes` 长度以防止以 0 结尾造成碰撞时使用。
 pub fn pad_and_hash_bytes_with_len(
     bytes: &[u8],
     max_bytes: usize,
@@ -126,14 +126,14 @@ mod test {
             .map(|hex| ark_bn254::Fr::from_str(hex).unwrap())
             .collect::<Vec<ark_bn254::Fr>>();
 
-        // From https://github.com/arnaucube/poseidon-ark/blob/6d2487aa1308d9d3860a2b724c485d73095c1c68/src/lib.rs#L170
+        // 来源：https://github.com/arnaucube/poseidon-ark/blob/6d2487aa1308d9d3860a2b724c485d73095c1c68/src/lib.rs#L170
         let h = hash_scalars(inputs.clone()).unwrap();
         assert_eq!(
             h.to_string(),
             "7853200120776062878684798364095072458815029376092732009249414926327459813530"
         );
 
-        // From the same place.
+        // 来源同上。
         inputs.pop();
         let h = hash_scalars(inputs).unwrap();
         assert_eq!(

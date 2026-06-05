@@ -3,8 +3,8 @@
 
 use ark_ff::{BigInteger, PrimeField};
 
-/// Converts a field element into little-endian chunks of `num_bits` bits.
-/// Supports any chunk size from 1 to 64 bits (e.g. 43 or 52 bits). Made `pub` for tests.
+/// 将 field element 转换为 little-endian chunks，每个 chunk 为 `num_bits` bit。
+/// 支持 1 到 64 bit 的任意 chunk size，例如 43 或 52 bit；为了测试保持 `pub`。
 pub fn scalar_to_le_chunks<F: PrimeField>(num_bits: usize, scalar: &F) -> Vec<F> {
     assert!(num_bits > 0 && num_bits <= 64, "Invalid chunk size");
     if num_bits.is_multiple_of(8) {
@@ -35,10 +35,10 @@ pub fn scalar_to_le_chunks<F: PrimeField>(num_bits: usize, scalar: &F) -> Vec<F>
     chunks
 }
 
-/// Byte-aligned chunking: same as `scalar_to_le_chunks` but requires `num_bits` to be a multiple of 8 (8, 16, 32, 64).
-/// Faster for those sizes since it works on whole bytes. Made `pub` for tests and benchmarks.
+/// byte-aligned chunking，与 `scalar_to_le_chunks` 语义相同，但要求 `num_bits` 是 8 的倍数。
+/// 对 8、16、32、64 这类大小会更快，因为它按整字节处理；为了测试和 benchmark 保持 `pub`。
 ///
-/// Benchmarks suggest it's 1.5x faster than `scalar_to_le_chunks` for 32 bits, and 2x faster than `scalar_to_le_chunks` for 64 bits.
+/// benchmark 显示 32 bit 时大约比 `scalar_to_le_chunks` 快 1.5x，64 bit 时约快 2x。
 pub fn scalar_to_le_chunks_byte_aligned<F: PrimeField>(num_bits: usize, scalar: &F) -> Vec<F> {
     assert!(
         num_bits.is_multiple_of(8) && num_bits > 0 && num_bits <= 64,
@@ -52,7 +52,7 @@ pub fn scalar_to_le_chunks_byte_aligned<F: PrimeField>(num_bits: usize, scalar: 
     let mut chunks = Vec::with_capacity(num_chunks);
 
     for bytes_chunk in bytes.chunks(num_bytes) {
-        let mut padded = [0u8; 8]; // The last chunk might be shorter, so this guarantees a fixed 8-byte buffer
+        let mut padded = [0u8; 8]; // 最后一个 chunk 可能更短，这里补成固定 8-byte buffer。
         padded[..bytes_chunk.len()].copy_from_slice(bytes_chunk);
 
         let chunk_val = u64::from_le_bytes(padded);
@@ -63,15 +63,15 @@ pub fn scalar_to_le_chunks_byte_aligned<F: PrimeField>(num_bits: usize, scalar: 
     chunks
 }
 
-/// Reconstructs a field element from `num_bits`-bit chunks (little-endian order). Made `pub` for tests
-/// This is the inverse of `scalar_to_le_chunks`.
-/// Chunks must be in the range [0, 2^num_bits).
+/// 从 `num_bits` bit 的 little-endian chunks 重构 field element。
+/// 这是 `scalar_to_le_chunks` 的逆操作，为了测试保持 `pub`。
+/// 每个 chunk 必须位于 `[0, 2^num_bits)` 范围内；range proof 负责在协议中约束该条件。
 pub fn le_chunks_to_scalar<F: PrimeField>(num_bits: usize, chunks: &[F]) -> F {
     assert!(num_bits > 0 && num_bits <= 64, "Invalid chunk size");
 
-    let base = F::from(1u128 << num_bits); // need u128 in the case where `num_bits` is 64, because of `chunk * multiplier`
+    let base = F::from(1u128 << num_bits); // `num_bits = 64` 时需要 u128，避免 `chunk * multiplier` 前溢出。
     let mut acc = F::zero();
-    let mut multiplier = F::one(); // TODO: could precompute these, if it gives a speedup
+    let mut multiplier = F::one(); // TODO: 若能带来性能收益，可预计算这些 powers。
 
     for &chunk in chunks {
         acc += chunk * multiplier;
@@ -108,7 +108,7 @@ mod tests {
         }
     }
 
-    /// Zero roundtrips: chunk then reconstruct yields zero. (Zero is represented as one chunk [0], not empty.)
+    /// zero roundtrip：先 chunk 再 reconstruct 应得到 zero。zero 表示为单 chunk `[0]`，不是空向量。
     #[test]
     fn test_zero_roundtrips() {
         let zero = Fr::zero();
@@ -123,7 +123,7 @@ mod tests {
         }
     }
 
-    /// Byte-aligned and arbitrary-bit chunking agree for 8, 16, 32, 64.
+    /// byte-aligned 与 arbitrary-bit chunking 在 8、16、32、64 bit 下应一致。
     #[test]
     fn test_byte_aligned_matches_arbitrary() {
         let mut rng = test_rng();

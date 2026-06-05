@@ -27,36 +27,31 @@ use tokio::sync::RwLock;
 
 const DEFAULT_KEY_FILE_PATH: &str = "/opt/aptos/etc/mint.key";
 
-/// Default asset name used when no asset is specified in requests.
+/// 请求未指定 asset 时使用的默认 asset 名称。
 pub const DEFAULT_ASSET_NAME: &str = "apt";
 
-/// Default amount of coins to fund in OCTA.
+/// 默认注资数量，单位为 OCTA。
 pub const DEFAULT_AMOUNT_TO_FUND: u64 = 100_000_000_000;
 
-/// This defines configuration for any Funder that needs to interact with a real
-/// blockchain API. This includes the MintFunder and the TransferFunder currently.
-///
-/// Note that the clap derives are only necessary for the use of this struct from the
-/// faucet CLI, they are not necessary for the service.
+/// 需要访问真实 Aptos REST API 的 Funder 共用连接配置，目前包括 MintFunder
+/// 和 TransferFunder。`clap` derive 仅供 faucet CLI 复用，服务端读取 YAML
+/// 配置时并不依赖 CLI 解析。
 #[derive(Clone, Debug, Deserialize, Parser, Serialize)]
 pub struct ApiConnectionConfig {
-    /// Aptos node (any node type with an open API) server URL.
-    /// Include the port in this if not using the default for the scheme.
+    /// Aptos 节点 REST API URL；如果不使用 scheme 默认端口，需要显式包含端口。
     #[clap(long, default_value = "https://fullnode.testnet.aptoslabs.com/")]
     pub node_url: Url,
 
-    /// API key for talking to the node API.
+    /// 访问节点 API 使用的 API key。
     #[clap(long)]
     pub api_key: Option<String>,
 
-    /// Any additional headers to send with the request. We don't accept this on the
-    /// CLI.
+    /// 随节点请求附带的额外 header；CLI 不接收该配置。
     #[clap(skip)]
     pub additional_headers: Option<HashMap<String, String>>,
 
-    /// Chain ID of the network this client is connecting to. For example, for mainnet:
-    /// "MAINNET" or 1, testnet: "TESTNET" or 2. If there is no predefined string
-    /// alias (e.g. "MAINNET"), just use the number. Note: Chain ID of 0 is not allowed.
+    /// 连接网络的 chain id。例如 mainnet 可写 `"MAINNET"` 或 `1`，testnet
+    /// 可写 `"TESTNET"` 或 `2`；没有预定义别名时使用数字。chain id 0 不允许。
     #[clap(long, default_value_t = ChainId::testnet())]
     pub chain_id: ChainId,
 }
@@ -79,27 +74,26 @@ impl ApiConnectionConfig {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TransactionSubmissionConfig {
-    /// How long to wait between fetching updated gas unit prices.
+    /// gas 单价估算值的缓存时间。
     #[serde(default = "TransactionSubmissionConfig::default_gas_unit_price_ttl_secs")]
     gas_unit_price_ttl_secs: u16,
 
-    /// If given, we'll use this value for the gas unit price. If not, we'll use
-    /// the gas unit price estimation API periodically.
+    /// 配置后固定使用该 gas 单价；未配置时周期性调用节点 gas price estimation API。
     pub gas_unit_price_override: Option<u64>,
 
-    /// The maximum amount of gas to spend on a single transfer.
+    /// 单笔提交愿意消耗的最大 gas 数量。
     #[serde(default = "TransactionSubmissionConfig::default_max_gas_amount")]
     pub max_gas_amount: u64,
 
-    /// Expiration time we'll allow for transactions.
+    /// 构造交易时设置的过期时间。
     #[serde(default = "TransactionSubmissionConfig::default_transaction_expiration_secs")]
     pub transaction_expiration_secs: u64,
 
-    /// Amount of time we'll wait for the seqnum to catch up before resetting it.
+    /// 等待 sequence number 追上的最长时间，超时后会重置本地账户状态。
     #[serde(default = "TransactionSubmissionConfig::default_wait_for_outstanding_txns_secs")]
     pub wait_for_outstanding_txns_secs: u64,
 
-    /// Whether to wait for the transaction before returning.
+    /// 是否等待交易执行完成后再返回。
     #[serde(default)]
     pub wait_for_transactions: bool,
 }
@@ -144,7 +138,8 @@ impl TransactionSubmissionConfig {
     }
 }
 
-/// Submit a transaction, potentially wait for it depending on `wait_for_transactions`
+/// 提交已签名交易；`wait_for_transactions` 为 true 时等待执行完成，否则提交
+/// 到 mempool 后即返回。
 pub async fn submit_transaction(
     client: &Client,
     signed_transaction: SignedTransaction,
@@ -152,10 +147,9 @@ pub async fn submit_transaction(
     wait_for_transactions: bool,
 ) -> Result<SignedTransaction, AptosTapError> {
     let (result, event_on_success) = if wait_for_transactions {
-        // If this fails, we assume it is the user's fault, e.g. because the
-        // account already exists, but it is possible that the transaction
-        // timed out. It's hard to tell because this function returns an opaque
-        // anyhow error. https://github.com/aptos-labs/aptos-tap/issues/60.
+        // 等待路径失败通常表示用户请求导致链上前置条件不满足，例如账户已
+        // 存在；也可能只是超时。底层返回 opaque anyhow error，当前无法
+        // 精确区分：https://github.com/aptos-labs/aptos-tap/issues/60。
         (
             client
                 .submit_and_wait_bcs(&signed_transaction)
@@ -200,8 +194,8 @@ pub async fn submit_transaction(
     }
 }
 
-/// This struct manages gas unit price. When callers get the value through this
-/// struct, it will update the value if it is too old.
+/// gas 单价缓存管理器。调用方读取时，如果缓存超过 TTL，会重新向节点请求
+/// gas price estimation 并更新缓存。
 pub struct GasUnitPriceManager {
     api_client: aptos_sdk::rest_client::Client,
     gas_unit_price: AtomicU64,
@@ -239,14 +233,14 @@ impl GasUnitPriceManager {
     pub async fn get_gas_unit_price(&self) -> Result<u64> {
         let now = Instant::now();
 
-        // If we're still within the TTL, just return the current value.
+        // 缓存仍在 TTL 内时直接返回当前值。
         if let Some(last_updated) = *self.last_updated.read().await {
             if now.duration_since(last_updated) < self.cache_ttl {
                 return Ok(self.gas_unit_price.load(Ordering::Acquire));
             }
         }
 
-        // We're beyond the TTL, update the value and last_updated.
+        // 缓存过期后刷新 gas 单价和更新时间。
         let mut last_updated = self.last_updated.write().await;
         let new_price = self.fetch_gas_unit_price().await?;
         self.gas_unit_price.store(new_price, Ordering::Release);
@@ -268,16 +262,15 @@ impl GasUnitPriceManager {
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
 pub struct AssetConfig {
-    /// Path to the private key for creating test account and minting coins in
-    /// the MintFunder case, or for transferring coins in the TransferFunder case.
-    /// To keep Testnet simple, we used one private key for aptos root account
-    /// To manually generate a keypair, use generate-key:
+    /// 私钥文件路径。MintFunder 用它创建/使用 mint 账户，TransferFunder 用它
+    /// 从预注资账户转账。为了简化 Testnet 配置，可能复用 aptos root 私钥。
+    /// 手动生成 keypair 可使用 generate-key：
     /// `cargo run -p generate-keypair -- -o <output_file_path>`
     #[serde(default = "AssetConfig::default_key_file_path")]
     #[clap(long, default_value = DEFAULT_KEY_FILE_PATH, value_parser)]
     pub key_file_path: PathBuf,
 
-    /// Hex string of an Ed25519PrivateKey for minting / transferring coins.
+    /// Ed25519PrivateKey 的十六进制字符串，用于 mint 或 transfer。
     #[serde(skip_serializing_if = "Option::is_none")]
     #[clap(long, value_parser = ConfigKey::<Ed25519PrivateKey>::from_encoded_string)]
     pub key: Option<ConfigKey<Ed25519PrivateKey>>,
@@ -302,7 +295,7 @@ impl AssetConfig {
                 self.key_file_path.to_string_lossy()
             )
         })?;
-        // decode as bcs first, fall back to a file of hex
+        // 先按 BCS 解码私钥；失败后再把文件内容当作十六进制字符串解析。
         let result = aptos_sdk::bcs::from_bytes(&key_bytes);
         if let Ok(x) = result {
             return Ok(x);

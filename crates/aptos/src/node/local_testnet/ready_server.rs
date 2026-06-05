@@ -22,13 +22,13 @@ use std::{
 };
 use tokio::time::timeout;
 
-/// Args related to running a ready server in the localnet. The ready server lets
-/// users / clients check that if all the services in the localnet are ready
-/// without having to ping each service individually.
+/// localnet ready server 参数。
+///
+/// ready server 允许用户或客户端通过单一 endpoint 判断 localnet 中所有服务是否 ready，
+/// 不需要逐个 ping Node API、faucet、Postgres、processors 或 indexer API。
 #[derive(Debug, Clone, Parser)]
 pub struct ReadyServerArgs {
-    /// The port to run the ready server. This exposes an endpoint at `/` that you can
-    /// use to check if the entire localnet is ready.
+    /// ready server 监听端口。它在 `/` 暴露整个 localnet 的 readiness 检查。
     #[clap(long, default_value_t = 8070)]
     pub ready_server_listen_port: u16,
 }
@@ -61,12 +61,12 @@ impl ServiceManager for ReadyServerManager {
     }
 
     fn get_health_checkers(&self) -> HashSet<HealthChecker> {
-        // We don't health check the service that exposes health checks.
+        // ready server 本身就是 health check 聚合入口，不再为它注册额外 health check。
         hashset! {}
     }
 
     fn get_prerequisite_health_checkers(&self) -> HashSet<&HealthChecker> {
-        // This service should start before the other services are ready.
+        // ready server 应先启动，让外部客户端能看到其它服务逐步 ready。
         hashset! {}
     }
 
@@ -75,8 +75,9 @@ impl ServiceManager for ReadyServerManager {
     }
 }
 
-/// This returns a future that runs a web server that exposes a single unified health
-/// checking port. Clients can use this to check if all the services are ready.
+/// 运行一个 web server，在单一端口暴露统一 health checking endpoint。
+///
+/// 客户端可通过 `/` 获得 ready / not_ready 列表；HTTP 状态码为 200 表示全部 ready。
 pub async fn run_ready_server(
     health_checkers: HashSet<HealthChecker>,
     config: ReadyServerArgs,
@@ -112,9 +113,8 @@ async fn root(health_checkers: Data<&HealthCheckers>) -> impl IntoResponse + use
     let mut ready = vec![];
     let mut not_ready = vec![];
     for health_checker in &health_checkers.health_checkers {
-        // Use timeout since some of these checks can take quite a while if the
-        // underlying service is not ready. This is best effort of course, see the docs
-        // for tokio::time::timeout for more information.
+        // 对每个检查加 timeout，避免底层服务未 ready 时阻塞整个 ready endpoint。
+        // 这是 best effort；timeout 语义见 tokio::time::timeout。
         match timeout(Duration::from_secs(3), health_checker.check()).await {
             Ok(Ok(())) => ready.push(health_checker.clone()),
             _ => {

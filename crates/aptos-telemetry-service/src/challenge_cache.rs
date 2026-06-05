@@ -1,11 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Challenge cache for secure challenge-response authentication.
+//! challenge-response 鉴权使用的本地 challenge cache。
 //!
-//! This cache stores server-issued challenges to prevent:
-//! - Replay attacks (same challenge cannot be used twice)
-//! - Bypass attacks (clients cannot use self-generated challenges)
+//! cache 只保存服务端签发的 challenge，用于防止：
+//! - replay attack：同一个 challenge 成功消费后不能再次使用；
+//! - bypass attack：客户端不能用自造 challenge 直接完成签名验证。
 
 use crate::metrics::{
     ChallengeCacheOp, CHALLENGE_CACHE_KEYS, CHALLENGE_CACHE_LAST_STORE_TIMESTAMP,
@@ -19,18 +19,18 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Default TTL for challenges (5 minutes)
+/// challenge 默认 TTL，当前为 5 分钟。
 const CHALLENGE_CACHE_TTL: Duration = Duration::from_secs(300);
 
-/// Maximum number of pending challenges per address to prevent memory exhaustion
+/// 单个 address 最多保留的未消费 challenge 数，避免恶意请求耗尽内存。
 const MAX_CHALLENGES_PER_ADDRESS: usize = 5;
 
-/// A cached challenge with expiration metadata
+/// 带过期元数据的缓存 challenge。
 #[derive(Clone, Debug)]
 struct CachedChallenge {
-    /// The challenge string
+    /// 实际 challenge 字符串。
     challenge: String,
-    /// When this challenge expires (absolute time)
+    /// 该 challenge 的绝对过期时间。
     expires_at: Instant,
 }
 
@@ -47,7 +47,7 @@ impl CachedChallenge {
     }
 }
 
-/// Key for the challenge cache: (contract_name, chain_id, address)
+/// challenge cache 的键：(contract_name, chain_id, address)。
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 struct CacheKey {
     contract_name: String,
@@ -55,17 +55,17 @@ struct CacheKey {
     address: AccountAddress,
 }
 
-/// Thread-safe cache for server-issued challenges
+/// 线程安全的服务端 challenge cache。
 #[derive(Clone)]
 pub struct ChallengeCache {
-    /// Map from cache key to list of pending challenges for that key
+    /// 从 cache key 到该身份下未消费 challenge 列表的映射。
     cache: Arc<RwLock<HashMap<CacheKey, Vec<CachedChallenge>>>>,
-    /// TTL for challenges
+    /// challenge 存活时间。
     ttl: Duration,
 }
 
 impl ChallengeCache {
-    /// Create a new challenge cache with default TTL
+    /// 使用默认 TTL 创建 challenge cache。
     pub fn new() -> Self {
         Self {
             cache: Arc::new(RwLock::new(HashMap::new())),
@@ -73,7 +73,7 @@ impl ChallengeCache {
         }
     }
 
-    /// Create a new challenge cache with custom TTL
+    /// 使用自定义 TTL 创建 challenge cache，仅用于测试。
     #[cfg(test)]
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
@@ -82,9 +82,9 @@ impl ChallengeCache {
         }
     }
 
-    /// Store a newly issued challenge
+    /// 保存新签发的 challenge。
     ///
-    /// Returns the expiration timestamp (unix seconds) for the challenge
+    /// 返回 Unix 秒级过期时间；调用方可把该值返回给客户端展示或调试。
     pub fn store_challenge(
         &self,
         contract_name: &str,
@@ -108,13 +108,13 @@ impl ChallengeCache {
         let mut cache = self.cache.write();
         let challenges = cache.entry(key).or_default();
 
-        // Remove expired challenges
+        // 先清理已过期 challenge，避免过期条目占用 per-address 配额。
         challenges.retain(|c| !c.is_expired());
 
-        // Limit the number of pending challenges per address
+        // 限制单个 address 的 pending challenge 数。
         let evicted = challenges.len() >= MAX_CHALLENGES_PER_ADDRESS;
         if evicted {
-            // Remove the oldest challenge
+            // 超过上限时移除最早的 challenge。
             challenges.remove(0);
             CHALLENGE_CACHE_OPERATIONS
                 .with_label_values(&[contract_name, ChallengeCacheOp::Evicted.as_str()])
@@ -123,7 +123,7 @@ impl ChallengeCache {
 
         challenges.push(cached);
 
-        // Update metrics: record store operation and update gauges
+        // 记录 store 操作并更新 gauge；这些指标只用于观测鉴权缓存状态。
         CHALLENGE_CACHE_OPERATIONS
             .with_label_values(&[contract_name, ChallengeCacheOp::Store.as_str()])
             .inc();
@@ -131,7 +131,7 @@ impl ChallengeCache {
             .with_label_values(&[contract_name])
             .set(now_unix as i64);
 
-        // Update size metrics per contract (count challenges for this contract only)
+        // 按 contract 维度统计缓存大小。
         let contract_challenges: usize = cache
             .iter()
             .filter(|(k, _)| k.contract_name == contract_name)
@@ -151,12 +151,12 @@ impl ChallengeCache {
         expires_at_unix
     }
 
-    /// Verify and consume a challenge
+    /// 验证并消费 challenge。
     ///
-    /// Returns Ok(()) if the challenge was valid and has been consumed.
-    /// Returns Err with a message if the challenge is invalid or expired.
+    /// challenge 合法时返回 `Ok(())`，并从 cache 中删除该 challenge。
+    /// 无效、已消费或过期时返回错误。
     ///
-    /// IMPORTANT: This method consumes the challenge on success, preventing replay.
+    /// 注意：成功路径一定会消费 challenge，这是防 replay 的核心语义。
     pub fn verify_and_consume(
         &self,
         contract_name: &str,
@@ -172,7 +172,7 @@ impl ChallengeCache {
 
         let mut cache = self.cache.write();
 
-        // Get the challenges for this key
+        // 找到该 contract/chain/address 对应的 pending challenge 列表。
         let challenges = match cache.get_mut(&key) {
             Some(c) => c,
             None => {
@@ -183,10 +183,10 @@ impl ChallengeCache {
             },
         };
 
-        // Remove expired challenges first
+        // 先清理过期 challenge；被清理的 challenge 随后会表现为 NotFound。
         challenges.retain(|c| !c.is_expired());
 
-        // Find the matching challenge
+        // 查找与客户端提交值完全一致的 challenge。
         let idx = match challenges.iter().position(|c| c.challenge == challenge) {
             Some(i) => i,
             None => {
@@ -197,7 +197,7 @@ impl ChallengeCache {
             },
         };
 
-        // Check if expired (shouldn't happen after retain, but double-check)
+        // retain 后理论上不会再过期，这里保留二次检查作为保守防线。
         if challenges[idx].is_expired() {
             challenges.remove(idx);
             CHALLENGE_CACHE_OPERATIONS
@@ -207,15 +207,15 @@ impl ChallengeCache {
             return Err(ChallengeError::Expired);
         }
 
-        // Remove the challenge (consume it) to prevent replay
+        // 删除 challenge，确保同一个签名不能再次通过验证。
         challenges.remove(idx);
 
-        // Clean up empty entries
+        // 删除空列表，避免 cache key 泄漏。
         if challenges.is_empty() {
             cache.remove(&key);
         }
 
-        // Record successful verification
+        // 记录成功验证并刷新 size 指标。
         CHALLENGE_CACHE_OPERATIONS
             .with_label_values(&[contract_name, ChallengeCacheOp::VerifySuccess.as_str()])
             .inc();
@@ -224,7 +224,7 @@ impl ChallengeCache {
         Ok(())
     }
 
-    /// Helper to update size metrics after cache mutations (per contract)
+    /// cache 变更后按 contract 刷新 size 指标的辅助函数。
     fn update_size_metrics(cache: &HashMap<CacheKey, Vec<CachedChallenge>>, contract_name: &str) {
         let contract_challenges: usize = cache
             .iter()
@@ -243,19 +243,19 @@ impl ChallengeCache {
             .set(contract_keys as i64);
     }
 
-    /// Clean up all expired challenges from the cache
+    /// 清理 cache 中所有过期 challenge。
     #[allow(dead_code)]
     pub fn cleanup_expired(&self) {
         let mut cache = self.cache.write();
-        // Remove expired challenges within each entry
+        // 先在每个 key 内移除过期 challenge。
         for challenges in cache.values_mut() {
             challenges.retain(|c| !c.is_expired());
         }
-        // Remove empty entries
+        // 再移除空列表对应的 key。
         cache.retain(|_, v| !v.is_empty());
     }
 
-    /// Get cache statistics
+    /// 返回 cache 统计信息，仅用于测试或诊断。
     #[allow(dead_code)]
     pub fn stats(&self) -> CacheStats {
         let cache = self.cache.read();
@@ -286,12 +286,12 @@ impl Default for ChallengeCache {
     }
 }
 
-/// Error type for challenge verification
+/// challenge 验证错误类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChallengeError {
-    /// Challenge was not found (never issued or already consumed)
+    /// 未找到 challenge，可能从未签发、已消费或被过期清理。
     NotFound,
-    /// Challenge has expired
+    /// challenge 已过期。
     Expired,
 }
 
@@ -308,7 +308,7 @@ impl std::fmt::Display for ChallengeError {
 
 impl std::error::Error for ChallengeError {}
 
-/// Cache statistics
+/// challenge cache 统计信息。
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct CacheStats {
@@ -331,15 +331,15 @@ mod tests {
         let addr = AccountAddress::from_hex_literal("0x1").unwrap();
         let challenge = "test-challenge-123";
 
-        // Store challenge
+        // 存储 challenge。
         cache.store_challenge(contract, &chain_id, &addr, challenge.to_string());
 
-        // Verify and consume should succeed
+        // 第一次验证并消费应成功。
         assert!(cache
             .verify_and_consume(contract, &chain_id, &addr, challenge)
             .is_ok());
 
-        // Second verify should fail (challenge consumed)
+        // 第二次验证应失败，因为 challenge 已被消费。
         assert_eq!(
             cache.verify_and_consume(contract, &chain_id, &addr, challenge),
             Err(ChallengeError::NotFound)
@@ -353,7 +353,7 @@ mod tests {
         let chain_id = ChainId::new(1);
         let addr = AccountAddress::from_hex_literal("0x1").unwrap();
 
-        // Verify non-existent challenge
+        // 验证不存在的 challenge。
         assert_eq!(
             cache.verify_and_consume(contract, &chain_id, &addr, "fake-challenge"),
             Err(ChallengeError::NotFound)
@@ -367,16 +367,16 @@ mod tests {
         let chain_id = ChainId::new(1);
         let addr = AccountAddress::from_hex_literal("0x1").unwrap();
 
-        // Store one challenge
+        // 存储一个真实 challenge。
         cache.store_challenge(contract, &chain_id, &addr, "real-challenge".to_string());
 
-        // Verify different challenge should fail
+        // 提交不同 challenge 应失败。
         assert_eq!(
             cache.verify_and_consume(contract, &chain_id, &addr, "fake-challenge"),
             Err(ChallengeError::NotFound)
         );
 
-        // Original challenge should still be valid
+        // 原始 challenge 未被错误请求消费，仍应可用。
         assert!(cache
             .verify_and_consume(contract, &chain_id, &addr, "real-challenge")
             .is_ok());
@@ -390,13 +390,13 @@ mod tests {
         let addr = AccountAddress::from_hex_literal("0x1").unwrap();
         let challenge = "expiring-challenge";
 
-        // Store challenge
+        // 存储会过期的 challenge。
         cache.store_challenge(contract, &chain_id, &addr, challenge.to_string());
 
-        // Wait for expiration
+        // 等待过期。
         sleep(Duration::from_millis(100));
 
-        // Should fail due to expiration
+        // 过期 challenge 已被 retain 清理，因此表现为 NotFound。
         assert_eq!(
             cache.verify_and_consume(contract, &chain_id, &addr, challenge),
             Err(ChallengeError::NotFound) // NotFound because expired challenges are removed
@@ -410,16 +410,16 @@ mod tests {
         let addr = AccountAddress::from_hex_literal("0x1").unwrap();
         let challenge = "shared-challenge";
 
-        // Store for contract1
+        // 为 contract1 存储 challenge。
         cache.store_challenge("contract1", &chain_id, &addr, challenge.to_string());
 
-        // Verify for contract2 should fail
+        // contract2 不能消费 contract1 的 challenge。
         assert_eq!(
             cache.verify_and_consume("contract2", &chain_id, &addr, challenge),
             Err(ChallengeError::NotFound)
         );
 
-        // Verify for contract1 should succeed
+        // contract1 自身仍应能消费该 challenge。
         assert!(cache
             .verify_and_consume("contract1", &chain_id, &addr, challenge)
             .is_ok());
@@ -434,16 +434,16 @@ mod tests {
         let addr2 = AccountAddress::from_hex_literal("0x2").unwrap();
         let challenge = "shared-challenge";
 
-        // Store for addr1
+        // 为 addr1 存储 challenge。
         cache.store_challenge(contract, &chain_id, &addr1, challenge.to_string());
 
-        // Verify for addr2 should fail
+        // addr2 不能消费 addr1 的 challenge。
         assert_eq!(
             cache.verify_and_consume(contract, &chain_id, &addr2, challenge),
             Err(ChallengeError::NotFound)
         );
 
-        // Verify for addr1 should succeed
+        // addr1 自身仍应能消费该 challenge。
         assert!(cache
             .verify_and_consume(contract, &chain_id, &addr1, challenge)
             .is_ok());
@@ -456,18 +456,18 @@ mod tests {
         let chain_id = ChainId::new(1);
         let addr = AccountAddress::from_hex_literal("0x1").unwrap();
 
-        // Store more than MAX_CHALLENGES_PER_ADDRESS challenges
+        // 存储超过 MAX_CHALLENGES_PER_ADDRESS 的 challenge。
         for i in 0..=MAX_CHALLENGES_PER_ADDRESS {
             cache.store_challenge(contract, &chain_id, &addr, format!("challenge-{}", i));
         }
 
-        // First challenge should have been evicted
+        // 最早的 challenge 应被淘汰。
         assert_eq!(
             cache.verify_and_consume(contract, &chain_id, &addr, "challenge-0"),
             Err(ChallengeError::NotFound)
         );
 
-        // Last challenge should still be valid
+        // 最新 challenge 应保留并可消费。
         let last_challenge = format!("challenge-{}", MAX_CHALLENGES_PER_ADDRESS);
         assert!(cache
             .verify_and_consume(contract, &chain_id, &addr, &last_challenge)

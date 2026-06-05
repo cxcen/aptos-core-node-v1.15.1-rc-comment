@@ -3,7 +3,10 @@
 
 use thiserror::Error;
 
-/// A fallible wrapper around `copy_from_slice`
+/// `copy_from_slice` 的可失败封装。
+///
+/// 标准库 `copy_from_slice` 在源和目标长度不一致时会 panic；该 helper 将这种输入错误分类为
+/// [`CopySliceError`]，由调用方显式处理，避免把失败拷贝误认为成功。
 pub fn copy_slice_to_vec<T>(slice: &[T], vec: &mut [T]) -> Result<(), CopySliceError>
 where
     T: Copy,

@@ -6,43 +6,42 @@ use proptest::{
     test_runner::{Config, TestRng, TestRunner},
 };
 
-/// Context for generating single values out of strategies.
+/// 从 proptest strategy 中生成单个值的测试上下文。
 ///
-/// Proptest is designed to be built around "value trees", which represent a spectrum from complex
-/// values to simpler ones. But in some contexts, like benchmarking or generating corpuses, one just
-/// wants a single value. This is a convenience struct for that.
+/// Proptest 的核心是 value tree：它既能生成复杂值，也能在失败时 shrink 到更简单的值。
+/// benchmark 或语料生成场景通常只需要当前值，不需要 shrink 流程；该结构封装 `TestRunner`
+/// 来提供这种便捷入口。生成结果只用于测试，不提供生产随机性或安全不可预测性。
 #[derive(Default)]
 pub struct ValueGenerator {
     runner: TestRunner,
 }
 
 impl ValueGenerator {
-    /// Creates a new value generator with the default RNG.
+    /// 使用 proptest 默认 RNG 创建 value generator。
     pub fn new() -> Self {
         Default::default()
     }
 
-    /// Creates a new value generator with provided RNG
+    /// 使用调用方提供的 `TestRng` 创建 value generator。
     pub fn new_with_rng(rng: TestRng) -> Self {
         Self {
             runner: TestRunner::new_with_rng(Config::default(), rng),
         }
     }
 
-    /// Creates a new value generator with a deterministic RNG.
+    /// 使用确定性 RNG 创建 value generator。
     ///
-    /// This generator has a hardcoded seed, so its results are predictable across test runs.
-    /// However, a new proptest version may change the seed.
+    /// 该 generator 使用 proptest 的硬编码 seed，因此同一 proptest 版本下测试结果可预测。
+    /// 升级 proptest 可能改变 seed 或生成策略的具体输出。
     pub fn deterministic() -> Self {
         Self {
             runner: TestRunner::deterministic(),
         }
     }
 
-    /// Generates a single value for this strategy.
+    /// 为给定 strategy 生成一个当前值。
     ///
-    /// Panics if generating the new value fails. The only situation in which this can happen is if
-    /// generating the value causes too many internal rejects.
+    /// 如果创建 value tree 失败会 panic；实际场景通常是 strategy 内部 reject 次数过多。
     pub fn generate<S: Strategy>(&mut self, strategy: S) -> S::Value {
         strategy
             .new_tree(&mut self.runner)

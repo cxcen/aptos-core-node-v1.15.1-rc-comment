@@ -12,24 +12,27 @@ pub mod zeromorph;
 //pub mod zk_samaritan;
 
 // ---------------------------------------------------------------------------
-// Generalized evaluation sets and zero polynomials
+// 泛化 evaluation set 与 zero polynomial helper
 // ---------------------------------------------------------------------------
 
-/// Per-polynomial evaluation set: S_i = S_i^rev ⊔ S_i^hid.
-/// Order of points in `rev` and `hid` determines the flat index in y^rev and y^hid.
+/// 单个 polynomial 对应的 evaluation set：`S_i = S_i^rev ⊔ S_i^hid`。
+/// `rev` 与 `hid` 中 point 的顺序会决定 `y^rev` 和 `y^hid` 的 flat index，
+/// 因此 prover/verifier 必须在同一 transcript、public parameters 和 Fiat-Shamir context
+/// 下使用一致顺序。
 ///
-/// **Precondition for Shplonked:** Each evaluation set must have distinct points:
-/// no duplicates within `rev`, none within `hid`, and `rev` and `hid` must be disjoint.
+/// **Shplonked 前置条件：** 每个 evaluation set 内的 point 必须互不重复：
+/// `rev` 内不能重复，`hid` 内不能重复，且 `rev` 与 `hid` 必须不相交。
+/// 这里的结构体只保存输入集合，不主动验证 PCS/KZG/SHPLONK 安全上下文。
 #[derive(CanonicalSerialize, Clone, Debug)]
 pub struct EvaluationSet<F: CanonicalSerialize> {
-    /// Points at which the prover reveals the evaluation (y^rev).
+    /// prover 明文揭示 evaluation 的 point 集合，对应 `y^rev`。
     pub rev: Vec<F>,
-    /// Points at which the evaluation is hidden (y^hid); commitment C_{y^hid} is sent.
+    /// evaluation 被隐藏的 point 集合，对应 `y^hid`；协议中发送 commitment `C_{y^hid}`。
     pub hid: Vec<F>,
 }
 
 impl<F: CanonicalSerialize> EvaluationSet<F> {
-    /// All points in this set (rev first, then hid).
+    /// 返回该 set 中全部 point，顺序固定为先 `rev` 后 `hid`。
     pub fn all_points(&self) -> impl Iterator<Item = &F> {
         self.rev.iter().chain(self.hid.iter())
     }

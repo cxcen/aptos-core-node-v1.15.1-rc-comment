@@ -1,9 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Warning: This could be attacked and cause the server to OOM because we
-//! don't throw out captchas info if it has been sitting there for too long /
-//! the map grows too large.
+//! 警告：当前 captcha challenge 保存在内存中，没有按年龄或 map 大小淘汰；
+//! 如果外部持续请求 challenge，可能造成服务进程内存膨胀。
 
 use super::{CheckerData, CheckerTrait};
 use crate::endpoints::{
@@ -28,8 +27,8 @@ pub struct TapCaptchaChecker {
     #[allow(dead_code)]
     config: TapCaptchaCheckerConfig,
 
-    /// Reference to the one captcha manager. This must be pased in because we
-    /// need to be able to use it from the challenge endpoint too.
+    /// 指向共享 CaptchaManager 的引用；checker 和 `/request_captcha` 端点
+    /// 必须看到同一份 challenge 状态。
     captcha_manager: Arc<Mutex<CaptchaManager>>,
 }
 
@@ -118,15 +117,13 @@ impl CheckerTrait for TapCaptchaChecker {
     }
 }
 
-/// CaptchaManager is responsible for creating captcha challenges and later
-/// checking them. We do this in memory for now (meaning clients should use
-/// cookies to benefit from cookie based sticky routing), but we could make
-/// a trait and implement a storage backed version down the line.
+/// CaptchaManager 负责生成 captcha challenge，并在后续 `/fund` 请求中校验。
+/// 当前实现只使用进程内内存，因此多实例部署时客户端应依赖 cookie sticky
+/// routing 命中同一实例；后续可以抽象成 trait 并接入持久化存储。
 #[derive(Debug, Default)]
 pub struct CaptchaManager {
-    /// When a challenge is created, we return to the client the captcha itself
-    /// and a random key they must make the second request with. This is a map
-    /// from that random key to the value of the captcha.
+    /// challenge 创建后返回 captcha 图片和随机 key；客户端第二次请求必须
+    /// 带回该 key。本 map 保存随机 key 到 captcha 正确答案的映射。
     challenges: HashMap<u32, String>,
 }
 
@@ -137,13 +134,13 @@ impl CaptchaManager {
         }
     }
 
-    /// Create a new captcha challenge. Returns the captcha and the key
-    /// the client must include when submitting the results of the captcha.
+    /// 创建新的 captcha challenge，返回图片字节和客户端提交答案时必须携带
+    /// 的 key。
     pub fn create_challenge(&mut self) -> Result<(u32, Vec<u8>)> {
-        // Generate a random key.
+        // 生成客户端后续要带回的随机 key。
         let key = rand::thread_rng().gen_range(0, u32::MAX - 1);
 
-        // Generate a captcha.
+        // 生成 captcha 图片和对应答案。
         let (name, image) = Captcha::new()
             .add_chars(5)
             .apply_filter(Noise::new(0.4))
@@ -154,14 +151,14 @@ impl CaptchaManager {
             .as_tuple()
             .context("Failed to generate captcha")?;
 
-        // Store the captcha information.
+        // 记录 key 到答案的映射，等待 `/fund` 校验。
         self.challenges.insert(key, name);
 
-        // Return (key, <captcha as base64>).
+        // 返回 `(key, captcha image bytes)`。
         Ok((key, image))
     }
 
-    /// Check a captcha challenge. Returns true if the captcha is correct.
+    /// 校验 captcha challenge；答案正确时消费该 key，避免重复使用。
     pub fn check_challenge(&mut self, key: u32, value: &str) -> Result<bool> {
         match self.challenges.get(&key) {
             Some(captcha) => {

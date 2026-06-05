@@ -11,7 +11,7 @@ use aptos_keygen::KeyGen;
 use aptos_types::{account_address::AccountAddress, transaction::authenticator::AuthenticationKey};
 use serde::{Deserialize, Serialize};
 
-/// Type for serializing private keys file
+/// 用于序列化 private keys 文件的类型
 #[derive(Deserialize, Serialize)]
 pub struct PrivateIdentity {
     pub account_address: AccountAddress,
@@ -21,7 +21,7 @@ pub struct PrivateIdentity {
     pub validator_network_private_key: x25519::PrivateKey,
 }
 
-/// Type for serializing public keys file
+/// 用于序列化 public keys 文件的类型
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct PublicIdentity {
     pub account_address: AccountAddress,
@@ -32,7 +32,7 @@ pub struct PublicIdentity {
     pub validator_network_public_key: Option<x25519::PublicKey>,
 }
 
-/// Generates objects used for a user in genesis
+/// 生成 genesis 中某个用户所需的对象
 pub fn generate_key_objects(
     keygen: &mut KeyGen,
 ) -> anyhow::Result<(IdentityBlob, IdentityBlob, PrivateIdentity, PublicIdentity)> {
@@ -43,7 +43,7 @@ pub fn generate_key_objects(
 
     let account_address = AuthenticationKey::ed25519(&account_key.public_key()).account_address();
 
-    // Build these for use later as node identity
+    // 构建这些对象，供后续作为 node identity 使用
     let validator_blob = IdentityBlob {
         account_address: Some(account_address),
         account_private_key: Some(account_key.private_key()),

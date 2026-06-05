@@ -1,8 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! `OpCounters` is a collection of convenience methods to add arbitrary counters to modules.
-//! For now, it supports Int-Counters, Int-Gauges, and Histogram.
+//! `OpCounters` 提供一组便捷方法，用于给模块添加自定义观测指标。
+//! 当前支持 Int-Counters、Int-Gauges 和 Histogram。
 
 use prometheus::{
     core::{Collector, Desc},
@@ -12,10 +12,8 @@ use prometheus::{
 };
 use std::time::Duration;
 
-/// A small wrapper around Histogram to handle the special case
-/// of duration buckets.
-/// This Histogram will handle the correct granularity for logging
-/// time duration in a way that fits the used buckets.
+/// `Histogram` 的小包装，用于处理 duration bucket 这一特殊场景。
+/// 该 histogram 会按已配置 bucket 需要的粒度观测时间长度。
 pub struct DurationHistogram {
     histogram: Histogram,
 }
@@ -102,15 +100,13 @@ impl OpMetrics {
 
     #[inline]
     pub fn inc_by(&self, op: &str, v: usize) {
-        // The underlying method is expecting i64, but most of the types
-        // we're going to log are `u64` or `usize`.
+        // 底层方法接收 u64；这里常见调用方传入的是 `usize`。
         self.counters.with_label_values(&[op]).inc_by(v as u64);
     }
 
     #[inline]
     pub fn set(&self, op: &str, v: usize) {
-        // The underlying method is expecting i64, but most of the types
-        // we're going to log are `u64` or `usize`.
+        // 底层方法接收 i64；这里常见调用方传入的是 `usize`。
         self.gauges.with_label_values(&[op]).set(v as i64);
     }
 
@@ -120,7 +116,7 @@ impl OpMetrics {
     }
 
     pub fn observe_duration(&self, op: &str, d: Duration) {
-        // Duration is full seconds + nanos elapsed from the previous full second
+        // 这里的 Duration 由完整秒数加上上一完整秒之后经过的纳秒数组成。
         let v = d.as_secs() as f64 + f64::from(d.subsec_nanos()) / 1e9;
         self.duration_histograms.with_label_values(&[op]).observe(v);
     }

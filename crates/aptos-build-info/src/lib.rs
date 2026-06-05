@@ -4,7 +4,7 @@
 use shadow_rs::{is_release, shadow};
 use std::collections::BTreeMap;
 
-/// Build information keys
+/// 构建信息 map 使用的 key。
 pub const BUILD_BRANCH: &str = "build_branch";
 pub const BUILD_CARGO_VERSION: &str = "build_cargo_version";
 pub const BUILD_CLEAN_CHECKOUT: &str = "build_clean_checkout";
@@ -19,10 +19,9 @@ pub const BUILD_IS_RELEASE_BUILD: &str = "build_is_release_build";
 pub const BUILD_PROFILE_NAME: &str = "build_profile_name";
 pub const BUILD_USING_TOKIO_UNSTABLE: &str = "build_using_tokio_unstable";
 
-/// This macro returns the build information as visible during build-time.
-/// Use of this macro is recommended over the `get_build_information`
-/// function because this macro includes the caller crate package version
-/// in the returned build information map.
+/// 返回构建期可见的 build information。
+/// 推荐优先使用该宏，而不是 `get_build_information` 函数，
+/// 因为该宏会把调用方 crate 的 package version 纳入返回的 map。
 #[macro_export]
 macro_rules! build_information {
     () => {{
@@ -37,15 +36,15 @@ macro_rules! build_information {
     }};
 }
 
-/// The only known way to get the build profile name is to look at the path
-/// in the OUT_DIR env var: https://stackoverflow.com/a/73603419/3846032.
-/// This env var is set during compilation, hence the use of `std::env!`.
+/// 已知获取 build profile name 的方式是查看 `OUT_DIR` 环境变量中的路径：
+/// 链接：https://stackoverflow.com/a/73603419/3846032。
+/// 该环境变量在编译期设置，因此这里使用 `std::env!`。
 ///
-/// WARNING: This does not return the expected value for the `dev`, `test`,
-/// and `bench` profiles. See the SO link above for more details.
+/// 警告：对 `dev`、`test` 和 `bench` profile，该方法不会返回预期值。
+/// 更多细节见上面的 SO 链接。
 fn get_build_profile_name() -> String {
-    // The profile name is always the 3rd last part of the path (with 1 based indexing).
-    // e.g. /code/core/target/debug/build/aptos-build-info-9f91ba6f99d7a061/out
+    // 路径倒数第 3 段（按 1 开始计数）总是 profile name。
+    // 例如 /code/core/target/debug/build/aptos-build-info-9f91ba6f99d7a061/out
     std::env!("OUT_DIR")
         .split(std::path::MAIN_SEPARATOR)
         .nth_back(3)
@@ -53,17 +52,15 @@ fn get_build_profile_name() -> String {
         .to_string()
 }
 
-/// This method returns the build information as visible during build-time.
-/// Note that it is recommended to use the `build_information` macro since
-/// this method does not return the build package version.
+/// 返回构建期可见的 build information。
+/// 注意：推荐使用 `build_information` 宏，因为该方法不会返回调用方的 build package version。
 pub fn get_build_information() -> BTreeMap<String, String> {
     shadow!(build);
 
     let mut build_information = BTreeMap::new();
 
-    // Get Git metadata from shadow_rs crate.
-    // This is applicable for native builds where the cargo has
-    // access to the .git directory.
+    // 从 shadow_rs crate 获取 Git metadata。
+    // 适用于 cargo 可访问 .git 目录的 native build。
     build_information.insert(BUILD_BRANCH.into(), build::BRANCH.into());
     build_information.insert(BUILD_CARGO_VERSION.into(), build::CARGO_VERSION.into());
     build_information.insert(BUILD_CLEAN_CHECKOUT.into(), build::GIT_CLEAN.to_string());
@@ -74,7 +71,7 @@ pub fn get_build_information() -> BTreeMap<String, String> {
     build_information.insert(BUILD_RUST_CHANNEL.into(), build::RUST_CHANNEL.into());
     build_information.insert(BUILD_RUST_VERSION.into(), build::RUST_VERSION.into());
 
-    // Compilation information
+    // 编译信息。
     build_information.insert(BUILD_IS_RELEASE_BUILD.into(), is_release().to_string());
     build_information.insert(BUILD_PROFILE_NAME.into(), get_build_profile_name());
     build_information.insert(
@@ -82,9 +79,8 @@ pub fn get_build_information() -> BTreeMap<String, String> {
         std::env!("USING_TOKIO_UNSTABLE").to_string(),
     );
 
-    // Get Git metadata from environment variables set during build-time.
-    // This is applicable for docker based builds  where the cargo cannot
-    // access the .git directory, or to override shadow_rs provided info.
+    // 从构建期设置的环境变量获取 Git metadata。
+    // 适用于 cargo 无法访问 .git 目录的 docker build，或用于覆盖 shadow_rs 提供的信息。
     if let Ok(git_sha) = std::env::var("GIT_SHA") {
         build_information.insert(BUILD_COMMIT_HASH.into(), git_sha);
     }
@@ -105,8 +101,8 @@ pub fn get_build_information() -> BTreeMap<String, String> {
 }
 
 pub fn get_git_hash() -> String {
-    // Docker builds don't have the git directory so it has to be provided by this variable
-    // Otherwise, shadow will have the right commit hash
+    // 由于 Docker build 没有 git 目录，因此需要通过该变量提供。
+    // 否则 shadow 会给出正确的 commit hash。
     if let Ok(git_sha) = std::env::var("GIT_SHA") {
         git_sha
     } else {
@@ -125,7 +121,7 @@ mod tests {
         let build_branch = String::from("branch-1");
         let build_tag = String::from("release-1");
 
-        // TODO: Audit that the environment access only happens in single-threaded code.
+        // TODO: 审计环境变量访问是否只发生在单线程代码中。
         unsafe {
             std::env::set_var("GIT_SHA", commit_hash.clone());
             std::env::set_var("GIT_BRANCH", build_branch.clone());

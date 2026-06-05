@@ -10,9 +10,13 @@ use syn::{
     PathSegment, Type, TypePath,
 };
 
+/// 为具名字段 struct 生成 `aptos_logger::Schema` 访问逻辑和链式 setter。
+///
+/// `#[schema(debug|display|serde)]` 只决定字段写入日志时的格式化方式。宏不会做采样、
+/// 脱敏或权限判断；调用方必须确保放入 schema 的字段适合出现在日志中。
 #[proc_macro_derive(Schema, attributes(schema))]
 pub fn derive(input: TokenStream) -> TokenStream {
-    // Parse the input tokens into a syntax tree.
+    // 解析 derive 输入并把不支持的形状变成编译期 panic。
     let input = parse_macro_input!(input as DeriveInput);
     let name = input.ident;
     let fields = match input.data {
@@ -61,7 +65,7 @@ pub fn derive(input: TokenStream) -> TokenStream {
         }
     });
 
-    // Calls to visit_pair
+    // 为每个字段生成 visit_pair 调用；Option 字段只在 Some 时写入日志。
     let visitor = format_ident!("visitor");
     let from_serde = quote! { ::aptos_logger::Value::from_serde };
     let from_display = quote! { ::aptos_logger::Value::from_display };
@@ -89,7 +93,7 @@ pub fn derive(input: TokenStream) -> TokenStream {
         }
     });
 
-    // Build the output, possibly using quasi-quotation
+    // 使用 quasi-quotation 生成 setter 和 Schema::visit 实现。
     let expanded = quote! {
         impl #impl_generics #name #ty_generics #where_clause {
             #(#setters)*
@@ -102,7 +106,7 @@ pub fn derive(input: TokenStream) -> TokenStream {
         }
     };
 
-    // Hand the output tokens back to the compiler
+    // 把生成的 token 返回给编译器继续类型检查。
     TokenStream::from(expanded)
 }
 
@@ -118,7 +122,7 @@ struct StructField {
     value_type: Option<ValueType>,
     ident: Option<Ident>,
     ty: Type,
-    /// Indicates that the type is wrapped by an Option type
+    /// 如果字段类型是 `Option<T>`，这里记录内部的 `T`。
     inner_ty: Option<Type>,
 }
 
@@ -129,7 +133,7 @@ fn extract_internal_type(ty: &Type) -> Option<&Type> {
     }) = ty
     {
         if let Some(PathSegment { ident, arguments }) = segments.first() {
-            // Extract the inner type if it is "Option"
+            // 只识别最外层的 Option<T>，嵌套或类型别名由调用方自行处理。
             if ident == "Option" {
                 if let PathArguments::AngleBracketed(AngleBracketedGenericArguments {
                     args, ..
@@ -150,7 +154,7 @@ fn extract_attr(attrs: &[Attribute]) -> Option<ValueType> {
     for attr in attrs {
         if let Meta::List(MetaList { path, nested, .. }) = attr.parse_meta().unwrap() {
             for segment in path.segments {
-                // Only handle schema attrs
+                // 只处理 #[schema(...)] attribute，其他 attribute 保持给编译器或下游宏处理。
                 if segment.ident == "schema" {
                     if let Some(meta) = (&nested).into_iter().next() {
                         let path = if let NestedMeta::Meta(Meta::Path(path)) = meta {

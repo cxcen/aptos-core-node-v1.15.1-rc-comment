@@ -5,7 +5,7 @@ pub use crate::{
     avg_counter::{register_avg_counter, register_avg_counter_vec},
     thread_local::{ThreadLocalHistogramVec, ThreadLocalIntCounter, ThreadLocalIntCounterVec},
 };
-// Re-export counter types from prometheus crate
+// 从 prometheus crate 重新导出 counter/gauge/histogram 类型和注册辅助宏。
 pub use prometheus::{
     exponential_buckets, gather, histogram_opts, register_counter, register_gauge,
     register_gauge_vec, register_histogram, register_histogram_vec, register_int_counter,
@@ -19,6 +19,7 @@ pub mod const_metric;
 pub mod op_counters;
 pub mod thread_local;
 
+/// 用于 HistogramVec 的观测辅助 trait，把 label 绑定和 timer/observe 调用合并在一起。
 pub trait TimerHelper {
     type TimerType<'a>
     where
@@ -41,6 +42,7 @@ impl TimerHelper for HistogramVec {
     }
 }
 
+/// 通过 RAII gauge 观测当前并发量，创建时递增，并在 drop 时递减。
 pub struct ConcurrencyGauge {
     gauge: IntGauge,
 }
@@ -58,6 +60,7 @@ impl Drop for ConcurrencyGauge {
     }
 }
 
+/// 用于 IntGaugeVec 的 label 辅助方法。
 pub trait IntGaugeVecHelper {
     fn set_with(&self, labels: &[&str], val: i64);
 
@@ -74,6 +77,7 @@ impl IntGaugeVecHelper for IntGaugeVec {
     }
 }
 
+/// 用于 IntCounterVec 的 label 辅助方法。
 pub trait IntCounterVecHelper {
     type IntType;
 
@@ -94,6 +98,7 @@ impl IntCounterVecHelper for IntCounterVec {
     }
 }
 
+/// 用于 IntCounter 的递增辅助方法，统一静态指标调用形式。
 pub trait IntCounterHelper {
     type IntType;
 

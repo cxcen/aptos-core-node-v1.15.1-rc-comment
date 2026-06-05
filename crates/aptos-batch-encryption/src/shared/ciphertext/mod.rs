@@ -20,6 +20,11 @@ pub(crate) mod bibe_succinct;
 
 use bibe::*;
 
+/// 外层 ciphertext 包装。
+///
+/// `vk` 和 `associated_data_bytes` 会参与 `Id` 哈希和 Ed25519 签名，确保后续验证时使用的
+/// associated data 与加密时完全一致。这里不判断 associated data 的业务含义，只保证它与
+/// ciphertext 的字节绑定关系没有被篡改。
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
 #[serde(bound(deserialize = "PCT: DeserializeOwned"))]
 pub struct Ciphertext<PCT: InnerCiphertext> {
@@ -33,6 +38,7 @@ pub struct Ciphertext<PCT: InnerCiphertext> {
 pub type StandardCiphertext = Ciphertext<BIBECiphertext>;
 pub type SuccinctCiphertext = Ciphertext<BIBESuccinctCiphertext>;
 
+/// 已经完成 digest/eval proof 前处理的 ciphertext。
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
 pub struct PreparedCiphertext {
     vk: VerifyingKey,
@@ -64,6 +70,7 @@ pub trait CTEncrypt<PCT: InnerCiphertext> {
     ) -> Result<Ciphertext<PCT>>;
 }
 
+/// reconstructed decryption key 对 prepared ciphertext 的解密接口。
 pub trait CTDecrypt<P: Plaintext> {
     fn decrypt(&self, ct: &PreparedCiphertext) -> Result<P>;
 }
@@ -75,7 +82,7 @@ impl<EK: BIBECTEncrypt> CTEncrypt<EK::CT> for EK {
         plaintext: &impl Plaintext,
         associated_data: &impl AssociatedData,
     ) -> Result<Ciphertext<EK::CT>> {
-        // Doing this to avoid rand dependency hell
+        // 直接用调用方提供的 CSPRNG 生成 Ed25519 signing key，避免在这里引入额外 rand 版本。
         let mut signing_key_bytes: [u8; SECRET_KEY_LENGTH] = [0; SECRET_KEY_LENGTH];
         rng.fill_bytes(&mut signing_key_bytes);
 
@@ -84,7 +91,7 @@ impl<EK: BIBECTEncrypt> CTEncrypt<EK::CT> for EK {
         let hashed_id = Id::from_verifying_key_and_ad(&vk, associated_data);
         let bibe_ct = self.bibe_encrypt(rng, plaintext, hashed_id)?;
 
-        // So that Ciphertext doesn't have to be generic over some AD: AssociatedData
+        // 将 associated data 固化为 BCS 字节，避免 `Ciphertext` 对具体 AD 类型再泛型化。
         let associated_data_bytes = bcs::to_bytes(&associated_data)?;
 
         let to_sign = (&bibe_ct, &associated_data_bytes);
@@ -100,6 +107,11 @@ impl<EK: BIBECTEncrypt> CTEncrypt<EK::CT> for EK {
 }
 
 impl<PCT: InnerCiphertext> Ciphertext<PCT> {
+    /// 校验 ciphertext 与 associated data 的绑定关系。
+    ///
+    /// 校验步骤包括：重新计算 `Id`、比较存储的 BCS associated data 字节，以及验证外层
+    /// Ed25519 signature。调用方必须在批准解密前执行该校验，否则可变形 ciphertext 可能
+    /// 被错误纳入 digest。
     pub fn verify(&self, associated_data: &impl AssociatedData) -> Result<()> {
         let hashed_id = Id::from_verifying_key_and_ad(&self.vk, associated_data);
 
@@ -160,7 +172,7 @@ impl<P: Plaintext> CTDecrypt<P> for BIBEDecryptionKey {
 }
 
 impl<PCT: InnerCiphertext> Ciphertext<PCT> {
-    /// Only used for testing.
+    /// 仅用于测试构造随机 ciphertext。
     pub fn random() -> Self {
         use ark_std::rand::thread_rng;
 
@@ -265,11 +277,11 @@ pub mod tests {
         let mut ct: StandardCiphertext =
             ek.encrypt(&mut rng, &plaintext, &associated_data).unwrap();
 
-        // Verification with the correct associated data should succeed.
+        // 使用正确 associated data 时，ciphertext 绑定校验应当成功。
         ct.verify(&associated_data).unwrap();
 
-        // The CT itself contains a byte encoding of the associated data. Verification with
-        // incorrect associated data returns an error indicating as such.
+        // CT 内部携带 associated data 的 BCS 字节；如果验证时传入不同 associated data，
+        // 应返回对应的不匹配错误。
         let e: BatchEncryptionError = ct
             .verify(&fake_associated_data)
             .unwrap_err()
@@ -280,9 +292,8 @@ pub mod tests {
             BatchEncryptionError::CTVerifyError(CTVerifyError::AssociatedDataDoesNotMatch)
         ));
 
-        // Even if the CT itself is modified to contain a byte encoding of incorrect associated
-        // data, verification should fail, this time with an error message indicating that the
-        // signature verification failed.
+        // 即使把 CT 中的 associated data 字节和 id 一起改成伪造值，外层签名仍应失败，
+        // 从而阻止篡改后的 ciphertext 进入 digest。
         ct.associated_data_bytes = bcs::to_bytes(&fake_associated_data).unwrap();
         ct.bibe_ct.id = Id::from_verifying_key_and_ad(&ct.vk, &fake_associated_data);
         let e: BatchEncryptionError = ct

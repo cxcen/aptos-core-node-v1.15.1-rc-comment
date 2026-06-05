@@ -20,55 +20,55 @@ use std::{
     str::FromStr,
 };
 
-/// Request for an account's currency balance either now, or historically
+/// Rosetta 账户余额请求，可查询当前或历史 block 结束时的余额。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/AccountBalanceRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AccountBalanceRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// Account identifier describing the account address
+    /// 描述账户地址与可选 sub-account 的 AccountIdentifier。
     pub account_identifier: AccountIdentifier,
-    /// For historical balance lookups by either hash or version
+    /// 历史余额查询使用的 block hash 或 index。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_identifier: Option<PartialBlockIdentifier>,
-    /// For filtering which currencies to show
+    /// 可选 currency 过滤条件。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub currencies: Option<Vec<Currency>>,
 }
 
-/// Response with the version associated and the balances of the account
+/// 账户余额响应，包含对应 block 和账户余额外部表示。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/AccountBalanceResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AccountBalanceResponse {
-    /// Block containing the balance
+    /// 余额所属的 Rosetta block。
     pub block_identifier: BlockIdentifier,
-    /// Balances of all known currencies
+    /// 已知 currency 的余额列表。
     pub balances: Vec<Amount>,
-    /// Metadata of account, must have sequence number
+    /// 账户 metadata，必须包含 sequence number。
     pub metadata: AccountBalanceMetadata,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AccountBalanceMetadata {
-    /// Sequence number of the account
+    /// 账户 sequence number。
     pub sequence_number: U64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operators: Option<Vec<AccountAddress>>,
     pub lockup_expiration_time_utc: U64,
 }
 
-/// Request a block (version) on the account
+/// Rosetta block 请求。
 ///
-/// With neither value for PartialBlockIdentifier, get the latest version
+/// PartialBlockIdentifier 两个字段都缺失时读取最新 block。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/BlockRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BlockRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// A set of search parameters (latest, by hash, or by index)
+    /// block 搜索参数：最新、按 hash 或按 index。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_identifier: Option<PartialBlockIdentifier>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,181 +110,175 @@ impl BlockRequest {
     }
 }
 
-/// Response that will always have a valid block populated
+/// block 响应；有效请求下总会填充 block。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/BlockResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BlockResponse {
-    /// The block requested.  This should always be populated for a given valid version
+    /// 请求的 Rosetta Block 表示。
     pub block: Block,
 }
 
-/// Request to combine signatures and an unsigned transaction for submission as a
-/// [`aptos_types::transaction::SignedTransaction`]
+/// 组合签名和 unsigned transaction 的请求，输出可提交的
+/// `aptos_types::transaction::SignedTransaction`。
 ///
-/// This should be able to run without a running full node connection
+/// 该步骤不需要 fullnode 连接。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionCombineRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionCombineRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// A hex encoded, BCS encoded, [`aptos_types::transaction::RawTransaction`]
+    /// BCS 编码后再十六进制编码的 RawTransaction。
     pub unsigned_transaction: String,
-    /// Set of signatures with SigningPayloads to combine
+    /// 要与 unsigned transaction 组合的签名集合。
     pub signatures: Vec<Signature>,
 }
 
-/// Response of signed transaction for submission
+/// 可提交 signed transaction 的响应。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionCombineResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionCombineResponse {
-    /// A hex encoded, BCS encoded, [`aptos_types::transaction::SignedTransaction`]
+    /// BCS 编码后再十六进制编码的 SignedTransaction。
     pub signed_transaction: String,
 }
 
-/// Request to derive an account from a public key
+/// 从 public key 推导账户的请求。
 ///
-/// This should be able to run without a running full node connection, but note that
-/// this will not work with accounts that have rotated their public key.  It should
-/// only be used when an account is being created.
+/// 该步骤不需要 fullnode 连接，但不适用于已轮换 public key 的账户；应仅在
+/// 创建账户前使用。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionDeriveRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionDeriveRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// Public key to derive an [`aptos_types::account_address::AccountAddress`] from
+    /// 用于推导 AccountAddress 的 Rosetta PublicKey。
     pub public_key: PublicKey,
 }
 
-/// Response of derived account from a public key
+/// public key 推导账户的响应。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionDeriveResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionDeriveResponse {
-    /// The account identifier of the account if the [`aptos_types::account_address::AccountAddress`] can be derived.
+    /// 如果可推导出 AccountAddress，则返回对应 AccountIdentifier。
     ///
-    /// This will always return a value, though it might not match onchain information.
+    /// 该值总会返回，但不保证与已轮换 key 的链上账户信息一致。
     pub account_identifier: AccountIdentifier,
 }
 
-/// Request to hash a transaction
+/// 计算 signed transaction 哈希的请求。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionHashRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionHashRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// A hex encoded, BCS encoded, [`aptos_types::transaction::SignedTransaction`]
+    /// BCS 编码后再十六进制编码的 SignedTransaction。
     pub signed_transaction: String,
 }
 
-/// Request to retrieve all information needed for constructing a transaction from the blockchain
+/// 从链上读取构造交易所需 metadata 的请求。
 ///
-/// A running full node is required for this API
+/// 该 API 需要 fullnode 连接。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionMetadataRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionMetadataRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// Information telling which metadata to lookup onchain
+    /// 指明需要查询哪些链上 metadata 的 options。
     ///
-    /// This comes verbatim from a preprocess request
+    /// 该字段原样来自 preprocess 响应。
     pub options: MetadataOptions,
 }
 
-/// A set of operations to tell us which metadata to lookup onchain
+/// metadata 查询选项，由 preprocess 根据 operations 构造。
 ///
-/// This is built from Preprocess, and is copied verbatim to the metadata request
+/// Rosetta 客户端应将其原样传给 metadata 请求。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MetadataOptions {
-    /// The operation to run at a high level (e.g. CreateAccount/Transfer)
+    /// 高层操作类型，例如 CreateAccount 或 Transfer。
     pub internal_operation: InternalOperation,
-    /// Maximum total gas units willing to pay for the transaction
+    /// 该交易愿意支付的最大 gas unit。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_gas_amount: Option<U64>,
-    /// Multiplier how much more willing to pay for the fees
+    /// gas 单价，表示每个 gas unit 支付多少 native coin。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_price_per_unit: Option<U64>,
-    /// Unix timestamp of expiry time
+    /// 交易过期时间的 Unix timestamp。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expiry_time_secs: Option<U64>,
-    /// Sequence number of the request
+    /// 本次交易使用的 sequence number。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence_number: Option<U64>,
-    /// Public keys to sign simulated transaction.  Must be present if max_gas_amount is not provided
+    /// 用于模拟交易的 public key；未提供 max_gas_amount 时必须存在。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_keys: Option<Vec<PublicKey>>,
-    /// Taking the estimated gas price, and multiplying it
-    /// times this number divided by 100 e.g. 120 is 120%
-    /// of the estimated price
+    /// 对估算 gas price 应用百分比 multiplier，例如 120 表示估算值的 120%。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_price_multiplier: Option<u32>,
-    /// Gas price priority.  If the priority is low, it will
-    /// use a deprioritized price.  If it's normal, it will use the estimated
-    /// price, and if it's high, it will use the prioritized price.
+    /// gas price 优先级：low 使用 deprioritized 价格，normal 使用普通估算，
+    /// high 使用 prioritized 价格。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_price_priority: Option<GasPricePriority>,
 }
 
-/// Response with network specific data for constructing a transaction
+/// metadata 响应，包含构造交易所需的网络特定数据。
 ///
-/// In this case, sequence number must be pulled from onchain.
+/// sequence number 通常需要从链上读取。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionMetadataResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionMetadataResponse {
-    /// Metadata that will be passed to Payloads to create a transaction
+    /// 传给 payloads、用于创建交易的 metadata。
     pub metadata: ConstructionMetadata,
-    /// A suggested gas fee based on the current state of the network
+    /// 基于当前网络状态计算的建议 gas fee。
     pub suggested_fee: Vec<Amount>,
 }
 
-/// Metadata required to construct a transaction
+/// 构造 RawTransaction 所需 metadata。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionMetadata {
-    /// Sequence number of the sending account
+    /// 发送账户 sequence number。
     pub sequence_number: U64,
-    /// Maximum gas willing to pay for the transaction
+    /// 该交易愿意支付的最大 gas unit。
     pub max_gas_amount: U64,
-    /// Multiplier e.g. how much each unit of gas is worth in the native coin
+    /// gas 单价，即每个 gas unit 对应多少 native coin。
     pub gas_price_per_unit: U64,
-    /// Unix timestamp of expiry time, defaults to 30 seconds from the payload request
+    /// 交易过期时间；payloads 请求未提供时默认当前时间后 30 秒。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expiry_time_secs: Option<U64>,
-    /// Because we need information from metadata to have the real operation
-    /// We don't have to parse any fields in the `Payloads` call
+    /// metadata 阶段已经提取真实 InternalOperation，因此 payloads 阶段无需
+    /// 再解析所有 operation 字段。
     pub internal_operation: InternalOperation,
 }
 
-/// Request to parse a signed or unsigned transaction into operations
+/// 把 signed 或 unsigned transaction 解析为 Rosetta operations 的请求。
 ///
-/// This should be able to run without a running full node connection
+/// 该步骤不需要 fullnode 连接。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionParseRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionParseRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// Whether the transaction is a [`aptos_types::transaction::SignedTransaction`]
-    /// or a [`aptos_types::transaction::RawTransaction`]
+    /// 交易是否为 SignedTransaction；false 表示 RawTransaction。
     pub signed: bool,
-    /// A hex encoded, BCS encoded [`aptos_types::transaction::SignedTransaction`]
-    /// or a [`aptos_types::transaction::RawTransaction`]
+    /// BCS 编码后再十六进制编码的 SignedTransaction 或 RawTransaction。
     pub transaction: String,
 }
 
-/// Response with operations in a transaction blob
+/// transaction blob 中解析出的 Rosetta operations。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionParseResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionParseResponse {
-    /// The set of [`Operation`] that happened during the transaction
+    /// 交易中推导出的 Operation 集合。
     pub operations: Vec<Operation>,
-    /// The signers of the transaction, if it was a [`aptos_types::transaction::SignedTransaction`]
+    /// 如果输入是 SignedTransaction，则包含交易 signer。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_identifier_signers: Option<Vec<AccountIdentifier>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -299,83 +293,79 @@ pub struct ConstructionParseMetadata {
     pub signed_transaction: Option<SignedTransaction>,
 }
 
-/// Request to build payloads from the operations to sign
+/// 根据 operations 构造待签名 payload 的请求。
 ///
-/// This should be able to run without a running full node connection
+/// 该步骤不需要 fullnode 连接。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionPayloadsRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionPayloadsRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// The set of [`Operation`] that describes the [`InternalOperation`] to execute
+    /// 描述要执行 InternalOperation 的 Operation 集合。
     pub operations: Vec<Operation>,
-    /// Required information for building a [`aptos_types::transaction::RawTransaction`]
+    /// 构造 RawTransaction 所需 metadata。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<ConstructionMetadata>,
-    /// Public keys of those who will sign the eventual [`aptos_types::transaction::SignedTransaction`]
+    /// 最终 SignedTransaction 的 signer public keys。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_keys: Option<Vec<PublicKey>>,
 }
 
-/// Response with generated payloads to be signed
+/// 生成待签名 payload 的响应。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionPayloadsResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionPayloadsResponse {
-    /// A hex encoded, BCS encoded [`aptos_types::transaction::RawTransaction`]
-    /// containing the [`Operation`]s
+    /// BCS 编码后再十六进制编码的 RawTransaction，包含这些 operations。
     pub unsigned_transaction: String,
-    /// Payloads describing who and what to sign
+    /// 描述谁需要签、签什么的 payload 列表。
     pub payloads: Vec<SigningPayload>,
 }
 
-/// Request to get options for a [`ConstructionMetadataRequest`]
+/// 获取 ConstructionMetadataRequest options 的请求。
 ///
-/// This should be able to run without a running full node connection
+/// 该步骤不需要 fullnode 连接。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionPreprocessRequest.html)
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ConstructionPreprocessRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// Operations that make up an `InternalOperation`
+    /// 组成 InternalOperation 的 Rosetta operations。
     pub operations: Vec<Operation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<PreprocessMetadata>,
 }
 
-/// This object holds all the possible "changes" to payloads
+/// preprocess 阶段可对 payload 构造产生影响的可选输入。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PreprocessMetadata {
-    /// Expiry time of the transaction in unix epoch seconds
+    /// 交易过期时间，单位为 Unix epoch seconds。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expiry_time_secs: Option<U64>,
-    /// Sequence number to use for this transaction
+    /// 该交易使用的 sequence number。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence_number: Option<U64>,
-    /// Max gas amount for this transaction
+    /// 该交易的 max gas amount。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_gas_amount: Option<U64>,
-    /// Gas unit price for this transaction
+    /// 该交易的 gas unit price。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_price: Option<U64>,
-    /// Public keys used for this transaction
+    /// 该交易使用的 public keys。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_keys: Option<Vec<PublicKey>>,
-    /// Taking the estimated gas price, and multiplying it
-    /// times this number divided by 100 e.g. 120 is 120%
-    /// of the estimated price
+    /// 对估算 gas price 应用百分比 multiplier，例如 120 表示估算值的 120%。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_price_multiplier: Option<u32>,
-    /// Gas price priority.  If the priority is low, it will
-    /// use a deprioritized price.  If it's normal, it will use the estimated
-    /// price, and if it's high, it will use the prioritized price.
+    /// gas price 优先级：low 使用 deprioritized 价格，normal 使用普通估算，
+    /// high 使用 prioritized 价格。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gas_price_priority: Option<GasPricePriority>,
 }
 
-/// A gas price priority for what gas price to use
+/// gas price 优先级，用于选择节点返回的不同估算值。
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
 pub enum GasPricePriority {
     Low,
@@ -435,104 +425,104 @@ impl<'de> Deserialize<'de> for GasPricePriority {
     }
 }
 
-/// Response for direct input into a [`ConstructionMetadataRequest`]
+/// preprocess 响应，可直接作为 ConstructionMetadataRequest 输入。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionPreprocessResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionPreprocessResponse {
-    /// Metadata to be sent verbatim to the Metadata API
+    /// 需要原样传给 Metadata API 的 options。
     pub options: MetadataOptions,
-    /// List of who needs to be signing this transaction
+    /// 需要为该交易提供 public key/signature 的账户列表。
     pub required_public_keys: Vec<AccountIdentifier>,
 }
 
-/// Request to submit a signed transaction
+/// 提交 signed transaction 的请求。
 ///
-/// A running full node is required for this API
+/// 该 API 需要 fullnode 连接。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionSubmitRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionSubmitRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// A hex encoded, BCS encoded [`aptos_types::transaction::SignedTransaction`]
+    /// BCS 编码后再十六进制编码的 SignedTransaction。
     pub signed_transaction: String,
 }
 
-/// Response containing transaction identifier of submitted transaction
+/// 提交交易后的响应，包含 Rosetta TransactionIdentifier。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/ConstructionSubmitResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConstructionSubmitResponse {
-    /// Hash of the submitted [`aptos_types::transaction::SignedTransaction`]
+    /// 已提交 SignedTransaction 的哈希。
     pub transaction_identifier: TransactionIdentifier,
 }
 
-/// Request for all transactions in mempool
+/// 请求 mempool 中所有交易。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/MempoolRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MempoolRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
 }
 
-/// Response of all transactions in mempool
+/// mempool 交易列表响应。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/MempoolResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MempoolResponse {
-    /// Hash of the transactions in mempool
+    /// mempool 中交易的哈希列表。
     pub transaction_identifiers: Vec<TransactionIdentifier>,
 }
 
-/// Request for a transaction in mempool by hash
+/// 按交易哈希查询 mempool 交易的请求。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/MempoolTransactionRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MempoolTransactionRequest {
-    /// Network identifier describing the blockchain and the chain id
+    /// 描述 blockchain 和 chain id 的 NetworkIdentifier。
     pub network_identifier: NetworkIdentifier,
-    /// Hash of a transaction to lookup in mempool
+    /// 要在 mempool 中查询的交易哈希。
     pub transaction_identifier: TransactionIdentifier,
 }
 
-/// Response of an estimate of the transaction in mempool
+/// mempool 交易查询响应。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/MempoolTransactionResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MempoolTransactionResponse {
-    /// The transaction in mempool
+    /// mempool 中的 Rosetta Transaction 表示。
     pub transaction: Transaction,
 }
 
-/// Metadata request for a placeholder when no other fields exist
+/// 无请求体 API 使用的占位 metadata 请求。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/MetadataRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MetadataRequest {}
 
-/// Response of all networks that this endpoint supports
+/// 当前 endpoint 支持的所有 network 响应。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/NetworkListResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NetworkListResponse {
-    /// List of networks supported by this Rosetta instance
+    /// 该 Rosetta 实例支持的 NetworkIdentifier 列表。
     pub network_identifiers: Vec<NetworkIdentifier>,
 }
 
-/// Response with all versioning and implementation specific fields
+/// network options 响应，包含版本和实现能力声明。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/NetworkOptionsResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NetworkOptionsResponse {
-    /// Software versions
+    /// 软件版本信息。
     pub version: Version,
-    /// Specifics about what is allowed on this server
+    /// 当前 server 支持的 operation、错误和能力。
     pub allow: Allow,
 }
 
-/// A generic request for network APIs
+/// network API 通用请求。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/NetworkRequest.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -540,31 +530,31 @@ pub struct NetworkRequest {
     pub network_identifier: NetworkIdentifier,
 }
 
-/// Response with information about the current network state
+/// 当前 network 状态响应。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/NetworkStatusResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NetworkStatusResponse {
-    /// Current block identifier
+    /// 当前最新 block identifier。
     pub current_block_identifier: BlockIdentifier,
-    /// Current block timestamp in milliseconds
+    /// 当前最新 block 毫秒时间戳。
     pub current_block_timestamp: u64,
-    /// Genesis block
+    /// genesis block identifier。
     pub genesis_block_identifier: BlockIdentifier,
-    /// Oldest version that is available after pruning.  Assumed to be genesis block if not present
+    /// 剪枝后仍可访问的最早 block identifier；未提供时可视为 genesis block。
     pub oldest_block_identifier: BlockIdentifier,
-    /// Sync status if a node needs to catch up
+    /// 节点需要追赶时的同步状态。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_status: Option<SyncStatus>,
-    /// Connected peers
+    /// 已连接 peers。
     pub peers: Vec<Peer>,
 }
 
-/// Response with a transaction that was hashed or submitted
+/// hash 或 submit API 返回的 transaction identifier 响应。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/TransactionIdentifierResponse.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TransactionIdentifierResponse {
-    /// Hash of the transaction
+    /// 交易哈希。
     pub transaction_identifier: TransactionIdentifier,
 }

@@ -26,8 +26,9 @@ use ark_std::rand::{rngs::StdRng, CryptoRng, RngCore, SeedableRng};
 
 pub struct FPTXSuccinct {}
 
-/// The "succinct" version of FPTX which was described in the paper. Right now, this scheme is
-/// unused because it would require a modification to the PVSS.
+/// 论文中描述的 FPTX succinct 变体。
+///
+/// 该方案需要 PVSS 额外产出 `tau_mpk_g2` 兼容材料，因此当前未用于生产路径。
 impl BatchThresholdEncryption for FPTXSuccinct {
     type Ciphertext = SuccinctCiphertext;
     type DecryptionKey = BIBEDecryptionKey;
@@ -57,7 +58,7 @@ impl BatchThresholdEncryption for FPTXSuccinct {
         Vec<Self::VerificationKey>,
         Self::MasterSecretKeyShare,
     )> {
-        // we don't yet have a PVSS scheme that supports the succinct version of FPTX
+        // 当前还没有支持 FPTX succinct 变体所需 augmented key 材料的 PVSS scheme。
         unimplemented!()
     }
 
@@ -65,7 +66,7 @@ impl BatchThresholdEncryption for FPTXSuccinct {
         _digest_key: &Self::DigestKey,
         _subtranscript: &Self::SubTranscript,
     ) -> Result<Self::EncryptionKey> {
-        // B/c unweighted chunky is being removed
+        // unweighted chunky 正在移除，succinct 变体的生产 encryption key 抽取暂不走该路径。
         unimplemented!()
     }
 

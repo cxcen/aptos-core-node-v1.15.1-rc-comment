@@ -13,12 +13,16 @@ use futures_util::future::AbortHandle;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 
+/// JWK consensus 在 validator network/RB 中传递的消息。
+///
+/// per-key mode 复用 `ObservationResponse`，因为响应 payload 仍会转换成 issuer-level
+/// `ObservedUpdate` 表示。
 #[derive(Clone, Debug, EnumConversion, Deserialize, Serialize, PartialEq)]
 pub enum JWKConsensusMsg {
     ObservationRequest(ObservedUpdateRequest),
     ObservationResponse(ObservedUpdateResponse),
     KeyLevelObservationRequest(ObservedKeyLevelUpdateRequest),
-    // In per-key mode we can reuse `ObservationResponse` and don't have a `KeyLevelObservationResponse`.
+    // per-key mode 复用 `ObservationResponse`，不再定义单独的 `KeyLevelObservationResponse`。
 }
 
 impl JWKConsensusMsg {
@@ -41,6 +45,7 @@ impl JWKConsensusMsg {
 
 impl RBMessage for JWKConsensusMsg {}
 
+/// validator 对某个 provider JWK 集合的签名观测。
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ObservedUpdate {
     pub author: AccountAddress,
@@ -48,6 +53,7 @@ pub struct ObservedUpdate {
     pub signature: Signature,
 }
 
+/// validator 对某个 key-level update 的签名观测。
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ObservedKeyLevelUpdate {
     pub author: AccountAddress,
@@ -55,18 +61,21 @@ pub struct ObservedKeyLevelUpdate {
     pub signature: Signature,
 }
 
+/// per-issuer reliable broadcast request。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ObservedUpdateRequest {
     pub epoch: u64,
     pub issuer: Issuer,
 }
 
+/// peer 返回的 observation response，携带 epoch 和签名观测。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ObservedUpdateResponse {
     pub epoch: u64,
     pub update: ObservedUpdate,
 }
 
+/// per-key reliable broadcast request。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ObservedKeyLevelUpdateRequest {
     pub epoch: u64,
@@ -74,8 +83,10 @@ pub struct ObservedKeyLevelUpdateRequest {
     pub kid: KID,
 }
 
-/// An instance of this resource is created when `JWKManager` starts the QC update building process for an issuer.
-/// Then `JWKManager` needs to hold it. Once this resource is dropped, the corresponding QC update process will be cancelled.
+/// `JWKManager` 启动 QC update 构建流程后持有的 abort guard。
+///
+/// 一旦该 guard 被 drop，对应 reliable broadcast/certification task 会被取消；因此它定义了
+/// `ConsensusState::InProgress` 的生命周期边界。
 #[derive(Clone, Debug)]
 pub struct QuorumCertProcessGuard {
     pub handle: AbortHandle,
@@ -100,6 +111,10 @@ impl Drop for QuorumCertProcessGuard {
     }
 }
 
+/// 单个 issuer 或 `(issuer, kid)` 的 JWK consensus 状态机。
+///
+/// `NotStarted` 表示尚无本地 proposal；`InProgress` 持有本地 proposal 和 abort guard；
+/// `Finished` 持有写入 validator transaction pool 的 guard 与 quorum certificate。
 #[derive(Debug, Clone, Default)]
 pub enum ConsensusState<T: Debug + Clone + Eq + PartialEq> {
     #[default]

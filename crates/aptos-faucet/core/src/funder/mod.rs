@@ -22,31 +22,28 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 pub use transfer::TransferFunder;
 
-/// explain
+/// Funder 是 faucet 真正执行“给账户注资”的组件。不同实现的语义不同：
+/// FakeFunder 只用于测试/占位，不提交交易；MintFunder 通过 mint 能力构造
+/// 并提交真实 mint 交易；TransferFunder 从预注资账户构造并提交真实转账。
 #[async_trait]
 #[enum_dispatch]
 pub trait FunderTrait: Sync + Send + 'static {
-    /// This function is responsible for doing any Funder-relevant eligibility
-    /// checks, such as ensuring the account does not already exists (so, mostly
-    /// anything that we can check on chain), and if everything looks good,
-    /// creating and funding the account.
-    ///
-    /// If `check_only` is set, this function will only do the initial checks
-    /// without actually submitting any transactions.
+    /// 执行 Funder 相关的资格检查和注资。资格检查通常需要读取链上状态，
+    /// 例如接收账户是否已存在、funder 账户是否健康。`check_only` 为 true
+    /// 时只做这些前置检查，不提交任何交易；为 false 时才可能向节点 API
+    /// 提交真实交易。
     async fn fund(
         &self,
         amount: Option<u64>,
         receiver_address: AccountAddress,
         asset: Option<String>,
         check_only: bool,
-        // True if a Bypasser let this request bypass the Checkers.
+        // 如果某个 Bypasser 已允许该请求跳过 Checker，则为 true。
         did_bypass_checkers: bool,
     ) -> Result<Vec<SignedTransaction>, AptosTapError>;
 
-    /// This should return whether the Funder is healthy and able to accept
-    /// requests. With this a Funder can indicate some issue that will get
-    /// exposed at the `/` (the healthcheck endpoint), e.g. that that it
-    /// doesn't have enough funds in the case of a TransferFunder.
+    /// 返回 Funder 是否健康并能继续接收请求。健康检查会通过 `/` 端点暴露，
+    /// 例如 TransferFunder 余额不足时会在这里报告不可服务。
     async fn is_healthy(&self) -> FunderHealthMessage {
         FunderHealthMessage {
             can_process_requests: true,
@@ -58,14 +55,13 @@ pub trait FunderTrait: Sync + Send + 'static {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type")]
 pub enum FunderConfig {
-    /// This funder does nothing and returns nothing.
+    /// 测试/占位用 funder，不提交交易，始终返回空交易列表。
     FakeFunder(FakeFunderConfig),
 
-    /// This funder uses the delegation + minting mechanism to fund.
+    /// 使用 mint capability 进行注资；真实请求会向节点提交 mint 交易。
     MintFunder(MintFunderConfig),
 
-    /// This funder creates and funds accounts by using + transferring
-    /// coins from a pre-funded account provided in configuration.
+    /// 使用配置中的预注资账户向接收账户转账；真实请求会提交转账交易。
     TransferFunder(TransferFunderConfig),
 }
 
@@ -89,7 +85,7 @@ impl FunderConfig {
     }
 }
 
-/// This enum has as its variants all possible implementations of FunderTrait.
+/// 运行期 Funder 分发枚举，包含所有 `FunderTrait` 实现。
 #[enum_dispatch(FunderTrait)]
 pub enum Funder {
     FakeFunder,
@@ -99,7 +95,7 @@ pub enum Funder {
 
 #[derive(Debug, Clone)]
 pub struct FunderHealthMessage {
-    /// If the Funder is able to handle more requests, it should return true.
+    /// 如果 Funder 仍可处理请求，应返回 true。
     pub can_process_requests: bool,
     pub message: Option<String>,
 }

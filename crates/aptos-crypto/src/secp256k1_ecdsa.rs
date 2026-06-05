@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides APIs for private keys and public keys used in Secp256k1 ecdsa.
+//! 本模块提供 Secp256k1 ecdsa 使用的 private keys 与 public keys API。
 
 use crate::{
     hash::{CryptoHash, HashValue},
@@ -13,16 +13,16 @@ use aptos_crypto_derive::{key_name, DeserializeKey, SerializeKey, SilentDebug, S
 use core::convert::TryFrom;
 use serde::Serialize;
 
-/// libsecp256k1 expects pre-hashed messages of 32-bytes.
+/// libsecp256k1 期望输入为已预 hash 的 32 字节消息。
 pub const MESSAGE_LENGTH: usize = 32;
-/// Secp256k1 ecdsa private keys are 256-bit.
+/// Secp256k1 ecdsa private keys 为 256 bit。
 pub const PRIVATE_KEY_LENGTH: usize = 32;
-/// Secp256k1 ecdsa public keys contain a prefix indicating compression and two 32-byte coordinates.
+/// Secp256k1 ecdsa public keys 包含一个表示压缩状态的前缀，以及两个 32 字节坐标。
 pub const PUBLIC_KEY_LENGTH: usize = 65;
-/// Secp256k1 ecdsa signatures are 256-bit.
+/// Secp256k1 ecdsa signatures 为 256 bit。
 pub const SIGNATURE_LENGTH: usize = 64;
 
-/// Secp256k1 ecdsa private key
+/// Secp256k1 ecdsa private key。
 #[derive(DeserializeKey, Eq, PartialEq, SerializeKey, SilentDebug, SilentDisplay)]
 #[key_name("Secp256k1EcdsaPrivateKey")]
 pub struct PrivateKey(pub(crate) libsecp256k1::SecretKey);
@@ -39,7 +39,7 @@ impl Clone for PrivateKey {
 }
 
 impl PrivateKey {
-    /// Serialize the private key into a byte vector
+    /// 将 private key 序列化为 byte vector。
     pub fn to_bytes(&self) -> Vec<u8> {
         self.0.serialize().to_vec()
     }
@@ -49,13 +49,13 @@ impl PrivateKey {
         Signature(signature)
     }
 
-    /// Private function aimed at minimizing code duplication between sign
-    /// methods of the SigningKey implementation. This should remain private.
+    /// 私有函数，用于减少 SigningKey 实现中不同 sign 方法之间的重复代码。
+    /// 该函数应保持私有，避免调用方绕过类型化签名入口。
     #[cfg(any(test, feature = "fuzzing"))]
     fn sign_arbitrary_message(&self, message: &[u8]) -> Signature {
         let message =
             bytes_to_message(message).expect("Consistently hashed to 32-bytes, should never fail.");
-        // libsecp256k1 ensures that the s in signature is normalized
+        // libsecp256k1 确保 signature 中的 s 已规范化。
         self.sign(&message)
     }
 }
@@ -124,13 +124,13 @@ impl ValidCryptoMaterial for PrivateKey {
     }
 }
 
-/// Secp256k1 ecds public key
+/// Secp256k1 ecdsa public key。
 #[derive(DeserializeKey, Clone, Eq, PartialEq, SerializeKey)]
 #[key_name("Secp256k1EcdsaPublicKey")]
 pub struct PublicKey(pub(crate) libsecp256k1::PublicKey);
 
 impl PublicKey {
-    /// Serialize the public key into a byte vector (full length)
+    /// 将 public key 序列化为 byte vector（完整长度）。
     pub fn to_bytes(&self) -> Vec<u8> {
         self.0.serialize().to_vec()
     }
@@ -195,13 +195,13 @@ impl traits::VerifyingKey for PublicKey {
     type SigningKeyMaterial = PrivateKey;
 }
 
-/// Secp256k1 ecdsa signature
+/// Secp256k1 ecdsa signature。
 #[derive(DeserializeKey, Clone, SerializeKey)]
 #[key_name("Secp256k1EcdsaSignature")]
 pub struct Signature(pub(crate) libsecp256k1::Signature);
 
 impl Signature {
-    /// Serialize the signature into a byte vector
+    /// 将 signature 序列化为 byte vector。
     pub fn to_bytes(&self) -> Vec<u8> {
         self.0.serialize().to_vec()
     }
@@ -211,8 +211,8 @@ impl Signature {
         message: &libsecp256k1::Message,
         public_key: &libsecp256k1::PublicKey,
     ) -> Result<()> {
-        // Prevent malleability attacks, low order only. The library only signs in low
-        // order, so this was done intentionally.
+        // 防止 malleability attack：只接受 low-S 形式。底层库签名时只产生 low-S，
+        // 因此这里有意拒绝 high-S signature。
         if self.0.s.is_high() {
             Err(anyhow!(CryptoMaterialError::CanonicalRepresentationError))
         } else if libsecp256k1::verify(message, &self.0, public_key) {

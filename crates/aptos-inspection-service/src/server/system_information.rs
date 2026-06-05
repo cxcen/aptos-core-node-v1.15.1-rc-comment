@@ -6,13 +6,13 @@ use aptos_build_info::build_information;
 use aptos_config::config::NodeConfig;
 use hyper::{Body, StatusCode};
 
-// The message to display when the system information endpoint is disabled
+// 该 system information endpoint 禁用时显示的消息
 pub const SYS_INFO_DISABLED_MESSAGE: &str =
     "This endpoint is disabled! Enable it in the node config at inspection_service.expose_system_information: true";
 
-/// Handles a new system information request
+/// 处理新的 system information request
 pub fn handle_system_information_request(node_config: NodeConfig) -> (StatusCode, Body, String) {
-    // Only return system information if the endpoint is enabled
+    // 仅当 endpoint 启用时返回 system information
     if node_config.inspection_service.expose_system_information {
         (
             StatusCode::OK,
@@ -28,13 +28,13 @@ pub fn handle_system_information_request(node_config: NodeConfig) -> (StatusCode
     }
 }
 
-/// Returns a simple JSON formatted string with system information
+/// 返回包含 system information 的简单 JSON 格式字符串
 fn get_system_information_json() -> String {
-    // Get the system and build information
+    // 获取 system 和 build information
     let mut system_information = aptos_telemetry::system_information::get_system_information();
     system_information.extend(build_information!());
 
-    // Return the system information as a JSON string
+    // 将 system information 作为 JSON string 返回
     match serde_json::to_string(&system_information) {
         Ok(system_information) => system_information,
         Err(error) => format!("Failed to get system information! Error: {}", error),

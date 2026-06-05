@@ -14,10 +14,10 @@ pub mod list;
 pub mod multisig_account;
 pub mod transfer;
 
-/// Tool for interacting with accounts
+/// 与普通账号交互的命令集合。
 ///
-/// This tool is used to create accounts, get information about the
-/// account's resources, and transfer resources between accounts.
+/// 这些命令会查询 REST、调用 faucet，或构造并提交账号相关交易；实际账号创建、
+/// 余额变更、key rotation 和资源访问权限仍由链上逻辑验证。
 #[derive(Debug, Subcommand)]
 pub enum AccountTool {
     Create(create::CreateAccount),
@@ -47,7 +47,7 @@ impl AccountTool {
     }
 }
 
-/// Tool for interacting with multisig accounts
+/// 与 multisig account 交互的命令集合。
 #[derive(Debug, Subcommand)]
 pub enum MultisigAccountTool {
     Approve(multisig_account::Approve),

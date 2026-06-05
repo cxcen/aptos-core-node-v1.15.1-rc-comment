@@ -4,16 +4,16 @@
 #[macro_export]
 macro_rules! time_fn {
     ($func:expr, $($arg:expr), *) => {{
-        // start timer
+        // 启动计时器。
         let start = tokio::time::Instant::now();
 
-        // call the flow
+        // 调用测试流程。
         let result = $func($($arg),+).await;
 
-        // end timer
+        // 结束计时。
         let time = (tokio::time::Instant::now() - start).as_micros() as f64;
 
-        // return
+        // 返回结果和耗时。
         (result, time)
     }};
 }

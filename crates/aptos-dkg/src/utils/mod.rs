@@ -19,19 +19,21 @@ pub fn is_power_of_two(n: usize) -> bool {
     n != 0 && (n & (n - 1) == 0)
 }
 
-/// Hashes the specified `msg` and domain separation tag `dst` into a `Scalar` by computing a 512-bit
-/// number as SHA3-512(SHA3-512(dst) || msg) and reducing it modulo the order of the field.
-/// (Same design as in `curve25519-dalek` explained here <https://crypto.stackexchange.com/questions/88002/how-to-map-output-of-hash-algorithm-to-a-finite-field>)
+/// 将指定 `msg` 和 domain separation tag `dst` 哈希成 `Scalar`。
+/// 具体做法是计算 512-bit 值 `SHA3-512(SHA3-512(dst) || msg)`，再按 field order 取模。
+/// 设计与 `curve25519-dalek` 中说明的 hash-to-field 思路一致：
+/// <https://crypto.stackexchange.com/questions/88002/how-to-map-output-of-hash-algorithm-to-a-finite-field>
 ///
-/// NOTE: Domain separation from other SHA3-512 calls in our system is left up to the caller.
+/// 注意：该 helper 只使用传入的 `dst` 做局部分离，不会自动绑定 player index、权重、
+/// threshold、public parameters 或 transcript；调用方必须为具体协议提供不会混淆的 DST/context。
 pub fn hash_to_scalar(msg: &[u8], dst: &[u8]) -> blstrs::Scalar {
-    // First, hash the DST as `dst_hash = H(dst)`
+    // 第一步，先计算 `dst_hash = H(dst)`。
     let mut hasher = sha3::Sha3_512::new();
     hasher.update(dst);
     let binding = hasher.finalize();
     let dst_hash = binding.as_slice();
 
-    // Second, hash the msg as `H(dst_hash, msg)`
+    // 第二步，计算 `H(dst_hash, msg)`。
     let mut hasher = sha3::Sha3_512::new();
     hasher.update(dst_hash);
     hasher.update(msg);
@@ -46,7 +48,7 @@ pub fn hash_to_scalar(msg: &[u8], dst: &[u8]) -> blstrs::Scalar {
     }
 }
 
-/// Works around the `blst_hell` bug (see README.md).
+/// 绕过 `blst_hell` bug（见 README.md），并显式检查 bases/scalars 长度一致。
 pub fn g1_multi_exp(bases: &[G1Projective], scalars: &[blstrs::Scalar]) -> G1Projective {
     if bases.len() != scalars.len() {
         panic!(
@@ -63,7 +65,7 @@ pub fn g1_multi_exp(bases: &[G1Projective], scalars: &[blstrs::Scalar]) -> G1Pro
     }
 }
 
-/// Works around the `blst_hell` bug (see README.md).
+/// 绕过 `blst_hell` bug（见 README.md），并显式检查 bases/scalars 长度一致。
 pub fn g2_multi_exp(bases: &[G2Projective], scalars: &[blstrs::Scalar]) -> G2Projective {
     if bases.len() != scalars.len() {
         panic!(
@@ -102,7 +104,7 @@ where
     )
 }
 
-/// Useful for macro'd WVUF code (because blstrs was not written with generics in mind...).
+/// 供宏生成的 WVUF 代码复用；`blstrs` 对 generic 支持有限，因此保留这个方向固定的 wrapper。
 pub fn multi_pairing_g1_g2<'a, I1, I2>(lhs: I1, rhs: I2) -> Gt
 where
     I1: Iterator<Item = &'a G1Projective>,
@@ -111,7 +113,7 @@ where
     aptos_crypto::blstrs::multi_pairing(lhs, rhs)
 }
 
-/// Useful for macro'd WVUF code (because blstrs was not written with generics in mind...).
+/// 供宏生成的 WVUF 代码复用；输入方向为 G2/G1，内部调整为 `blstrs` 支持的 pairing 顺序。
 pub fn multi_pairing_g2_g1<'a, I1, I2>(lhs: I1, rhs: I2) -> Gt
 where
     I1: Iterator<Item = &'a G2Projective>,
@@ -120,12 +122,12 @@ where
     aptos_crypto::blstrs::multi_pairing(rhs, lhs)
 }
 
-/// Useful for macro'd WVUF code (because blstrs was not written with generics in mind...).
+/// 供宏生成的 WVUF 代码复用的 G1/G2 pairing wrapper。
 pub fn pairing_g1_g2(lhs: &G1Affine, rhs: &G2Affine) -> Gt {
     pairing(lhs, rhs)
 }
 
-/// Useful for macro'd WVUF code (because blstrs was not written with generics in mind...).
+/// 供宏生成的 WVUF 代码复用的 G2/G1 pairing wrapper，内部翻转为 G1/G2 pairing。
 pub fn pairing_g2_g1(lhs: &G2Affine, rhs: &G1Affine) -> Gt {
     pairing(rhs, lhs)
 }
@@ -141,7 +143,7 @@ pub trait HasMultiExp: for<'a> Sized + Clone {
         I: Iterator<Item = &'a Self>,
         Self: 'a,
     {
-        // TODO(Perf): blstrs does not work with iterators, which leads to unnecessary cloning here.
+        // TODO(Perf): `blstrs` 不直接支持 iterator 输入，因此这里会产生不必要的 clone。
         Self::multi_exp_slice(
             bases.cloned().collect::<Vec<Self>>().as_slice(),
             scalars.cloned().collect::<Vec<blstrs::Scalar>>().as_slice(),

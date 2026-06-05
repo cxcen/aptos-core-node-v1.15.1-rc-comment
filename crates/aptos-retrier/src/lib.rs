@@ -12,8 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Given an operation retries it successfully sleeping everytime it fails
-/// If the operation succeeds before the iterator runs out, it returns success
+/// 按给定 delay iterator 重试同步操作。
+///
+/// 每次操作失败后，如果 iterator 还能提供下一个 [`Duration`]，当前线程会 sleep 该时长后
+/// 再重试；如果操作在 iterator 耗尽前成功，则立即返回成功值。iterator 耗尽后返回最后一次
+/// 操作产生的错误，不改变错误类型，也不把失败解释为成功。
 pub fn retry<I, O, T, E>(iterable: I, mut operation: O) -> Result<T, E>
 where
     I: IntoIterator<Item = Duration>,
@@ -34,6 +37,10 @@ where
     }
 }
 
+/// 按给定 delay iterator 重试异步操作。
+///
+/// 与 [`retry`] 类似，但每次失败后使用 `tokio::time::sleep` 异步等待。该函数只负责重试和
+/// backoff，不会包装或吞掉最终错误；策略耗尽后返回最后一次错误。
 pub async fn retry_async<'a, I, O, T, E>(iterable: I, mut operation: O) -> Result<T, E>
 where
     I: IntoIterator<Item = Duration>,
@@ -56,15 +63,22 @@ where
     }
 }
 
+/// 构造固定间隔、固定次数的 retry 策略。
+///
+/// 返回的 iterator 产生 `tries` 个相同 delay，因此最多允许 `tries` 次失败后的等待。
 pub fn fixed_retry_strategy(delay_ms: u64, tries: usize) -> impl Iterator<Item = Duration> {
     FixedDelay::new(delay_ms).take(tries)
 }
 
-/// An iterator which uses a fixed delay
+/// 每次都返回固定 delay 的 iterator。
 pub struct FixedDelay {
     duration: Duration,
 }
 
+/// 指数退避 iterator，并对单次 delay 和总耗时设置上限。
+///
+/// 每次 `next()` 返回当前 delay，然后按 `exp` 增长到不超过 `limit`。如果下一次等待会让从
+/// 创建时刻起的总耗时超过 `timeout`，iterator 返回 `None`，上层 retry 将停止并返回错误。
 pub struct ExponentWithLimitDelay {
     current: Duration,
     limit: Duration,
@@ -74,7 +88,7 @@ pub struct ExponentWithLimitDelay {
 }
 
 impl FixedDelay {
-    /// Create a new `FixedDelay` using the given duration in milliseconds.
+    /// 使用给定毫秒数创建固定 delay。
     fn new(millis: u64) -> Self {
         FixedDelay {
             duration: Duration::from_millis(millis),
@@ -106,14 +120,13 @@ impl Iterator for ExponentWithLimitDelay {
     type Item = Duration;
 
     fn next(&mut self) -> Option<Duration> {
-        // If we've hit the timeout, no more delays.
-        // This may go slightly over the limit, but it's close enough
+        // 如果已经触及 timeout，则不再产生 delay。这里可能略微越过边界，但足够接近。
         let elapsed = self.start.elapsed();
         if elapsed + self.current > self.timeout {
             return None;
         }
 
-        // Backoff up to the max limit
+        // 按指数退避增长，但不超过单次 delay 上限。
         let duration = self.current;
         self.current = min(
             Duration::from_millis((self.current.as_millis() as f64 * self.exp) as u64),

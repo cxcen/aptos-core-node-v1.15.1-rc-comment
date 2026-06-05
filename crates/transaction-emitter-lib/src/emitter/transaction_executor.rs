@@ -18,7 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Reliable/retrying transaction executor, used for initializing
+// 用于初始化阶段的可靠/可重试交易提交器。
+// 压测主流量由 submission worker 直接批量提交；这里主要服务账户创建、充值和 package 初始化。
 pub struct RestApiReliableTransactionSubmitter {
     rest_clients: Vec<RestClient>,
     max_retries: usize,
@@ -66,9 +67,9 @@ impl RestApiReliableTransactionSubmitter {
                 )
             );
 
-            // All transactions from the same sender, need to be submitted to the same client
-            // in the same retry round, so that they are not placed in parking lot.
-            // Do so by selecting a client via seeded random selection.
+            // 同一 retry round 内，同一 sender 的交易必须提交到同一个 client，避免在不同节点上
+            // 因 sequence number 依赖被放入 parking lot。这里通过 seeded random selection
+            // 保证选择稳定且在不同 sender/round 间仍然分散。
             let seed = [
                 i.to_le_bytes().to_vec(),
                 run_seed.to_le_bytes().to_vec(),
@@ -130,7 +131,7 @@ impl RestApiReliableTransactionSubmitter {
                     return Ok(());
                 },
                 Err(err) => {
-                    // TODO: we should have a better way to decide if a failure is retryable
+                    // TODO: 需要更结构化地判断错误是否可重试。
                     if format!("{}", err).contains("SEQUENCE_NUMBER_TOO_OLD") {
                         break;
                     }
@@ -138,7 +139,7 @@ impl RestApiReliableTransactionSubmitter {
             }
         }
 
-        // if submission timeouts, it might still get committed:
+        // 即使提交路径超时，交易仍可能已经进入链上流程，因此最后再按 signed txn 等待确认。
         let onchain_info = self
             .random_rest_client()
             .wait_for_signed_transaction_bcs(txn)
@@ -171,8 +172,8 @@ async fn warn_detailed_error(
         if let Ok(account) = rest_client.get_account_bcs(sender).await {
             let inner = account.into_inner();
             (
-                // TODO[Orderless]: Fetch previous sequence numbers doesn't make sense for orderless transactions.
-                // What's the alternative?
+                // TODO[Orderless]: orderless transaction 没有传统 previous sequence number 语义，
+                // 需要替代的历史交易诊断方式。
                 rest_client
                     .get_account_ordered_transactions_bcs(
                         sender,
@@ -233,11 +234,11 @@ async fn submit_and_check(
                 SampleRate::Duration(Duration::from_secs(2)),
                 warn_detailed_error("submitting on first try", rest_client, txn, Err(&err)).await
             );
-            // There's no point to wait or retry on this error.
-            // TODO: find a better way to propogate this error to the caller.
+            // 首次提交就出现 SEQUENCE_NUMBER_TOO_OLD 时，等待或重试通常无意义。
+            // TODO: 用更明确的错误类型把该信息传回调用方。
             Err(err)?
         } else {
-            // even if txn fails submitting, it might get committed, so wait to see if that is the case.
+            // 即使 submit 返回失败，交易仍可能被节点接收并最终 commit，因此继续等待确认。
         }
     }
     match rest_client

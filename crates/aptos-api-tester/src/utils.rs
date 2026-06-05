@@ -18,14 +18,14 @@ use aptos_sdk::types::LocalAccount;
 use aptos_types::account_address::AccountAddress;
 use std::{env, fmt::Display, num::ParseIntError, str::FromStr};
 
-// Test failure
+// 测试失败类型。
 
 #[derive(Debug)]
 #[allow(dead_code)]
 pub enum TestFailure {
-    // Variant for failed checks, e.g. wrong balance
+    // 检查结果不符合预期，例如余额错误。
     Fail(&'static str),
-    // Variant for test failures, e.g. client returns an error
+    // 测试执行错误，例如 client 调用返回错误。
     Error(anyhow::Error),
 }
 
@@ -47,7 +47,7 @@ impl From<ParseIntError> for TestFailure {
     }
 }
 
-// Test name
+// 测试场景名称。
 
 #[derive(Clone, Copy)]
 pub enum TestName {
@@ -84,7 +84,7 @@ impl Display for TestName {
     }
 }
 
-// Network name
+// network 名称。
 
 #[derive(Clone, Copy)]
 pub enum NetworkName {
@@ -114,7 +114,7 @@ impl FromStr for NetworkName {
 }
 
 impl NetworkName {
-    /// Create a REST client.
+    /// 创建 REST client。
     pub fn get_client(&self) -> Client {
         match self {
             NetworkName::Testnet => Client::new(TESTNET_NODE_URL.clone()),
@@ -122,7 +122,7 @@ impl NetworkName {
         }
     }
 
-    /// Create a faucet client.
+    /// 创建 faucet client。
     pub fn get_faucet_client(&self) -> FaucetClient {
         match self {
             NetworkName::Testnet => {
@@ -140,9 +140,9 @@ impl NetworkName {
     }
 }
 
-// Setup helpers
+// 测试准备辅助函数。
 
-/// Create an account with zero balance.
+/// 创建零余额账户。
 pub async fn create_account(
     faucet_client: &FaucetClient,
     test_name: TestName,
@@ -158,7 +158,7 @@ pub async fn create_account(
     Ok(account)
 }
 
-/// Create an account with 100_000_000 balance.
+/// 创建余额为 100_000_000 的账户。
 pub async fn create_and_fund_account(
     faucet_client: &FaucetClient,
     test_name: TestName,
@@ -174,14 +174,14 @@ pub async fn create_and_fund_account(
     Ok(account)
 }
 
-/// Check account balance.
+/// 通过 REST client 检查账户余额。
 pub async fn check_balance(
     test_name: TestName,
     client: &Client,
     address: AccountAddress,
     expected: U64,
 ) -> Result<(), TestFailure> {
-    // actual
+    // 读取实际余额。
     let actual = match client.view_apt_account_balance(address).await {
         Ok(response) => response.into_inner(),
         Err(e) => {
@@ -195,7 +195,7 @@ pub async fn check_balance(
         },
     };
 
-    // compare
+    // 比较期望余额和实际余额。
     if expected.0 != actual {
         error!(
             "test: {} part: check_account_data FAIL: {}, expected {:?}, got {:?}",
@@ -210,19 +210,19 @@ pub async fn check_balance(
     Ok(())
 }
 
-// Metrics helpers
+// metrics 辅助函数。
 
-/// Emit metrics based on test result.
+/// 根据测试结果上报 metrics。
 pub fn emit_test_metrics(
     output: (Result<(), TestFailure>, f64),
     test_name: TestName,
     network_name: NetworkName,
     run_id: &str,
 ) {
-    // deconstruct
+    // 拆解测试结果和耗时。
     let (result, time) = output;
 
-    // emit success rate and get result word
+    // 上报成功率相关 metrics，并得到结果标签。
     let result_label = match result {
         Ok(_) => {
             test_success(&test_name.to_string(), &network_name.to_string(), run_id).observe(1_f64);
@@ -253,7 +253,7 @@ pub fn emit_test_metrics(
         },
     };
 
-    // log result
+    // 记录测试结果。
     info!(
         "----- TEST FINISHED test: {} result: {} time: {} -----",
         test_name.to_string(),
@@ -261,7 +261,7 @@ pub fn emit_test_metrics(
         time,
     );
 
-    // emit latency
+    // 上报测试耗时。
     test_latency(
         &test_name.to_string(),
         &network_name.to_string(),
@@ -271,7 +271,7 @@ pub fn emit_test_metrics(
     .observe(time);
 }
 
-/// Emit metrics based on result.
+/// 根据单个测试步骤结果上报 metrics。
 pub fn emit_step_metrics<T>(
     output: (Result<T, TestFailure>, f64),
     test_name: TestName,
@@ -279,7 +279,7 @@ pub fn emit_step_metrics<T>(
     network_name: NetworkName,
     run_id: &str,
 ) -> Result<T, TestFailure> {
-    // deconstruct and get result word
+    // 拆解步骤结果和耗时，并得到结果标签。
     let (result, time) = output;
     let result_label = match &result {
         Ok(_) => "success",
@@ -289,7 +289,7 @@ pub fn emit_step_metrics<T>(
         },
     };
 
-    // log result
+    // 记录步骤结果。
     info!(
         "STEP FINISHED test: {} step: {} result: {} time: {}",
         test_name.to_string(),
@@ -298,7 +298,7 @@ pub fn emit_step_metrics<T>(
         time,
     );
 
-    // emit latency
+    // 上报步骤耗时。
     test_step_latency(
         &test_name.to_string(),
         step_name,

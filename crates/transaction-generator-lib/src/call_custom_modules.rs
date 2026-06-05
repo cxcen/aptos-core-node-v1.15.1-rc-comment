@@ -19,8 +19,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-// Fn + Send + Sync, as it will be called from multiple threads simultaneously
-// if you need any coordination, use Arc<RwLock<X>> fields
+// 该回调会被多个生成线程同时调用，因此必须是 Fn + Send + Sync。
+// 如果 workload 需要跨线程协调，请在闭包捕获的字段中使用 Arc<RwLock<X>> 等同步结构。
 pub type TransactionGeneratorWorker = dyn Fn(
         &LocalAccount,
         &Package,
@@ -33,10 +33,10 @@ pub type TransactionGeneratorWorker = dyn Fn(
 
 #[async_trait]
 pub trait UserModuleTransactionGenerator: Sync + Send {
-    /// Called for each instance of the module we publish,
-    /// if any additional transactions are needed to setup the package.
-    /// For example, if we need to create an NFT collection, or otherwise
-    /// call directly additional initialization of the module.
+    /// 每发布一个 module 实例后调用，用于生成该 package 的初始化交易。
+    ///
+    /// 例如 workload 需要先创建 NFT collection，或直接调用模块内的额外初始化入口。
+    /// 返回的交易会在压测流量开始前通过可靠 executor 提交。
     fn initialize_package(
         &mut self,
         _package: &Package,
@@ -47,12 +47,11 @@ pub trait UserModuleTransactionGenerator: Sync + Send {
         Vec::new()
     }
 
-    /// Create TransactionGeneratorWorker function, which will be called
-    /// to generate transactions to submit.
-    /// TransactionGeneratorWorker will be called from multiple threads simultaneously.
-    /// if you need any coordination, use Arc<RwLock<X>> fields
-    /// If you need to send any additional initialization transactions
-    /// (like creating and funding additional accounts), you can do so by using provided txn_executor
+    /// 创建实际生成 workload 交易的 `TransactionGeneratorWorker`。
+    ///
+    /// 返回的 worker 会被多个 submission worker 并发调用；需要共享状态时由实现方自行使用
+    /// `Arc<RwLock<X>>` 等同步原语。如果还需要创建/充值额外账户，可在该异步阶段使用传入的
+    /// `txn_executor` 先提交初始化交易。
     async fn create_generator_fn(
         &self,
         root_account: &dyn RootAccountHandle,
@@ -287,7 +286,7 @@ impl CustomModulesDelegationGeneratorCreator {
         }
 
         info!("Creating {} publisher accounts", requests_create.len());
-        // all publishers are created from root account, split it up.
+        // 所有 publisher 都由 root/source account 创建，按 chunk 提交以避免单批过大。
         for req_chunk in requests_create.chunks(100) {
             txn_executor
                 .execute_transactions(req_chunk)

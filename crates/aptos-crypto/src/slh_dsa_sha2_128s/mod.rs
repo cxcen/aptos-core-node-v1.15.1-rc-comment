@@ -1,9 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
-//! This module provides an API for the SLH-DSA (SPHINCS+) signature scheme using the SHA2-128s variant
-//! as described in [FIPS-205](https://csrc.nist.gov/publications/detail/fips/205/final).
+//! 本模块提供 SLH-DSA (SPHINCS+) signature scheme 的 API，使用
+//! [FIPS-205](https://csrc.nist.gov/publications/detail/fips/205/final)
+//! 描述的 SHA2-128s variant。
 //!
-//! SLH-DSA is a stateless hash-based signature scheme that provides post-quantum security.
+//! SLH-DSA 是 stateless hash-based signature scheme，提供 post-quantum security。
 //!
 //! # Examples
 //!
@@ -29,17 +30,16 @@
 //! assert!(signature.verify(&message, &kp.public_key).is_ok());
 //! ```
 
-// Constants are defined directly below, no imports needed here
+// 常量直接在下方定义，这里不需要 import。
 
-/// The length in bytes of the SLH-DSA SHA2-128s PrivateKey: the SK seed, PRF seed and PK seed.
-/// The PK seed is actually public, but must be stored in the SK, since it is picked randomly
-/// and independently of all other SK material.
+/// SLH-DSA SHA2-128s PrivateKey 的字节长度：包含 SK seed、PRF seed 和 PK seed。
+/// PK seed 实际上是公开的，但必须存储在 SK 中，因为它是随机选择且独立于所有其他 SK material。
 pub const PRIVATE_KEY_LENGTH: usize = 16 * 3;
-/// The length in bytes of the SLH-DSA SHA2-128s PublicKey: the PK seed and PK root.
-// For SHA2-128s, the public key is 32 bytes
+/// SLH-DSA SHA2-128s PublicKey 的字节长度：包含 PK seed 和 PK root。
+// 对 SHA2-128s，public key 为 32 字节。
 pub const PUBLIC_KEY_LENGTH: usize = 16 * 2;
-/// The length in bytes of the SLH-DSA SHA2-128s Signature
-// For SHA2-128s, the signature is 7,856 bytes (succinct variant)
+/// SLH-DSA SHA2-128s Signature 的字节长度。
+// 对 SHA2-128s，signature 为 7,856 字节（succinct variant）。
 pub const SIGNATURE_LENGTH: usize = 7_856;
 
 pub mod slh_dsa_keys;

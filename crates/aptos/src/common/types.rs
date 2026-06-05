@@ -1,32 +1,31 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// ── Re-exports from aptos-cli-common ──
+// ── 从 aptos-cli-common 重导出 ──
 //
-// These types were previously duplicated locally. They now live in `aptos-cli-common`
-// and are re-exported here so that existing `use crate::common::types::...` paths
-// continue to work.
+// 这些类型过去在本 crate 内重复定义，现在迁移到 `aptos-cli-common`。
+// 此处重导出以保持现有 `use crate::common::types::...` 路径继续可用。
 pub use aptos_cli_common::{
-    // Functions
+    // 函数
     account_address_from_auth_key,
     account_address_from_public_key,
     get_mint_site_url,
     load_account_arg,
     load_manifest_account_arg,
-    // Option structs
+    // 选项结构体
     AccountAddressWrapper,
-    // Enums
+    // 枚举
     AccountType,
     AuthenticationKeyInputOptions,
-    // Data types
+    // 数据类型
     ChangeSummary,
-    // Traits
+    // 特征
     CliCommand,
-    // Config types
+    // 配置类型
     CliConfig,
-    // Error type
+    // 错误类型
     CliError,
-    // Type aliases
+    // 类型别名
     CliResult,
     CliTypedResult,
     ConfigSearchMode,
@@ -54,7 +53,7 @@ pub use aptos_cli_common::{
     SaveFile,
     TransactionOptions,
     TransactionSummary,
-    // Constants
+    // 常量
     ACCEPTED_CLOCK_SKEW_US,
     APTOS_FOLDER_GIT_IGNORE,
     CONFIG_FOLDER,
@@ -90,28 +89,27 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// User-agent string for the full Aptos CLI.
+/// full Aptos CLI 使用的 user-agent 字符串。
 pub const USER_AGENT: &str = concat!("aptos-cli/", env!("CARGO_PKG_VERSION"));
 
-// ── Extension trait for TransactionOptions ──
+// ── TransactionOptions 扩展 trait ──
 //
-// These methods live in the full `aptos` CLI crate because they depend on heavy
-// crates (debugger, session, SDK signers) that `aptos-cli-common` intentionally
-// does not pull in. The methods provide chain submission, local simulation, and
-// view-function support.
+// 这些方法保留在 full `aptos` CLI crate 中，因为它们依赖 debugger、session 和 SDK signer
+// 等较重 crate，`aptos-cli-common` 有意不引入这些依赖。这里提供链上提交、本地 session
+// 和 view function 支持。
 
 #[async_trait]
 pub trait TransactionOptionsExt {
-    /// Submit a transaction to the chain, returning the confirmed `Transaction`.
+    /// 向链上提交交易，并返回已确认的 `Transaction`。
     async fn submit_transaction(&self, payload: TransactionPayload) -> CliTypedResult<Transaction>;
 
-    /// Fetch the authentication key for an account from the REST API.
+    /// 通过 REST API 读取账号的 authentication key。
     async fn auth_key(&self, sender_address: AccountAddress) -> CliTypedResult<AuthenticationKey>;
 
-    /// Fetch the sequence number (or derive it from a local session).
+    /// 读取 sequence number，或从本地 session 推导。
     async fn sequence_number(&self, sender_address: AccountAddress) -> CliTypedResult<u64>;
 
-    /// Execute a view function and return the JSON results.
+    /// 执行 view function 并返回 JSON 结果。
     async fn view(&self, payload: ViewFunction) -> CliTypedResult<Vec<serde_json::Value>>;
 }
 
@@ -121,8 +119,7 @@ impl TransactionOptionsExt for TransactionOptions {
         let client = self.rest_client()?;
         let (sender_public_key, sender_address) = self.get_public_key_and_address()?;
 
-        // Ask to confirm price if the gas unit price is estimated above the lowest value when
-        // it is automatically estimated
+        // 自动估算 gas unit price 时，需要用户确认最终可能支付的价格。
         let ask_to_confirm_price;
         let gas_unit_price = if let Some(gas_unit_price) = self.gas_options.gas_unit_price {
             ask_to_confirm_price = false;
@@ -134,29 +131,28 @@ impl TransactionOptionsExt for TransactionOptions {
             gas_unit_price
         };
 
-        // Get sequence number for account
+        // 从链上账号资源读取 sequence number；CLI 不自行绕过重放保护。
         let (account, state) = get_account_with_state(&client, sender_address).await?;
         let sequence_number = account.sequence_number;
 
-        // Retrieve local time, and ensure it's within an expected skew of the blockchain
+        // 读取本地时间，并检查与链上时间的偏移是否在预期范围内。
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|err| CliError::UnexpectedError(err.to_string()))?
             .as_secs();
         let now_usecs = now * US_IN_SECS;
 
-        // Warn local user that clock is skewed behind the blockchain.
-        // There will always be a little lag from real time to blockchain time
+        // 本地时钟明显落后链上时间时提醒用户；实时钟与链上时间总会有少量延迟。
         if now_usecs < state.timestamp_usecs - ACCEPTED_CLOCK_SKEW_US {
             eprintln!("Local clock is is skewed from blockchain clock.  Clock is more than {} seconds behind the blockchain {}", ACCEPTED_CLOCK_SKEW_US, state.timestamp_usecs / US_IN_SECS );
         }
         let expiration_time_secs = now + self.gas_options.expiration_secs;
 
         let chain_id = ChainId::new(state.chain_id);
-        // TODO: Check auth key against current private key and provide a better message
+        // TODO: 对比当前私钥和 auth key，并提供更清晰的错误信息。
 
         let max_gas = if let Some(max_gas) = self.gas_options.max_gas {
-            // If the gas unit price was estimated ask, but otherwise you've chosen hwo much you want to spend
+            // 若 gas unit price 来自估算，则让用户确认；显式指定时视为用户已选择预算。
             if ask_to_confirm_price {
                 let message = format!("Do you want to submit transaction for a maximum of {} Octas at a gas unit price of {} Octas?",  max_gas * gas_unit_price, gas_unit_price);
                 prompt_yes_with_override(&message, self.prompt_options)?;
@@ -194,21 +190,20 @@ impl TransactionOptionsExt for TransactionOptions {
                 .into_inner();
             let simulated_txn = txns.first().unwrap();
 
-            // Check if the transaction will pass, if it doesn't then fail
+            // 模拟失败时不提交交易，直接返回 VM status。
             if !simulated_txn.info.success {
                 return Err(CliError::SimulationError(
                     simulated_txn.info.vm_status.clone(),
                 ));
             }
 
-            // Take the gas used and use a headroom factor on it
+            // 在模拟 gas used 基础上增加 headroom。
             let gas_used = simulated_txn.info.gas_used.0;
-            // TODO: remove the hardcoded 530 as it's the minumum gas units required for the transaction that will
-            // automatically create an account for stateless account.
+            // TODO: 移除硬编码 530；它是自动创建 stateless account 时所需的最小 gas units。
             let adjusted_max_gas =
                 adjust_gas_headroom(gas_used, max(simulated_txn.request.max_gas_amount.0, 530));
 
-            // Ask if you want to accept the estimate amount
+            // 提交前询问用户是否接受估算费用范围。
             let upper_cost_bound = adjusted_max_gas * gas_unit_price;
             let lower_cost_bound = gas_used * gas_unit_price;
             let message = format!(
@@ -220,13 +215,13 @@ impl TransactionOptionsExt for TransactionOptions {
             adjusted_max_gas
         };
 
-        // Build a transaction
+        // 构造最终交易。
         let transaction_factory = TransactionFactory::new(chain_id)
             .with_gas_unit_price(gas_unit_price)
             .with_max_gas_amount(max_gas)
             .with_transaction_expiration_time(self.gas_options.expiration_secs);
 
-        // Sign it with the appropriate signer
+        // 根据账号类型选择本地私钥或 Ledger signer 签名。
         let transaction = match self.get_transaction_account_type() {
             Ok(AccountType::Local) => {
                 let (private_key, _) = self.get_key_and_address()?;
@@ -260,7 +255,7 @@ impl TransactionOptionsExt for TransactionOptions {
             Err(err) => return Err(err),
         };
 
-        // Submit the transaction, printing out a useful transaction link
+        // 提交交易，并打印便于排障的 explorer 链接。
         client
             .submit_bcs(&transaction)
             .await
@@ -270,7 +265,7 @@ impl TransactionOptionsExt for TransactionOptions {
             if let Some(network) = profile.network {
                 Some(network)
             } else {
-                // Approximate network from URL
+                // 从 REST URL 近似推断网络，用于 explorer 链接。
                 match profile.rest_url {
                     None => None,
                     Some(url) => {
@@ -301,8 +296,9 @@ impl TransactionOptionsExt for TransactionOptions {
         Ok(response.into_inner())
     }
 
-    /// Gets the auth key by account address. We need to fetch the auth key from Rest API rather than creating an
-    /// auth key out of the public key.
+    /// 按账号地址读取 auth key。
+    ///
+    /// 这里必须从 REST API 读取链上 auth key，而不是由本地公钥推导；key rotation 后两者可能不同。
     async fn auth_key(&self, sender_address: AccountAddress) -> CliTypedResult<AuthenticationKey> {
         let client = self.rest_client()?;
         get_auth_key(&client, sender_address).await

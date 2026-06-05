@@ -154,7 +154,7 @@ impl PeerSetCacheUpdater {
             chain_name, chain_id, state.epoch, validator_peers
         );
 
-        // Capture counts before moving into cache
+        // 写入 cache 前先记录数量，后续 PeerSet 会被 move 进缓存。
         let validator_count = validator_peers.len();
         let vfn_count = vfn_peers.len();
         let has_validators = !validator_peers.is_empty();
@@ -170,12 +170,12 @@ impl PeerSetCacheUpdater {
             Ok(())
         };
 
-        // Update validator cache and record metrics
+        // 写入 validator cache 并同步观测指标；空集合不会覆盖旧缓存。
         let chain_id_str = chain_id.to_string();
         if has_validators {
             validator_cache.insert(chain_id, (state.epoch, validator_peers));
 
-            // Record cache size for validators
+            // 记录 validator cache size。
             VALIDATOR_CACHE_SIZE
                 .with_label_values(&[&chain_id_str, ValidatorCachePeerType::Validator.as_str()])
                 .set(validator_count as i64);
@@ -189,7 +189,7 @@ impl PeerSetCacheUpdater {
         if has_vfns {
             vfn_cache.insert(chain_id, (state.epoch, vfn_peers));
 
-            // Record cache size for VFNs
+            // 记录 VFN cache size。
             VALIDATOR_CACHE_SIZE
                 .with_label_values(&[
                     &chain_id_str,
@@ -198,8 +198,7 @@ impl PeerSetCacheUpdater {
                 .set(vfn_count as i64);
         }
 
-        // Record last update timestamp for staleness alerting (even on partial success)
-        // Alert on: now() - this_timestamp > threshold
+        // 只要 validator 或 VFN 任一集合更新成功，就记录 staleness 告警用的最后更新时间。
         if has_validators || has_vfns {
             let now_unix = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

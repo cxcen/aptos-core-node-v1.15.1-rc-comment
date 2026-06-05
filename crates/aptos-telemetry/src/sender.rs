@@ -95,8 +95,10 @@ impl TelemetrySender {
         Ok(self.base_url.join(&self.version_path_base)?.join(path)?)
     }
 
-    // sends an authenticated request to the telemetry service, automatically adding an auth token
-    // This function does not work with streaming bodies at the moment and will panic if you try so.
+    /// 向 telemetry service 发送已鉴权请求，并自动附加 bearer token。
+    ///
+    /// 该函数需要 clone request builder 以便 401 时重试，因此目前不支持 streaming body；
+    /// 传入不可 clone 的请求会 panic。
     pub async fn send_authenticated_request(
         &self,
         request_builder: RequestBuilder,
@@ -111,9 +113,9 @@ impl TelemetrySender {
 
         let mut response = self.client.execute(request).await?;
 
-        // do 1 retry if the first attempt failed
+        // 首次请求返回 401 时，清空 token/server key cache 并只重试一次。
         if response.status() == StatusCode::UNAUTHORIZED {
-            // looks like request failed due to auth error. Let's get a new a fresh token. If this fails again we'll just return the error.
+            // 鉴权失败通常意味着 JWT 过期、epoch 变化或服务端密钥更新；再次失败则把错误交给调用方。
             self.reset_token();
             let token = self.get_auth_token().await?;
             let request = request_builder.bearer_auth(token).build()?;
@@ -145,6 +147,7 @@ impl TelemetrySender {
             )
             .await;
 
+        // 非成功响应会携带 body 一起返回，便于节点日志定位远端拒绝原因。
         match response {
             Err(e) => Err(anyhow!("Prometheus Metrics push failed: {}", e)),
             Ok(response) => {
@@ -177,6 +180,7 @@ impl TelemetrySender {
         if let Ok(json) = serde_json::to_string(&batch) {
             let len = json.len();
 
+            // 发送失败只更新 telemetry 计数并打 debug 日志，不反向阻塞 logger 调用方。
             match self.post_logs(json.as_bytes()).await {
                 Ok(_) => {
                     increment_log_ingest_successes_by(batch.len() as u64);
@@ -199,7 +203,7 @@ impl TelemetrySender {
         gzip_encoder.write_all(json)?;
         let compressed_bytes = gzip_encoder.finish()?;
 
-        // Send the request and wait for a response
+        // 发送请求并等待 telemetry service 响应。
         let response = self
             .send_authenticated_request(
                 self.client
@@ -209,7 +213,7 @@ impl TelemetrySender {
             )
             .await?;
 
-        // Process the result
+        // 将 HTTP 错误状态转换成包含 body 的 anyhow error。
         error_for_status_with_body(response).await
     }
 
@@ -230,7 +234,7 @@ impl TelemetrySender {
         &self,
         telemetry_dump: &TelemetryDump,
     ) -> Result<Response, anyhow::Error> {
-        // Send the request and wait for a response
+        // 发送 custom event dump，并等待 telemetry service 响应。
         let response = self
             .send_authenticated_request(
                 self.client
@@ -243,7 +247,7 @@ impl TelemetrySender {
     }
 
     async fn get_auth_token(&self) -> Result<String, Error> {
-        // Try to read the token holding a read lock
+        // 先用读锁读取缓存 token；缺失时才执行完整 Noise 鉴权。
         let token = { self.auth_context.token.read().as_ref().cloned() };
         match token {
             Some(token) => Ok(token),
@@ -256,6 +260,7 @@ impl TelemetrySender {
     }
 
     async fn get_public_key_from_server(&self) -> Result<x25519::PublicKey> {
+        // index endpoint 返回 telemetry service 的 Noise public key，用于后续 prologue。
         let response = self.client.get(self.build_path("")?).send().await?;
 
         match error_for_status_with_body(response).await {
@@ -268,6 +273,7 @@ impl TelemetrySender {
     }
 
     async fn server_public_key(&self) -> Result<x25519::PublicKey> {
+        // server public key 本地缓存，减少每个 auth 请求的 index round trip。
         let server_public_key = { *self.auth_context.server_public_key.lock() };
         match server_public_key {
             Some(key) => Ok(key),
@@ -280,6 +286,7 @@ impl TelemetrySender {
     }
 
     fn reset_token(&self) {
+        // token 和 server public key 一起清空，确保下一次请求重新获取服务端密钥并鉴权。
         *self.auth_context.token.write() = None;
         *self.auth_context.server_public_key.lock() = None;
     }
@@ -291,10 +298,10 @@ impl TelemetrySender {
         };
         let server_public_key = self.server_public_key().await?;
 
-        // buffer to first noise handshake message
+        // 为首个 Noise 握手消息分配缓冲。
         let mut client_noise_msg = vec![0; noise::handshake_init_msg_len(0)];
 
-        // build the prologue (chain_id | peer_id | server_public_key)
+        // 构造 prologue：chain_id | peer_id | server_public_key。
         const CHAIN_ID_LENGTH: usize = 1;
         const ID_SIZE: usize = CHAIN_ID_LENGTH + PeerId::LENGTH;
         const PROLOGUE_SIZE: usize = CHAIN_ID_LENGTH + PeerId::LENGTH + x25519::PUBLIC_KEY_SIZE;
@@ -305,7 +312,7 @@ impl TelemetrySender {
 
         let mut rng = rand::rngs::OsRng;
 
-        // craft first handshake message  (-> e, es, s, ss)
+        // 构造首个握手消息（-> e, es, s, ss）。
         let initiator_state = noise_config
             .initiate_connection(
                 &mut rng,
@@ -347,6 +354,7 @@ impl TelemetrySender {
             .finalize_connection(initiator_state, resp.handshake_msg.as_slice())
             .unwrap();
 
+        // 服务端在 Noise response payload 中返回 JWT。
         let jwt = String::from_utf8(response_payload)?;
 
         Ok(jwt)
@@ -365,6 +373,7 @@ impl TelemetrySender {
             },
             Err(e) => {
                 debug!("Unable to check chain access {}", e);
+                // 无法确认时返回 true，避免遥测服务临时不可达导致节点端永久禁用发送任务。
                 true
             },
         }
@@ -379,6 +388,7 @@ impl TelemetrySender {
     }
 
     pub(crate) async fn get_telemetry_log_env(&self) -> Option<String> {
+        // remote config 是 best-effort 读取；失败时保留本地当前日志过滤配置。
         let response = self
             .send_authenticated_request(
                 self.client.get(
@@ -405,6 +415,7 @@ impl TelemetrySender {
 }
 
 async fn error_for_status_with_body(response: Response) -> Result<Response, anyhow::Error> {
+    // reqwest::error_for_status 会丢失响应 body；这里保留 body 便于诊断远端拒绝原因。
     if response.status().is_client_error() || response.status().is_server_error() {
         Err(anyhow!(
             "HTTP status error ({}) for url ({}): {}",
@@ -456,7 +467,7 @@ mod tests {
 
         mock.assert();
 
-        // Should call the server once and cache the key
+        // 应只请求一次 server 并缓存 public key。
         assert_eq!(mock.hits(), 1);
         assert!(result1.is_ok());
         assert_eq!(result1.unwrap(), private_key.public_key());
@@ -574,8 +585,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_push_prometheus_metrics() {
-        // Initialize a local prometheus registry
-        // Using the global registry will conflict will other tests that increment counters
+        // 初始化局部 prometheus registry，避免全局 registry 中其他测试递增计数造成冲突。
         let test_registry = Registry::default();
 
         let counter = register_int_counter_vec_with_registry!(

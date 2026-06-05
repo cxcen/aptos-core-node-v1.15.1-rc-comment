@@ -54,17 +54,17 @@ impl MemProfilerConfig {
     }
 }
 
-/// This defines the interface for caller to start profiling
+/// 定义调用方启动 profiling 所需的接口
 pub trait Profiler {
-    // Perform profiling for duration_secs
+    // 按 duration_secs 执行 profiling
     fn profile_for(&self, duration_secs: u64, binary_path: &str) -> Result<()>;
-    // Start profiling
+    // 开始 profiling
     fn start_profiling(&mut self) -> Result<()>;
-    // End profiling
+    // 结束 profiling
     fn end_profiling(&mut self, binary_path: &str) -> Result<()>;
-    // Expose the results as a JSON string for visualization
+    // 将结果作为 JSON string 暴露，供可视化使用
     fn expose_text_results(&self) -> Result<String>;
-    // Expose the results as a JSON string for visualization
+    // 将结果作为 JSON string 暴露，供可视化使用
     fn expose_svg_results(&self) -> Result<String>;
 }
 

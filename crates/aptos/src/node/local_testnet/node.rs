@@ -19,74 +19,61 @@ use std::{
     time::Duration,
 };
 
-/// Args specific to running a node (and its components, e.g. the txn stream) in the
-/// localnet.
+/// localnet 中运行节点及其组件（例如 txn stream）的参数。
 #[derive(Debug, Parser)]
 pub struct NodeArgs {
-    /// An overridable config template for the test node
+    /// 测试节点可覆盖的 config 模板。
     ///
-    /// If provided, the config will be used, and any needed configuration for the localnet
-    /// will override the config's values
+    /// 提供后会以该配置为模板，并由 localnet 所需的配置覆盖其中相关字段。
     #[clap(long, value_parser)]
     pub config_path: Option<PathBuf>,
 
-    /// Path to node configuration file override for local test mode.
+    /// local test mode 下的节点配置覆盖文件路径。
     ///
-    /// If provided, the default node config will be overridden by the config in the given file.
-    /// Cannot be used with --config-path
+    /// 提供后默认节点配置会被该文件覆盖；不能与 `--config-path` 同时使用。
     #[clap(long, value_parser, conflicts_with("config_path"))]
     pub test_config_override: Option<PathBuf>,
 
-    /// Optimize the node for higher performance.
+    /// 为更高性能优化节点。
     ///
-    /// Note: This is only useful for e2e performance testing, and should not be used in production.
+    /// 注意：该选项只适合 e2e performance testing，不应在生产环境使用。
     #[clap(long)]
     pub performance: bool,
 
-    /// Random seed for key generation in test mode
+    /// test mode 下用于生成密钥的随机 seed。
     ///
-    /// This allows you to have deterministic keys for testing
+    /// 设置后测试密钥可确定性复现。
     #[clap(long, value_parser = aptos_node::load_seed)]
     pub seed: Option<[u8; 32]>,
 
-    /// Do not run a transaction stream service alongside the node.
+    /// 不随节点运行 transaction stream service。
     ///
-    /// Note: In reality this is not the same as running a Transaction Stream Service,
-    /// it is just using the stream directly on the node, but in practice this
-    /// distinction shouldn't matter.
+    /// 注意：这并不等同于独立运行 Transaction Stream Service，而是直接使用节点上的 stream；
+    /// 实际 localnet 使用中该区别通常不重要。
     #[clap(long)]
     no_txn_stream: bool,
 
-    /// The port at which to expose the grpc transaction stream.
+    /// 暴露 grpc transaction stream 的端口。
     #[clap(long, default_value_t = DEFAULT_GRPC_STREAM_PORT)]
     txn_stream_port: u16,
 
-    /// Use the internal FullnodeData gRPC interface instead of the RawData (data
-    /// service) interface for the transaction stream. This is needed for example when
-    /// running the indexer-grpc-manager stack against the localnet, since the manager
-    /// expects the FullnodeData interface. If you aren't sure if you need to enable
-    /// this, you almost certainly don't.
+    /// transaction stream 使用内部 FullnodeData gRPC interface，而不是 RawData(data service) interface。
+    /// 例如 indexer-grpc-manager stack 期望 FullnodeData interface 时需要启用。
+    /// 如果不确定是否需要，通常不应启用。
     #[clap(long)]
     use_internal_fullnode_data_interface: bool,
 
-    /// If set we won't run the node at all.
+    /// 设置后完全不运行节点。
     //
-    // Note: I decided that since running multiple partial localnets is a rare
-    // case that only core devs would ever really want, it wasn't worth making the code
-    // much more complex to support that case "first class". Instead, we have this flag
-    // that does everything else to set up running the node, but never actually runs
-    // it. This is useful if you want to invoke the CLI once to run a node + txn stream
-    // and invoke it again to run processors + indexer API. You might want to do this
-    // for compatibility testing. If you use this flag and there _isn't_ a node already
-    // running at the expected port, the processors will fail to connect to the txn
-    // stream (since there isn't one) and the localnet will crash.
+    // 多个 partial localnet 只服务少数 core dev 兼容性测试场景，不值得把代码复杂化成一等功能。
+    // 该 flag 会完成运行节点以外的设置，但不会实际启动节点。常见用法是先运行 node + txn stream，
+    // 再单独运行 processors + indexer API。若预期端口上没有现成节点，processors 会连不上
+    // txn stream，localnet 会崩溃。
     //
-    // If we do change our minds on this one day, the correct way to do this would be
-    // to let the user instead pass in a bunch of flags that declare where an existing
-    // node is running, separate service configs from their manager, return a config
-    // instead of a manager, etc.
+    // 若未来要正式支持，应让用户显式传入已有节点位置，分离 service config 与 manager，
+    // 并返回配置而不是 manager。
     //
-    // Because this flag is a bit of a footgun we hide it from regular users.
+    // 该 flag 容易误用，因此对普通用户隐藏。
     #[clap(long, hide = true)]
     pub no_node: bool,
 }
@@ -106,9 +93,7 @@ pub fn build_node_config(
     performance: bool,
     test_dir: PathBuf,
 ) -> Result<NodeConfig> {
-    // If there is a config on disk, this function will use that. If not, it will
-    // create a new one, taking the config_path and test_config_override arguments
-    // into account.
+    // 磁盘已有配置时复用它；否则根据 config_path 和 test_config_override 创建新配置。
     load_node_config(
         config_path,
         test_config_override,
@@ -159,22 +144,21 @@ impl NodeManager {
     ) -> Result<Self> {
         eprintln!();
 
-        // Enable the grpc stream on the node if we will run a txn stream service.
+        // 需要 transaction stream service 时，在节点上启用 grpc stream。
         node_config.indexer_grpc.enabled = run_txn_stream;
-        // When use_internal_fullnode_data_interface is set, expose the internal
-        // FullnodeData gRPC interface instead of the RawData interface. The
-        // indexer-grpc-manager expects FullnodeData/GetTransactionsFromNode.
+        // 设置 use_internal_fullnode_data_interface 时，暴露内部 FullnodeData gRPC interface，
+        // 而不是 RawData interface；indexer-grpc-manager 期望 FullnodeData/GetTransactionsFromNode。
         node_config.indexer_grpc.use_data_service_interface =
             run_txn_stream && !use_internal_fullnode_data_interface;
         node_config.indexer_grpc.address.set_port(txn_stream_port);
 
         node_config.indexer_table_info.table_info_service_mode = match run_txn_stream {
-            // Localnet should be responsible for backup or restore of table info tables.
+            // localnet 负责 table info tables 的 backup / restore。
             true => aptos_config::config::TableInfoServiceMode::IndexingOnly,
             false => aptos_config::config::TableInfoServiceMode::Disabled,
         };
 
-        // Bind to the requested address.
+        // 将 Node API、indexer gRPC、admin 和 inspection 服务绑定到请求地址。
         node_config.api.address.set_ip(IpAddr::V4(bind_to));
         node_config.indexer_grpc.address.set_ip(IpAddr::V4(bind_to));
         node_config.admin_service.address = bind_to.to_string();
@@ -193,7 +177,7 @@ impl NodeManager {
 
     pub fn get_node_api_url(&self) -> Url {
         let mut addr = self.config.api.address;
-        // If bound to 0.0.0.0, clients should connect to 127.0.0.1 instead.
+        // 绑定到 0.0.0.0 时，客户端应改连 127.0.0.1。
         if addr.ip().is_unspecified() {
             addr.set_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
         }
@@ -202,7 +186,7 @@ impl NodeManager {
 
     pub fn get_data_service_url(&self) -> Url {
         let mut addr = self.config.indexer_grpc.address;
-        // If bound to 0.0.0.0, clients should connect to 127.0.0.1 instead.
+        // 绑定到 0.0.0.0 时，客户端应改连 127.0.0.1。
         if addr.ip().is_unspecified() {
             addr.set_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
         }
@@ -216,15 +200,13 @@ impl ServiceManager for NodeManager {
         "Node API".to_string()
     }
 
-    /// We return health checkers for both the Node API and the txn stream (if enabled).
-    /// As it is now, it is fine to make downstream services wait for both but if that
-    /// changes we can refactor.
+    /// 返回 Node API 和启用时的 txn stream health checker。
+    /// 当前让下游服务同时等待两者是合理的；后续需要时可拆分。
     fn get_health_checkers(&self) -> HashSet<HealthChecker> {
         let node_api_url = self.get_node_api_url();
         let mut checkers = HashSet::new();
         checkers.insert(HealthChecker::NodeApi(node_api_url));
-        // The DataServiceGrpc health check uses the RawData interface, which
-        // is not available when the FullnodeData interface is exposed instead.
+        // DataServiceGrpc health check 使用 RawData interface；暴露 FullnodeData interface 时不可用。
         if self.config.indexer_grpc.enabled && !self.use_internal_fullnode_data_interface {
             let data_service_url = self.get_data_service_url();
             checkers.insert(HealthChecker::DataServiceGrpc(data_service_url));
@@ -233,15 +215,15 @@ impl ServiceManager for NodeManager {
     }
 
     fn get_prerequisite_health_checkers(&self) -> HashSet<&HealthChecker> {
-        // The node doesn't depend on anything, we start it first.
+        // 节点不依赖其它服务，因此最先启动。
         hashset! {}
     }
 
-    /// Spawn the node on a thread and then create a future that just waits for it to
-    /// exit (which should never happen) forever. This is necessary because there is
-    /// no async function we can use to run the node.
+    /// 在线程中启动节点，并用 future 持续等待它是否退出。
+    ///
+    /// 节点运行接口不是 async，因此这里用线程桥接；正常情况下节点线程不应退出。
     async fn run_service(self: Box<Self>) -> Result<()> {
-        // Don't actually run the node, just idle.
+        // `--no-node` 时不实际运行节点，只保持 manager 存活。
         if self.no_node {
             loop {
                 tokio::time::sleep(Duration::from_millis(10000)).await;
@@ -253,7 +235,7 @@ impl ServiceManager for NodeManager {
             eprintln!("Node stopped unexpectedly {:#?}", result);
         });
 
-        // This just waits for the node thread forever.
+        // 持续等待节点线程；线程结束表示节点异常退出。
         loop {
             if node_thread_handle.is_finished() {
                 return Err(anyhow!("Node thread finished unexpectedly"));

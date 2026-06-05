@@ -6,9 +6,9 @@ use once_cell::sync::Lazy;
 use std::{env, time::Duration};
 use url::Url;
 
-// Node and faucet constants
+// node 与 faucet 常量。
 
-// TODO: consider making this a CLI argument
+// TODO: 考虑改成 CLI 参数。
 pub static NETWORK_NAME: Lazy<NetworkName> = Lazy::new(|| {
     env::var("NETWORK_NAME")
         .ok()
@@ -30,9 +30,9 @@ pub static TESTNET_FAUCET_URL: Lazy<Url> =
 
 pub const FUND_AMOUNT: u64 = 100_000_000;
 
-// Persistency check constants
+// 持久检查常量。
 
-// How long a persistent check runs for.
+// 单次持久检查运行多长时间。
 pub static PERSISTENCY_TIMEOUT: Lazy<Duration> = Lazy::new(|| {
     env::var("PERSISTENCY_TIMEOUT")
         .ok()
@@ -41,7 +41,7 @@ pub static PERSISTENCY_TIMEOUT: Lazy<Duration> = Lazy::new(|| {
         .unwrap_or(Duration::from_secs(30))
 });
 
-// Wait time between tries during a persistent check.
+// 持久检查中两次尝试之间的等待时间。
 pub static SLEEP_PER_CYCLE: Lazy<Duration> = Lazy::new(|| {
     env::var("SLEEP_PER_CYCLE")
         .ok()
@@ -50,9 +50,9 @@ pub static SLEEP_PER_CYCLE: Lazy<Duration> = Lazy::new(|| {
         .unwrap_or(Duration::from_millis(100))
 });
 
-// Runtime constants
+// runtime 常量。
 
-// The number of threads to use for running tests.
+// 运行测试使用的线程数。
 pub static NUM_THREADS: Lazy<usize> = Lazy::new(|| {
     env::var("NUM_THREADS")
         .ok()
@@ -60,7 +60,7 @@ pub static NUM_THREADS: Lazy<usize> = Lazy::new(|| {
         .unwrap_or(4)
 });
 
-// The size of the stack for each thread.
+// 每个线程的 stack 大小。
 pub static STACK_SIZE: Lazy<usize> = Lazy::new(|| {
     env::var("STACK_SIZE")
         .ok()

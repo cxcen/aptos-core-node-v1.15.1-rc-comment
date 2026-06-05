@@ -1,26 +1,24 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides functions to sample random elements from cryptographic
-//! structures such as prime fields and elliptic curve groups; `arkworks` can
-//! do this by itself but the point here is to do it with our version of the
-//! `rand` crate, which may differ from the version used by `arkworks` and thus
-//! would not be accepted directly.
+//! 本模块提供从 prime field 和 elliptic curve group 等密码学结构中采样随机元素的函数。
+//! `arkworks` 自身也能完成这些操作；这里的目的，是使用本 crate 依赖的 `rand`
+//! 版本，因为它可能不同于 `arkworks` 使用的版本，不能直接互换。
 
 use crate::{arkworks::hashing, utils::powers};
 use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::PrimeField;
 use rand::Rng;
 
-/// A version of `ark_ff`'s UniformRand but for our older RNGs
+/// 面向本 crate 较旧 RNG 接口的 `ark_ff` `UniformRand` 版本。
 pub trait UniformRand {
-    /// Securely generate a random instance of self
+    /// 安全地生成一个随机 `Self` 实例。
     fn rand<R: Rng>(rng: &mut R) -> Self;
 }
 
-/// NOTE: This function is "unsafe" in the sense that the caller learns the discrete log of the
-/// random point w.r.t. the generator. In many applications, this is not acceptable.
-/// Benches suggest that when generating a *single* point, it's roughly as fast as `unsafe_random_point()` - about 30µs
+/// NOTE: 此函数的 "unsafe" 指密码学语义：调用方会知道随机点相对于 generator 的离散日志。
+/// 在许多应用中，这不可接受。它不是 Rust `unsafe`。
+/// benchmark 显示，生成 *single* 点时它和 `unsafe_random_point()` 速度接近，约 30µs。
 pub fn unsafe_random_point_slow<C: CurveGroup, R>(rng: &mut R) -> C
 where
     R: rand_core::RngCore + rand_core::CryptoRng,
@@ -30,10 +28,10 @@ where
     C::generator().mul(r)
 }
 
-/// Samples `n` uniformly random elements from the group, but is unsafe in the sense
-/// that the caller learns the discrete log of the random point.
-/// Benches show it's about 3.5x slower than `unsafe_random_points`. I guess the expensive parts
-/// of hashing get reused? // TODO: Remove in the future
+/// 从 group 中采样 `n` 个均匀随机元素，但调用方会知道随机点的离散日志，因此在密码学语义上
+/// 是 unsafe 的。
+/// benchmark 显示它比 `unsafe_random_points` 慢约 3.5x；可能是 hashing 的昂贵部分被复用？
+/// TODO: 未来移除。
 pub fn unsafe_random_points_slow<C: CurveGroup, R>(n: usize, rng: &mut R) -> Vec<C>
 where
     R: rand_core::RngCore + rand_core::CryptoRng,
@@ -43,21 +41,21 @@ where
         .collect()
 }
 
-/// Faster "unsafe" random point by hashing some random bytes to the curve
-/// But still not very fast
+/// 通过把随机字节 hash 到曲线来生成更快的 "unsafe" 随机点。
+/// 仍然不算很快，并且继承 `unsafe_hash_to_affine` 的时序边界。
 pub fn unsafe_random_point<A: AffineRepr, R>(rng: &mut R) -> A
 where
     R: rand_core::RngCore + rand_core::CryptoRng,
 {
-    // Generate some random bytes
+    // 生成随机字节。
     let mut buf = [0u8; 32];
     rng.fill_bytes(&mut buf);
 
-    // Hash to curve (using unsafe_hash_to_affine)
+    // hash 到曲线（使用 unsafe_hash_to_affine）。
     hashing::unsafe_hash_to_affine(&buf, b"unsafe_random_point")
 }
 
-/// Very similar, but turns affine element into group element for convenience
+/// 与上面类似，但为了调用方便把 affine element 转成 group element。
 pub fn unsafe_random_point_group<C: CurveGroup, R>(rng: &mut R) -> C
 where
     R: rand_core::RngCore + rand_core::CryptoRng,
@@ -65,8 +63,8 @@ where
     unsafe_random_point::<C::Affine, _>(rng).into()
 }
 
-/// Samples `n` uniformly random elements from the group, but is somewhat unsafe
-/// because it involves a hashing function which is sensitive to timing attacks
+/// 从 group 中采样 `n` 个均匀随机元素；由于内部 hash-to-curve 流程可能受时序攻击影响，
+/// 该函数在密码学语义上需要谨慎使用。
 pub fn unsafe_random_points<A: AffineRepr, R>(n: usize, rng: &mut R) -> Vec<A>
 where
     R: rand_core::RngCore + rand_core::CryptoRng,
@@ -74,7 +72,7 @@ where
     (0..n).map(|_| unsafe_random_point(rng)).collect()
 }
 
-/// Very similar, but turns affine elements into group elements for convenience
+/// 与上面类似，但为了调用方便把 affine elements 转成 group elements。
 pub fn unsafe_random_points_group<C: CurveGroup, R>(n: usize, rng: &mut R) -> Vec<C>
 where
     R: rand_core::RngCore + rand_core::CryptoRng,
@@ -84,13 +82,13 @@ where
         .collect()
 }
 
-/// Samples `n` uniformly random elements from the prime field `F`.
+/// 从 prime field `F` 中采样 `n` 个均匀随机元素。
 pub fn sample_field_elements<F: PrimeField, R: Rng>(n: usize, rng: &mut R) -> Vec<F> {
     (0..n).map(|_| sample_field_element::<F, R>(rng)).collect()
 }
 
-/// Samples a random field element and returns it together with its first `len` powers
-/// `[1, x, x^2, ..., x^(len-1)]`. Useful for batching by Schwartz-Zippel weighting.
+/// 采样一个随机域元素，并返回它的前 `len` 个幂
+/// `[1, x, x^2, ..., x^(len-1)]`。常用于 Schwartz-Zippel 加权批处理。
 pub fn sample_field_element_with_powers<F: PrimeField, R: Rng>(
     len: usize,
     rng: &mut R,
@@ -100,29 +98,29 @@ pub fn sample_field_element_with_powers<F: PrimeField, R: Rng>(
     (x, p)
 }
 
-/// Samples a uniformly random element from the prime field `F`, using rejection sampling.
-/// Benchmarks suggest it is ~10x faster than the function `scalar_from_uniform_be_bytes()` below.
-/// Not constant-time.
+/// 使用 rejection sampling 从 prime field `F` 中采样均匀随机元素。
+/// benchmark 显示它比下面的 `scalar_from_uniform_be_bytes()` 快约 10x。
+/// 该流程不是 constant-time；仅应在采样随机公开输入时使用，不能用于 secret-dependent 路径。
 ///
-/// Needs `PrimeField` because of `F::MODULUS_BIT_SIZE`
+/// 需要 `PrimeField`，因为会访问 `F::MODULUS_BIT_SIZE`。
 pub fn sample_field_element<F: PrimeField, R: Rng>(rng: &mut R) -> F {
     loop {
-        // Number of bytes needed for F
+        // `F` 所需的字节数。
         let num_bits = F::MODULUS_BIT_SIZE as usize;
         let num_bytes = num_bits.div_ceil(8);
 
-        // Draw enough random bytes to cover the field size
+        // 抽取足够覆盖域大小的随机字节。
         let mut bytes = vec![0u8; num_bytes];
         rng.fill_bytes(&mut bytes);
 
-        // Interpret as little-endian integer mod p
+        // 按 little-endian 字节解释，并要求落入模数范围。
         if let Some(f) = F::from_random_bytes(&bytes) {
             return f;
         }
     }
 }
 
-/// Creates a scalar from a double-sized little-endian byte array by reducing modulo the field order.
+/// 从双倍长度的 little-endian 随机字节数组构造标量，并按域阶取模。
 pub fn scalar_from_uniform_be_bytes<F: PrimeField, R: Rng>(rng: &mut R) -> F {
     let num_bits = F::MODULUS_BIT_SIZE as usize;
     let num_bytes = num_bits.div_ceil(8);

@@ -20,10 +20,15 @@ pub mod common {
 
     #[derive(Debug, Serialize, Deserialize, Clone)]
     pub struct EventIdentity {
+        /// telemetry 事件归属的 peer identity。
         pub peer_id: PeerId,
+        /// 事件来源 Chain ID。
         pub chain_id: ChainId,
+        /// telemetry service 识别出的节点类型或 custom contract 类型。
         pub role_type: NodeType,
+        /// 标准节点鉴权时的 epoch；custom contract 客户端通常为 0。
         pub epoch: u64,
+        /// 单次进程运行或鉴权会话的 UUID，用于串联同一来源的事件。
         pub uuid: Uuid,
     }
 
@@ -47,18 +52,19 @@ pub mod common {
         Unknown,
         UnknownValidator,
         UnknownFullNode,
-        /// Custom node type with a user-defined name (e.g., "ShelbyStorageProvider")
-        /// These are nodes that are registered in the on-chain allowlist.
+        /// 带用户自定义名称的 custom node type，例如 "ShelbyStorageProvider"。
+        /// 这类节点已通过 static allowlist 或链上 allowlist 归类为 trusted。
         Custom(String),
-        /// Unknown/untrusted custom node type - nodes that authenticated via custom contract
-        /// endpoint but are NOT in the on-chain allowlist. Requires `allow_unknown_nodes: true`
-        /// in the custom contract config. Routed to untrusted sinks for separate attribution.
+        /// unknown/untrusted custom node type。
+        /// 节点通过 custom contract endpoint 完成签名鉴权，但未命中 allowlist；
+        /// 需要配置 `allow_unknown_nodes: true`，并路由到 untrusted sinks。
         CustomUnknown(String),
     }
 
     impl NodeType {
-        /// Get the string representation of the node type
-        /// For Custom types, returns "custom({name})" to prevent ambiguity with built-in types
+        /// 获取 node type 的字符串表示。
+        ///
+        /// Custom 类型返回 "custom({name})"，避免与内置类型混淆。
         pub fn as_str(&self) -> String {
             match self {
                 NodeType::Validator => "validator".to_string(),
@@ -72,7 +78,7 @@ pub mod common {
             }
         }
 
-        /// Check if this is an unknown/untrusted node type
+        /// 检查该类型是否属于 unknown/untrusted。
         pub fn is_unknown(&self) -> bool {
             matches!(
                 self,
@@ -83,12 +89,12 @@ pub mod common {
             )
         }
 
-        /// Check if this is a custom contract node type (trusted or unknown)
+        /// 检查该类型是否为 custom contract 节点类型，无论 trusted 或 unknown。
         pub fn is_custom(&self) -> bool {
             matches!(self, NodeType::Custom(_) | NodeType::CustomUnknown(_))
         }
 
-        /// Get the contract name if this is a custom node type
+        /// custom node type 返回 contract name，其他类型返回 None。
         pub fn custom_contract_name(&self) -> Option<&str> {
             match self {
                 NodeType::Custom(name) | NodeType::CustomUnknown(name) => Some(name),
@@ -121,7 +127,7 @@ pub mod response {
         pub public_key: x25519::PublicKey,
     }
 
-    /// Health check response for liveness/readiness probes
+    /// liveness/readiness probe 使用的 health check 响应。
     #[derive(Serialize, Deserialize)]
     pub struct HealthResponse {
         pub status: String,
@@ -155,8 +161,11 @@ pub mod humio {
 
     #[derive(Deserialize, Serialize, Clone, Debug)]
     pub struct UnstructuredLog {
+        /// Humio fields 或 Loki labels 中的结构化字段。
         pub fields: HashMap<String, String>,
+        /// Humio tags 或 Loki labels 中用于路由/归类的标签。
         pub tags: HashMap<String, String>,
+        /// 同一批发送的日志文本。
         pub messages: Vec<String>,
     }
 }

@@ -13,9 +13,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Get the local framework path based on this source file's location.
-/// Note: If this source file is moved to a different location, this function
-/// may need to be updated.
+/// 根据当前源码文件位置推导本地 Aptos framework 路径。
+///
+/// 如果该文件被移动，路径层级假设需要同步更新。
 fn get_local_framework_path() -> String {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -26,7 +26,7 @@ fn get_local_framework_path() -> String {
         .to_string()
 }
 
-/// Prebuilt package that stores metadata, modules, and scripts.
+/// 预构建 package，保存 package metadata、compiled module 字节和可选 script 字节。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrebuiltPackage {
     pub metadata: PackageMetadata,
@@ -34,15 +34,14 @@ pub struct PrebuiltPackage {
     pub scripts: Vec<Vec<u8>>,
 }
 
-/// Bundle of multiple prebuilt packages.
+/// 多个预构建 package 的集合，用于压测 workload 运行时按名称查找。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrebuiltPackagesBundle {
     pub packages: BTreeMap<String, PrebuiltPackage>,
 }
 
 impl PrebuiltPackagesBundle {
-    /// Returns the package corresponding to the given name. Panics if such a package does not
-    /// exist.
+    /// 返回指定名称的 package；名称不存在时 panic，因为 workload 配置应在生成阶段保证有效。
     pub fn get_package(&self, package_name: &str) -> &PrebuiltPackage {
         self.packages
             .get(package_name)
@@ -50,14 +49,14 @@ impl PrebuiltPackagesBundle {
     }
 }
 
-/// Configuration for building a prebuilt package.
+/// 构建预置 package 时使用的配置。
 #[derive(Debug, Clone)]
 pub struct PrebuiltPackageConfig {
-    /// If true, packages are compiled with latest (possibly unstable) version.
+    /// 为 true 时使用最新（可能不稳定）的 Move language 版本编译。
     pub latest_language: bool,
-    /// If true, will use the local Aptos framework.
+    /// 为 true 时使用本地 Aptos framework，而不是默认 std 版本。
     pub use_local_std: bool,
-    /// Experiments for compiler optimization.
+    /// 传给 compiler 的实验性优化开关。
     pub experiments: Vec<String>,
 }
 
@@ -70,7 +69,7 @@ impl PrebuiltPackageConfig {
         }
     }
 
-    /// Returns built options corresponding to the prebuilt config.
+    /// 将预置 package 配置转换为 `BuiltPackage` 的构建选项。
     pub fn build_options(&self) -> BuildOptions {
         let mut build_options = BuildOptions::move_2();
         build_options.dev = true;
@@ -87,16 +86,16 @@ impl PrebuiltPackageConfig {
     }
 }
 
-/// Creates a [PrebuiltPackagesBundle] from the provided list of packages, serializes it and saves
-/// as a file in `base_dir/prebuilt.mpb` (`base_dir` should be a Cargo crate). Also generates a
-/// Rust file in that crate that allows to access prebuilt information. The output file must live
-/// in the same crate.
+/// 从给定 package 列表创建 `PrebuiltPackagesBundle`。
+///
+/// 该函数会将 bundle 序列化到 `base_dir/prebuilt.mpb`，并生成同 crate 内访问这些预构建
+/// 数据的 Rust 文件。它只用于构建 benchmark workload 资产，不在运行时重新编译 Move 包。
 pub fn create_prebuilt_packages_bundle(
     base_dir: impl AsRef<Path>,
     packages_to_build: Vec<(PathBuf, PrebuiltPackageConfig)>,
     output_rust_file: impl AsRef<Path>,
 ) -> anyhow::Result<()> {
-    // Step 1: save serialized pre-built data.
+    // 第一步：构建 package 并保存序列化后的预构建数据。
     let mut packages = BTreeMap::new();
 
     for (package_path, config) in packages_to_build {
@@ -123,7 +122,7 @@ pub fn create_prebuilt_packages_bundle(
     fs::write(base_dir.as_ref().join("prebuilt.mpb"), bundle_bytes)
         .map_err(|err| anyhow!("Failed to save serialized packages: {err:?}"))?;
 
-    // Step 2: generate implementation to access prebuilt packages.
+    // 第二步：生成访问预构建 package 的 Rust 实现。
     let code = r#"
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE

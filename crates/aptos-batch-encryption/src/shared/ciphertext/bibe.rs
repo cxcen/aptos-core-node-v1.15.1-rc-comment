@@ -22,6 +22,11 @@ use ark_std::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::hash::Hash;
 
+/// BIBE ciphertext 的内部接口。
+///
+/// `prepare` 把 batch `Digest` 和当前 ciphertext 对应的 `EvalProof` 合并成
+/// `PreparedBIBECiphertext`；调用方需要先确认 ciphertext 的 associated data 已通过外层
+/// `Ciphertext::verify` 绑定校验。
 pub trait InnerCiphertext:
     Sized + Clone + Serialize + DeserializeOwned + Eq + PartialEq + Hash
 {
@@ -72,6 +77,7 @@ pub trait BIBECTEncrypt {
     ) -> Result<Self::CT>;
 }
 
+/// 使用 reconstructed BIBE decryption key 解开 prepared ciphertext。
 pub trait BIBECTDecrypt<P: Plaintext> {
     fn bibe_decrypt(&self, ct: &PreparedBIBECiphertext) -> Result<P>;
 }

@@ -1,8 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This API is for the in-house TapCaptchaChecker, it doesn't do anything for
-//! the GoogleCaptchaChecker.
+//! 该 API 只服务 faucet 自带的 TapCaptchaChecker；GoogleCaptchaChecker 使用
+//! Google verify API，不依赖这里的 `/request_captcha`。
 
 use super::{errors::AptosTapErrorResponse, ApiTags, AptosTapError, AptosTapErrorCode};
 use crate::checkers::CaptchaManager;
@@ -24,12 +24,11 @@ pub const CAPTCHA_VALUE: &str = "CAPTCHA_VALUE";
 
 #[OpenApi]
 impl CaptchaApi {
-    /// Initiate captcha flow
+    /// 发起 captcha 流程。
     ///
-    /// With this endpoint you can initiate a captcha flow. The response will
-    /// contain an image (the captcha to solve) in the body and a code in the
-    /// header that you must include in the call to `/fund`. This endpoint is
-    /// only relevant if the CaptchaChecker is enabled.
+    /// 响应体包含需要识别的 captcha 图片，响应 header 中的 `CAPTCHA_KEY`
+    /// 必须在后续 `/fund` 请求中连同 `CAPTCHA_VALUE` 一起提交。仅当
+    /// TapCaptchaChecker 启用时该端点有意义。
     #[oai(
         path = "/request_captcha",
         method = "get",

@@ -64,9 +64,9 @@ impl SymmetricCiphertext {
 }
 
 impl OneTimePad {
-    /// Take some source bytes that are high-entropy (but not necessarily uniformly-distributed),
-    /// and generate a one-time pad of [`KeySize`] length that is indistingushable from uniform
-    /// random.
+    /// 从高熵但不要求均匀分布的 source bytes 派生 [`KeySize`] 长度的 one-time pad。
+    ///
+    /// 该 KDF 输出应与均匀随机不可区分；Rust 和 TypeScript 路径必须使用相同 HKDF salt。
     pub fn from_source_bytes(otp_source: impl AsRef<[u8]>) -> Self {
         let otp = hmac_kdf(otp_source);
         let (otp_first_half, _): (GenericArray<u8, U16>, GenericArray<u8, U16>) = otp.split();
@@ -83,10 +83,10 @@ impl OneTimePad {
 }
 
 impl SymmetricKey {
-    // Generate a random symmetric key.
+    // 生成随机 symmetric key。
     pub fn new<R: CryptoRng + RngCore>(rng: &mut R) -> Self {
-        use aes_gcm::KeyInit as _; // putting this in the global scope causes Hmac<Sha256> to be
-                                   // ambiguous for some reason
+        // 放在函数内引入，避免全局 scope 让 Hmac<Sha256> 的 trait 解析产生歧义。
+        use aes_gcm::KeyInit as _;
 
         Self(Aes128Gcm::generate_key(rng))
     }
@@ -95,20 +95,19 @@ impl SymmetricKey {
         Self(bytes.into())
     }
 
-    /// Encrypt any plaintext that is serializable into bytes.
+    /// 加密任意可序列化为字节的 plaintext。
     pub fn encrypt<R: RngCore + CryptoRng>(
         &self,
         rng: &mut R,
         plaintext: &impl Plaintext,
     ) -> Result<SymmetricCiphertext> {
-        use aes_gcm::KeyInit as _; // putting this in the global scope causes Hmac<Sha256> to be
-                                   // ambiguous for some reason
+        // 放在函数内引入，避免全局 scope 让 Hmac<Sha256> 的 trait 解析产生歧义。
+        use aes_gcm::KeyInit as _;
 
         let key: &Key<SymmetricCipher> = &self.0;
 
         let cipher = SymmetricCipher::new(key);
-        let nonce = SymmetricCipher::generate_nonce(rng); // 96-bits; unique per message
-                                                          //
+        let nonce = SymmetricCipher::generate_nonce(rng); // 96-bit nonce，每条消息必须唯一。
         let mut plaintext_bytes = Vec::new();
         bcs::serialize_into(&mut plaintext_bytes, &plaintext)
             .map_err(|_| BatchEncryptionError::SerializationError)?;
@@ -121,10 +120,10 @@ impl SymmetricKey {
         })
     }
 
-    /// Decrypt any plaintext that is deserializeable from bytes.
+    /// 解密任意可从字节反序列化的 plaintext。
     pub fn decrypt<P: Plaintext>(&self, ciphertext: &SymmetricCiphertext) -> Result<P> {
-        use aes_gcm::KeyInit as _; // putting this in the global scope causes Hmac<Sha256> to be
-                                   // ambiguous for some reason
+        // 放在函数内引入，避免全局 scope 让 Hmac<Sha256> 的 trait 解析产生歧义。
+        use aes_gcm::KeyInit as _;
 
         let key: &Key<SymmetricCipher> = &self.0;
         let cipher = SymmetricCipher::new(key);
@@ -136,18 +135,18 @@ impl SymmetricKey {
     }
 }
 
-/// Domain separation salt for the OTP KDF.
-/// This must be identical between Rust and TypeScript implementations.
+/// OTP KDF 的 domain separation salt。
+///
+/// 该值必须在 Rust 和 TypeScript 实现之间保持完全一致。
 const HKDF_SALT: &[u8] = b"APTOS_BATCH_ENCRYPTION_OTP";
 
-/// Derives a 32-byte key from high-entropy source bytes using HKDF (RFC 5869).
+/// 使用 HKDF (RFC 5869) 从高熵 source bytes 派生 32 字节 key。
 ///
-/// This is a manual implementation of HKDF-SHA256 to avoid dependency version conflicts.
-/// HKDF consists of two steps:
+/// 这里手写 HKDF-SHA256 以避免依赖版本冲突。HKDF 分两步：
 /// 1. Extract: PRK = HMAC-Hash(salt, IKM)
 /// 2. Expand: OKM = HMAC-Hash(PRK, info || 0x01)
 ///
-/// For 32-byte output with SHA256, only one expand iteration is needed.
+/// 对 SHA256 的 32 字节输出，只需要一次 expand 迭代。
 pub fn hmac_kdf(
     otp_source: impl AsRef<[u8]>,
 ) -> GenericArray<u8, <Sha256 as OutputSizeUser>::OutputSize> {
@@ -157,23 +156,25 @@ pub fn hmac_kdf(
     extract_mac.update(otp_source.as_ref());
     let prk = extract_mac.finalize().into_bytes();
 
-    // HKDF-Expand: OKM = HMAC-Hash(PRK, info || 0x01)
-    // info is empty, so we just append 0x01
+    // HKDF-Expand: OKM = HMAC-Hash(PRK, info || 0x01)。
+    // info 为空，因此这里只追加 0x01。
     let mut expand_mac: Hmac<Sha256> =
         Hmac::new_from_slice(&prk).expect("HMAC can take key of any size");
     expand_mac.update(&[0x01]);
     expand_mac.finalize().into_bytes()
 }
 
-/// Domain separation tag for hash-to-curve.
-/// This must be identical between Rust and TypeScript implementations.
+/// hash-to-curve 的 domain separation tag。
+///
+/// 该值必须在 Rust 和 TypeScript 实现之间保持完全一致。
 const HASH_G2_ELEMENT_DST: &[u8] = b"APTOS_BATCH_ENCRYPTION_HASH_G2_ELEMENT";
 
-/// Type alias for the hash-to-curve hasher for BLS12-381 G1.
+/// BLS12-381 G1 hash-to-curve hasher 的类型别名。
 type G1Hasher = MapToCurveBasedHasher<G1Projective, DefaultFieldHasher<Sha256>, WBMap<G1Config>>;
 
-/// Hash a G2 element to a G1 element using the standard hash-to-curve algorithm (RFC 9380).
-/// This uses the WB (Wahby-Boneh) map.
+/// 使用标准 hash-to-curve 算法 (RFC 9380) 将 G2 element 哈希到 G1 element。
+///
+/// 该实现使用 WB (Wahby-Boneh) map，供 shifted BLS/BIBE key derivation 使用。
 pub fn hash_g2_element(g2_element: G2Affine) -> Result<G1Affine> {
     let mut bytes = Vec::new();
     g2_element.serialize_compressed(&mut bytes)?;
@@ -202,8 +203,8 @@ mod tests {
 
     #[test]
     fn test_ts_aes() {
-        use aes_gcm::KeyInit as _; // putting this in the global scope causes Hmac<Sha256> to be
-                                   // ambiguous for some reason
+        // 放在函数内引入，避免全局 scope 让 Hmac<Sha256> 的 trait 解析产生歧义。
+        use aes_gcm::KeyInit as _;
 
         let plaintext: [u8; 32] = [
             1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,

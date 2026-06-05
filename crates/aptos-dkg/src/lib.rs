@@ -1,6 +1,17 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! `aptos-dkg` 提供 DKG/PVSS、PCS、range proof、sigma protocol 和 weighted VUF
+//! 的密码学构件。crate 本身不维护线上持久状态，调用方通常是共识或随机性相关的
+//! 上层协议，负责在每个 epoch/session 中传入一致的 player index、权重、threshold、
+//! public parameters、domain separator 以及 transcript 上下文。
+//!
+//! 这里的 proof/verify helper 只检查局部数学关系、序列化一致性和
+//! Fiat-Shamir transcript 中显式写入的上下文；它们不会自动保证 DKG 会话安全，
+//! 也不会替调用方校验网络观察、epoch 绑定、参与者集合或公钥目录是否一致。错误通过
+//! `anyhow::Result`、反序列化校验或断言暴露，正常生产路径应避免把测试用
+//! `generate`/insecure public parameters 接入线上热路径。
+
 #![allow(clippy::redundant_static_lifetimes)]
 #![allow(clippy::needless_return)]
 #![allow(clippy::clone_on_copy)]
@@ -41,54 +52,48 @@ pub mod sigma_protocol;
 pub mod utils;
 pub mod weighted_vuf;
 
-/// A wrapper around `E::ScalarField` to prevent overlapping trait implementations.
-/// (Can be avoided by directly implementing traits on `Fp<P,N>`, which we
-/// sometimes do.)
+/// `E::ScalarField` 的透明包装，用来避免 trait implementation 重叠。
+/// 如果直接同时为 `blstrs::Scalar` 和某个通用 `E::ScalarField` 实现同一 trait，
+/// Rust 需要考虑未来某个 pairing engine 可能令 `E::ScalarField = blstrs::Scalar`，
+/// 从而拒绝这些 impl。例如：
 ///
-/// Without this wrapper, implementing a trait both for `blstrs::Scalar` and for
-/// `E::ScalarField` would cause conflicts. For example, Rust would reject:
 /// - `impl<Trait> for blstrs::Scalar`
 /// - `impl<Trait> for E::ScalarField`
 ///
-/// because some pairing engine `E` might (now or in the future) define
-/// `E::ScalarField = blstrs::Scalar`.
-///
-/// Similarly, this issue also arises with blanket implementations like:
-/// `impl<T: Trait> for Vec<T>`, since `Vec<T>` could itself be an
-/// `E::ScalarField`.
+/// 类似问题也会出现在 `impl<T: Trait> for Vec<T>` 这类 blanket implementation 上，
+/// 因为类型系统也必须保守地处理 `Vec<T>` 与 `E::ScalarField` 的潜在重叠。
 #[repr(transparent)]
 #[derive(CanonicalSerialize, CanonicalDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scalar<F: PrimeField>(pub F);
 
 impl<F: PrimeField> Scalar<F> {
-    /// Converts a `&[Scalar<E>]` into a `&[E::ScalarField]`; could do this without copying
-    /// (and similarly for the other functions below) by using `#[repr(transparent)]` and
-    /// unsafe Rust, but we want to avoid that
+    /// 将 `&[Scalar<F>]` 安全复制为 `Vec<F>`。虽然 `#[repr(transparent)]`
+    /// 理论上可配合 unsafe 做零拷贝转换，但这里保持安全 Rust，避免把布局假设扩散到调用方。
     pub fn slice_as_inner(slice: &[Self]) -> Vec<F> {
         slice.iter().map(|s| s.0).collect()
     }
 
-    /// Converts a `Vec<Scalar<E>>` into a `Vec<E::ScalarField>` safely.
+    /// 将 `Vec<Scalar<F>>` 安全拆成内部 `Vec<F>`。
     pub fn vec_into_inner(v: Vec<Self>) -> Vec<F> {
         v.into_iter().map(|s| s.0).collect()
     }
 
-    /// Converts a `Vec<E::ScalarField>` into a `Vec<Scalar<E>>` safely.
+    /// 将 `Vec<F>` 安全包装为 `Vec<Scalar<F>>`。
     pub fn vec_from_inner(v: Vec<F>) -> Vec<Self> {
         v.into_iter().map(Self).collect()
     }
 
-    /// Converts a `Vec<Vec<E::ScalarField>>` into a `Vec<Vec<Scalar<E>>>` safely.
+    /// 将二维内部标量向量安全包装为二维 `Scalar<F>` 向量。
     pub fn vecvec_from_inner(vv: Vec<Vec<F>>) -> Vec<Vec<Self>> {
         vv.into_iter().map(Self::vec_from_inner).collect()
     }
 
-    /// Converts a `&[E::ScalarField]` into a `Vec<Scalar<E>>` safely.
+    /// 从内部标量 slice 复制并包装出 `Vec<Scalar<F>>`。
     pub fn vec_from_inner_slice(slice: &[F]) -> Vec<Self> {
         slice.iter().copied().map(Self).collect()
     }
 
-    /// Converts a `Vec<Vec<Vec<E::ScalarField>>>` into a `Vec<Vec<Vec<Scalar<E>>>>` safely.
+    /// 将三维内部标量向量安全包装为三维 `Scalar<F>` 向量。
     pub fn vecvecvec_from_inner(vvv: Vec<Vec<Vec<F>>>) -> Vec<Vec<Vec<Self>>> {
         vvv.into_iter().map(Self::vecvec_from_inner).collect()
     }

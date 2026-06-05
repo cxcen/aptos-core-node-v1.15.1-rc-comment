@@ -31,13 +31,13 @@ pub const PUBLIC_KEYS_FILE: &str = "public-keys.yaml";
 const VALIDATOR_FILE: &str = "validator-identity.yaml";
 const VFN_FILE: &str = "validator-full-node-identity.yaml";
 
-/// Generate keys for a new validator
+/// 为新 validator 生成密钥
 ///
-/// Generates account key, consensus key, and network key for a validator
-/// These keys are used for running a validator or operator in a network
+/// 为 validator 生成 account key、consensus key 和 network key。
+/// 这些密钥用于在网络中运行 validator 或 operator。
 #[derive(Parser)]
 pub struct GenerateKeys {
-    /// Output directory for the key files
+    /// 密钥文件的输出目录
     #[clap(long, value_parser)]
     pub(crate) output_dir: Option<PathBuf>,
 
@@ -71,13 +71,13 @@ impl CliCommand<Vec<PathBuf>> for GenerateKeys {
         let (mut validator_blob, mut vfn_blob, private_identity, public_identity) =
             generate_key_objects(&mut key_generator)?;
 
-        // Allow for the owner to be different than the operator
+        // 允许 owner 与 operator 不同
         if let Some(pool_address) = self.pool_address_args.pool_address {
             validator_blob.account_address = Some(pool_address);
             vfn_blob.account_address = Some(pool_address);
         }
 
-        // Create the directory if it doesn't exist
+        // 如果目录不存在则创建
         create_dir_if_not_exist(output_dir.as_path())?;
 
         write_to_user_only_file(
@@ -105,49 +105,49 @@ impl CliCommand<Vec<PathBuf>> for GenerateKeys {
     }
 }
 
-/// Set validator configuration for a single validator
+/// 为单个 validator 设置配置
 ///
-/// This will set the validator configuration for a single validator in the git repository.
-/// It will have to be run for each validator expected at genesis.
+/// 这会在 git repository 中设置单个 validator 的配置。
+/// 预期参与 genesis 的每个 validator 都需要运行一次。
 #[derive(Parser)]
 pub struct SetValidatorConfiguration {
-    /// Name of the validator
+    /// 该 validator 的名称
     #[clap(long)]
     pub(crate) username: String,
 
-    /// Host and port pair for the validator e.g. 127.0.0.1:6180 or aptoslabs.com:6180
+    /// 该 validator 的 host 和 port 对，例如 127.0.0.1:6180 或 aptoslabs.com:6180
     #[clap(long)]
     pub(crate) validator_host: HostAndPort,
 
-    /// Host and port pair for the fullnode e.g. 127.0.0.1:6180 or aptoslabs.com:6180
+    /// 该 fullnode 的 host 和 port 对，例如 127.0.0.1:6180 或 aptoslabs.com:6180
     #[clap(long)]
     pub(crate) full_node_host: Option<HostAndPort>,
 
-    /// Stake amount for stake distribution
+    /// 用于质押分配的 stake amount
     #[clap(long, default_value_t = 1)]
     pub(crate) stake_amount: u64,
 
-    /// Commission rate to pay operator
+    /// 支付给 operator 的佣金比例
     ///
-    /// This is a percentage between 0% and 100%
+    /// 这是 0% 到 100% 之间的百分比
     #[clap(long, default_value_t = 0)]
     pub(crate) commission_percentage: u64,
 
-    /// Whether the validator will be joining the genesis validator set
+    /// 该 validator 是否加入 genesis validator set
     ///
-    /// If set this validator will already be in the validator set at genesis
+    /// 如果设置，则该 validator 会在 genesis 时已位于 validator set 中
     #[clap(long)]
     pub(crate) join_during_genesis: bool,
 
-    /// Path to private identity generated from GenerateKeys
+    /// 由 GenerateKeys 生成的 private identity 路径
     #[clap(long, value_parser)]
     pub(crate) owner_public_identity_file: Option<PathBuf>,
 
-    /// Path to operator public identity, defaults to owner identity
+    /// 该 operator public identity 路径，默认使用 owner identity
     #[clap(long, value_parser)]
     pub(crate) operator_public_identity_file: Option<PathBuf>,
 
-    /// Path to voter public identity, defaults to owner identity
+    /// 该 voter public identity 路径，默认使用 owner identity
     #[clap(long, value_parser)]
     pub(crate) voter_public_identity_file: Option<PathBuf>,
 
@@ -162,7 +162,7 @@ impl CliCommand<()> for SetValidatorConfiguration {
     }
 
     async fn execute(self) -> CliTypedResult<()> {
-        // Load owner
+        // 加载 owner
         let owner_keys_file = if let Some(owner_keys_file) = self.owner_public_identity_file {
             owner_keys_file
         } else {
@@ -170,14 +170,14 @@ impl CliCommand<()> for SetValidatorConfiguration {
         };
         let owner_identity = read_public_identity_file(owner_keys_file.as_path())?;
 
-        // Load voter
+        // 加载 voter
         let voter_identity = if let Some(voter_keys_file) = self.voter_public_identity_file {
             read_public_identity_file(voter_keys_file.as_path())?
         } else {
             owner_identity.clone()
         };
 
-        // Load operator
+        // 加载 operator
         let (operator_identity, operator_keys_file) =
             if let Some(operator_keys_file) = self.operator_public_identity_file {
                 (
@@ -188,7 +188,7 @@ impl CliCommand<()> for SetValidatorConfiguration {
                 (owner_identity.clone(), owner_keys_file)
             };
 
-        // Extract the possible optional fields
+        // 提取可能存在的可选字段
         let consensus_public_key =
             if let Some(consensus_public_key) = operator_identity.consensus_public_key {
                 consensus_public_key
@@ -221,14 +221,14 @@ impl CliCommand<()> for SetValidatorConfiguration {
             )));
         };
 
-        // Only add the public key if there is a full node
+        // 只有存在 full node 时才添加 public key
         let full_node_network_public_key = if self.full_node_host.is_some() {
             operator_identity.full_node_network_public_key
         } else {
             None
         };
 
-        // Build operator configuration file
+        // 构建 operator 配置文件
         let operator_config = OperatorConfiguration {
             operator_account_address: operator_identity.account_address.into(),
             operator_account_public_key: operator_identity.account_public_key.clone(),
@@ -267,13 +267,13 @@ pub fn read_public_identity_file(public_identity_file: &Path) -> CliTypedResult<
     from_yaml(&String::from_utf8(bytes).map_err(CliError::from)?)
 }
 
-/// Generate a Layout template file
+/// 生成 Layout 模板文件
 ///
-/// This will generate a layout template file for genesis with some default values.  To start a
-/// new chain, these defaults should be carefully thought through and chosen.
+/// 这会为 genesis 生成带有默认值的 layout 模板文件。
+/// 启动新链时，应仔细评估并选择这些默认值。
 #[derive(Parser)]
 pub struct GenerateLayoutTemplate {
-    /// Path of the output layout template
+    /// 输出 layout 模板的路径
     #[clap(long, value_parser, default_value = LAYOUT_FILE)]
     pub(crate) output_file: PathBuf,
 
@@ -299,16 +299,16 @@ impl CliCommand<()> for GenerateLayoutTemplate {
     }
 }
 
-/// Generate a WriteSet genesis
+/// 生成 WriteSet genesis
 ///
-/// This will compile a Move script and generate a writeset from that script.
+/// 这会编译 Move 脚本，并从该脚本生成 writeset。
 #[derive(Parser)]
 pub struct GenerateAdminWriteSet {
-    /// Path of the output genesis file
+    /// 输出 genesis 文件的路径
     #[clap(long, value_parser)]
     pub(crate) output_file: PathBuf,
 
-    /// Address of the account which execute this script.
+    /// 执行该脚本的账户地址。
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub(crate) execute_as: AccountAddress,
 

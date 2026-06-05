@@ -6,23 +6,21 @@ use aptos_types::account_address::AccountAddress;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// Filter that determines which transactions to trace based on sender address
-/// and two-level probabilistic sampling.
+/// 根据 sender address 和两级概率采样决定哪些交易需要 tracing 的过滤器。
 ///
-/// Level 1 (batch): `batch_sample_rate` controls what fraction of QS pull rounds
-/// do any tracing work. 90% of rounds skip entirely (~5ns cost).
+/// 第一级是 batch 采样：`batch_sample_rate` 控制 QS pull round 中有多少比例执行
+/// tracing 工作。未命中的 round 会直接跳过，保持热路径开销很低。
 ///
-/// Level 2 (txn): `txn_sample_rate` controls what fraction of allowlisted txns
-/// within a sampled round are actually traced.
+/// 第二级是交易采样：`txn_sample_rate` 控制被 allowlist 命中的交易中实际保留多少。
 ///
-/// Effective rate = batch_sample_rate × txn_sample_rate.
+/// 有效采样率为 `batch_sample_rate * txn_sample_rate`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionFilter {
     pub enabled: bool,
     pub sender_allowlist: HashSet<AccountAddress>,
-    /// Fraction of QS pull rounds that perform tracing (0.0–1.0).
+    /// 会执行 tracing 的 QS pull round 比例，范围为 0.0 到 1.0。
     pub batch_sample_rate: f64,
-    /// Fraction of allowlisted txns to trace within a sampled round (0.0–1.0).
+    /// sampled round 内 allowlist 交易被记录的比例，范围为 0.0 到 1.0。
     pub txn_sample_rate: f64,
 }
 
@@ -50,23 +48,23 @@ impl TransactionFilter {
         }
     }
 
-    /// Returns true if tracing is active (enabled with a non-empty allowlist).
+    /// 当 tracing 已启用且 allowlist 非空时返回 true。
     pub fn is_active(&self) -> bool {
         self.enabled && !self.sender_allowlist.is_empty()
     }
 
-    /// Returns true if the transaction should be traced at mempool insertion.
-    /// Checks: enabled → sender in allowlist → txn passes txn-level sampling.
+    /// 判断交易在 mempool 插入时是否需要启动 trace。
+    ///
+    /// 判断顺序为 enabled、sender 命中 allowlist、交易级采样命中。
     pub fn should_trace(&self, sender: &AccountAddress, hash: &HashValue) -> bool {
         self.enabled
             && self.sender_allowlist.contains(sender)
             && txn_sample_accepts(self.txn_sample_rate, hash)
     }
 
-    /// Returns true if this QS pull round should do tracing work.
-    /// Selects N rounds out of every 100 (where N = rate * 100), evenly spaced.
-    /// E.g., rate=0.1 → rounds 0,10,20,...,90; rate=0.6 → 60 evenly spread rounds.
-    /// Accurate to 0.01 granularity.
+    /// 判断当前 QS pull round 是否需要执行 tracing。
+    ///
+    /// 每 100 个 round 中选择 `rate * 100` 个，并尽量均匀分布；采样粒度为 0.01。
     pub fn should_sample_batch(&self, pull_round: u64) -> bool {
         if !self.enabled || self.sender_allowlist.is_empty() {
             return false;
@@ -81,9 +79,9 @@ impl TransactionFilter {
         if n >= 100 {
             return true;
         }
-        // Bresenham-style even distribution: sample slot i if it crosses
-        // a new integer boundary in floor(i*n/100) vs floor((i-1)*n/100).
-        // Slot 0 is always sampled when n > 0.
+        // 使用 Bresenham 风格的均匀分布：当 slot i 使
+        // floor(i*n/100) 相对 floor((i-1)*n/100) 跨过新整数边界时采样。
+        // n > 0 时 slot 0 总是采样，保证低采样率也能稳定命中。
         let slot = pull_round % 100;
         if slot == 0 {
             return true;
@@ -92,9 +90,9 @@ impl TransactionFilter {
     }
 }
 
-/// Deterministic, stateless sampling for txn-level filtering.
-/// Uses the txn hash (already uniformly distributed) compared against a threshold.
-/// O(1), ~2ns, no RNG or atomic state.
+/// 交易级过滤使用确定性、无状态采样。
+///
+/// 直接用近似均匀分布的 txn hash 与阈值比较，不需要 RNG 或原子状态，适合热路径。
 fn txn_sample_accepts(rate: f64, hash: &HashValue) -> bool {
     if rate >= 1.0 {
         return true;
@@ -103,7 +101,7 @@ fn txn_sample_accepts(rate: f64, hash: &HashValue) -> bool {
         return false;
     }
     let h = u64::from_le_bytes(hash.as_ref()[0..8].try_into().unwrap());
-    // Rust 1.45+ saturates f64→u64 cast, so this is safe even for rate ≈ 1.0.
+    // Rust 1.45+ 对 f64 到 u64 的转换会饱和，因此 rate 接近 1.0 时也安全。
     h <= (rate * u64::MAX as f64) as u64
 }
 
@@ -142,7 +140,7 @@ mod tests {
                 accepted += 1;
             }
         }
-        // Allow 45%-55% range
+        // 允许 45% 到 55% 的随机波动范围。
         assert!(
             (4500..=5500).contains(&accepted),
             "Expected ~50% acceptance, got {}/10000",
@@ -164,7 +162,7 @@ mod tests {
                 sampled += 1;
             }
         }
-        // rate=0.1 → every 10th round → exactly 1000
+        // rate=0.1 表示每 10 个 round 命中 1 个，因此 10000 轮正好命中 1000 次。
         assert_eq!(sampled, 1000, "Expected exactly 1000/10000 sampled");
     }
 }

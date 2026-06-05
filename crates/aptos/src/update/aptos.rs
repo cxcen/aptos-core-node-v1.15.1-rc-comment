@@ -1,13 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// Out of the box the self_update crate assumes that you have releases named a
-// specific way with the crate name, version, and target triple in a specific
-// format. We don't do this with our releases, we have other GitHub releases beyond
-// just the CLI, and we don't build for all major target triples, so we have to do
-// some of the work ourselves first to figure out what the latest version of the
-// CLI is and which binary to download based on the current OS. Then we can plug
-// that into the library which takes care of the rest.
+// 这里的 self_update crate 默认假设 release 按 crate name、version 和 target triple
+// 组成的特定格式命名。我们的 release 不采用这种格式，其中还包含 CLI 之外的内容，
+// 且不会为所有主要 target triple 构建。因此需要先自行判断最新 CLI 版本，
+// 并根据当前 OS 决定下载哪个 binary，然后再交给该 library 处理其余更新流程。
 
 use super::{update_binary, BinaryUpdater, UpdateRequiredInfo};
 use crate::common::{
@@ -24,21 +21,21 @@ use self_update::{
     update::ReleaseUpdate,
 };
 
-/// Update the CLI itself
+/// 更新 CLI 本身
 ///
-/// This can be used to update the CLI to the latest version. This is useful if you
-/// installed the CLI via the install script / by downloading the binary directly.
+/// 这可用于将 CLI 更新到最新版本。若 CLI 是通过安装脚本安装，
+/// 或通过直接下载 binary 安装，此命令会很有用。
 #[derive(Debug, Parser)]
 pub struct AptosUpdateTool {
-    /// The owner of the repo to download the binary from.
+    /// 下载 binary 所用 repo 的 owner。
     #[clap(long, default_value = "aptos-labs")]
     repo_owner: String,
 
-    /// The name of the repo to download the binary from.
+    /// 下载 binary 所用 repo 的名称。
     #[clap(long, default_value = "aptos-core")]
     repo_name: String,
 
-    /// If set, it will check if there are updates for the tool, but not actually update
+    /// 如果设置，则只检查该工具是否有更新，不实际更新
     #[clap(long, default_value_t = false)]
     check: bool,
 
@@ -55,23 +52,23 @@ impl BinaryUpdater for AptosUpdateTool {
         "Aptos CLI".to_string()
     }
 
-    /// Return information about whether an update is required.
+    /// 返回是否需要更新的信息。
     fn get_update_info(&self) -> Result<UpdateRequiredInfo> {
-        // Build a configuration for determining the latest release.
+        // 构建用于确定最新 release 的配置。
         let config = ReleaseList::configure()
             .repo_owner(&self.repo_owner)
             .repo_name(&self.repo_name)
             .build()
             .map_err(|e| anyhow!("Failed to build configuration to fetch releases: {:#}", e))?;
 
-        // Get the most recent releases.
+        // 获取最近的 release。
         let releases = config
             .fetch()
             .map_err(|e| anyhow!("Failed to fetch releases: {:#}", e))?;
 
-        // Find the latest release of the CLI, in which we filter for the CLI tag.
-        // If the release isn't in the last 30 items (the default API page size)
-        // this will fail. See https://github.com/aptos-labs/aptos-core/issues/6411.
+        // 查找最新 CLI release，这里会按 CLI tag 过滤。
+        // 如果该 release 不在最近 30 项（默认 API page size）中，
+        // 这里会失败。参见 https://github.com/aptos-labs/aptos-core/issues/6411。
         let mut releases = releases.into_iter();
         let latest_release = loop {
             let release = match releases.next() {
@@ -84,7 +81,7 @@ impl BinaryUpdater for AptosUpdateTool {
         };
         let target_version = latest_release.version.split("-v").last().unwrap();
 
-        // Return early if we're up to date already.
+        // 如果已经是最新版本则提前返回。
         let current_version = cargo_crate_version!();
 
         Ok(UpdateRequiredInfo {
@@ -115,10 +112,9 @@ impl BinaryUpdater for AptosUpdateTool {
             InstallationMethod::Other => {},
         }
 
-        // Determine the target we should download. This is necessary because we don't
-        // name our binary releases using the target triples nor do we build specifically
-        // for all major triples, so we have to generalize to one of the binaries we do
-        // happen to build. We figure this out based on what system the CLI was built on.
+        // 确定应下载的 target。由于 binary release 没有按 target triple 命名，
+        // 且也不会专门为所有主要 triple 构建，因此需要归并到实际构建出的某个 binary。
+        // 这里根据 CLI 构建时所在的系统判断。
         let build_info = cli_build_information();
         let target = match build_info.get(BUILD_OS).context("Failed to determine build info of current CLI")?.as_str() {
             "linux-x86_64" => "Linux-x86_64",
@@ -134,8 +130,7 @@ impl BinaryUpdater for AptosUpdateTool {
             None => unreachable!("current_version should always be Some at this point"),
         };
 
-        // Build a new configuration that will direct the library to download the
-        // binary with the target version tag and target that we determined above.
+        // 构建新配置，指示 library 下载上面确定的 target version tag 和 target 对应 binary。
         Update::configure()
             .repo_owner(&self.repo_owner)
             .repo_name(&self.repo_name)
@@ -158,7 +153,7 @@ pub enum InstallationMethod {
 
 impl InstallationMethod {
     pub fn from_env() -> Result<Self> {
-        // Determine update instructions based on what we detect about the installation.
+        // 根据检测到的安装方式确定更新指引。
         let exe_path = std::env::current_exe()?;
         let installation_method = if exe_path.to_string_lossy().contains("brew") {
             InstallationMethod::Homebrew

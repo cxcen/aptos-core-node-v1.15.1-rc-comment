@@ -24,23 +24,28 @@ use rand_core::{CryptoRng, RngCore};
 use serde::Serialize;
 use std::fmt::Debug;
 
-/// We can construct a sigma protocol proof with any homomorphism. In the proving
-/// process, we need the two methods of the `Witness` trait.
+/// sigma protocol 模块把 homomorphism 关系通过 Fiat-Shamir 转换成非交互式 proof。
+/// 这里的 verifier 只检查 `response`、prover commitment、public statement 和 challenge
+/// 满足局部线性关系；调用方仍需绑定正确的 domain separator、transcript context、
+/// public parameters、player index、权重/threshold 以及上层 session。
+///
+/// 任何 homomorphism 都可构造 sigma protocol proof。proving 过程中需要 `Witness`
+/// trait 提供同形状随机 nonce 和 scaled addition。
 pub trait Trait:
     homomorphism::Trait<Domain: Witness<Self::Scalar>, CodomainNormalized: Statement> + Sized
-// Need `Sized` here because of `Proof<Self::Scalar, Self>`
+// 这里需要 `Sized`，因为 `Proof<Self::Scalar, Self>` 依赖具体 homomorphism 类型。
 {
-    type Scalar: PrimeField; // Because Fiat-Shamir challenges currently use `PrimeField`
+    type Scalar: PrimeField; // Fiat-Shamir challenge 当前使用 `PrimeField`。
 
-    /// Domain-separation tag (DST) used to ensure that all cryptographic hashes and
-    /// transcript operations within the protocol are uniquely namespaced
+    /// 协议内哈希和 transcript 操作使用的 domain-separation tag。
+    /// 同一 statement 在不同协议、public parameters 或安全上下文中不得复用同一个 DST。
     fn dst(&self) -> Vec<u8>;
 
-    /// Construct a sigma protocol proof. Returns the proof and the normalized statement.
+    /// 构造 sigma protocol proof，并返回 proof 与 normalised statement。
     ///
-    /// We're returning the normalised statement, because here in prove() might be the first
-    /// time that the statement needs to be normalised; we can then do it together with normalising
-    /// A for more efficiency
+    /// `cntxt` 会写入 Fiat-Shamir transcript，用来绑定 SoK 或上层 session。调用方必须保证
+    /// 该上下文包含足够的 domain/session/public-parameter 信息；本函数只按传入内容派生 challenge。
+    /// 返回 normalised statement 是为了和 prover 第一条消息 `A` 一起做归一化，减少重复开销。
     #[allow(non_snake_case)]
     fn prove<Ct: Serialize, R: RngCore + CryptoRng>(
         &self,
@@ -49,23 +54,23 @@ pub trait Trait:
         cntxt: &Ct,                // needed for SoK purposes
         rng: &mut R,
     ) -> Result<(Proof<Self::Scalar, Self>, Self::CodomainNormalized)> {
-        let store_prover_commitment = true; // TODO: should change this into a parameter when code is ready
+        let store_prover_commitment = true; // TODO: 代码稳定后应改为参数。
 
-        // Step 1: Sample randomness. Here the `witness` is only used to make sure that `r` has the right dimensions
+        // Step 1: 采样 prover nonce；`witness` 仅用于保持 `r` 与 witness 形状一致。
         let r = witness.rand(rng);
 
-        // Step 2: Compute commitment A = Ψ(r)
+        // Step 2: 计算 prover commitment A = Ψ(r)。
         let A_proj = self.apply(&r)?;
         let A = self.normalize(A_proj);
-        let normalized_statement = self.normalize(statement); // TODO: combine these two normalisations
+        let normalized_statement = self.normalize(statement); // TODO: 合并这两次归一化。
 
-        // Step 3: Obtain Fiat-Shamir challenge
+        // Step 3: 从 Fiat-Shamir transcript 派生 challenge。
         let c = self.fiat_shamir_challenge_for_sigma_protocol(cntxt, &normalized_statement, &A);
 
-        // Step 4: Compute prover response
+        // Step 4: 计算 prover response。
         let z = r.scaled_add(&witness, c);
 
-        // Step 5: Pick first **recorded** item
+        // Step 5: 选择 proof 中记录的第一项。
         let first_proof_item = if store_prover_commitment {
             FirstProofItem::Commitment(A)
         } else {
@@ -81,62 +86,60 @@ pub trait Trait:
         ))
     }
 
-    /// Computes the Fiat–Shamir challenge for a Σ-protocol instance.
+    /// 为一个 sigma protocol 实例计算 Fiat-Shamir challenge。
     ///
-    /// This function derives a non-interactive challenge scalar by appending
-    /// protocol-specific data to a Merlin transcript. In the abstraction used here,
-    /// the protocol proves knowledge of a preimage under a homomorphism. Therefore,
-    /// all public data relevant to that homomorphism (e.g., its MSM bases) and
-    /// the homomorphism image under consideration are included in the transcript.
+    /// 该函数把协议专用数据写入 Merlin transcript 并派生非交互 challenge scalar。
+    /// 本抽象证明 witness 是某个 homomorphism 的 preimage，因此 homomorphism 的 public data
+    /// （例如 MSM bases）和待证明的 public statement 都必须进入 transcript。
     ///
-    /// # Arguments
-    /// - `cntxt`: Extra "context" material that needs to be hashed for the challenge.
-    /// - `hom`: The homomorphism structure carrying its public data (e.g., MSM bases).
-    /// - `statement`: The public statement, i.e. the image of a witness under the homomorphism.
-    /// - `prover_first_message`: the first message in the Σ-protocol (the prover's commitment)
-    /// - `dst`: A domain separation tag to ensure unique challenges per protocol.
+    /// # 参数
+    /// - `cntxt`: 需要参与 challenge 哈希的额外 context，例如 session id、dealer 或外层 statement。
+    /// - `statement`: public statement，即 witness 在 homomorphism 下的 image。
+    /// - `prover_first_message`: sigma protocol 第一条消息，也就是 prover commitment。
     ///
-    /// # Returns
-    /// The derived Fiat–Shamir challenge scalar, after incorporating the domain
-    /// separator, public data, statement, and prover’s first message into the transcript.
+    /// # 返回
+    /// 已纳入 DST、public data、statement 和 prover 第一条消息后的 Fiat-Shamir challenge scalar。
     fn fiat_shamir_challenge_for_sigma_protocol<Ct: Serialize>(
         &self,
         cntxt: &Ct,
         statement: &Self::CodomainNormalized,
         prover_first_message: &Self::CodomainNormalized,
     ) -> Self::Scalar {
-        // Initialise the transcript
+        // 初始化 transcript。
         let mut fs_t = merlin::Transcript::new(&self.dst());
 
-        // Append the "context" to the transcript
+        // 把调用方提供的 context 写入 transcript。
         <merlin::Transcript as fiat_shamir::SigmaProtocol<Self::Scalar, Self>>::append_sigma_protocol_cntxt(
             &mut fs_t, cntxt,
         );
 
-        // Append the homomorphism data (e.g. MSM bases) to the transcript. // TODO: If the same hom is used for many proofs, maybe use a single transcript + a boolean to prevent it from repeating?
+        // 把 homomorphism public data（例如 MSM bases）写入 transcript。
+        // TODO: 同一个 homomorphism 被大量 proof 复用时，可以考虑共享 transcript 前缀并用布尔值避免重复写入。
         <merlin::Transcript as fiat_shamir::SigmaProtocol<Self::Scalar, Self>>::append_sigma_protocol_msm_bases(
             &mut fs_t, self,
         );
 
-        // Append the public statement (the homomorphism image of the witness) to the transcript
+        // 把 public statement（witness 的 homomorphism image）写入 transcript。
         <merlin::Transcript as fiat_shamir::SigmaProtocol<Self::Scalar, Self>>::append_sigma_protocol_public_statement(
             &mut fs_t,
             &statement,
         );
 
-        // Add the first prover message (the commitment) to the transcript
+        // 把 prover 第一条消息（commitment）写入 transcript。
         <merlin::Transcript as fiat_shamir::SigmaProtocol<Self::Scalar, Self>>::append_sigma_protocol_first_prover_message(
             &mut fs_t,
             prover_first_message,
         );
 
-        // Generate the Fiat-Shamir challenge from the updated transcript
+        // 从更新后的 transcript 派生 Fiat-Shamir challenge。
         <merlin::Transcript as fiat_shamir::SigmaProtocol<Self::Scalar, Self>>::challenge_for_sigma_protocol(
             &mut fs_t,
         )
     }
 
-    /// Verify a sigma protocol proof. Returns `Ok(())` if the proof is valid, `Err(anyhow::Error)` otherwise.
+    /// 验证 sigma protocol proof。
+    /// 返回 `Ok(())` 表示 proof 满足当前 homomorphism 与 transcript context 下的局部等式；
+    /// 返回 `Err` 表示 challenge 绑定或 MSM 等式校验失败。
     fn verify<Ct: Serialize, R: RngCore + CryptoRng>(
         &self,
         public_statement: &Self::CodomainNormalized,
@@ -156,10 +159,9 @@ pub trait Trait:
         self.verify_with_challenge(public_statement, prover_first_message, c, &proof.z, rng)
     }
 
-    /// Verify the equations coming from the proof given an explicit Fiat–Shamir challenge
-    /// (derived from the proof's first message).
-    /// The reason for this separate method is tuple homomorphisms - we need to verify each component
-    /// of the tuple homomorphism separately, but using the same challenge.
+    /// 在显式 Fiat-Shamir challenge 下验证 proof 导出的等式。
+    /// 该 challenge 应来自 proof 第一条消息；单独暴露此方法是为了 tuple homomorphism，
+    /// 因为 tuple 的每个 component 需要分别验证，但必须复用同一个 challenge。
     fn verify_with_challenge<R: RngCore + CryptoRng>(
         &self,
         public_statement: &Self::CodomainNormalized,
@@ -170,8 +172,7 @@ pub trait Trait:
     ) -> Result<()>;
 }
 
-// Specialised version where the homomorphism consists of fixed-base MSMs over one elliptic curve.
-// Also used as a building block in tuples etc
+// 针对同一椭圆曲线上 fixed-base MSM homomorphism 的专门版本，也作为 tuple 等组合构造的基础。
 #[allow(non_snake_case)]
 pub trait CurveGroupTrait:
     fixed_base_msms::Trait<
@@ -184,11 +185,10 @@ pub trait CurveGroupTrait:
 {
     type Group: CurveGroup;
 
-    /// Domain-separation tag (DST) used to ensure that all cryptographic hashes and
-    /// transcript operations within the protocol are uniquely namespaced
+    /// 协议内哈希和 transcript 操作使用的 DST。
     fn dst(&self) -> Vec<u8>;
 
-    /// Checks that the given MSM input evaluates to the group identity.
+    /// 检查给定 MSM input 是否求值为 group identity。
     fn check_msm_eval_zero(
         &self,
         input: MsmInput<
@@ -201,7 +201,7 @@ pub trait CurveGroupTrait:
         Ok(())
     }
 
-    // Returns the MSM terms that `verify()` needs
+    // 返回 `verify()` 需要的 MSM terms。
     fn msm_terms_for_verify_with_challenge(
         &self,
         public_statement: &Self::CodomainNormalized,
@@ -219,7 +219,7 @@ pub trait CurveGroupTrait:
         let minus_challenge = -challenge;
 
         let mut it_msm = msm_terms_for_prover_response.into_iter();
-        let mut it_commitment = prover_first_message.clone().into_iter(); // not sure the cloning is efficient here
+        let mut it_commitment = prover_first_message.clone().into_iter(); // 这里 clone 是否高效仍需评估。
         let mut it_statement = public_statement.clone().into_iter();
 
         let msm_terms = std::iter::from_fn(|| {
@@ -244,17 +244,15 @@ pub trait CurveGroupTrait:
         Ok(msm_terms)
     }
 
-    /// Returns the MSM terms that `verify()` needs, computing the Fiat–Shamir challenge
-    /// from the transcript (context, statement, prover commitment) and then calling
-    /// `msm_terms_for_verify_with_challenge()`.
+    /// 返回 `verify()` 需要的 MSM terms。
+    /// 该方法先从 transcript（context、statement、prover commitment）计算 Fiat-Shamir
+    /// challenge，再调用 `msm_terms_for_verify_with_challenge()`。
     ///
-    /// Accepts a proof produced with any homomorphism type `H2` that has the same
-    /// `Domain` and `CodomainNormalized` as `Self`. This allows verifying a proof
-    /// stored as `Proof<..., Homomorphism<'static, E>>` using a locally built
-    /// `Homomorphism<'a, E>` (with a short lifetime `'a`) without forcing `'static`.
+    /// 接受任意 homomorphism 类型 `H2` 生成的 proof，只要它与 `Self` 具有相同的
+    /// `Domain` 和 `CodomainNormalized`。这样可用本地短生命周期的 `Homomorphism<'a, E>`
+    /// 验证存储为 `Proof<..., Homomorphism<'static, E>>` 的 proof。
     ///
-    /// We're not using this at the moment, but it could be useful when batching in the MSMs
-    /// of a proper `CurveGroup`-style homomorphism (i.e., one that is not part of a tuple).
+    /// 当前尚未使用；未来在非 tuple 的 `CurveGroup` 风格 homomorphism 中批量合并 MSM 时可能有用。
     fn msm_terms_for_verify<Ct: Serialize, H2>(
         &self,
         public_statement: &Self::CodomainNormalized,
@@ -289,12 +287,12 @@ pub trait CurveGroupTrait:
     }
 }
 
-// This is the default implementation for the `leaf` case (single MSM group / codomain)
+// `leaf` 场景（单个 MSM group/codomain）的默认实现。
 impl<T: CurveGroupTrait> Trait for T {
     type Scalar = T::Scalar;
 
     fn dst(&self) -> Vec<u8> {
-        CurveGroupTrait::dst(self) // `self.dst()` works but seems a bit too concise/circular
+        CurveGroupTrait::dst(self) // `self.dst()` 可用，但读起来过于循环。
     }
 
     fn verify_with_challenge<R: RngCore + CryptoRng>(
@@ -317,18 +315,18 @@ impl<T: CurveGroupTrait> Trait for T {
     }
 }
 
-// Standard method to get `trait Statement = CanonicalSerialize + ...`, because type aliases are experimental in Rust
+// 标准写法，用于表达 `trait Statement = CanonicalSerialize + ...`；Rust 目前不支持稳定 trait alias。
 pub trait Statement: CanonicalSerialize + CanonicalDeserialize + Clone + Debug + Eq {}
 impl<T> Statement for T where T: CanonicalSerialize + CanonicalDeserialize + Clone + Debug + Eq {}
 
 pub trait Witness<F: Field>: CanonicalSerialize + CanonicalDeserialize + Clone + Eq {
-    /// Computes a scaled addition: `self + c * other`. Can take ownership because the
-    /// randomness is discarded by the prover afterwards
+    /// 计算 scaled addition: `self + c * other`。
+    /// prover 之后会丢弃随机 nonce，因此这里可以获取 `self` 所有权。
     fn scaled_add(self, other: &Self, c: F) -> Self;
 
-    /// Samples a random element in the domain. The prover has a witness `w` and calls `w.rand(rng)` to get
-    /// the prover's first nonce (of the same "size" as `w`, hence why this cannot be a static method),
-    /// which it then uses to compute the prover's first message in the sigma protocol.
+    /// 在 domain 中采样随机元素。
+    /// prover 持有 witness `w`，调用 `w.rand(rng)` 得到与 `w` 同形状的第一轮 nonce，
+    /// 再用它计算 sigma protocol 的第一条消息，因此该方法不能是静态方法。
     fn rand<R: RngCore + CryptoRng>(&self, rng: &mut R) -> Self;
 }
 

@@ -8,30 +8,31 @@ use ark_serialize::{CanonicalSerialize, SerializationError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Baby-step table plus precomputed giant-step term: holds points j*G for j in [0, m),
-/// and stores G, table_size, and the precomputed -table_size*G for the giant-step loop.
-/// Points are stored as compressed-serialized bytes (CanonicalSerialize with Compress::Yes).
+/// baby-step 表和预计算 giant-step 项。
+/// 表中保存 `j*G`，`j in [0, m)`；同时保存 base point `G`、`table_size`
+/// 和 giant-step 循环使用的 `-table_size*G`。点以 `CanonicalSerialize`
+/// 压缩字节作为 key，调用方必须保证后续查找使用同一曲线、同一 base point 和同一序列化规则。
 #[allow(non_snake_case)]
 #[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(bound(serialize = "", deserialize = ""))]
 pub struct BabyStepTable<A: AffineRepr> {
-    /// Base point for baby steps (point = j*G).
+    /// baby-step 使用的 base point，其中 point = `j*G`。
     #[serde(serialize_with = "ark_se", deserialize_with = "ark_de")]
     pub G: A,
-    /// Baby steps: compressed(point) -> exponent j (so that point = affinisation of j*G).
+    /// baby steps: `compressed(point) -> exponent j`，其中 point 是 `j*G` 的 affine 表示。
     table: HashMap<Vec<u8>, u32>,
-    /// Number of baby steps (table length).
+    /// baby-step 数量，也就是表长度。
     pub table_size: usize,
-    /// Precomputed -table_size*G for giant steps.
+    /// giant-step 使用的预计算 `-table_size*G`。
     #[serde(serialize_with = "ark_se", deserialize_with = "ark_de")]
     pub G_neg_table_size: A,
 }
 
 impl<A: AffineRepr> BabyStepTable<A> {
-    /// Builds the baby-step table and precomputes `table_size` and `G_neg_table_size`.
+    /// 构造 baby-step 表，并预计算 `table_size` 与 `G_neg_table_size`。
     ///
-    /// Computes all points [0, G, 2*G, ...] in projective form, batch-normalizes once,
-    /// then inserts each affine point into the table using compressed serialization.
+    /// 先用 projective 表示计算所有点 `[0, G, 2*G, ...]`，再一次性 batch normalize，
+    /// 最后用压缩序列化后的 affine point 插入表中。
     #[allow(non_snake_case)]
     pub fn new(G: A, table_size: usize) -> Self {
         assert!(table_size < 1 << 32);
@@ -56,13 +57,14 @@ impl<A: AffineRepr> BabyStepTable<A> {
         }
     }
 
-    /// Look up an affine point in the table; returns the exponent j if point = j*G.
+    /// 在表中查找 affine point；若存在 `point = j*G`，返回指数 `j`。
     pub fn get(&self, point: &A) -> Option<u32> {
         let key = compressed_bytes(point).ok()?;
         self.table.get(&key).copied()
     }
 
-    /// Approximate memory size of the table in gigabytes (compressed key + value bytes; HashMap overhead not included).
+    /// 估算表的内存占用，单位为 GB。
+    /// 只计入压缩 key 和 `u32` value 字节数，不包含 `HashMap` 自身开销。
     pub fn size_gb(&self) -> f64 {
         let key_size = self.G.compressed_size();
         let bytes_approx = self.table.len() * (key_size + std::mem::size_of::<u32>());
@@ -83,7 +85,7 @@ mod tests {
     use ark_bn254::{Fr, G1Affine};
     use ark_ec::{AffineRepr, CurveGroup};
 
-    /// Table has exactly `table_size` entries and each j in [0, table_size) maps to j*G.
+    /// 表中必须正好有 `table_size` 项，且每个 `j in [0, table_size)` 都映射到 `j*G`。
     #[test]
     fn table_entries_correct() {
         let G = G1Affine::generator();

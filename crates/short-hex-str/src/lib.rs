@@ -7,34 +7,34 @@ use static_assertions::const_assert;
 use std::{fmt, str};
 use thiserror::Error;
 
-/// An efficient container for formatting a byte slice as a hex-formatted string,
-/// stored on the stack.
+/// 在栈上保存短十六进制字符串的高效显示容器。
 ///
-/// Using `ShortHexStr` instead of `hex::encode` is about 3-4x faster on a recent
-/// MBP 2019 (~48 ns/iter vs ~170 ns/iter) in an artifical micro benchmark.
+/// `ShortHexStr` 只编码输入的前 `SOURCE_LENGTH` 个字节，适合日志、metric label 或调试输出中的
+/// 短标识显示。它不是完整哈希、不是唯一 ID，也不能用于安全比较。相比 `hex::encode`，
+/// 这里避免堆分配并让小型编码函数更容易内联。
 #[derive(Ord, PartialOrd, Eq, PartialEq, Hash, Clone, Copy)]
 pub struct ShortHexStr([u8; ShortHexStr::LENGTH]);
 
 #[derive(Error, Debug)]
 #[error("Input bytes are too short")]
+/// 输入长度小于 `ShortHexStr::SOURCE_LENGTH` 时返回的错误。
 pub struct InputTooShortError;
 
 impl ShortHexStr {
+    /// 输出字符串长度，以 ASCII 字节计。
     pub const LENGTH: usize = 2 * ShortHexStr::SOURCE_LENGTH;
+    /// 参与短十六进制显示的源字节数量。
     pub const SOURCE_LENGTH: usize = 4;
 
-    /// Format a new `ShortHexStr` from a byte slice.
+    /// 从字节切片的前 `SOURCE_LENGTH` 字节构造新的 `ShortHexStr`。
     ///
-    /// Returns `Err(InputTooShortError)` if the input byte slice length is less
-    /// than `SOURCE_LENGTH` bytes.
+    /// 如果输入长度小于 `SOURCE_LENGTH`，返回 `Err(InputTooShortError)`；额外字节会被忽略。
     pub fn try_from_bytes(src_bytes: &[u8]) -> Result<ShortHexStr, InputTooShortError> {
         if src_bytes.len() >= ShortHexStr::SOURCE_LENGTH {
             let src_short_bytes = &src_bytes[0..ShortHexStr::SOURCE_LENGTH];
             let mut dest_bytes = [0u8; ShortHexStr::LENGTH];
 
-            // We include a tiny hex encode here instead of using the `hex` crate's
-            // `encode_to_slice`, since the compiler seems unable to inline across
-            // the crate boundary.
+            // 使用本地小型 hex encoder，避免跨 crate 调用导致的内联损耗。
             hex_encode(src_short_bytes, &mut dest_bytes);
             Ok(Self(dest_bytes))
         } else {
@@ -42,10 +42,9 @@ impl ShortHexStr {
         }
     }
 
+    /// 返回内部小写十六进制字符串视图。
     pub fn as_str(&self) -> &str {
-        // We could also do str::from_utf8_unchecked here to avoid the unnecessary
-        // runtime check. Shaves ~6-7 ns/iter in a micro bench but the unsafe is
-        // probably not worth the hassle.
+        // 这里可以用 str::from_utf8_unchecked 去掉运行期检查，但安全收益不值得引入 unsafe。
         str::from_utf8(&self.0).expect(
             "This can never fail since &self.0 will only ever contain the \
              following characters: '0123456789abcdef', which are all valid \
@@ -75,23 +74,22 @@ impl Serialize for ShortHexStr {
     }
 }
 
-/// Maps a nibble to its corresponding hex-formatted ASCII character.
+/// nibble 到小写十六进制 ASCII 字符的查找表。
 const HEX_CHARS_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-/// Format a byte as hex. Returns a tuple containing the first character and then
-/// the second character as ASCII bytes.
+/// 把一个字节格式化成两个小写十六进制 ASCII 字节，高位字符在前。
 #[inline(always)]
 fn byte2hex(byte: u8) -> (u8, u8) {
-    #[allow(clippy::arithmetic_side_effects)] // X >> 4 is valid for all bytes
+    #[allow(clippy::arithmetic_side_effects)] // 对任意 u8 做右移 4 位都有效。
     let hi = HEX_CHARS_LOWER[((byte >> 4) & 0x0F) as usize];
     let lo = HEX_CHARS_LOWER[(byte & 0x0F) as usize];
     (hi, lo)
 }
 
-/// Hex encode a byte slice into the destination byte slice.
+/// 将源字节切片 hex 编码到目标切片；目标长度必须恰好为源长度的两倍。
 #[inline(always)]
-#[allow(clippy::arithmetic_side_effects)] // debug only assertion
-#[allow(unexpected_cfgs)] // Only for debug assertion
+#[allow(clippy::arithmetic_side_effects)] // 仅用于 debug precondition 中的长度计算。
+#[allow(unexpected_cfgs)] // 仅用于 debug precondition。
 fn hex_encode(src: &[u8], dst: &mut [u8]) {
     debug_checked_precondition!(dst.len() == 2 * src.len());
 
@@ -102,7 +100,11 @@ fn hex_encode(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// 为固定长度字节数组提供短十六进制显示转换。
+///
+/// 该 trait 只为已知长度至少为 `SOURCE_LENGTH` 的数组实现，因此实现内部可以安全地 unwrap。
 pub trait AsShortHexStr {
+    /// 返回数组前 `SOURCE_LENGTH` 个字节的短十六进制表示。
     fn short_str(&self) -> ShortHexStr;
 }
 

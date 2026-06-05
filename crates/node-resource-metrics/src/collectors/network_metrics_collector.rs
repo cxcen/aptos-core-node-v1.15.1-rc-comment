@@ -24,7 +24,7 @@ const TOTAL_ERRORS_ON_TRANSMITTED: &str = "total_errors_on_transmitted";
 
 const INTERFACE_NAME_LABEL: &str = "interface_name";
 
-/// A Collector for exposing network metrics
+/// 暴露网络观测指标的 Collector。
 pub(crate) struct NetworkMetricsCollector {
     system: Arc<Mutex<System>>,
 

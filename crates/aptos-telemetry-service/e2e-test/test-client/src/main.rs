@@ -1,10 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Telemetry Service Test Client
+//! Telemetry Service 测试客户端
 //!
-//! A CLI tool to test the telemetry service custom contract endpoints.
-//! Sends logs, metrics, and custom events to a telemetry service instance.
+//! 这个 CLI 用于端到端验证 telemetry service 的 custom contract endpoint。
+//! 它会向指定服务实例发送日志、指标和自定义事件；所有请求只服务测试/排障，
+//! 不参与生产采集管线的正确性决策。
 
 use anyhow::{anyhow, Result};
 use aptos_crypto::{
@@ -26,11 +27,11 @@ use std::{
 };
 use tracing::{debug, info, warn};
 
-/// Telemetry Service Test Client
+/// Telemetry Service 的端到端测试客户端入口参数。
 #[derive(Parser, Debug)]
 #[clap(name = "telemetry-test-client", version, about)]
 struct Args {
-    /// Base URL of the telemetry service
+    /// telemetry service 的基础 URL。
     #[clap(
         short,
         long,
@@ -39,7 +40,7 @@ struct Args {
     )]
     url: String,
 
-    /// Contract name to use for custom contract endpoints
+    /// custom contract endpoint 使用的合约名。
     #[clap(
         short,
         long,
@@ -48,12 +49,12 @@ struct Args {
     )]
     contract_name: String,
 
-    /// Private key hex (without 0x prefix) for signing auth requests
-    /// If not provided, generates a random key
+    /// 用于签名认证请求的私钥十六进制串，不包含 `0x` 前缀。
+    /// 未提供时生成随机测试密钥。
     #[clap(short, long, env = "PRIVATE_KEY_HEX")]
     private_key: Option<String>,
 
-    /// Chain ID
+    /// 请求声明的链 ID。
     #[clap(long, env = "CHAIN_ID", default_value = "4")]
     chain_id: u8,
 
@@ -63,83 +64,83 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Authenticate and get a JWT token
+    /// 执行 challenge-response 认证并获取 JWT token。
     Auth,
 
-    /// Send metrics to the telemetry service
+    /// 向 telemetry service 发送 Prometheus 格式指标。
     Metrics {
-        /// Path to a file containing Prometheus-format metrics
-        /// If not provided, sends sample metrics
+        /// 包含 Prometheus 格式指标的文件路径。
+        /// 未提供时发送内置样例指标。
         #[clap(short, long)]
         file: Option<PathBuf>,
 
-        /// Sample metric name (used when no file provided)
+        /// 未提供文件时使用的样例指标名。
         #[clap(long, default_value = "telemetry_e2e_test_metric")]
         metric_name: String,
 
-        /// Sample metric value (used when no file provided)
+        /// 未提供文件时使用的样例指标值。
         #[clap(long, default_value = "42")]
         metric_value: f64,
     },
 
-    /// Send logs to the telemetry service
+    /// 向 telemetry service 发送 JSON 日志。
     Logs {
-        /// Path to a file containing JSON logs (array of strings)
-        /// If not provided, sends sample logs
+        /// 包含 JSON 日志的文件路径，内容为字符串数组。
+        /// 未提供时发送内置样例日志。
         #[clap(short, long)]
         file: Option<PathBuf>,
 
-        /// Sample log message (used when no file provided)
+        /// 未提供文件时使用的样例日志消息。
         #[clap(
             long,
             default_value = "E2E test log message from telemetry-test-client"
         )]
         message: String,
 
-        /// Number of sample logs to send (used when no file provided)
+        /// 未提供文件时发送的样例日志数量。
         #[clap(long, default_value = "3")]
         count: usize,
     },
 
-    /// Send custom events to the telemetry service
+    /// 向 telemetry service 发送自定义事件。
     Events {
-        /// Path to a file containing JSON events (TelemetryDump format)
-        /// If not provided, sends sample events
+        /// 包含 JSON 事件的文件路径，格式为 `TelemetryDump`。
+        /// 未提供时发送内置样例事件。
         #[clap(short, long)]
         file: Option<PathBuf>,
 
-        /// Sample event name (used when no file provided)
+        /// 未提供文件时使用的样例事件名。
         #[clap(long, default_value = "TELEMETRY_E2E_TEST_EVENT")]
         event_name: String,
     },
 
-    /// Send all types of data (auth + metrics + logs + events)
+    /// 执行完整测试流程：认证、指标、日志和自定义事件。
     All {
-        /// Number of iterations
+        /// 完整流程的执行轮数。
         #[clap(short, long, default_value = "1")]
         iterations: usize,
 
-        /// Delay between iterations in seconds
+        /// 每轮之间的等待秒数。
         #[clap(short, long, default_value = "1")]
         delay: u64,
     },
 }
 
-/// Challenge request for custom contracts
+/// custom contract 认证的 challenge 请求体。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChallengeRequest {
     pub address: AccountAddress,
     pub chain_id: ChainId,
 }
 
-/// Challenge response from server
+/// 服务端返回的 challenge 与过期时间。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ChallengeResponse {
     pub challenge: String,
     pub expires_at: u64,
 }
 
-/// Authentication request for custom contracts
+/// custom contract 认证请求体，携带签名后的 challenge 和公钥。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CustomAuthRequest {
     pub address: AccountAddress,
@@ -149,13 +150,13 @@ struct CustomAuthRequest {
     pub public_key: Vec<u8>,
 }
 
-/// Authentication response
+/// 认证成功后返回的 JWT token。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CustomAuthResponse {
     pub token: String,
 }
 
-/// Test client for telemetry service
+/// 封装 telemetry service 测试请求的客户端状态。
 struct TelemetryTestClient {
     client: Client,
     base_url: String,
@@ -173,7 +174,7 @@ impl TelemetryTestClient {
         private_key_hex: Option<String>,
         chain_id: u8,
     ) -> Result<Self> {
-        // Parse or generate private key using aptos-crypto
+        // 使用 aptos-crypto 解析调用方传入的私钥，或生成随机测试私钥。
         let private_key = match private_key_hex {
             Some(hex_str) => {
                 let hex_str = hex_str.strip_prefix("0x").unwrap_or(&hex_str);
@@ -188,7 +189,7 @@ impl TelemetryTestClient {
             },
         };
 
-        // Derive address from public key
+        // 由公钥派生测试账户地址，服务端会用该地址校验签名归属。
         let public_key: Ed25519PublicKey = (&private_key).into();
         let address = aptos_types::account_address::from_public_key(&public_key);
 
@@ -206,16 +207,16 @@ impl TelemetryTestClient {
         })
     }
 
-    /// Build API path
+    /// 构造 telemetry service 的 v1 API 路径。
     fn build_path(&self, path: &str) -> String {
         format!("{}/api/v1/{}", self.base_url, path)
     }
 
-    /// Authenticate and get JWT token using 2-step challenge-response flow
+    /// 使用两步 challenge-response 流程认证，并获取 JWT token。
     async fn authenticate(&mut self) -> Result<String> {
         info!("Authenticating with telemetry service...");
 
-        // Step 1: Request challenge from server
+        // 第一步：向服务端请求一次性 challenge。
         info!("Requesting challenge from server...");
         let challenge_request = ChallengeRequest {
             address: self.address,
@@ -249,12 +250,12 @@ impl TelemetryTestClient {
             challenge_resp.challenge, challenge_resp.expires_at
         );
 
-        // Step 2: Sign the server-issued challenge using aptos-crypto
+        // 第二步：用 aptos-crypto 对服务端签发的 challenge 签名。
         let signature: Ed25519Signature = self
             .private_key
             .sign_arbitrary_message(challenge_resp.challenge.as_bytes());
 
-        // Step 3: Send auth request with signed challenge
+        // 第三步：携带签名后的 challenge 发起认证请求。
         let public_key: Ed25519PublicKey = (&self.private_key).into();
         let auth_request = CustomAuthRequest {
             address: self.address,
@@ -289,7 +290,7 @@ impl TelemetryTestClient {
         Ok(auth_response.token)
     }
 
-    /// Ensure we have a valid token
+    /// 确保后续请求拥有可用 token；首次调用会触发认证。
     async fn ensure_authenticated(&mut self) -> Result<String> {
         match &self.token {
             Some(token) => Ok(token.clone()),
@@ -297,14 +298,14 @@ impl TelemetryTestClient {
         }
     }
 
-    /// Send metrics to the telemetry service
+    /// 压缩并发送指标数据到 telemetry service。
     async fn send_metrics(&mut self, metrics: &str) -> Result<()> {
         let token = self.ensure_authenticated().await?;
 
         info!("Sending metrics ({} bytes)...", metrics.len());
         debug!("Metrics content:\n{}", metrics);
 
-        // Gzip compress the metrics
+        // 指标入口要求 gzip payload，这里只压缩测试数据，不改变指标语义。
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(metrics.as_bytes())?;
         let compressed = encoder.finish()?;
@@ -336,14 +337,14 @@ impl TelemetryTestClient {
         Ok(())
     }
 
-    /// Send logs to the telemetry service
+    /// 压缩并发送日志数据到 telemetry service。
     async fn send_logs(&mut self, logs: Vec<String>) -> Result<()> {
         let token = self.ensure_authenticated().await?;
 
         info!("Sending {} logs...", logs.len());
         debug!("Logs: {:?}", logs);
 
-        // Serialize to JSON and gzip compress
+        // 日志入口接收 JSON 数组并使用 gzip 压缩传输。
         let json = serde_json::to_string(&logs)?;
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(json.as_bytes())?;
@@ -372,7 +373,7 @@ impl TelemetryTestClient {
         Ok(())
     }
 
-    /// Send custom events to the telemetry service
+    /// 发送自定义事件到 telemetry service。
     async fn send_events(&mut self, events: Vec<TelemetryEvent>) -> Result<()> {
         let token = self.ensure_authenticated().await?;
 
@@ -416,7 +417,7 @@ impl TelemetryTestClient {
     }
 }
 
-/// Generate sample Prometheus metrics
+/// 生成内置样例 Prometheus 指标。
 fn generate_sample_metrics(name: &str, value: f64) -> String {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -434,7 +435,7 @@ fn generate_sample_metrics(name: &str, value: f64) -> String {
     )
 }
 
-/// Generate sample logs
+/// 生成内置样例日志。
 fn generate_sample_logs(message: &str, count: usize) -> Vec<String> {
     (0..count)
         .map(|i| {
@@ -450,7 +451,7 @@ fn generate_sample_logs(message: &str, count: usize) -> Vec<String> {
         .collect()
 }
 
-/// Generate sample events
+/// 生成内置样例事件。
 fn generate_sample_events(event_name: &str) -> Vec<TelemetryEvent> {
     let mut params = BTreeMap::new();
     params.insert("source".to_string(), "telemetry-test-client".to_string());
@@ -465,7 +466,7 @@ fn generate_sample_events(event_name: &str) -> Vec<TelemetryEvent> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize logging
+    // 初始化本测试客户端自身的日志输出。
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
@@ -548,26 +549,26 @@ async fn main() -> Result<()> {
             for i in 0..iterations {
                 info!("=== Iteration {}/{} ===", i + 1, iterations);
 
-                // Authenticate (will reuse token after first iteration)
+                // 首轮执行认证；后续轮次复用已有 token。
                 if i == 0 {
                     client.authenticate().await?;
                 }
 
-                // Send metrics with telemetry_e2e_test_ prefix
+                // 发送带 telemetry_e2e_test_ 前缀的测试指标。
                 let metrics =
                     generate_sample_metrics("telemetry_e2e_test_iteration_metric", i as f64);
                 if let Err(e) = client.send_metrics(&metrics).await {
                     warn!("Failed to send metrics: {}", e);
                 }
 
-                // Send logs
+                // 发送样例日志。
                 let logs =
                     generate_sample_logs(&format!("telemetry_e2e_test iteration {} log", i), 2);
                 if let Err(e) = client.send_logs(logs).await {
                     warn!("Failed to send logs: {}", e);
                 }
 
-                // Send events with telemetry_e2e_test_ prefix
+                // 发送带 TELEMETRY_E2E_TEST_ 前缀的测试事件。
                 let events =
                     generate_sample_events(&format!("TELEMETRY_E2E_TEST_EVENT_ITER_{}", i));
                 if let Err(e) = client.send_events(events).await {

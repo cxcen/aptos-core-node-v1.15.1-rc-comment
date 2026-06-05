@@ -25,10 +25,10 @@ pub fn block_route(
         .and_then(handle_request(block))
 }
 
-/// Retrieves a block (in this case a single transaction) given it's identifier.
+/// 根据 Rosetta BlockIdentifier 读取 block。
 ///
-/// Our implementation allows for by `index`(block height) or by transaction `hash`.
-/// If both are provided, `index` is used
+/// 当前实现支持按 `index`（block height）或 `hash` 查询；二者同时存在时优先
+/// 使用 `index`。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/BlockApi.html#block)
 async fn block(request: BlockRequest, server_context: RosettaContext) -> ApiResult<BlockResponse> {
@@ -41,7 +41,7 @@ async fn block(request: BlockRequest, server_context: RosettaContext) -> ApiResu
 
     check_network(request.network_identifier, &server_context)?;
 
-    // Retrieve by block index or by hash, neither is not allowed
+    // 解析 block index 或 hash；两者都缺失时读取当前最新 block。
     let block_index =
         get_block_index_from_request(&server_context, request.block_identifier).await?;
 
@@ -52,15 +52,14 @@ async fn block(request: BlockRequest, server_context: RosettaContext) -> ApiResu
     )
     .await?;
 
-    // A hack to reduce overhead, if set, it will drop empty transactions (no operations0 from the
-    // block to reduce traffic sent
+    // 默认可丢弃没有 Rosetta operations 的交易以减少响应体；metadata 可要求保留。
     let keep_empty_transactions = request
         .metadata
         .as_ref()
         .and_then(|inner| inner.keep_empty_transactions)
         .unwrap_or_default();
 
-    // Build the block accordingly from the input data
+    // 把 Aptos BCS block 转换成 Rosetta Block 表示。
     let block = build_block(
         &server_context,
         parent_transaction,
@@ -73,7 +72,8 @@ async fn block(request: BlockRequest, server_context: RosettaContext) -> ApiResu
     Ok(BlockResponse { block })
 }
 
-/// Build up the transaction, which should contain the `operations` as the change set
+/// 构造 Rosetta Block，其中每个 Transaction 的 `operations` 来自 Aptos 交易的
+/// write set、event 或失败 payload 推导。
 async fn build_block(
     server_context: &RosettaContext,
     parent_block_identifier: BlockIdentifier,
@@ -81,27 +81,26 @@ async fn build_block(
     chain_id: ChainId,
     keep_empty_transactions: bool,
 ) -> ApiResult<Block> {
-    // NOTE: timestamps are in microseconds, so we convert to milliseconds for Rosetta
+    // Aptos block timestamp 是微秒，Rosetta Block timestamp 使用毫秒。
     let timestamp = get_timestamp(block.block_timestamp);
     let block_identifier = BlockIdentifier::from_block(&block, chain_id);
 
-    // Convert the transactions and build the block
+    // 转换 block 内交易，构造 Rosetta Transaction 列表。
     let mut transactions: Vec<Transaction> = Vec::new();
-    // TODO: Parallelize these and then sort at end
+    // TODO: 可并行转换交易，最后再排序。
     if let Some(txns) = block.transactions {
-        // Convert transactions to Rosetta format
+        // 将 Aptos 交易转换成 Rosetta 外部表示。
         for txn in txns {
             let transaction = Transaction::from_transaction(server_context, txn).await?;
 
-            // Skip transactions that don't have any operations, since that's the only thing that's being used by Rosetta
+            // 没有 operations 的交易默认跳过，因为 Rosetta 客户端主要消费 operation 变化。
             if keep_empty_transactions || !transaction.operations.is_empty() {
                 transactions.push(transaction)
             }
         }
     }
 
-    // Ensure the transactions are sorted in order, this is required by Rosetta
-    // NOTE: sorting may be pretty expensive, depending on the size of the block
+    // Rosetta 要求交易顺序稳定；大 block 上排序可能有成本。
     transactions.sort_by(|first, second| first.metadata.version.0.cmp(&second.metadata.version.0));
 
     Ok(Block {
@@ -112,7 +111,7 @@ async fn build_block(
     })
 }
 
-/// Retrieves a block by its index (block height)
+/// 按 block height 读取 block，并返回父 block identifier。
 async fn get_block_by_index(
     block_cache: &BlockRetriever,
     block_height: u64,
@@ -123,31 +122,30 @@ async fn get_block_by_index(
 )> {
     let block = block_cache.get_block_by_height(block_height, true).await?;
 
-    // For the genesis block, we populate parent_block_identifier with the
-    // same genesis block. Refer to
+    // genesis block 的 parent_block_identifier 填自身，符合 Rosetta 规范：
     // https://www.rosetta-api.org/docs/common_mistakes.html#malformed-genesis-block
     if block_height == 0 {
         Ok((BlockIdentifier::from_block(&block, chain_id), block))
     } else {
-        // Retrieve the previous block's identifier
+        // 读取前一个 block 的 identifier。
         let prev_block = block_cache
             .get_block_by_height(block_height - 1, false)
             .await?;
         let prev_block_id = BlockIdentifier::from_block(&prev_block, chain_id);
 
-        // Retrieve the current block
+        // 返回当前 block 与父 identifier。
         Ok((prev_block_id, block))
     }
 }
 
-/// Abbreviated information about a Block without transactions
+/// 不包含交易列表的 block 摘要，用于边界和余额查询。
 #[derive(Clone, Debug)]
 pub struct BlockInfo {
-    /// Block identifier (block hash & block height)
+    /// block identifier，包含 block hash 和 block height。
     pub block_id: BlockIdentifier,
-    /// Milliseconds timestamp
+    /// 毫秒时间戳。
     pub timestamp: u64,
-    /// Last version in block for getting state
+    /// block 中最后一个 version，用于读取 block 结束时状态。
     pub last_version: u64,
 }
 
@@ -164,7 +162,8 @@ impl BlockInfo {
     }
 }
 
-/// A cache of [`BlockInfo`] to allow us to keep track of the block boundaries
+/// block 查询器，用于按 height 读取 block 边界信息；当前名称带 cache，但不
+/// 保存跨请求缓存。
 #[derive(Debug)]
 pub struct BlockRetriever {
     page_size: u16,
@@ -179,13 +178,13 @@ impl BlockRetriever {
         }
     }
 
-    /// Retrieves block abbreviated info by height
+    /// 按 height 读取 block 摘要。
     pub async fn get_block_info_by_height(
         &self,
         height: u64,
         chain_id: ChainId,
     ) -> ApiResult<BlockInfo> {
-        // Genesis block is hardcoded
+        // genesis block 摘要固定构造。
         if height == 0 {
             return Ok(BlockInfo {
                 block_id: BlockIdentifier {
@@ -201,14 +200,14 @@ impl BlockRetriever {
         Ok(BlockInfo::from_block(&block, chain_id))
     }
 
-    /// Retrieves the block by height
+    /// 按 height 读取完整或摘要 block。
     pub async fn get_block_by_height(
         &self,
         height: u64,
         with_transactions: bool,
     ) -> ApiResult<aptos_rest_client::aptos_api_types::BcsBlock> {
-        // If we request transactions, we have to provide the page size, it ideally is bigger than
-        // the maximum block size.  If not, transactions will be missed.
+        // 读取交易时必须传 page size，理想情况下应大于最大 block 大小，否则
+        // 可能漏掉交易。
         if with_transactions {
             Ok(self
                 .rest_client

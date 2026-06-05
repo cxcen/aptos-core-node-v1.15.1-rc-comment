@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-//! A library supplying various cryptographic primitives
+//! 提供多种 cryptographic primitives 的库。
 pub mod arkworks;
 pub mod asymmetric_encryption;
 pub mod bls12381;
@@ -38,7 +38,7 @@ mod unit_tests;
 
 pub use self::traits::*;
 pub use hash::HashValue;
-// Reexport once_cell and serde_name for use in CryptoHasher Derive implementation.
+// 重新导出 once_cell 和 serde_name，供 CryptoHasher derive 实现使用。
 #[doc(hidden)]
 pub use once_cell as _once_cell;
 #[doc(hidden)]

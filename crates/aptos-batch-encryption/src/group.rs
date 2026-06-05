@@ -10,7 +10,8 @@ pub type G2Prepared = <ark_bls12_381::Bls12_381 as ark_ec::pairing::Pairing>::G2
 pub type PairingOutput = ark_ec::pairing::PairingOutput<ark_bls12_381::Bls12_381>;
 pub type Pairing = ark_bls12_381::Bls12_381;
 
-// Uncommenting these lines, and commenting out the ones above, switches the crate to use the bn254 curve.
+// 如果切换到 bn254 曲线，需要取消下面这些导出并注释掉上面的 BLS12-381 导出；这会改变
+// ciphertext、digest 和 key derivation 的曲线参数，调用方也必须同步更新兼容实现。
 //pub use ark_bn254::{
 //    g1::Config as G1Config, Bn254 as PairingSetting, Config, Fq, Fr, G1Affine, G1Projective,
 //    G2Affine, G2Projective,

@@ -8,7 +8,7 @@ use crate::{
 };
 use hyper::{Body, StatusCode};
 
-/// Handles a new index request
+/// 处理新的 index request
 pub fn handle_index_request() -> (StatusCode, Body, String) {
     (
         StatusCode::OK,
@@ -17,12 +17,12 @@ pub fn handle_index_request() -> (StatusCode, Body, String) {
     )
 }
 
-/// Returns the response for the index page. The response
-/// simply lists a welcome message and all available endpoints.
+/// 返回 index page 的 response。
+/// 该 response 只列出欢迎消息和所有可用 endpoint。
 fn get_index_response() -> String {
     let mut index_response: Vec<String> = Vec::new();
 
-    // Add the list of available endpoints
+    // 添加可用 endpoint 列表
     index_response.push("Welcome to the Aptos Inspection Service!".into());
     index_response.push("The following endpoints are available:".into());
     index_response.push(format!("\t- {}", CONFIGURATION_PATH));
@@ -34,5 +34,5 @@ fn get_index_response() -> String {
     index_response.push(format!("\t- {}", PEER_INFORMATION_PATH));
     index_response.push(format!("\t- {}", SYSTEM_INFORMATION_PATH));
 
-    index_response.join("\n") // Separate each entry with a newline
+    index_response.join("\n") // 使用换行符分隔每个 entry
 }

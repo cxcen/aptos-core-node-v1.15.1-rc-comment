@@ -13,18 +13,23 @@ use std::ops::{Mul, Neg};
 
 const SCHNORR_POK_DST: &[u8; 21] = b"APTOS_SCHNORR_POK_DST";
 
-/// A Schnorr PoK for (g, g^a) is a tuple:
+/// `(g, g^a)` 的 Schnorr PoK，形式为：
 ///
 ///   $$(R = g^r, s = r + H(g^r, g^a, g) a)$$
+///
+/// 该 proof 只证明 prover 知道 `pk = g^a` 的 exponent `a`。调用方仍需保证 `g`、
+/// `pk`、DST 和外层 PVSS contribution/session 绑定一致。
 pub type PoK<Gr> = (Gr, Scalar);
 
-/// This is the Schnorr prover transcript that is hashed to obtain a Fiat-Shamir challenge.
-/// TODO(TechDebt): Cannot have references here because CryptoHasher doesn't work with lifetimes.
+/// 用于派生 Fiat-Shamir challenge 的 Schnorr prover transcript。
+/// `R`、`pk` 和 `g` 都进入哈希；外层 session/context 需由调用方在更高层签名或 transcript 中绑定。
+///
+/// TODO(TechDebt): `CryptoHasher` 不能处理 lifetime，因此这里不能存引用。
 #[derive(Serialize, Deserialize, BCSCryptoHash, CryptoHasher)]
 #[allow(non_snake_case)]
 struct Challenge<Gr> {
-    R: Gr,  // g^r
-    pk: Gr, // g^a
+    R: Gr,  // `g^r`。
+    pk: Gr, // `g^a`。
     g: Gr,
 }
 
@@ -44,8 +49,8 @@ where
     (R, s)
 }
 
-/// Computes the Fiat-Shamir challenge in the Schnorr PoK protocol given an instance $(g, pk = g^a)$
-/// and the commitment $R = g^r$.
+/// 在给定 instance $(g, pk = g^a)$ 和 commitment $R = g^r$ 时，
+/// 计算 Schnorr PoK protocol 的 Fiat-Shamir challenge。
 #[allow(non_snake_case)]
 fn schnorr_hash<Gr>(c: Challenge<Gr>) -> Scalar
 where
@@ -57,14 +62,15 @@ where
     hash_to_scalar(&c, SCHNORR_POK_DST)
 }
 
-/// Verifies all the $n$ Schnorr PoKs by taking a random linear combination of the verification
-/// equations using $(1, \alpha, \alpha^2, \ldots, \alpha^{n-1})$ as the randomness.
+/// 使用随机线性组合批量验证全部 $n$ 个 Schnorr PoK。
+/// 组合随机性为 $(1, \alpha, \alpha^2, \ldots, \alpha^{n-1})$。
 ///
-/// The equation is:
+/// 校验等式为：
 ///
 ///    $$g^{\sum_i s_i \gamma_i} = \prod_i R_i^{\gamma_i} \pk_i^{e_i \gamma_i}$$
 ///
-/// where $e_i$ is the Fiat-Shamir challenge derived by hashing the PK and the generator $g$.
+/// 其中 $e_i$ 是通过哈希 PK、generator `g` 和 commitment 派生的 Fiat-Shamir challenge。
+/// 该 batch helper 只检查这些 PoK 的局部等式，不校验 player index 或 contribution 签名。
 #[allow(non_snake_case)]
 pub fn pok_batch_verify<'a, Gr>(
     poks: &Vec<(Gr, PoK<Gr>)>,

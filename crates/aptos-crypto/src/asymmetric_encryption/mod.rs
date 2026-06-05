@@ -1,27 +1,27 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides asymmetric encryption traits and instances.
+//! 本模块提供 asymmetric encryption 的 trait 与实例。
 
 use aes_gcm::aead::rand_core::{CryptoRng as AeadCryptoRng, RngCore as AeadRngCore};
 use rand_core::{CryptoRng, RngCore};
 
-/// Implement this to define an asymmetric encryption scheme.
+/// 实现该 trait 以定义 asymmetric encryption scheme。
 pub trait AsymmetricEncryption {
-    /// A.k.a the decrypt key.
+    /// 也称为 decrypt key。
     type PrivateKey;
 
-    /// A.k.a the encrypt key.
+    /// 也称为 encrypt key。
     type PublicKey;
 
-    /// The name of the scheme.
+    /// scheme 名称。
     fn scheme_name() -> String;
 
-    /// Generate a key pair. Return `(private_key, public_key)`.
+    /// 生成 key pair，返回 `(private_key, public_key)`。
     fn key_gen<R: CryptoRng + RngCore>(rng: &mut R) -> (Self::PrivateKey, Self::PublicKey);
 
-    /// The encryption algorithm.
-    /// TODO: adjust the dependencies so they can share a RNG.
+    /// 加密算法。
+    /// TODO: 调整依赖，使它们能共享 RNG。
     fn enc<R1: CryptoRng + RngCore, R2: AeadCryptoRng + AeadRngCore>(
         rng: &mut R1,
         aead_rng: &mut R2,
@@ -29,11 +29,11 @@ pub trait AsymmetricEncryption {
         msg: &[u8],
     ) -> anyhow::Result<Vec<u8>>;
 
-    /// The decryption algorithm.
+    /// 解密算法。
     fn dec(sk: &Self::PrivateKey, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>>;
 }
 
-/// An asymmetric encryption which:
-/// - uses AES-256-GCM to encrypt the original variable-length input, where the symmetric key is freshly sampled;
-/// - uses ElGamal over the group that supports ED25519 signatures to encrypt the symmetric key.
+/// 一个 asymmetric encryption 方案：
+/// - 使用 AES-256-GCM 加密原始可变长度输入，其中 symmetric key 每次新采样；
+/// - 使用支持 ED25519 signatures 的群上的 ElGamal 加密该 symmetric key。
 pub mod elgamal_curve25519_aes256_gcm;

@@ -1,10 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides an API for the accountable threshold multi-sig PureEdDSA signature scheme
-//! over the ed25519 twisted Edwards curve as defined in [RFC8032](https://tools.ietf.org/html/rfc8032).
+//! 本模块提供 accountable threshold multi-sig PureEdDSA signature scheme 的 API，
+//! 该 scheme 基于 [RFC8032](https://tools.ietf.org/html/rfc8032) 定义的 ed25519
+//! twisted Edwards curve。
 //!
-//! Signature verification also checks and rejects non-canonical signatures.
+//! Signature verification 也会检查并拒绝 non-canonical signatures。bitmap 只描述
+//! 哪些 public key 参与签名，不替代 threshold 与索引边界检查。
 
 use crate::{
     ed25519::{
@@ -21,12 +23,12 @@ use rand::Rng;
 use serde::Serialize;
 use std::{convert::TryInto, fmt};
 
-/// const for max number of ed25519 keys allowed for multi-ed25519 keys
+/// multi-ed25519 keys 允许的 ed25519 key 最大数量。
 pub const MAX_NUM_OF_KEYS: usize = 32;
-/// Number of bytes used for the bitmap in a MultiEd25519 private key
+/// MultiEd25519 private key 中 bitmap 使用的字节数。
 pub const BITMAP_NUM_OF_BYTES: usize = 4;
 
-/// Vector of private keys in the multi-key Ed25519 structure along with the threshold.
+/// multi-key Ed25519 结构中的 private key vector 及其 threshold。
 #[derive(DeserializeKey, Eq, PartialEq, SilentDisplay, SilentDebug, SerializeKey)]
 pub struct MultiEd25519PrivateKey {
     private_keys: Vec<Ed25519PrivateKey>,
@@ -36,18 +38,18 @@ pub struct MultiEd25519PrivateKey {
 #[cfg(feature = "assert-private-keys-not-cloneable")]
 static_assertions::assert_not_impl_any!(MultiEd25519PrivateKey: Clone);
 
-/// Vector of public keys in the multi-key Ed25519 structure along with the threshold.
+/// multi-key Ed25519 结构中的 public key vector 及其 threshold。
 #[derive(Clone, DeserializeKey, Eq, PartialEq, SerializeKey)]
 pub struct MultiEd25519PublicKey {
     public_keys: Vec<Ed25519PublicKey>,
     threshold: u8,
 }
 
-/// Vector of the multi-key signatures along with a 32bit [u8; 4] bitmap required to map signatures
-/// with their corresponding public keys.
+/// multi-key signatures vector，以及用于把 signatures 映射到对应 public keys 的
+/// 32 bit `[u8; 4]` bitmap。
 ///
-/// Note that bits are read from left to right. For instance, in the following bitmap
-/// [0b0001_0000, 0b0000_0000, 0b0000_0000, 0b0000_0001], the 3rd and 31st positions are set.
+/// 注意 bit 从左到右读取。例如在以下 bitmap 中：
+/// [0b0001_0000, 0b0000_0000, 0b0000_0000, 0b0000_0001]，第 3 和第 31 位被设置。
 #[derive(Clone, DeserializeKey, Eq, PartialEq, SerializeKey)]
 pub struct MultiEd25519Signature {
     signatures: Vec<Ed25519Signature>,
@@ -55,7 +57,7 @@ pub struct MultiEd25519Signature {
 }
 
 impl MultiEd25519PrivateKey {
-    /// Construct a new MultiEd25519PrivateKey.
+    /// 构造新的 MultiEd25519PrivateKey。
     pub fn new(
         private_keys: Vec<Ed25519PrivateKey>,
         threshold: u8,
@@ -73,18 +75,18 @@ impl MultiEd25519PrivateKey {
         }
     }
 
-    /// Serialize a MultiEd25519PrivateKey.
+    /// 序列化 MultiEd25519PrivateKey。
     pub fn to_bytes(&self) -> Vec<u8> {
         to_bytes(&self.private_keys, self.threshold)
     }
 }
 
 impl MultiEd25519PublicKey {
-    /// Construct a new MultiEd25519PublicKey.
-    /// --- Rules ---
-    /// a) threshold cannot be zero.
-    /// b) public_keys.len() should be equal to or larger than threshold.
-    /// c) support up to MAX_NUM_OF_KEYS public keys.
+    /// 构造新的 MultiEd25519PublicKey。
+    /// --- 规则 ---
+    /// a) threshold 不能为 0。
+    /// b) public_keys.len() 必须大于或等于 threshold。
+    /// c) 最多支持 MAX_NUM_OF_KEYS 个 public keys。
     pub fn new(
         public_keys: Vec<Ed25519PublicKey>,
         threshold: u8,
@@ -102,17 +104,17 @@ impl MultiEd25519PublicKey {
         }
     }
 
-    /// Getter public_keys
+    /// public_keys getter。
     pub fn public_keys(&self) -> &Vec<Ed25519PublicKey> {
         &self.public_keys
     }
 
-    /// Getter threshold
+    /// threshold getter。
     pub fn threshold(&self) -> &u8 {
         &self.threshold
     }
 
-    /// Serialize a MultiEd25519PublicKey.
+    /// 序列化 MultiEd25519PublicKey。
     pub fn to_bytes(&self) -> Vec<u8> {
         to_bytes(&self.public_keys, self.threshold)
     }
@@ -122,7 +124,7 @@ impl MultiEd25519PublicKey {
 // PrivateKey Traits //
 ///////////////////////
 
-/// Convenient method to create a MultiEd25519PrivateKey from a single Ed25519PrivateKey.
+/// 从单个 Ed25519PrivateKey 创建 MultiEd25519PrivateKey 的便捷方法。
 impl From<&Ed25519PrivateKey> for MultiEd25519PrivateKey {
     fn from(ed_private_key: &Ed25519PrivateKey) -> Self {
         MultiEd25519PrivateKey {
@@ -140,8 +142,8 @@ impl SigningKey for MultiEd25519PrivateKey {
     type SignatureMaterial = MultiEd25519Signature;
     type VerifyingKeyMaterial = MultiEd25519PublicKey;
 
-    /// Uses the first `threshold` private keys to create a MultiEd25519 signature on `message`.
-    /// (Used for testing only.)
+    /// 使用前 `threshold` 个 private keys 为 `message` 创建 MultiEd25519 signature。
+    /// 仅用于测试。
     fn sign<T: CryptoHash + Serialize>(
         &self,
         message: &T,
@@ -180,7 +182,7 @@ impl SigningKey for MultiEd25519PrivateKey {
     }
 }
 
-// Generating a random K out-of N key for testing.
+// 生成用于测试的随机 K-out-of-N key。
 impl Uniform for MultiEd25519PrivateKey {
     fn generate<R>(rng: &mut R) -> Self
     where
@@ -207,7 +209,7 @@ impl Uniform for MultiEd25519PrivateKey {
 impl TryFrom<&[u8]> for MultiEd25519PrivateKey {
     type Error = CryptoMaterialError;
 
-    /// Deserialize an Ed25519PrivateKey. This method will also check for key and threshold validity.
+    /// 反序列化 MultiEd25519PrivateKey。此方法也会检查 key 和 threshold 有效性。
     fn try_from(bytes: &[u8]) -> std::result::Result<MultiEd25519PrivateKey, CryptoMaterialError> {
         if bytes.is_empty() {
             return Err(CryptoMaterialError::WrongLengthError);
@@ -255,7 +257,7 @@ impl Genesis for MultiEd25519PrivateKey {
 // PublicKey Traits //
 //////////////////////
 
-/// Convenient method to create a MultiEd25519PublicKey from a single Ed25519PublicKey.
+/// 从单个 Ed25519PublicKey 创建 MultiEd25519PublicKey 的便捷方法。
 impl From<Ed25519PublicKey> for MultiEd25519PublicKey {
     fn from(ed_public_key: Ed25519PublicKey) -> Self {
         MultiEd25519PublicKey {
@@ -265,7 +267,7 @@ impl From<Ed25519PublicKey> for MultiEd25519PublicKey {
     }
 }
 
-/// Implementing From<&PrivateKey<...>> allows to derive a public key in a more elegant fashion.
+/// 实现 From<&PrivateKey<...>>，可更自然地派生 public key。
 impl From<&MultiEd25519PrivateKey> for MultiEd25519PublicKey {
     fn from(private_key: &MultiEd25519PrivateKey) -> Self {
         let public_keys = private_key
@@ -280,7 +282,7 @@ impl From<&MultiEd25519PrivateKey> for MultiEd25519PublicKey {
     }
 }
 
-/// We deduce PublicKey from this.
+/// 由此推导 PublicKey。
 impl PublicKey for MultiEd25519PublicKey {
     type PrivateKeyMaterial = MultiEd25519PrivateKey;
 }
@@ -296,9 +298,9 @@ impl std::hash::Hash for MultiEd25519PublicKey {
 impl TryFrom<&[u8]> for MultiEd25519PublicKey {
     type Error = CryptoMaterialError;
 
-    /// Deserialize a MultiEd25519PublicKey. This method will also check for threshold validity.
-    /// This method will NOT ensure keys are safe against small subgroup attacks, since our signature
-    /// verification API will automatically prevent it.
+    /// 反序列化 MultiEd25519PublicKey。此方法也会检查 threshold 有效性。
+    /// 该方法不会确保 key 能抵御 small subgroup attacks，因为 signature verification API
+    /// 会自动防御该问题。
     fn try_from(bytes: &[u8]) -> std::result::Result<MultiEd25519PublicKey, CryptoMaterialError> {
         if bytes.is_empty() {
             return Err(CryptoMaterialError::WrongLengthError);
@@ -315,7 +317,7 @@ impl TryFrom<&[u8]> for MultiEd25519PublicKey {
     }
 }
 
-/// We deduce VerifyingKey from pointing to the signature material
+/// 通过指向 signature material 推导 VerifyingKey。
 impl VerifyingKey for MultiEd25519PublicKey {
     type SignatureMaterial = MultiEd25519Signature;
     type SigningKeyMaterial = MultiEd25519PrivateKey;
@@ -348,7 +350,7 @@ impl ValidCryptoMaterial for MultiEd25519PublicKey {
 }
 
 impl MultiEd25519Signature {
-    /// This method will also sort signatures based on index.
+    /// 此方法还会按 index 对 signatures 排序。
     pub fn new(
         signatures: Vec<(Ed25519Signature, u8)>,
     ) -> std::result::Result<Self, CryptoMaterialError> {
@@ -362,12 +364,12 @@ impl MultiEd25519Signature {
 
         let mut bitmap = [0u8; BITMAP_NUM_OF_BYTES];
 
-        // Check if all indexes are unique and < MAX_NUM_OF_KEYS
+        // 检查所有 index 是否唯一且 < MAX_NUM_OF_KEYS。
         let (sigs, indexes): (Vec<_>, Vec<_>) = sorted_signatures.into_iter().unzip();
         for i in indexes {
-            // If an index is out of range.
+            // 如果 index 超出范围。
             if i < MAX_NUM_OF_KEYS as u8 {
-                // if an index has been set already (thus, there is a duplicate).
+                // 如果 index 已经被设置，说明存在重复。
                 if bitmap_get_bit(bitmap, i as usize) {
                     return Err(CryptoMaterialError::BitVecError(
                         "Duplicate signature index".to_string(),
@@ -387,7 +389,7 @@ impl MultiEd25519Signature {
         })
     }
 
-    /// Creates a new MultiEd25519signature by given signatures and bitmap.
+    /// 根据给定 signatures 和 bitmap 创建新的 MultiEd25519Signature。
     pub fn new_with_signatures_and_bitmap(
         signatures: Vec<Ed25519Signature>,
         bitmap: [u8; BITMAP_NUM_OF_BYTES],
@@ -395,17 +397,17 @@ impl MultiEd25519Signature {
         Self { signatures, bitmap }
     }
 
-    /// Getter signatures.
+    /// signatures getter。
     pub fn signatures(&self) -> &Vec<Ed25519Signature> {
         &self.signatures
     }
 
-    /// Getter bitmap.
+    /// bitmap getter。
     pub fn bitmap(&self) -> &[u8; BITMAP_NUM_OF_BYTES] {
         &self.bitmap
     }
 
-    /// Serialize a MultiEd25519Signature in the form of sig0||sig1||..sigN||bitmap.
+    /// 以 sig0||sig1||..sigN||bitmap 形式序列化 MultiEd25519Signature。
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes: Vec<u8> = self
             .signatures
@@ -424,8 +426,7 @@ impl MultiEd25519Signature {
 impl TryFrom<&[u8]> for MultiEd25519Signature {
     type Error = CryptoMaterialError;
 
-    /// Deserialize a MultiEd25519Signature. This method will also check for malleable signatures
-    /// and bitmap validity.
+    /// 反序列化 MultiEd25519Signature。此方法还会检查 malleable signatures 和 bitmap 有效性。
     fn try_from(bytes: &[u8]) -> std::result::Result<MultiEd25519Signature, CryptoMaterialError> {
         let length = bytes.len();
         let bitmap_num_of_bytes = length % ED25519_SIGNATURE_LENGTH;
@@ -497,24 +498,23 @@ impl Signature for MultiEd25519Signature {
         message: &T,
         public_key: &MultiEd25519PublicKey,
     ) -> Result<()> {
-        // NOTE: Public keys need not be validated because we use ed25519_dalek's verify_strict,
-        // which checks for small order public keys.
+        // NOTE: public keys 不需要在这里验证，因为我们使用 ed25519_dalek 的 verify_strict，
+        // 它会检查 small order public keys。
         let mut bytes = <T as CryptoHash>::Hasher::seed().to_vec();
         bcs::serialize_into(&mut bytes, &message)
             .map_err(|_| CryptoMaterialError::SerializationError)?;
         Self::verify_arbitrary_msg(self, &bytes, public_key)
     }
 
-    /// Checks that `self` is valid for an arbitrary &[u8] `message` using `public_key`.
-    /// Outside of this crate, this particular function should only be used for native signature
-    /// verification in Move.
+    /// 使用 `public_key` 检查 `self` 对任意 &[u8] `message` 是否有效。
+    /// 在本 crate 外部，该函数只应用于 Move 中的 native signature verification。
     fn verify_arbitrary_msg(
         &self,
         message: &[u8],
         public_key: &MultiEd25519PublicKey,
     ) -> Result<()> {
-        // NOTE: Public keys need not be validated because we use ed25519_dalek's verify_strict,
-        // which checks for small order public keys.
+        // NOTE: public keys 不需要在这里验证，因为我们使用 ed25519_dalek 的 verify_strict，
+        // 它会检查 small order public keys。
         match bitmap_last_set_bit(self.bitmap) {
             Some(last_bit) if (last_bit as usize) < public_key.public_keys.len() => (),
             _ => {
@@ -542,7 +542,7 @@ impl Signature for MultiEd25519Signature {
             ));
         }
         let mut bitmap_index = 0;
-        // TODO: Eventually switch to deterministic batch verification
+        // TODO: 最终切换到 deterministic batch verification，避免批量验证随机性影响可复现性。
         for sig in &self.signatures {
             while !bitmap_get_bit(self.bitmap, bitmap_index) {
                 bitmap_index += 1;
@@ -573,11 +573,11 @@ impl From<Ed25519Signature> for MultiEd25519Signature {
 }
 
 //////////////////////
-// Helper functions //
+// 辅助函数 //
 //////////////////////
 
-/// Helper function used to convert a slice of MultiEd25519 keys to a sequence of bytes by
-/// concatenating the serialized `keys` and the `threshold`.
+/// 辅助函数：将 MultiEd25519 keys slice 转换为字节序列，方法是拼接序列化后的 `keys`
+/// 和 `threshold`。
 fn to_bytes<T: ValidCryptoMaterial>(keys: &[T], threshold: u8) -> Vec<u8> {
     let mut bytes: Vec<u8> = keys
         .iter()
@@ -587,7 +587,8 @@ fn to_bytes<T: ValidCryptoMaterial>(keys: &[T], threshold: u8) -> Vec<u8> {
     bytes
 }
 
-/// Helper method to get the threshold `t` and the # of sub PKs `n` from a serialized `t`-out-of-`n` MultiEd25519 key payload.
+/// 辅助方法：从序列化的 `t`-out-of-`n` MultiEd25519 key payload 中获取 threshold `t`
+/// 和 sub PK 数量 `n`。
 pub fn check_and_get_threshold(
     bytes: &[u8],
     key_size: usize,
@@ -611,25 +612,25 @@ pub fn check_and_get_threshold(
 
 fn bitmap_set_bit(input: &mut [u8; BITMAP_NUM_OF_BYTES], index: usize) {
     let bucket = index / 8;
-    // It's always invoked with index < 32, thus there is no need to check range.
+    // 调用时始终满足 index < 32，因此无需检查范围。
     let bucket_pos = index - (bucket * 8);
     input[bucket] |= 128 >> bucket_pos as u8;
 }
 
-// Helper method to get the input's bit at index.
+// 辅助方法：获取输入在 index 处的 bit。
 fn bitmap_get_bit(input: [u8; BITMAP_NUM_OF_BYTES], index: usize) -> bool {
     let bucket = index / 8;
-    // It's always invoked with index < 32, thus there is no need to check range.
+    // 调用时始终满足 index < 32，因此无需检查范围。
     let bucket_pos = index - (bucket * 8);
     (input[bucket] & (128 >> bucket_pos as u8)) != 0
 }
 
-// Returns the number of set bits.
+// 返回被设置 bit 的数量。
 fn bitmap_count_ones(input: [u8; BITMAP_NUM_OF_BYTES]) -> u32 {
     input.iter().map(|a| a.count_ones()).sum()
 }
 
-// Find the last set bit.
+// 查找最后一个被设置的 bit。
 fn bitmap_last_set_bit(input: [u8; BITMAP_NUM_OF_BYTES]) -> Option<u8> {
     input
         .iter()

@@ -1,11 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides APIs for _proofs-of-possesion (PoPs)_ used to prevent _rogue-key attacks_,
-//! both for multisignatures and aggregate signatures.
+//! 该模块提供 _proofs-of-possesion (PoPs)_ 相关 API，用于在 multisignature 和
+//! aggregate signature 中防止 _rogue-key attacks_。
 //!
-//! Rogue-key attacks were first introduced by Micali, Ohta and Reyzin [^MOR01] and PoPs were first
-//! introduced by Ristenpart and Yilek [^RY07].
+//! Rogue-key attacks 最早由 Micali、Ohta 和 Reyzin [^MOR01] 提出；PoPs 最早由
+//! Ristenpart 和 Yilek [^RY07] 提出。
 //!
 //! [^MOR01]: Accountable-Subgroup Multisignatures: Extended Abstract; by Micali, Silvio and Ohta, Kazuo and Reyzin, Leonid; in Proceedings of the 8th ACM Conference on Computer and Communications Security; 2001;
 //! [^RY07]: The Power of Proofs-of-Possession: Securing Multiparty Signatures against Rogue-Key Attacks; by Ristenpart, Thomas and Yilek, Scott; in Advances in Cryptology - EUROCRYPT 2007; 2007
@@ -19,42 +19,40 @@ use aptos_crypto_derive::{DeserializeKey, SerializeKey};
 use blst::BLST_ERROR;
 use std::{convert::TryFrom, fmt};
 
-/// Domain separation tag (DST) for hashing a public key before computing its proof-of-possesion (PoP),
-/// which is also just a signature.
+/// 在计算 proof-of-possesion (PoP) 前对 public key 做哈希时使用的 domain separation tag (DST)；
+/// PoP 本身也是一个 signature。
 pub const DST_BLS_POP_IN_G2: &[u8] = b"BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
 #[derive(Clone, Eq, SerializeKey, DeserializeKey)]
-/// A proof-of-possesion (PoP) of a BLS12381 private key.
-/// This is just a BLS signature on the corresponding public key.
+/// BLS12381 private key 的 proof-of-possesion (PoP)。
+/// 它就是对相应 public key 的 BLS signature。
 pub struct ProofOfPossession {
     pub(crate) pop: blst::min_pk::Signature,
 }
 
 impl ProofOfPossession {
-    /// The length of a serialized ProofOfPossession struct.
-    // NOTE: We have to hardcode this here because there is no library-defined constant
+    /// 序列化后的 ProofOfPossession 结构长度。
+    // NOTE: 这里必须硬编码，因为库没有定义对应常量。
     pub const LENGTH: usize = 96;
 
-    /// Serialize a ProofOfPossession.
+    /// 序列化 ProofOfPossession。
     pub fn to_bytes(&self) -> [u8; Self::LENGTH] {
         self.pop.to_bytes()
     }
 
-    /// Subgroup-check the PoP (i.e., verifies the PoP is a valid group element).
+    /// 对 PoP 做 subgroup-check（即验证 PoP 是有效群元素）。
     ///
-    /// WARNING: Subgroup-checking is done implicitly in `verify` below, so this function need not be called
-    /// separately for most use-cases, as it incurs a performance penalty. We leave it here just in case.
+    /// WARNING: 下面的 `verify` 会隐式执行 subgroup-check，因此大多数用例不需要单独调用本函数，
+    /// 否则会带来额外性能开销。这里保留它是为了应对需要手动检查的场景。
     pub fn subgroup_check(&self) -> Result<()> {
         self.pop.validate(true).map_err(|e| anyhow!("{:?}", e))
     }
 
-    /// Verifies the proof-of-possesion (PoP) of the private key corresponding to the specified
-    /// BLS public key. Implicitly, subgroup checks the PoP and the specified public key, so
-    /// the caller is not responsible for doing it manually.
+    /// 验证与指定 BLS public key 对应的 private key 的 proof-of-possesion (PoP)。
+    /// 该过程会隐式对 PoP 和指定 public key 执行 subgroup-check，因此调用方不需要手动检查。
     pub fn verify(&self, pk: &PublicKey) -> Result<()> {
-        // CRYPTONOTE(Alin): We call the signature verification function with pk_validate set to true
-        // since we do not necessarily trust the PK we deserialized over the network whose PoP we are
-        // verifying here.
+        // CRYPTONOTE(Alin): 调用 signature verification 函数时将 pk_validate 设为 true，
+        // 因为这里正在验证 PoP 的 PK 可能是从网络反序列化来的，不能默认信任。
         let result = self.pop.verify(
             true,
             &pk.to_bytes(),
@@ -73,11 +71,11 @@ impl ProofOfPossession {
         }
     }
 
-    /// Creates a proof-of-possesion (PoP) of the specified BLS private key. This function
-    /// inefficiently recomputes the public key from the private key. To avoid this, the caller can
-    /// use `create_with_pubkey` instead, which accepts the public key as a second input.
+    /// 创建指定 BLS private key 的 proof-of-possesion (PoP)。该函数会低效地从 private key
+    /// 重新计算 public key。若要避免这点，调用方可以改用接受 public key 作为第二个输入的
+    /// `create_with_pubkey`。
     pub fn create(sk: &PrivateKey) -> ProofOfPossession {
-        // CRYPTONOTE(Alin): The standard does not detail how the PK should be serialized for hashing purposes; we just do the obvious.
+        // CRYPTONOTE(Alin): 标准没有详细说明为了哈希应如何序列化 PK；这里采用直接方式。
         let pk = PublicKey {
             pubkey: sk.privkey.sk_to_pk(),
         };
@@ -85,17 +83,17 @@ impl ProofOfPossession {
         ProofOfPossession::create_with_pubkey(sk, &pk)
     }
 
-    /// Creates a proof-of-possesion (PoP) of the specified BLS private key. Takes the
-    /// corresponding public key as input, to avoid inefficiently recomputing it from the
-    /// private key.
+    /// 创建指定 BLS private key 的 proof-of-possesion (PoP)。它接收对应 public key 作为输入，
+    /// 以避免从 private key 低效地重新计算 public key。
     ///
-    /// WARNING: Does not subgroup-check the PK, since this function will be typically called on
-    /// a freshly-generated key-pair or on a correctly-deserialized keypair.
+    /// WARNING: 不会对 PK 执行 subgroup-check，因为该函数通常用于刚生成的 key-pair，
+    /// 或已正确反序列化的 keypair。
     pub fn create_with_pubkey(sk: &PrivateKey, pk: &PublicKey) -> ProofOfPossession {
-        // CRYPTONOTE(Alin): The standard does not detail how the PK should be serialized for hashing purposes; we just do the obvious.
+        // CRYPTONOTE(Alin): 标准没有详细说明为了哈希应如何序列化 PK；这里采用直接方式。
         let pk_bytes = pk.to_bytes();
 
-        // CRYPTONOTE(Alin): We hash with DST_BLS_POP_IN_G2 as per https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature#section-4.2.3
+        // CRYPTONOTE(Alin): 按照 https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature#section-4.2.3
+        // 使用 DST_BLS_POP_IN_G2 进行哈希。
         ProofOfPossession {
             pop: sk.privkey.sign(&pk_bytes, DST_BLS_POP_IN_G2, &[]),
         }
@@ -128,10 +126,10 @@ impl PartialEq for ProofOfPossession {
 impl TryFrom<&[u8]> for ProofOfPossession {
     type Error = CryptoMaterialError;
 
-    /// Deserializes a BLS PoP from a sequence of bytes.
+    /// 从字节序列反序列化 BLS PoP。
     ///
-    /// WARNING: Does NOT subgroup-check the PoP! This is done implicitly when verifying the PoP in
-    /// `ProofOfPossession::verify`
+    /// WARNING: 不会对 PoP 执行 subgroup-check！该检查会在 `ProofOfPossession::verify`
+    /// 验证 PoP 时隐式完成。
     fn try_from(bytes: &[u8]) -> std::result::Result<ProofOfPossession, CryptoMaterialError> {
         Ok(Self {
             pop: blst::min_pk::Signature::from_bytes(bytes)

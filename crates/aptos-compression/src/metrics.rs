@@ -9,13 +9,13 @@ use aptos_metrics_core::{
 use once_cell::sync::Lazy;
 use std::time::Instant;
 
-/// Useful metric constants for compression and decompression
+/// compression/decompression metrics 使用的 label 常量。
 pub const COMPRESS: &str = "compress";
 pub const DECOMPRESS: &str = "decompress";
 pub const COMPRESSED_BYTES: &str = "compressed_bytes";
 pub const RAW_BYTES: &str = "raw_bytes";
 
-/// Counters for tracking the data compression ratio (i.e., total byte counts)
+/// 用于跟踪压缩比的累计字节 counter。
 pub static BYTE_COUNTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_compression_byte_count",
@@ -25,7 +25,7 @@ pub static BYTE_COUNTS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counters for tracking compression/decompression errors
+/// 用于跟踪 compression/decompression 错误数量的 counter。
 pub static ERROR_COUNTS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_compression_error_count",
@@ -35,7 +35,7 @@ pub static ERROR_COUNTS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Time it takes to perform a compression/decompression operation
+/// compression/decompression 单次操作耗时。
 pub static OPERATION_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     register_histogram_vec!(
         "aptos_compression_operation_latency",
@@ -46,7 +46,7 @@ pub static OPERATION_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Increments the compression byte count based on the given data type
+/// 按给定 data type 增加 compression byte counter。
 fn increment_compression_byte_count(
     operation: &str,
     data_type: &str,
@@ -58,41 +58,41 @@ fn increment_compression_byte_count(
         .inc_by(byte_count)
 }
 
-/// Increments the compression error count based on the given operation
+/// 增加 compression error counter。
 pub fn increment_compression_error(client: &CompressionClient) {
     increment_error_count(COMPRESS, client)
 }
 
-/// Increments the decompression error count based on the given operation
+/// 增加 decompression error counter。
 pub fn increment_decompression_error(client: &CompressionClient) {
     increment_error_count(DECOMPRESS, client)
 }
 
-/// Increments the error count based on the given operation
+/// 按 operation 增加 error counter。
 fn increment_error_count(operation: &str, client: &CompressionClient) {
     ERROR_COUNTS
         .with_label_values(&[operation, client.get_label()])
         .inc()
 }
 
-/// Observes the compression operation time
+/// 记录 compression 操作耗时。
 pub fn observe_compression_operation_time(client: &CompressionClient, start_time: Instant) {
     observe_operation_time(COMPRESS, client, start_time)
 }
 
-/// Observes the decompression operation time
+/// 记录 decompression 操作耗时。
 pub fn observe_decompression_operation_time(client: &CompressionClient, start_time: Instant) {
     observe_operation_time(DECOMPRESS, client, start_time)
 }
 
-/// Observes the operation time based on the given operation
+/// 按 operation 记录操作耗时。
 fn observe_operation_time(operation: &str, client: &CompressionClient, start_time: Instant) {
     OPERATION_LATENCY
         .with_label_values(&[operation, client.get_label()])
         .observe(start_time.elapsed().as_secs_f64());
 }
 
-/// Updates the compression metrics for the given data sets
+/// 根据原始数据和压缩数据更新 compression metrics。
 pub fn update_compression_metrics(
     client: &CompressionClient,
     raw_data: &[u8],
@@ -101,7 +101,7 @@ pub fn update_compression_metrics(
     update_operation_metrics(COMPRESS, client, raw_data, compressed_data);
 }
 
-/// Updates the decompression metrics for the given data sets
+/// 根据压缩数据和解压后数据更新 decompression metrics。
 pub fn update_decompression_metrics(
     client: &CompressionClient,
     compressed_data: &[u8],
@@ -110,8 +110,7 @@ pub fn update_decompression_metrics(
     update_operation_metrics(DECOMPRESS, client, raw_data, compressed_data);
 }
 
-/// Updates the operation metrics based on the given data
-/// (e.g., raw and compressed data sizes).
+/// 根据给定数据更新 operation metrics，例如 raw 和 compressed data size。
 fn update_operation_metrics(
     operation: &str,
     client: &CompressionClient,

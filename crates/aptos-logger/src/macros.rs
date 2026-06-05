@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Macros for sending logs at predetermined log `Level`s
+//! 按固定日志 `Level` 发送日志的宏定义。
 #[cfg(not(feature = "tokio-console"))]
 #[macro_export]
 macro_rules! spawn_named {
@@ -47,10 +47,10 @@ macro_rules! spawn_named {
 
 }
 
-/// Log at the given level, it's recommended to use a specific level macro instead
+/// 按给定级别记录日志；通常优先使用具体级别宏。
 #[macro_export]
 macro_rules! log {
-    // Entry, Log Level + stuff
+    // 入口分支：先构造静态元数据并执行 enabled 检查，未启用时避免格式化和结构化字段遍历开销。
     ($level:expr, $($args:tt)+) => {{
         const METADATA: $crate::Metadata = $crate::Metadata::new(
             $level,
@@ -82,7 +82,7 @@ macro_rules! enabled {
     }};
 }
 
-/// Log at the `trace` level
+/// 记录 `trace` 级别日志。
 #[macro_export]
 macro_rules! trace {
     ($($arg:tt)+) => {
@@ -90,7 +90,7 @@ macro_rules! trace {
     };
 }
 
-/// Log at the `debug` level
+/// 记录 `debug` 级别日志。
 #[macro_export]
 macro_rules! debug {
     ($($arg:tt)+) => {
@@ -98,7 +98,7 @@ macro_rules! debug {
     };
 }
 
-/// Log at the `info` level
+/// 记录 `info` 级别日志。
 #[macro_export]
 macro_rules! info {
     ($($arg:tt)+) => {
@@ -106,7 +106,7 @@ macro_rules! info {
     };
 }
 
-/// Log at the `warn` level
+/// 记录 `warn` 级别日志。
 #[macro_export]
 macro_rules! warn {
     ($($arg:tt)+) => {
@@ -114,7 +114,7 @@ macro_rules! warn {
     };
 }
 
-/// Log at the `error` level
+/// 记录 `error` 级别日志。
 #[macro_export]
 macro_rules! error {
     ($($arg:tt)+) => {
@@ -126,17 +126,17 @@ macro_rules! error {
 #[macro_export]
 macro_rules! schema {
     //
-    // base case
+    // 基础分支：收集到的 schema 引用在事件派发时才被访问。
     //
     (@ { $(,)* $($val:expr),* $(,)* } $(,)*) => {
         &[ $($val),* ]
     };
 
     //
-    // recursive cases
+    // 递归分支：逐个剥离参数并只保留结构化字段。
     //
 
-    // format args
+    // 格式化参数仅进入 message，不重复进入结构化字段。
     (@ { $(,)* $($out:expr),* }, $template:literal, $($args:tt)*) => {
         $crate::schema!(
             @ { $($out),* }
@@ -148,7 +148,7 @@ macro_rules! schema {
         )
     };
 
-    // Identifier Keys
+    // 标识符 key，值按 serde 序列化。
     (@ { $(,)* $($out:expr),* }, $($k:ident).+ = $val:expr, $($args:tt)*) => {
         $crate::schema!(
             @ { $($out),*, &$crate::KeyValue::new($crate::__log_stringify!($($k).+), $crate::Value::from_serde(&$val)) },
@@ -162,7 +162,7 @@ macro_rules! schema {
         )
     };
 
-    // Identifier Keys debug
+    // 标识符 key，值按 Debug 输出。
     (@ { $(,)* $($out:expr),* }, $($k:ident).+ = ?$val:expr, $($args:tt)*) => {
         $crate::schema!(
             @ { $($out),*, &$crate::KeyValue::new($crate::__log_stringify!($($k).+), $crate::Value::from_debug(&$val)) },
@@ -176,7 +176,7 @@ macro_rules! schema {
         )
     };
 
-    // Identifier Keys display
+    // 标识符 key，值按 Display 输出。
     (@ { $(,)* $($out:expr),* }, $($k:ident).+ = %$val:expr, $($args:tt)*) => {
         $crate::schema!(
             @ { $($out),*, &$crate::KeyValue::new($crate::__log_stringify!($($k).+), $crate::Value::from_display(&$val)) },
@@ -190,7 +190,7 @@ macro_rules! schema {
         )
     };
 
-    // Literal Keys
+    // 字面量 key，值按 serde 序列化。
     (@ { $(,)* $($out:expr),* }, $k:literal = $val:expr, $($args:tt)*) => {
         $crate::schema!(
             @ { $($out),*, &$crate::KeyValue::new($k, $crate::Value::from_serde(&$val)) },
@@ -204,7 +204,7 @@ macro_rules! schema {
         )
     };
 
-    // Literal Keys debug
+    // 字面量 key，值按 Debug 输出。
     (@ { $(,)* $($out:expr),* }, $k:literal = ?$val:expr, $($args:tt)*) => {
         $crate::schema!(
             @ { $($out),*, &$crate::KeyValue::new($k, $crate::Value::from_debug(&$val)) },
@@ -218,7 +218,7 @@ macro_rules! schema {
         )
     };
 
-    // Literal Keys display
+    // 字面量 key，值按 Display 输出。
     (@ { $(,)* $($out:expr),* }, $k:literal = %$val:expr, $($args:tt)*) => {
         $crate::schema!(
             @ { $($out),*, &$crate::KeyValue::new($k, $crate::Value::from_display(&$val)) },
@@ -232,7 +232,7 @@ macro_rules! schema {
         )
     };
 
-    // Lone Schemas
+    // 独立 schema，直接加入结构化字段列表。
     (@ { $(,)* $($out:expr),* }, $schema:expr, $($args:tt)*) => {
         $crate::schema!(
             @ { $($out),*, &$schema },
@@ -246,7 +246,7 @@ macro_rules! schema {
     };
 
     //
-    // entry
+    // 入口分支。
     //
     ($($args:tt)*) => {
         $crate::schema!(@ { }, $($args)*)
@@ -257,13 +257,13 @@ macro_rules! schema {
 #[macro_export]
 macro_rules! fmt_args {
     //
-    // base case
+    // 基础分支：没有格式化 message。
     //
     () => {
         None
     };
 
-    // format args
+    // 格式化参数生成 `fmt::Arguments`，由日志启用检查之后才会展开。
     ($template:literal, $($args:tt)*) => {
         Some(::std::format_args!($template, $($args)*))
     };
@@ -271,7 +271,7 @@ macro_rules! fmt_args {
         Some(::std::format_args!($template))
     };
 
-    // Identifier Keys
+    // 标识符 key 不属于 message。
     ($($k:ident).+ = $val:expr, $($args:tt)*) => {
         $crate::fmt_args!(
             $($args)*
@@ -280,7 +280,7 @@ macro_rules! fmt_args {
     ($($k:ident).+ = $val:expr) => {
         $crate::fmt_args!()
     };
-    // Identifier Keys with Debug
+    // 带 Debug 的标识符 key 不属于 message。
     ($($k:ident).+ = ?$val:expr, $($args:tt)*) => {
         $crate::fmt_args!(
             $($args)*
@@ -289,7 +289,7 @@ macro_rules! fmt_args {
     ($($k:ident).+ = ?$val:expr) => {
         $crate::fmt_args!()
     };
-    // Identifier Keys with Display
+    // 带 Display 的标识符 key 不属于 message。
     ($($k:ident).+ = %$val:expr, $($args:tt)*) => {
         $crate::fmt_args!(
             $($args)*
@@ -299,7 +299,7 @@ macro_rules! fmt_args {
         $crate::fmt_args!()
     };
 
-    // Literal Keys
+    // 字面量 key 不属于 message。
     ($k:literal = $val:expr, $($args:tt)*) => {
         $crate::fmt_args!(
             $($args)*
@@ -308,7 +308,7 @@ macro_rules! fmt_args {
     ($k:literal = $val:expr) => {
         $crate::fmt_args!()
     };
-    // Literal Keys with Debug
+    // 带 Debug 的字面量 key 不属于 message。
     ($k:literal = ?$val:expr, $($args:tt)*) => {
         $crate::fmt_args!(
             $($args)*
@@ -317,7 +317,7 @@ macro_rules! fmt_args {
     ($k:literal = ?$val:expr) => {
         $crate::fmt_args!()
     };
-    // Literal Keys with Display
+    // 带 Display 的字面量 key 不属于 message。
     ($k:literal = %$val:expr, $($args:tt)*) => {
         $crate::fmt_args!(
             $($args)*
@@ -327,7 +327,7 @@ macro_rules! fmt_args {
         $crate::fmt_args!()
     };
 
-    // Lone Schemas
+    // 独立 schema 不属于 message。
     ($schema:expr, $($args:tt)*) => {
         $crate::fmt_args!(
             $($args)*

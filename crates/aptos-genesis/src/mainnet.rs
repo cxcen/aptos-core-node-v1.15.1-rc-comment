@@ -21,53 +21,53 @@ use aptos_types::{
 use aptos_vm::aptos_vm::AptosVMBlockExecutor;
 use aptos_vm_genesis::{AccountBalance, EmployeePool, ValidatorWithCommissionRate};
 
-/// Holder object for all pieces needed to generate a genesis transaction
+/// 保存生成 genesis transaction 所需全部片段的对象
 #[derive(Clone)]
 pub struct MainnetGenesisInfo {
-    /// ChainId for identifying the network
+    /// 用于标识网络的 ChainId
     chain_id: ChainId,
-    /// Released framework packages
+    /// 已发布的 framework package
     framework: ReleaseBundle,
-    /// The genesis transaction, once it's been generated
+    /// 已生成的 genesis transaction
     genesis: Option<Transaction>,
 
-    /// Duration of an epoch
+    /// 纪元的持续时间
     pub epoch_duration_secs: u64,
-    /// Minimum stake to be in the validator set
+    /// 进入 validator set 所需的最小质押
     pub min_stake: u64,
-    /// Minimum number of votes to consider a proposal valid.
+    /// 将提案视为有效所需的最小投票数。
     pub min_voting_threshold: u128,
-    /// Maximum stake to be in the validator set
+    /// 进入 validator set 允许的最大质押
     pub max_stake: u64,
-    /// Minimum number of seconds to lockup staked coins
+    /// 质押 coin 的最小锁定秒数
     pub recurring_lockup_duration_secs: u64,
-    /// Required amount of stake to create proposals.
+    /// 创建提案所需的质押数量。
     pub required_proposer_stake: u64,
-    /// Percentage of stake given out as rewards a year (0-100%).
+    /// 每年作为奖励发放的质押百分比 (0-100%)。
     pub rewards_apy_percentage: u64,
-    /// Voting duration for a proposal in seconds.
+    /// 提案投票持续时间，单位为秒。
     pub voting_duration_secs: u64,
-    /// Percent of current epoch's total voting power that can be added in this epoch.
+    /// 当前 epoch 可新增的总 voting power 百分比。
     pub voting_power_increase_limit: u64,
 
-    // MAINNET SPECIFIC FIELDS.
-    /// Initial accounts and balances.
+    // 主网专用字段。
+    /// 初始账户和余额。
     accounts: Vec<AccountBalance>,
-    /// Employee vesting configurations.
+    /// 员工 vesting 配置。
     employee_vesting_accounts: Vec<EmployeePool>,
-    /// Set of configurations for validators who will be joining the genesis validator set.
+    /// 将加入 genesis validator set 的 validator 配置集合。
     validators: Vec<ValidatorWithCommissionRate>,
-    /// Timestamp (in seconds) when employee vesting starts.
+    /// 员工 vesting 开始的时间戳，单位为秒。
     employee_vesting_start: u64,
-    /// Duration of each vesting period (in seconds).
+    /// 每个 vesting 周期的持续时间，单位为秒。
     employee_vesting_period_duration: u64,
-    /// An optional feature vec to replace the default one.
+    /// 可选的 feature vec，用于替换默认值。
     initial_features_override: Option<Features>,
-    /// An optional randomness config to replace `OnChainRandomnessConfig::default_for_genesis()`.
+    /// 可选的 randomness 配置，用于替换 `OnChainRandomnessConfig::default_for_genesis()`。
     randomness_config_override: Option<OnChainRandomnessConfig>,
-    /// An optional chunky DKG config to replace `OnChainChunkyDKGConfig::default_for_genesis()`.
+    /// 可选的 chunky DKG 配置，用于替换 `OnChainChunkyDKGConfig::default_for_genesis()`。
     chunky_dkg_config_override: Option<OnChainChunkyDKGConfig>,
-    /// An optional feature vec to replace `OnChainJWKConsensusConfig::default_for_genesis()`.
+    /// 可选配置，用于替换 `OnChainJWKConsensusConfig::default_for_genesis()`。
     jwk_consensus_config_override: Option<OnChainJWKConsensusConfig>,
 }
 

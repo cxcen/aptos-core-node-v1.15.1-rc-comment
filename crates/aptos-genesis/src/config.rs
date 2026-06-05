@@ -27,83 +27,83 @@ use std::{
     str::FromStr,
 };
 
-/// Template for setting up Github for Genesis
+/// 为 Genesis 设置 Github 的模板
 ///
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Layout {
-    /// Root key for the blockchain only for test chains
+    /// 区块链 root key，仅用于测试链
     #[serde(default)]
     pub root_key: Option<Ed25519PublicKey>,
-    /// List of usernames or identifiers
+    /// 用户名或标识符列表
     pub users: Vec<String>,
-    /// ChainId for the target network
+    /// 目标网络的 ChainId
     pub chain_id: ChainId,
-    /// Whether to allow new validators to join the set after genesis
+    /// 是否允许新 validator 在 genesis 后加入集合
     ///
-    /// Ignored for mainnet
+    /// 该字段会被 mainnet 忽略
     #[serde(default)]
     pub allow_new_validators: bool,
-    /// Duration of an epoch
+    /// 纪元的持续时间
     pub epoch_duration_secs: u64,
-    /// Whether this is a test network or not
+    /// 这是否是测试网络
     ///
-    /// Ignored for mainnet
+    /// 该字段会被 mainnet 忽略
     #[serde(default)]
     pub is_test: bool,
-    /// Minimum stake to be in the validator set
+    /// 进入 validator set 所需的最小质押
     pub min_stake: u64,
-    /// Minimum number of votes to consider a proposal valid.
+    /// 将提案视为有效所需的最小投票数。
     pub min_voting_threshold: u128,
-    /// Maximum stake to be in the validator set
+    /// 进入 validator set 允许的最大质押
     pub max_stake: u64,
-    /// Minimum number of seconds to lockup staked coins
+    /// 质押 coin 的最小锁定秒数
     pub recurring_lockup_duration_secs: u64,
-    /// Required amount of stake to create proposals.
+    /// 创建提案所需的质押数量。
     pub required_proposer_stake: u64,
-    /// Percentage of stake given out as rewards a year (0-100%).
+    /// 每年作为奖励发放的质押百分比 (0-100%)。
     pub rewards_apy_percentage: u64,
-    /// Voting duration for a proposal in seconds.
+    /// 提案投票持续时间，单位为秒。
     pub voting_duration_secs: u64,
-    /// % of current epoch's total voting power that can be added in this epoch.
+    /// 当前 epoch 可新增的总 voting power 百分比。
     pub voting_power_increase_limit: u64,
-    /// Total supply of coins
+    /// 代币的总供给
     pub total_supply: Option<u64>,
-    /// Timestamp (in seconds) when employee vesting starts.
+    /// 员工 vesting 开始的时间戳，单位为秒。
     pub employee_vesting_start: Option<u64>,
-    /// Duration of each vesting period (in seconds).
+    /// 每个 vesting 周期的持续时间，单位为秒。
     pub employee_vesting_period_duration: Option<u64>,
-    /// Onchain Consensus Config
+    /// 链上 Consensus Config
     #[serde(default = "OnChainConsensusConfig::default_for_genesis")]
     pub on_chain_consensus_config: OnChainConsensusConfig,
-    /// Onchain Execution Config
+    /// 链上 Execution Config
     #[serde(default = "OnChainExecutionConfig::default_for_genesis")]
     pub on_chain_execution_config: OnChainExecutionConfig,
 
-    /// An optional JWK consensus config to use, instead of `default_for_genesis()`.
+    /// 可选的 JWK consensus 配置，用于替代 `default_for_genesis()`。
     #[serde(default)]
     pub jwk_consensus_config_override: Option<OnChainJWKConsensusConfig>,
 
-    /// JWKs to patch in genesis.
+    /// 要在 genesis 中 patch 的 JWK。
     #[serde(default)]
     pub initial_jwks: Vec<IssuerJWK>,
 
-    /// Keyless Groth16 verification key to install in genesis.
+    /// 要安装到 genesis 中的 Keyless Groth16 verification key。
     #[serde(default)]
     pub keyless_groth16_vk_override: Option<Groth16VerificationKey>,
 
-    /// An optional randomness config to use, instead of the default.
+    /// 可选的 randomness 配置，用于替代默认值。
     #[serde(default)]
     pub randomness_config_override: Option<OnChainRandomnessConfig>,
-    /// An optional chunky DKG config to use, instead of the default.
+    /// 可选的 chunky DKG 配置，用于替代默认值。
     #[serde(default)]
     pub chunky_dkg_config_override: Option<OnChainChunkyDKGConfig>,
-    /// An optional initial features override.
+    /// 可选的初始 feature override。
     #[serde(default)]
     pub initial_features_override: Option<Features>,
 }
 
 impl Layout {
-    /// Read the layout from a YAML file on disk
+    /// 从磁盘上的 YAML 文件读取 layout
     pub fn from_disk(path: &Path) -> anyhow::Result<Self> {
         let mut file = File::open(path).map_err(|e| {
             anyhow::Error::msg(format!("Failed to open file {}, {}", path.display(), e))
@@ -136,7 +136,7 @@ impl Default for Layout {
             voting_power_increase_limit: 20,
             total_supply: None,
             employee_vesting_start: Some(1663456089),
-            employee_vesting_period_duration: Some(5 * 60), // 5 minutes
+            employee_vesting_period_duration: Some(5 * 60), // 5 分钟
             on_chain_consensus_config: OnChainConsensusConfig::default(),
             on_chain_execution_config: OnChainExecutionConfig::default_for_genesis(),
             jwk_consensus_config_override: None,
@@ -149,43 +149,42 @@ impl Default for Layout {
     }
 }
 
-/// A set of configuration needed to add a Validator to genesis
+/// 将 Validator 添加到 genesis 所需的一组配置
 ///
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ValidatorConfiguration {
-    /// Account address
+    /// 账户地址
     pub owner_account_address: AccountAddressWithChecks,
-    /// Key used for signing transactions with the account
+    /// 用于使用该账户签名交易的 key
     pub owner_account_public_key: Ed25519PublicKey,
     pub operator_account_address: AccountAddressWithChecks,
     pub operator_account_public_key: Ed25519PublicKey,
     pub voter_account_address: AccountAddressWithChecks,
     pub voter_account_public_key: Ed25519PublicKey,
-    /// Key used for signing in consensus
+    /// 用于 consensus 签名的 key
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consensus_public_key: Option<bls12381::PublicKey>,
-    /// Corresponding proof of possession of consensus public key
+    /// 该 consensus public key 对应的 proof of possession
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proof_of_possession: Option<bls12381::ProofOfPossession>,
-    /// Public key used for validator network identity (same as account address)
+    /// 用于 validator network identity 的 public key（与 account address 相同）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validator_network_public_key: Option<x25519::PublicKey>,
-    /// Host for validator which can be an IP or a DNS name
+    /// 该 validator 的 host，可以是 IP 或 DNS 名称
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validator_host: Option<HostAndPort>,
-    /// Public key used for full node network identity (same as account address)
+    /// 用于 full node network identity 的 public key（与 account address 相同）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_node_network_public_key: Option<x25519::PublicKey>,
-    /// Host for full node which can be an IP or a DNS name and is optional
+    /// 该 full node 的 host，可以是 IP 或 DNS 名称，且为可选
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_node_host: Option<HostAndPort>,
-    /// Stake amount for consensus
+    /// 用于 consensus 的 stake amount
     pub stake_amount: u64,
-    /// Commission percentage for validator
+    /// 该 validator 的佣金百分比
     pub commission_percentage: u64,
-    /// Whether the validator should be joining the validator set during genesis.
-    /// If set to false, the validator will be fully initialized but won't be added to the
-    /// validator set.
+    /// 该 validator 是否应在 genesis 期间加入 validator set。
+    /// 如果设为 false，validator 会完成初始化，但不会被加入 validator set。
     pub join_during_genesis: bool,
 }
 
@@ -291,7 +290,7 @@ impl TryFrom<ValidatorConfiguration> for Validator {
 
 const LOCALHOST: &str = "localhost";
 
-/// Combined Host (DnsName or IP) and port
+/// 组合后的 host（DnsName 或 IP）和 port
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct HostAndPort {
     pub host: DnsName,
@@ -309,7 +308,7 @@ impl HostAndPort {
     pub fn as_network_address(&self, key: x25519::PublicKey) -> anyhow::Result<NetworkAddress> {
         let host = self.host.to_string();
 
-        // Since DnsName supports IPs as well, let's properly fix what the type is
+        // 由于 DnsName 也支持 IP，这里需要修正为更准确的协议类型
         let host_protocol = if let Ok(ip) = Ipv4Addr::from_str(&host) {
             Protocol::Ip4(ip)
         } else if let Ok(ip) = Ipv6Addr::from_str(&host) {
@@ -550,7 +549,7 @@ impl TryFrom<EmployeePoolMap> for Vec<EmployeePool> {
         let mut pools = vec![];
         let mut errors = vec![];
         for (i, pool) in map.inner.into_iter().enumerate() {
-            // Check for duplicate employee accounts
+            // 检查重复的 employee 账户
             for (j, employee_account) in pool.accounts.iter().enumerate() {
                 if !employee_accounts.insert(*employee_account) {
                     errors.push(anyhow::anyhow!(
@@ -562,7 +561,8 @@ impl TryFrom<EmployeePoolMap> for Vec<EmployeePool> {
                 }
             }
 
-            // Check vesting schedule adds up properly, we only have to check once, then check they are all the same
+            // 检查 vesting schedule 是否正确相加；只需先检查一次，
+            // 随后确认所有 pool 都相同
             if let Some((numerators, denominator)) = vesting_schedule_numbers.as_ref() {
                 if numerators != &pool.vesting_schedule_numerators {
                     errors.push(anyhow::anyhow!("Numerators are not the same on every pool in employee pool #{}.  Expected: {:?}, got {:?}", i, numerators, pool.vesting_schedule_numerators));
@@ -604,7 +604,7 @@ impl TryFrom<EmployeePoolMap> for Vec<EmployeePool> {
                 ))
             }
 
-            // I'm going to assume no one wants to pay more than 50% of their rewards away
+            // 假设没有人希望把超过 50% 的奖励作为佣金付出
             if pool.validator.commission_percentage > 50 {
                 errors.push(anyhow::anyhow!(
                     "Commission percentage is larger than 50% ({}%) for employee pool #{}",
@@ -613,7 +613,7 @@ impl TryFrom<EmployeePoolMap> for Vec<EmployeePool> {
                 ));
             }
 
-            // If joining during genesis, it needs all the setup
+            // 如果在 genesis 期间加入，则需要完整设置
             if pool.validator.join_during_genesis {
                 if pool.validator.consensus_public_key.is_none() {
                     errors.push(anyhow::anyhow!("Employee pool #{} is setup to join during genesis but missing a consensus public key", i));

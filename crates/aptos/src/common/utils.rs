@@ -1,11 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// ── Re-exports from aptos-cli-common ──
+// ── 从 aptos-cli-common 重导出 ──
 //
-// These utility functions were previously duplicated locally. They now live in
-// `aptos-cli-common` and are re-exported here so that existing `use
-// crate::common::utils::...` paths continue to work.
+// 这些工具函数过去在本 crate 内重复定义，现在迁移到 `aptos-cli-common`。
+// 此处重导出以保持现有 `use crate::common::utils::...` 路径继续可用。
 use crate::common::types::{account_address_from_public_key, CliError, CliTypedResult};
 use aptos_build_info::build_information;
 pub use aptos_cli_common::{
@@ -29,16 +28,15 @@ use aptos_types::{
 use move_core_types::language_storage::CORE_CODE_ADDRESS;
 use std::collections::BTreeMap;
 
-/// Build information for the full Aptos CLI binary.
+/// full Aptos CLI 二进制的构建信息。
 ///
-/// This uses the `build_information!()` macro from `aptos-build-info` which
-/// captures git revision, build profile, etc. The `aptos-cli-common` crate has a
-/// simpler version that only reports the package version.
+/// 这里使用 `aptos-build-info` 的 `build_information!()` 宏捕获 git revision、
+/// build profile 等信息；`aptos-cli-common` 中的简化版本只返回 package version。
 pub fn cli_build_information() -> BTreeMap<String, String> {
     build_information!()
 }
 
-/// Retrieves the value of the specified feature flag from the rest client.
+/// 通过 REST client 读取指定 feature flag 的链上值。
 pub async fn get_feature_flag(client: &Client, flag: FeatureFlag) -> CliTypedResult<bool> {
     let features = client
         .get_account_resource_bcs::<Features>(CORE_CODE_ADDRESS, "0x1::features::Features")
@@ -47,7 +45,7 @@ pub async fn get_feature_flag(client: &Client, flag: FeatureFlag) -> CliTypedRes
     Ok(features.is_enabled(flag))
 }
 
-/// Retrieves the chain id from the rest client.
+/// 通过 REST client 读取 chain id。
 pub async fn chain_id(rest_client: &Client) -> CliTypedResult<ChainId> {
     let state = rest_client
         .get_ledger_information()
@@ -57,38 +55,36 @@ pub async fn chain_id(rest_client: &Client) -> CliTypedResult<ChainId> {
     Ok(ChainId::new(state.chain_id))
 }
 
-/// Generate a vanity account for Ed25519 single signer scheme, either standard or multisig.
+/// 为 Ed25519 single signer 方案生成 vanity account，支持普通账号或 multisig。
 ///
-/// The default authentication key for an Ed25519 account is the same as the account address. Hence
-/// for a standard account, this function generates Ed25519 private keys until finding one that has
-/// an authentication key (account address) that begins with the given vanity prefix.
+/// Ed25519 账号的默认 authentication key 与账号地址相同。因此对普通账号，本函数会不断生成
+/// Ed25519 私钥，直到找到 authentication key（账号地址）以前缀匹配的密钥。
 ///
-/// For a multisig account, this function generates private keys until finding one that can create
-/// a multisig account with the given vanity prefix as its first transaction (sequence number 0).
+/// 对 multisig account，本函数会不断生成私钥，直到该私钥在第一笔交易（sequence number 0）
+/// 创建出的 multisig account 地址匹配指定前缀。
 ///
-/// Note that while a valid hex string must have an even number of characters, a vanity prefix can
-/// have an odd number of characters since account addresses are human-readable.
+/// 有效十六进制字符串必须有偶数字符，但 vanity prefix 可以是奇数字符，因为账号地址按人类可读
+/// 字符串比较。
 ///
-/// `vanity_prefix_ref` is a reference to a hex string vanity prefix, optionally prefixed with "0x".
-/// For example "0xaceface" or "d00d".
+/// `vanity_prefix_ref` 是十六进制 vanity prefix，可选带 "0x" 前缀，例如 "0xaceface" 或 "d00d"。
 pub fn generate_vanity_account_ed25519(
     vanity_prefix_ref: &str,
     multisig: bool,
 ) -> CliTypedResult<Ed25519PrivateKey> {
     let vanity_prefix_ref = vanity_prefix_ref
         .strip_prefix("0x")
-        .unwrap_or(vanity_prefix_ref); // Optionally strip leading 0x from input string.
+        .unwrap_or(vanity_prefix_ref); // 可选剥离输入字符串开头的 0x。
     let mut to_check_if_is_hex = String::from(vanity_prefix_ref);
-    // If an odd number of characters append a 0 for verifying that prefix contains valid hex.
+    // 字符数为奇数时临时追加 0，用于校验 prefix 是否是合法 hex。
     if to_check_if_is_hex.len() % 2 != 0 {
         to_check_if_is_hex += "0"
     };
-    hex::decode(to_check_if_is_hex).  // Check that the vanity prefix can be decoded into hex.
+    hex::decode(to_check_if_is_hex).  // 确认 vanity prefix 可被解码为 hex。
         map_err(|error| CliError::CommandArgumentError(format!(
             "The vanity prefix could not be decoded to hex: {}", error)))?;
-    let mut key_generator = KeyGen::from_os_rng(); // Get random key generator.
+    let mut key_generator = KeyGen::from_os_rng(); // 获取随机 key generator。
     loop {
-        // Generate new keys until finding a match against the vanity prefix.
+        // 持续生成新 key，直到账号地址匹配 vanity prefix。
         let private_key = key_generator.generate_ed25519_private_key();
         let mut account_address =
             account_address_from_public_key(&Ed25519PublicKey::from(&private_key));

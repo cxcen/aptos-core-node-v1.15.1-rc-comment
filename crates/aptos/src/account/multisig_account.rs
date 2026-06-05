@@ -31,23 +31,23 @@ use move_core_types::{diag_writer::DiagWriter, ident_str, language_storage::Modu
 use serde::Serialize;
 use serde_json::json;
 
-/// Create a new multisig account (v2) on-chain.
+/// 在链上创建新的 multisig account (v2)。
 ///
-/// This will create a new multisig account and make the sender one of the owners.
+/// 该命令构造 multisig 创建交易并提交，发送方会成为 owners 之一；owners、阈值和账号创建
+/// 仍由链上 multisig 模块验证。
 #[derive(Debug, Parser)]
 pub struct Create {
-    /// Addresses of additional owners for the new multisig, beside the transaction sender.
+    /// 除交易发送方之外，新 multisig 的额外 owners 地址。
     #[clap(long, num_args = 0.., value_parser = crate::common::types::load_account_arg)]
     pub(crate) additional_owners: Vec<AccountAddress>,
-    /// The number of signatures (approvals or rejections) required to execute or remove a proposed
-    /// transaction.
+    /// 执行或移除 proposed transaction 所需的签名数量（approvals 或 rejections）。
     #[clap(long)]
     pub(crate) num_signatures_required: u64,
     #[clap(flatten)]
     pub(crate) txn_options: TransactionOptions,
 }
 
-/// A shortened create multisig account output
+/// 精简后的 multisig account 创建输出。
 #[derive(Clone, Debug, Serialize)]
 pub struct CreateSummary {
     #[serde(flatten)]
@@ -97,7 +97,7 @@ impl CliCommand<CreateSummary> for Create {
             .submit_transaction(aptos_stdlib::multisig_account_create_with_owners(
                 self.additional_owners,
                 self.num_signatures_required,
-                // TODO: Support passing in custom metadata.
+                // TODO: 支持传入自定义 metadata。
                 vec![],
                 vec![],
             ))
@@ -106,11 +106,10 @@ impl CliCommand<CreateSummary> for Create {
     }
 }
 
-/// Propose a new multisig transaction.
+/// 提议一笔新的 multisig transaction。
 ///
-/// As one of the owners of the multisig, propose a new transaction. This also implicitly approves
-/// the created transaction so it has one approval initially. In order for the transaction to be
-/// executed, it needs as many approvals as the number of signatures required.
+/// multisig owner 可以创建提案；创建时会隐式批准该提案，因此初始 approval 数为 1。
+/// 交易能否执行取决于链上记录的 approval 数是否达到 `num_signatures_required`。
 #[derive(Debug, Parser)]
 pub struct CreateTransaction {
     #[clap(flatten)]
@@ -119,7 +118,7 @@ pub struct CreateTransaction {
     pub(crate) txn_options: TransactionOptions,
     #[clap(flatten)]
     pub(crate) entry_function_args: EntryFunctionArguments,
-    /// Pass this flag if only storing transaction hash on-chain. Else full payload is stored
+    /// 仅在链上存储 transaction hash 时传入该 flag；否则会存储完整 payload。
     #[clap(long)]
     pub(crate) store_hash_only: bool,
 }
@@ -156,7 +155,7 @@ impl CliCommand<TransactionSummary> for CreateTransaction {
     }
 }
 
-/// Verify entry function matches on-chain transaction proposal.
+/// 校验本地 entry function 是否匹配链上 transaction proposal。
 #[derive(Debug, Parser)]
 pub struct VerifyProposal {
     #[clap(flatten)]
@@ -174,7 +173,7 @@ impl CliCommand<serde_json::Value> for VerifyProposal {
     }
 
     async fn execute(self) -> CliTypedResult<serde_json::Value> {
-        // Get multisig transaction via view function.
+        // 通过 view function 读取链上的 multisig transaction proposal。
         let multisig_transaction = &self
             .txn_options
             .view(ViewFunction {
@@ -197,7 +196,7 @@ impl CliCommand<serde_json::Value> for VerifyProposal {
                 ],
             })
             .await?[0];
-        // Get expected multisig transaction payload hash hex from provided entry function.
+        // 根据用户提供的 entry function 计算期望的 multisig transaction payload hash。
         let entry_function = self
             .entry_function_args
             .parse_with_optional_client(|| self.txn_options.rest_client())
@@ -207,13 +206,13 @@ impl CliCommand<serde_json::Value> for VerifyProposal {
                 &MultisigTransactionPayload::EntryFunction(entry_function),
             )?)
             .to_hex_literal();
-        // Get on-chain payload hash. If full payload provided on-chain:
+        // 读取链上 payload hash；如果链上保存的是完整 payload，则先对 payload 重新哈希。
         let actual_payload_hash =
             if let Some(actual_payload) = view_json_option_str(&multisig_transaction["payload"])? {
-                // Actual payload hash is the hash of the on-chain payload.
+                // 链上存完整 payload 时，实际 hash 是链上 payload 的哈希。
                 HashValue::sha3_256_of(actual_payload.parse::<HexEncodedBytes>()?.inner())
                     .to_hex_literal()
-            // If full payload not provided, get payload hash directly from transaction proposal:
+            // 链上未存完整 payload 时，直接读取 proposal 中的 payload hash。
             } else {
                 view_json_option_str(&multisig_transaction["payload_hash"])?.ok_or_else(|| {
                     CliError::UnexpectedError(
@@ -221,7 +220,7 @@ impl CliCommand<serde_json::Value> for VerifyProposal {
                     )
                 })?
             };
-        // Get verification result based on if expected and actual payload hashes match.
+        // 本地计算值与链上记录一致时才认为 proposal 匹配。
         if expected_payload_hash.eq(&actual_payload_hash) {
             Ok(json!({
                 "Status": "Transaction match",
@@ -238,11 +237,10 @@ impl CliCommand<serde_json::Value> for VerifyProposal {
     }
 }
 
-/// Approve a multisig transaction.
+/// 批准一笔 multisig transaction。
 ///
-/// As one of the owners of the multisig, approve a transaction proposed for the multisig.
-/// With enough approvals (as many as the number of signatures required), the transaction can be
-/// executed (See Execute).
+/// 该命令只提交 approval 交易；调用者是否为 owner、是否重复投票以及 approval 是否足够，
+/// 都由链上 multisig 模块验证。approval 数达到阈值后可通过 Execute 执行。
 #[derive(Debug, Parser)]
 pub struct Approve {
     #[clap(flatten)]
@@ -270,11 +268,10 @@ impl CliCommand<TransactionSummary> for Approve {
     }
 }
 
-/// Reject a multisig transaction.
+/// 拒绝一笔 multisig transaction。
 ///
-/// As one of the owners of the multisig, reject a transaction proposed for the multisig.
-/// With enough rejections (as many as the number of signatures required), the transaction can be
-/// completely removed (See ExecuteReject).
+/// 该命令只提交 rejection 交易；调用者身份、重复投票和 rejection 阈值由链上验证。
+/// rejection 数达到阈值后可通过 ExecuteReject 移除提案。
 #[derive(Debug, Parser)]
 pub struct Reject {
     #[clap(flatten)]
@@ -302,7 +299,7 @@ impl CliCommand<TransactionSummary> for Reject {
     }
 }
 
-/// Execute a proposed multisig transaction that has a full payload stored on-chain.
+/// 执行链上已保存完整 payload 的 proposed multisig transaction。
 #[derive(Debug, Parser)]
 pub struct Execute {
     #[clap(flatten)]
@@ -318,7 +315,7 @@ impl CliCommand<TransactionSummary> for Execute {
     }
 
     async fn execute(self) -> CliTypedResult<TransactionSummary> {
-        // TODO[Orderless]: Change this to payload v2 format
+        // TODO[Orderless]: 改为 payload v2 格式。
         self.txn_options
             .submit_transaction(TransactionPayload::Multisig(Multisig {
                 multisig_address: self.multisig_account.multisig_address,
@@ -329,7 +326,7 @@ impl CliCommand<TransactionSummary> for Execute {
     }
 }
 
-/// Execute a proposed multisig transaction that has only a payload hash stored on-chain.
+/// 执行链上仅保存 payload hash 的 proposed multisig transaction。
 #[derive(Debug, Parser)]
 pub struct ExecuteWithPayload {
     #[clap(flatten)]
@@ -362,13 +359,11 @@ impl CliCommand<TransactionSummary> for ExecuteWithPayload {
     }
 }
 
-/// Propose a new multisig transaction with a Move script payload.
+/// 使用 Move script payload 提议新的 multisig transaction。
 ///
-/// As one of the owners of the multisig, propose a new script-based transaction. This also
-/// implicitly approves the created transaction so it has one approval initially. The script can
-/// be provided as either a source file (--script-path) or pre-compiled bytecode
-/// (--compiled-script-path). In order for the transaction to be executed, it needs as many
-/// approvals as the number of signatures required.
+/// owner 创建 script 提案时会隐式批准该提案，因此初始 approval 数为 1。script 可来自源码
+/// `--script-path` 或预编译 bytecode `--compiled-script-path`；最终执行仍要求链上 approval
+/// 数达到阈值。
 #[derive(Debug, Parser)]
 pub struct CreateScriptTransaction {
     #[clap(flatten)]
@@ -379,7 +374,7 @@ pub struct CreateScriptTransaction {
     pub(crate) compile_proposal_args: CompileScriptFunction,
     #[clap(flatten)]
     pub(crate) script_function_args: ScriptFunctionArguments,
-    /// Pass this flag if only storing transaction hash on-chain. Else full payload is stored.
+    /// 仅在链上存储 transaction hash 时传入该 flag；否则会存储完整 payload。
     #[clap(long)]
     pub(crate) store_hash_only: bool,
 }
@@ -421,11 +416,10 @@ impl CliCommand<TransactionSummary> for CreateScriptTransaction {
     }
 }
 
-/// Verify a script proposal matches on-chain transaction proposal.
+/// 校验本地 script proposal 是否匹配链上 transaction proposal。
 ///
-/// This compiles the provided script and verifies that the resulting payload hash matches the
-/// on-chain proposal's payload hash. Works for proposals stored with either full payload or hash
-/// only.
+/// 命令会先编译提供的 script，计算 payload hash，再与链上 proposal 保存的完整 payload 或
+/// payload hash 比对；它只做只读校验，不批准或执行提案。
 #[derive(Debug, Parser)]
 pub struct VerifyScriptProposal {
     #[clap(flatten)]
@@ -445,7 +439,7 @@ impl CliCommand<serde_json::Value> for VerifyScriptProposal {
     }
 
     async fn execute(self) -> CliTypedResult<serde_json::Value> {
-        // Compile the script and create the multisig payload.
+        // 编译 script 并构造 multisig payload。
         let (bytecode, _script_hash) = self.compile_proposal_args.compile(
             &DiagWriter::stderr(),
             "VerifyScript",
@@ -457,12 +451,12 @@ impl CliCommand<serde_json::Value> for VerifyScriptProposal {
             _ => unreachable!("create_script_payload always returns Script"),
         };
 
-        // Get expected multisig transaction payload hash hex from provided script.
+        // 根据本地 script payload 计算期望的 multisig transaction payload hash。
         let expected_payload_hash =
             HashValue::sha3_256_of(&to_bytes::<MultisigTransactionPayload>(&multisig_payload)?)
                 .to_hex_literal();
 
-        // Get multisig transaction via view function.
+        // 通过 view function 读取链上的 multisig transaction proposal。
         let multisig_transaction = &self
             .txn_options
             .view(ViewFunction {
@@ -486,13 +480,13 @@ impl CliCommand<serde_json::Value> for VerifyScriptProposal {
             })
             .await?[0];
 
-        // Get on-chain payload hash. If full payload provided on-chain:
+        // 读取链上 payload hash；如果链上保存的是完整 payload，则先对 payload 重新哈希。
         let actual_payload_hash =
             if let Some(actual_payload) = view_json_option_str(&multisig_transaction["payload"])? {
-                // Actual payload hash is the hash of the on-chain payload.
+                // 链上存完整 payload 时，实际 hash 是链上 payload 的哈希。
                 HashValue::sha3_256_of(actual_payload.parse::<HexEncodedBytes>()?.inner())
                     .to_hex_literal()
-            // If full payload not provided, get payload hash directly from transaction proposal:
+            // 链上未存完整 payload 时，直接读取 proposal 中的 payload hash。
             } else {
                 view_json_option_str(&multisig_transaction["payload_hash"])?.ok_or_else(|| {
                     CliError::UnexpectedError(
@@ -501,7 +495,7 @@ impl CliCommand<serde_json::Value> for VerifyScriptProposal {
                 })?
             };
 
-        // Get verification result based on if expected and actual payload hashes match.
+        // 本地计算值与链上记录一致时才认为 proposal 匹配。
         if expected_payload_hash.eq(&actual_payload_hash) {
             Ok(json!({
                 "Status": "Transaction match",
@@ -518,11 +512,9 @@ impl CliCommand<serde_json::Value> for VerifyScriptProposal {
     }
 }
 
-/// Execute a proposed multisig transaction with a script payload that has only a payload hash
-/// stored on-chain.
+/// 执行链上仅保存 payload hash、执行时由本地提供 script payload 的 multisig transaction。
 ///
-/// The provided script is compiled and sent as the execution payload. The payload hash must
-/// match what was stored on-chain when the transaction was created.
+/// 命令会编译本地 script 并作为执行 payload 提交；payload hash 必须与创建提案时链上保存的值一致。
 #[derive(Debug, Parser)]
 pub struct ExecuteWithScriptPayload {
     #[clap(flatten)]
@@ -561,10 +553,9 @@ impl CliCommand<TransactionSummary> for ExecuteWithScriptPayload {
     }
 }
 
-/// Remove a proposed multisig transaction.
+/// 移除一笔已被足够 owners 拒绝的 proposed multisig transaction。
 ///
-/// The transaction to be removed needs to have as many rejections as the number of signatures
-/// required.
+/// 是否达到 rejection 阈值由链上 multisig 模块判断；CLI 只提交执行移除的交易。
 #[derive(Debug, Parser)]
 pub struct ExecuteReject {
     #[clap(flatten)]

@@ -45,7 +45,7 @@ pub async fn handle_metrics_ingest(
 ) -> anyhow::Result<impl Reply, Rejection> {
     debug!("handling prometheus metrics ingest");
 
-    // Apply rate limiting for unknown/untrusted nodes
+    // unknown/untrusted 节点先经过全局 metrics 限流；trusted 节点不在这里限流。
     let is_unknown = matches!(
         claims.node_type,
         NodeType::Unknown | NodeType::UnknownValidator | NodeType::UnknownFullNode
@@ -97,7 +97,7 @@ pub async fn handle_metrics_ingest(
         extra_labels.clone()
     };
 
-    // Standard metrics ingestion requires metrics_endpoints_config to be configured
+    // 标准 metrics ingest 依赖 metrics_endpoints_config；缺失配置时直接拒绝请求。
     let metrics_clients = context.metrics_client().ok_or_else(|| {
         error!("Standard metrics ingestion not configured - rejecting request");
         reject::custom(ServiceError::new(
@@ -116,11 +116,14 @@ pub async fn handle_metrics_ingest(
     let start_timer = Instant::now();
 
     let post_futures = client.iter().map(|(name, client)| async {
+        // 自托管 VictoriaMetrics 支持额外随机 label，用于压力或路由实验；其他 backend 保持稳定 label 集合。
         let extra_labels = if client.is_selfhosted_vm_client() {
             extra_labels_with_random_label.clone()
         } else {
             extra_labels.clone()
         };
+        // 每个 backend 写入最多等待固定时长。单个 backend 超时或失败只影响该 backend，
+        // 只有所有 backend 都失败时才向客户端返回整体 ingest 失败。
         let result = tokio::time::timeout(
             Duration::from_secs(MAX_METRICS_POST_WAIT_DURATION_SECS),
             client.post_prometheus_metrics(
@@ -171,6 +174,7 @@ pub async fn handle_metrics_ingest(
     });
 
     #[allow(clippy::unnecessary_fold)]
+    // 至少一个 backend 成功即认为本次 ingest 接收成功；失败 backend 的该批数据不会在这里重试。
     if futures::future::join_all(post_futures)
         .await
         .iter()
@@ -197,9 +201,8 @@ fn claims_to_extra_labels(claims: &Claims, common_name: Option<&String>) -> Vec<
             claims.peer_id.to_hex_literal()
         )
     } else {
-        // for community nodes we cannot determine which pod name they run in (or whether they run in k8s at all),
-        // so we use the peer id as an approximation/replacement for pod_name
-        // This works well with our existing grafana dashboards
+        // community 节点通常无法确定其实际 pod name，甚至不一定运行在 k8s 中；
+        // 这里用 peer id 作为 kubernetes_pod_name 的近似值，以兼容既有 Grafana dashboard。
         format!(
             "kubernetes_pod_name=peer_id:{}",
             claims.peer_id.to_hex_literal()

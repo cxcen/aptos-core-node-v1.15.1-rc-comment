@@ -10,18 +10,19 @@ macro_rules! dealt_pub_key_impl {
         use aptos_crypto_derive::{DeserializeKey, SerializeKey};
         use blstrs::$GTProjective;
 
-        /// The size of a serialized *dealt public key*.
+        /// 序列化 *dealt public key* 的字节长度。
         pub(crate) const DEALT_PK_NUM_BYTES: usize = $GT_PROJ_NUM_BYTES;
 
-        /// The *dealt public key* associated with the secret key that was dealt via the PVSS transcript.
+        /// 与 PVSS transcript 中 dealt secret key 关联的 *dealt public key*。
+        /// 它是公开验证材料，仍需由调用方绑定到正确的 transcript、dealer/session 和 public parameters。
         #[derive(DeserializeKey, Clone, Debug, SerializeKey, PartialEq, Eq)]
         pub struct DealtPubKey {
-            /// A group element $g_1^a \in G$, where $G$ is $G_1$, $G_2$ or $G_T$
+            /// group element $g_1^a \in G$，其中 $G$ 可以是 $G_1$、$G_2$ 或 $G_T$。
             g_a: $GTProjective,
         }
 
         //
-        // DealtPublicKey
+        // `DealtPublicKey`。
         //
 
         impl DealtPubKey {

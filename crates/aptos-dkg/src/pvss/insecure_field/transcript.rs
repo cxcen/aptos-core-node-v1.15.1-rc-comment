@@ -28,9 +28,10 @@ use std::ops::Mul;
 #[allow(non_snake_case)]
 pub struct Transcript {
     dealers: Vec<Player>,
-    /// Public key shares from 0 to n-1, public key is in V[n]
+    /// public key shares 位于 `0..n-1`，完整 public key 位于 `V[n]`。
+    /// 这是 field-only 测试结构，不提供真实 PVSS 加密安全性。
     V: Vec<G2Projective>,
-    /// Secret key shares
+    /// secret key shares，直接以 scalar 保存，仅用于测试。
     C: Vec<Scalar>,
 }
 

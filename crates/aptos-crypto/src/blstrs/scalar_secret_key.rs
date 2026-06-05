@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Implements unweighted threshold secret reconstruction for BLSTRS scalars.
+//! 为 BLSTRS 标量实现非加权 threshold secret reconstruction。
 
 use crate::{
     arkworks::shamir::{Reconstructable, ShamirShare},
@@ -33,7 +33,7 @@ impl Reconstructable<ThresholdConfigBlstrs> for Scalar {
             .map(|(_, share)| *share)
             .collect::<Vec<Scalar>>();
 
-        // TODO should this return a
+        // TODO: 这里是否应该返回错误而不是断言？
         assert_eq!(lagr.len(), shares.len());
 
         Ok(shares

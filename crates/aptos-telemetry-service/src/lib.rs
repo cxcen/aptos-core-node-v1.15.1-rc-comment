@@ -68,7 +68,7 @@ pub struct AptosTelemetryServiceArgs {
 
 impl AptosTelemetryServiceArgs {
     pub async fn run(self) {
-        // Load the config file
+        // 读取 YAML 配置文件；字段校验由 TelemetryServiceConfig 的反序列化和 validate 完成。
         let config =
             TelemetryServiceConfig::load(self.config_path.clone()).unwrap_or_else(|error| {
                 panic!(
@@ -85,7 +85,7 @@ impl AptosTelemetryServiceArgs {
         )
         .expect("unable to form x25519::Private key from environment variable SERVER_PRIVATE_KEY");
 
-        // BigQuery is optional - skip if GOOGLE_APPLICATION_CREDENTIALS not set or invalid
+        // BigQuery 是可选依赖；GOOGLE_APPLICATION_CREDENTIALS 缺失或无效时禁用相关写入。
         let bigquery_client: Option<BigQueryClient> =
             match env::var("GOOGLE_APPLICATION_CREDENTIALS") {
                 Ok(creds_path) if !creds_path.is_empty() && creds_path != "/dev/null" => {
@@ -109,7 +109,7 @@ impl AptosTelemetryServiceArgs {
                 },
             };
 
-        // BigQuery table client for standard custom events (requires both BigQuery client and custom_event_config)
+        // 标准 custom event 的 BigQuery table client 需要 BigQuery client 和 custom_event_config 同时存在。
         let bigquery_table_client = bigquery_client
             .as_ref()
             .zip(config.custom_event_config.as_ref())
@@ -122,7 +122,7 @@ impl AptosTelemetryServiceArgs {
                 )
             });
 
-        // Standard metrics clients (optional - not needed for custom-contract-only mode)
+        // 标准节点 metrics clients 可选；custom-contract-only 部署不需要它们。
         let (metrics_clients, telemetry_metrics_client) = if let Some(metrics_config) =
             config.metrics_endpoints_config.clone()
         {
@@ -138,7 +138,7 @@ impl AptosTelemetryServiceArgs {
             (None, None)
         };
 
-        // Standard log ingest clients (optional - not needed for custom-contract-only mode)
+        // 标准节点 log ingest clients 可选；custom-contract-only 部署不需要它们。
         let log_ingest_clients = config.humio_ingest_config.clone().map(|cfg| {
             let clients: LogIngestClients = cfg.into();
             clients
@@ -147,12 +147,12 @@ impl AptosTelemetryServiceArgs {
             info!("Standard log ingestion not configured - standard node log ingestion disabled");
         }
 
-        // Setup custom contract clients from new config format
+        // 根据 custom_contract_configs 构建每个 contract 的鉴权状态和 sinks。
         let custom_contract_clients = if !config.custom_contract_configs.is_empty() {
             let mut instances = HashMap::new();
 
             for cc_config in &config.custom_contract_configs {
-                // Validate that the contract name is unique
+                // contract name 是路由和 JWT 防串用的隔离键，必须唯一。
                 if instances.contains_key(&cc_config.name) {
                     panic!(
                         "Duplicate custom contract name '{}' found in configuration. \
@@ -161,10 +161,10 @@ impl AptosTelemetryServiceArgs {
                     );
                 }
 
-                // Validate the configuration (panics if invalid)
+                // 配置无效时直接启动失败，避免服务以不明确的信任边界运行。
                 cc_config.validate();
 
-                // Merge metrics clients from both metrics_sink and metrics_sinks
+                // 合并 metrics_sink 和 metrics_sinks，兼容单 sink 和多 sink 配置。
                 let metrics_clients = cc_config.make_metrics_clients();
                 let untrusted_metrics_clients = cc_config.make_untrusted_metrics_clients();
 
@@ -185,7 +185,7 @@ impl AptosTelemetryServiceArgs {
                     })
                 });
 
-                // Log the contract mode
+                // 记录 contract 信任模式，便于启动日志确认是否进入 open/untrusted 模式。
                 if cc_config.on_chain_auth.is_none() {
                     info!(
                         "Custom contract '{}' in open telemetry mode (no on_chain_auth, all nodes treated as unknown)",
@@ -230,11 +230,11 @@ impl AptosTelemetryServiceArgs {
         let peer_locations = Arc::new(aptos_infallible::RwLock::new(HashMap::new()));
         let public_fullnodes = config.pfn_allowlist.clone();
 
-        // Build per-contract rate limiters for contracts that have untrusted rate limits configured
+        // 为配置了 untrusted rate limit 的 contract 创建 per-contract limiter。
         let contract_metrics_rate_limiters = Arc::new(ContractRateLimiters::new());
         let contract_logs_rate_limiters = Arc::new(ContractRateLimiters::new());
         for cc_config in &config.custom_contract_configs {
-            // Use blocking to add limiters since we're in async context
+            // 这里在 async 初始化流程中同步等待 limiter 注册完成，避免请求先于 limiter 状态到达。
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
                     if let Some(ref rate_limit) = cc_config.untrusted_metrics_rate_limit {
@@ -282,7 +282,7 @@ impl AptosTelemetryServiceArgs {
             contract_logs_rate_limiters,
         );
 
-        // Only start PeerSetCacheUpdater if there are chains to update
+        // 只有配置了 trusted_full_node_addresses 时才启动 validator/VFN peer set 刷新。
         if !config.trusted_full_node_addresses.is_empty() {
             PeerSetCacheUpdater::new(
                 validators,
@@ -295,7 +295,7 @@ impl AptosTelemetryServiceArgs {
             info!("No trusted_full_node_addresses configured - validator cache updates disabled");
         }
 
-        // PeerLocationUpdater requires BigQuery - only start if available
+        // PeerLocationUpdater 依赖 BigQuery，缺失时禁用地理位置 label 刷新。
         if let Some(bq_client) = bigquery_client.as_ref() {
             if let Err(err) =
                 PeerLocationUpdater::new(bq_client.clone(), peer_locations.clone()).run()
@@ -306,15 +306,15 @@ impl AptosTelemetryServiceArgs {
             info!("PeerLocationUpdater disabled - BigQuery client not available");
         }
 
-        // PrometheusExporter exports service metrics - only start if telemetry metrics endpoint configured
+        // PrometheusExporter 只导出 telemetry service 自身指标；缺少 endpoint 时不启动。
         if let Some(telemetry_client) = telemetry_metrics_client {
             PrometheusExporter::new(telemetry_client).run();
         } else {
             info!("PrometheusExporter disabled - no telemetry service metrics endpoint configured");
         }
 
-        // Start AllowlistCacheUpdater for custom contracts (like PeerSetCacheUpdater)
-        // This keeps the allowlist cache fresh in the background
+        // 为 custom contracts 启动 AllowlistCacheUpdater。它在后台刷新链上 allowlist，
+        // 前台 auth 请求只读取本地 cache。
         if !config.custom_contract_configs.is_empty() {
             info!(
                 "Starting AllowlistCacheUpdater for {} custom contracts (interval: {}s)",
@@ -351,31 +351,30 @@ impl AptosTelemetryServiceArgs {
     }
 }
 
-/// Per-metric endpoint configuration.
+/// 单组 metrics endpoint 配置。
 ///
-/// Supports multiple named endpoints (e.g., for failover or multi-region) and
-/// configurable backend type. Authentication can be bearer tokens OR basic auth.
+/// 支持多个具名 endpoint，可用于 failover 或 multi-region 写入；backend type 可选，
+/// 认证可以是 bearer token、basic auth 或 none。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsEndpoint {
-    /// Map of endpoint name to URL (e.g., {"default": "http://vm:8428/..."})
+    /// endpoint name 到 URL 的映射，例如 {"default": "http://vm:8428/..."}。
     endpoint_urls: HashMap<String, Url>,
 
-    /// Authentication type (bearer, basic, or none). Defaults to bearer.
+    /// 认证类型：bearer、basic 或 none；默认 bearer。
     #[serde(default)]
     auth_type: SinkAuthType,
 
-    /// Environment variable containing JSON map of endpoint names to bearer tokens.
-    /// Used when auth_type is "bearer" (default).
+    /// 保存 endpoint name 到 bearer token JSON map 的环境变量名。
+    /// auth_type 为 "bearer" 时使用，保持默认兼容性。
     keys_env_var: String,
 
-    /// Environment variable containing JSON map of endpoint names to basic auth creds.
-    /// Format: {"endpoint_name": "username:password", ...}
-    /// Used when auth_type is "basic".
+    /// 保存 endpoint name 到 basic auth credentials JSON map 的环境变量名。
+    /// 格式：{"endpoint_name": "username:password", ...}；auth_type 为 "basic" 时使用。
     #[serde(default)]
     basic_auth_env_var: Option<String>,
 
-    /// Backend type (victoria_metrics or prometheus_remote_write). Defaults to victoria_metrics.
+    /// backend 类型：victoria_metrics 或 prometheus_remote_write；默认 victoria_metrics。
     #[serde(default)]
     backend_type: MetricsBackendType,
 }
@@ -415,7 +414,7 @@ impl MetricsEndpoint {
             .collect()
     }
 
-    /// Get auth token for a specific endpoint based on auth_type
+    /// 根据 auth_type 读取指定 endpoint 的认证信息。
     fn get_auth_token(&self, endpoint_name: &str) -> victoria_metrics::AuthToken {
         match self.auth_type {
             SinkAuthType::Bearer => {
@@ -468,19 +467,19 @@ impl MetricsEndpoint {
     }
 }
 
-/// Metrics endpoints configuration for different data sources (node telemetry only).
+/// 不同数据源的 metrics endpoint 配置，仅用于节点 telemetry。
 ///
-/// Supports multiple backends (victoria_metrics, prometheus) via `backend_type` field in each endpoint.
+/// 每个 endpoint 可通过 `backend_type` 选择 victoria_metrics 或 prometheus_remote_write。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsEndpointsConfig {
-    /// Endpoint for telemetry service's own metrics (self-monitoring)
+    /// telemetry service 自身 metrics 的 endpoint，用于 self-monitoring。
     pub telemetry_service_metrics: MetricsEndpoint,
 
-    /// Endpoint for metrics from known/trusted nodes (validators, whitelisted)
+    /// known/trusted 节点（validator、allowlisted 节点）metrics endpoint。
     pub ingest_metrics: MetricsEndpoint,
 
-    /// Endpoint for metrics from unknown/untrusted nodes
+    /// unknown/untrusted 节点 metrics endpoint。
     pub untrusted_ingest_metrics: MetricsEndpoint,
 }
 
@@ -495,7 +494,7 @@ impl MetricsEndpointsConfig {
     }
 }
 
-/// Log backend type
+/// 日志 backend 类型。
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum LogBackendType {
@@ -504,126 +503,123 @@ pub enum LogBackendType {
     Loki,
 }
 
-/// Metrics backend type
+/// metrics backend 类型。
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MetricsBackendType {
-    /// VictoriaMetrics - uses text format via /api/v1/import/prometheus (default)
+    /// VictoriaMetrics，通过 /api/v1/import/prometheus 接收 text format（默认）。
     #[default]
     VictoriaMetrics,
-    /// Prometheus Remote Write - uses protobuf+snappy via /api/v1/write
+    /// Prometheus Remote Write，通过 /api/v1/write 接收 protobuf+snappy。
     PrometheusRemoteWrite,
 }
 
-/// Authentication type for sink endpoints
+/// sink endpoint 认证类型。
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SinkAuthType {
-    /// Bearer token authentication (default)
+    /// Bearer token 认证（默认）。
     #[default]
     Bearer,
-    /// Basic authentication (username:password)
+    /// Basic authentication，格式为 username:password。
     Basic,
-    /// No authentication
+    /// 不使用认证。
     None,
 }
 
-/// Authentication method for on-chain verification
+/// 链上 allowlist 校验方法。
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum OnChainAuthMethod {
-    /// Use get_account_resource API (legacy)
+    /// 使用 get_account_resource API，主要用于旧配置。
     Resource,
-    /// Use view function API (recommended)
+    /// 使用 view function API，推荐用于新配置。
     #[default]
     ViewFunction,
 }
 
-/// Default node type name for custom contract auth
+/// custom contract auth 默认 node type name。
 fn default_node_type_name() -> String {
     "custom".to_string()
 }
 
-/// Configuration for on-chain contract-based authentication
+/// 基于链上 contract 的鉴权配置。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OnChainAuthConfig {
-    /// Chain ID where the contract is deployed.
-    /// Used for cache keying and pre-warming at startup.
-    /// If not specified, defaults to 1 (mainnet).
+    /// contract 部署所在 Chain ID。
+    /// 用于 cache key 和启动预热；未指定时默认 1（mainnet）。
     #[serde(default = "default_chain_id")]
     pub chain_id: u8,
 
-    /// Authentication method (resource or view_function)
+    /// 鉴权方法：resource 或 view_function。
     #[serde(default)]
     pub method: OnChainAuthMethod,
 
-    /// For ViewFunction method: full function path (e.g., "0x123::module::get_members")
-    /// For Resource method: full resource path (e.g., "0x123::module::ResourceName")
-    /// Can use environment variable substitution with ${ENV_VAR} syntax
+    /// ViewFunction 方法下是完整 function path，例如 "0x123::module::get_members"。
+    /// Resource 方法下是完整 resource path，例如 "0x123::module::ResourceName"。
+    /// 支持 ${ENV_VAR} 语法做环境变量替换。
     pub resource_path: String,
 
-    /// Arguments to pass to the view function (only used with ViewFunction method)
-    /// Each argument is a string that will be passed as-is to the view function
-    /// Can use environment variable substitution with ${ENV_VAR} syntax
-    /// Example: ["0x1234...", "100"]
+    /// 传给 view function 的参数，仅 ViewFunction 方法使用。
+    /// 每个参数按字符串原样传入，并支持 ${ENV_VAR} 替换。
+    /// 示例：["0x1234...", "100"]。
     #[serde(default)]
     pub view_function_args: Vec<String>,
 
-    /// JSON path to the list of addresses in the response/resource
-    /// Examples: "providers", "members", "data.allowlist", "[0].address"
+    /// response/resource 中 address 列表所在的 JSON path。
+    /// 示例："providers"、"members"、"data.allowlist"、"[0].address"。
     pub address_list_field: String,
 
-    /// Optional: chain-specific REST API URL
-    /// If not provided, uses default URLs or APTOS_REST_URL_CHAIN_<id> env var
+    /// 可选的链专属 REST API URL。
+    /// 未提供时使用默认 URL 或 APTOS_REST_URL_CHAIN_<id> 环境变量。
     #[serde(default)]
     pub rest_api_url: Option<Url>,
 
-    /// Custom node type name for authenticated clients
-    /// Examples: "ShelbyStorageProvider", "CustomStorageNode", "DataProvider"
-    /// Defaults to "custom" if not specified
+    /// 鉴权成功客户端使用的自定义 node type name。
+    /// 示例："ShelbyStorageProvider"、"CustomStorageNode"、"DataProvider"。
+    /// 未指定时默认 "custom"。
     #[serde(default = "default_node_type_name")]
     pub node_type_name: String,
 }
 
-/// Default chain ID (mainnet)
+/// 默认 Chain ID（mainnet）。
 fn default_chain_id() -> u8 {
     1
 }
 
-/// Metrics sink configuration for custom contracts.
+/// custom contract metrics sink 配置。
 ///
-/// Supports multiple endpoints with a shared backend type.
-/// Authentication can be configured via bearer tokens OR basic auth.
+/// 同一个 MetricsSinkConfig 中的多个 endpoint 共享 backend_type。
+/// 认证可配置为 bearer token、basic auth 或 none。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsSinkConfig {
-    /// Map of sink name to endpoint URL
+    /// sink name 到 endpoint URL 的映射。
     #[serde(alias = "endpoints")]
     pub endpoint_urls: HashMap<String, String>,
 
-    /// Authentication type (bearer, basic, or none). Defaults to bearer.
+    /// 认证类型：bearer、basic 或 none；默认 bearer。
     #[serde(default)]
     pub auth_type: SinkAuthType,
 
-    /// Environment variable containing JSON map of sink names to bearer tokens.
-    /// Used when auth_type is "bearer" (default).
+    /// 保存 sink name 到 bearer token JSON map 的环境变量名。
+    /// auth_type 为 "bearer" 时使用。
     #[serde(default, alias = "keys_env")]
     pub keys_env_var: Option<String>,
 
-    /// Environment variable containing JSON map of sink names to basic auth credentials.
-    /// Format: {"sink_name": "username:password", ...}
-    /// Used when auth_type is "basic".
+    /// 保存 sink name 到 basic auth credentials JSON map 的环境变量名。
+    /// 格式：{"sink_name": "username:password", ...}；auth_type 为 "basic" 时使用。
     #[serde(default)]
     pub basic_auth_env_var: Option<String>,
 
-    /// Backend type (victoria_metrics or prometheus_remote_write). Defaults to victoria_metrics.
+    /// backend 类型：victoria_metrics 或 prometheus_remote_write；默认 victoria_metrics。
     #[serde(default)]
     pub backend_type: MetricsBackendType,
 }
 
 impl MetricsSinkConfig {
-    /// Convert to MetricsIngestClient instances
+    /// 转换成 MetricsIngestClient 实例集合。
     pub fn make_clients(&self) -> HashMap<String, MetricsIngestClient> {
         self.endpoint_urls
             .iter()
@@ -647,7 +643,7 @@ impl MetricsSinkConfig {
             .collect()
     }
 
-    /// Get auth token for a specific sink based on auth_type
+    /// 根据 auth_type 获取指定 sink 的认证信息。
     fn get_auth_token(&self, sink_name: &str) -> victoria_metrics::AuthToken {
         match self.auth_type {
             SinkAuthType::Bearer => {
@@ -659,7 +655,7 @@ impl MetricsSinkConfig {
                     .unwrap_or_default();
                 keys.get(sink_name)
                     .map(|k| victoria_metrics::AuthToken::Bearer(k.clone()))
-                    // Fall back to None to avoid sending malformed auth headers
+                    // 缺失 secret 时降级为 None，避免发送格式错误的 Authorization header。
                     .unwrap_or(victoria_metrics::AuthToken::None)
             },
             SinkAuthType::Basic => {
@@ -682,7 +678,7 @@ impl MetricsSinkConfig {
                             None
                         }
                     })
-                    // Fall back to None to avoid sending malformed auth headers
+                    // 缺失或格式错误时降级为 None，避免发送格式错误的 Authorization header。
                     .unwrap_or(victoria_metrics::AuthToken::None)
             },
             SinkAuthType::None => victoria_metrics::AuthToken::None,
@@ -690,39 +686,37 @@ impl MetricsSinkConfig {
     }
 }
 
-/// Log sink configuration for custom contracts.
+/// custom contract log sink 配置。
 ///
-/// Mirrors `MetricsSinkConfig` for consistency. Supports single endpoint.
-/// Authentication can be configured via bearer tokens OR basic auth.
+/// 为保持配置一致性与 MetricsSinkConfig 对齐，但日志目前只支持单 endpoint。
+/// 认证可配置为 bearer token、basic auth 或 none。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogSinkConfig {
-    /// Endpoint URL for log ingestion
+    /// log ingestion endpoint URL。
     #[serde(alias = "endpoint")]
     pub endpoint_url: String,
 
-    /// Authentication type (bearer, basic, or none). Defaults to bearer.
+    /// 认证类型：bearer、basic 或 none；默认 bearer。
     #[serde(default)]
     pub auth_type: SinkAuthType,
 
-    /// Environment variable containing the bearer token.
-    /// Used when auth_type is "bearer" (default).
+    /// 保存 bearer token 的环境变量名；auth_type 为 "bearer" 时使用。
     #[serde(default, alias = "key_env")]
     pub key_env_var: Option<String>,
 
-    /// Environment variable containing basic auth credentials.
-    /// Format: "username:password"
-    /// Used when auth_type is "basic".
+    /// 保存 basic auth credentials 的环境变量名。
+    /// 格式："username:password"；auth_type 为 "basic" 时使用。
     #[serde(default)]
     pub basic_auth_env_var: Option<String>,
 
-    /// Backend type (humio or loki). Defaults to humio.
+    /// backend 类型：humio 或 loki；默认 humio。
     #[serde(default)]
     pub backend_type: LogBackendType,
 }
 
 impl LogSinkConfig {
-    /// Convert to LogIngestClient
+    /// 转换成 LogIngestClient。
     pub fn make_client(&self) -> context::LogIngestClient {
         use crate::clients::{humio, loki};
 
@@ -740,7 +734,7 @@ impl LogSinkConfig {
         }
     }
 
-    /// Get Humio auth configuration based on auth_type
+    /// 根据 auth_type 构造 Humio 认证配置。
     fn get_humio_auth(&self) -> humio::HumioAuth {
         use crate::clients::humio;
 
@@ -770,7 +764,7 @@ impl LogSinkConfig {
         }
     }
 
-    /// Get Loki auth configuration based on auth_type
+    /// 根据 auth_type 构造 Loki 认证配置。
     fn get_loki_auth(&self) -> loki::LokiAuth {
         use crate::clients::loki;
 
@@ -796,145 +790,136 @@ impl LogSinkConfig {
     }
 }
 
-/// Custom contract configuration - consolidates auth and all data sinks.
+/// custom contract 配置，集中描述鉴权和所有数据 sinks。
 ///
-/// All sink configs follow a consistent pattern:
-/// - `metrics_sink`: Single MetricsSinkConfig (backwards compatible)
-/// - `metrics_sinks`: Array of MetricsSinkConfig (for multiple backend types)
-/// - `logs_sink`: Uses `LogSinkConfig` (single-endpoint, backend_type)
-/// - `events_sink`: Uses `CustomEventConfig` (BigQuery)
+/// sink 配置遵循统一模式：
+/// - `metrics_sink`：单个 MetricsSinkConfig，用于向后兼容；
+/// - `metrics_sinks`：MetricsSinkConfig 数组，用于多个 backend type；
+/// - `logs_sink`：LogSinkConfig，单 endpoint 且可选 backend_type；
+/// - `events_sink`：CustomEventConfig，写入 BigQuery。
 ///
-/// For multiple metrics sinks with different backend types (e.g., victoria_metrics AND
-/// prometheus_remote_write), use the `metrics_sinks` array field. Both `metrics_sink`
-/// and `metrics_sinks` can be used together - they will be merged.
+/// 多个不同 backend type 的 metrics sinks（例如同时使用 victoria_metrics 和
+/// prometheus_remote_write）应放在 `metrics_sinks` 数组中。`metrics_sink` 和
+/// `metrics_sinks` 可同时使用，最终会合并。
 ///
-/// ## Open Telemetry Mode (no on_chain_auth)
+/// ## Open Telemetry Mode（无 on_chain_auth）
 ///
-/// When `on_chain_auth` is omitted, `allow_unknown_nodes` MUST be `true`.
-/// In this mode, ALL nodes are treated as unknown/untrusted. Signature verification
-/// is still required (nodes must prove address ownership), but no on-chain allowlist
-/// check is performed. This is useful for collecting telemetry from community nodes
-/// without requiring an on-chain registry.
+/// 省略 `on_chain_auth` 时，`allow_unknown_nodes` 必须为 true。
+/// 在该模式下，所有节点都视为 unknown/untrusted。签名验证仍然必需，节点必须证明
+/// address 所有权，但不会进行链上 allowlist 校验。该模式适合无链上 registry 的社区节点采集。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomContractConfig {
-    /// Unique identifier for this custom contract configuration.
-    /// Used in routing and logging.
+    /// 该 custom contract 配置的唯一标识，用于路由、日志和 JWT contract_name。
     pub name: String,
 
-    /// On-chain authentication configuration (optional).
-    /// When provided, nodes are verified against an on-chain allowlist.
-    /// When omitted, `allow_unknown_nodes` MUST be true and all nodes are treated as unknown.
+    /// 可选的链上鉴权配置。
+    /// 提供时节点需要通过链上 allowlist；省略时 `allow_unknown_nodes` 必须为 true，
+    /// 且所有节点都视为 unknown。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_chain_auth: Option<OnChainAuthConfig>,
 
-    /// Static allowlist - addresses here are treated as "trusted" without on-chain verification.
-    /// Maps chain_id -> set of addresses. Useful for RPCs where you know the operators
-    /// but don't want on-chain overhead.
+    /// 静态 allowlist，命中的 address 无需链上校验即可视为 trusted。
+    /// 映射为 chain_id -> address set，适合已知 operator 但不希望引入链上读取开销的场景。
     ///
-    /// Trust determination priority:
-    /// 1. On-chain allowlist (if `on_chain_auth` configured) → trusted
-    /// 2. Static allowlist → trusted
-    /// 3. `allow_unknown_nodes: true` → untrusted
-    /// 4. Otherwise → rejected
+    /// trust 判定优先级：
+    /// 1. 链上 allowlist（配置 `on_chain_auth` 时）→ trusted；
+    /// 2. static allowlist → trusted；
+    /// 3. `allow_unknown_nodes: true` → untrusted；
+    /// 4. 其他情况 → rejected。
     ///
-    /// This allows you to grant "trusted" status to known addresses via config,
-    /// routing their telemetry to trusted sinks without on-chain verification.
+    /// 这允许通过配置授予 known address trusted 状态，使其 telemetry 进入 trusted sinks。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub static_allowlist: HashMap<ChainId, HashSet<PeerId>>,
 
-    /// Custom node type name for labeling telemetry from this contract.
-    /// Used in metrics labels as `node_type={node_type_name}`.
-    /// If not specified, falls back to `on_chain_auth.node_type_name` (if on_chain_auth is configured),
-    /// otherwise defaults to "custom".
+    /// 该 contract telemetry 使用的自定义 node type name。
+    /// metrics label 中使用 `node_type={node_type_name}`。
+    /// 未指定时优先使用 `on_chain_auth.node_type_name`，否则默认 "custom"。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_type_name: Option<String>,
 
-    /// Allow unknown/untrusted nodes to authenticate via this custom contract endpoint.
-    /// When true, nodes that are NOT in the on-chain allowlist can still get a JWT token
-    /// (with NodeType::CustomUnknown) and send telemetry. Their data is routed to
-    /// `untrusted_metrics_sinks` and `untrusted_logs_sink` instead of the trusted sinks.
-    /// This enables custom labeling/attribution for community nodes.
-    /// Default: false (only allowlisted nodes can authenticate)
+    /// 是否允许 unknown/untrusted 节点通过该 custom contract endpoint 鉴权。
+    /// 为 true 时，不在链上 allowlist 的节点仍可获得 NodeType::CustomUnknown JWT 并发送 telemetry。
+    /// 数据会优先路由到 `untrusted_metrics_sinks` 和 `untrusted_logs_sink`。
+    /// 默认 false，即只允许 allowlisted 节点鉴权。
     #[serde(default)]
     pub allow_unknown_nodes: bool,
 
-    /// Single metrics sink for this custom contract (optional, backwards compatible).
-    /// Use `metrics_sinks` (array) if you need multiple sinks with different backend types.
+    /// 单个 metrics sink，可选且用于向后兼容。
+    /// 需要多个不同 backend type 时使用 `metrics_sinks` 数组。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_sink: Option<MetricsSinkConfig>,
 
-    /// Multiple metrics sinks for this custom contract (optional).
-    /// Use this when you need different backend types (e.g., victoria_metrics AND prometheus_remote_write).
-    /// Can be used alongside `metrics_sink` - all sinks will be merged.
+    /// 多个 metrics sinks，可选。
+    /// 需要不同 backend type（例如 victoria_metrics 和 prometheus_remote_write）时使用。
+    /// 可与 `metrics_sink` 同时配置，最终合并。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_sinks: Option<Vec<MetricsSinkConfig>>,
 
-    /// Log sink for this custom contract (optional).
-    /// Supports single endpoint with selectable backend (humio or loki).
+    /// 该 custom contract 的 log sink，可选。
+    /// 支持单 endpoint，并可选择 humio 或 loki backend。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs_sink: Option<LogSinkConfig>,
 
-    /// BigQuery events sink for this custom contract (optional).
+    /// 该 custom contract 的 BigQuery events sink，可选。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events_sink: Option<CustomEventConfig>,
 
     // ========================================================================
-    // Untrusted/Unknown Node Sinks (only used when allow_unknown_nodes: true)
+    // Untrusted/Unknown 节点 sinks，仅 allow_unknown_nodes: true 时使用。
     // ========================================================================
-    /// Metrics sinks for unknown/untrusted nodes (optional).
-    /// Used when `allow_unknown_nodes: true` and the authenticating node is NOT in the allowlist.
-    /// If not specified, unknown nodes will use the regular `metrics_sinks`.
+    /// unknown/untrusted 节点 metrics sinks，可选。
+    /// 当 `allow_unknown_nodes: true` 且节点未命中 allowlist 时使用。
+    /// 未指定时 unknown 节点会 fallback 到常规 `metrics_sinks`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted_metrics_sinks: Option<Vec<MetricsSinkConfig>>,
 
-    /// Log sink for unknown/untrusted nodes (optional).
-    /// Used when `allow_unknown_nodes: true` and the authenticating node is NOT in the allowlist.
-    /// If not specified, unknown nodes will use the regular `logs_sink`.
+    /// unknown/untrusted 节点 log sink，可选。
+    /// 当 `allow_unknown_nodes: true` 且节点未命中 allowlist 时使用。
+    /// 未指定时 unknown 节点会 fallback 到常规 `logs_sink`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted_logs_sink: Option<LogSinkConfig>,
 
-    /// Rate limit configuration for untrusted nodes' metrics ingestion (optional).
-    /// When specified, overrides the global `unknown_metrics_rate_limit` for this contract.
-    /// Only applies to nodes that fail allowlist verification (is_trusted: false).
+    /// untrusted 节点 metrics ingest 的 per-contract rate limit，可选。
+    /// 指定后会覆盖该 contract 的全局 `unknown_metrics_rate_limit` fallback。
+    /// 只作用于 allowlist 校验未通过的节点（is_trusted: false）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted_metrics_rate_limit: Option<UnknownTelemetryRateLimitConfig>,
 
-    /// Rate limit configuration for untrusted nodes' logs ingestion (optional).
-    /// When specified, overrides the global `unknown_logs_rate_limit` for this contract.
-    /// Only applies to nodes that fail allowlist verification (is_trusted: false).
+    /// untrusted 节点 logs ingest 的 per-contract rate limit，可选。
+    /// 指定后会覆盖该 contract 的全局 `unknown_logs_rate_limit` fallback。
+    /// 只作用于 allowlist 校验未通过的节点（is_trusted: false）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted_logs_rate_limit: Option<UnknownTelemetryRateLimitConfig>,
 
     // ========================================================================
-    // Per-Peer Configuration (optional, for fine-grained control)
+    // Per-peer 配置，可选，用于细粒度标签和阻断。
     // ========================================================================
-    /// Per-peer identity mapping for metrics labeling (optional).
-    /// Maps chain_id -> peer_id -> identity/common name.
-    /// Used to add `kubernetes_pod_name=peer_id:{identity}//{peer_id}` labels to metrics,
-    /// matching the standard telemetry labeling behavior.
-    /// If not specified, metrics will use `kubernetes_pod_name=peer_id:{peer_id}`.
+    /// per-peer identity 映射，可选，用于 metrics label。
+    /// 映射为 chain_id -> peer_id -> identity/common name。
+    /// 用来添加 `kubernetes_pod_name=peer_id:{identity}//{peer_id}`，
+    /// 与标准 telemetry label 行为保持一致。未指定时使用 `kubernetes_pod_name=peer_id:{peer_id}`。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub peer_identities: HashMap<ChainId, HashMap<PeerId, String>>,
 
-    /// Optional set of peer IDs to block from this contract's telemetry ingestion.
-    /// Blocked peers will receive a 403 Forbidden response.
-    /// Applies to metrics, logs, and events endpoints for this contract.
+    /// 该 contract 禁止 ingest 的 peer IDs，可选。
+    /// 命中的 peer 会收到 403 Forbidden；作用于该 contract 的 metrics、logs 和 events endpoints。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blacklist_peers: Option<HashSet<PeerId>>,
 
-    /// Extra labels to attach to all telemetry from this contract.
-    /// Maps label name to label value (e.g., chain_name: "testnet").
-    /// These are appended to metrics extra_labels, log tags, and BigQuery event params.
+    /// 附加到该 contract 所有 telemetry 的额外 labels。
+    /// 映射为 label name 到 label value，例如 chain_name: "testnet"。
+    /// 会追加到 metrics extra_labels、log tags 和 BigQuery event params。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub extra_labels: HashMap<String, String>,
 }
 
 impl CustomContractConfig {
-    /// Validate the configuration.
-    /// Panics if the configuration is invalid.
+    /// 校验 custom contract 配置。
+    ///
+    /// 配置无效时 panic，使服务启动失败，避免以错误信任边界接收 telemetry。
     pub fn validate(&self) {
-        // If neither on_chain_auth nor static_allowlist is configured, allow_unknown_nodes MUST be true
+        // 同时缺少 on_chain_auth 和 static_allowlist 时，必须显式允许 unknown 节点。
         let has_on_chain = self.on_chain_auth.is_some();
         let has_static = !self.static_allowlist.is_empty();
         if !has_on_chain && !has_static && !self.allow_unknown_nodes {
@@ -947,7 +932,7 @@ impl CustomContractConfig {
         }
     }
 
-    /// Check if an address is in the static allowlist for a given chain.
+    /// 检查 address 是否在指定 chain 的 static allowlist 中。
     pub fn is_in_static_allowlist(&self, chain_id: &ChainId, address: &PeerId) -> bool {
         self.static_allowlist
             .get(chain_id)
@@ -955,8 +940,9 @@ impl CustomContractConfig {
             .unwrap_or(false)
     }
 
-    /// Get the effective node type name for this contract.
-    /// Priority: 1) explicit node_type_name, 2) on_chain_auth.node_type_name, 3) "custom"
+    /// 获取该 contract 的有效 node type name。
+    ///
+    /// 优先级：1. 显式 node_type_name；2. on_chain_auth.node_type_name；3. "custom"。
     pub fn effective_node_type_name(&self) -> String {
         self.node_type_name
             .clone()
@@ -968,18 +954,18 @@ impl CustomContractConfig {
             .unwrap_or_else(|| "custom".to_string())
     }
 
-    /// Get all metrics clients from both `metrics_sink` and `metrics_sinks` fields.
-    /// This allows backwards compatibility with single sink configs while supporting
-    /// multiple sinks with different backend types.
+    /// 从 `metrics_sink` 和 `metrics_sinks` 两个字段合并所有 metrics clients。
+    ///
+    /// 这样既兼容旧的单 sink 配置，也支持多个 backend type。
     pub fn make_metrics_clients(&self) -> HashMap<String, MetricsIngestClient> {
         let mut clients = HashMap::new();
 
-        // Add clients from singular metrics_sink (backwards compatible)
+        // 先加入单数 metrics_sink，保持向后兼容。
         if let Some(ref sink) = self.metrics_sink {
             clients.extend(sink.make_clients());
         }
 
-        // Add clients from plural metrics_sinks array
+        // 再加入 metrics_sinks 数组中的 clients。
         if let Some(ref sinks) = self.metrics_sinks {
             for sink in sinks {
                 clients.extend(sink.make_clients());
@@ -989,10 +975,11 @@ impl CustomContractConfig {
         clients
     }
 
-    /// Get metrics clients for untrusted/unknown nodes.
-    /// Falls back to regular metrics clients if no untrusted sinks are configured.
+    /// 获取 untrusted/unknown 节点使用的 metrics clients。
+    ///
+    /// 未配置 untrusted sinks 时 fallback 到常规 metrics clients。
     pub fn make_untrusted_metrics_clients(&self) -> HashMap<String, MetricsIngestClient> {
-        // If untrusted sinks are configured, use them
+        // 配置了 untrusted sinks 时优先使用它们。
         if let Some(ref sinks) = self.untrusted_metrics_sinks {
             let mut clients = HashMap::new();
             for sink in sinks {
@@ -1003,23 +990,22 @@ impl CustomContractConfig {
             }
         }
 
-        // Fall back to regular metrics clients
+        // 未配置或为空时回退到常规 metrics clients。
         self.make_metrics_clients()
     }
 }
 
 impl OnChainAuthConfig {
-    /// Resolve environment variables in a string (${ENV_VAR} syntax)
+    /// 解析字符串中的环境变量，语法为 ${ENV_VAR}。
     ///
-    /// Note: Only substitutes patterns from the original string. If an env var's
-    /// value contains ${VAR} patterns, they are NOT recursively substituted.
-    /// This prevents infinite loops from self-referential (FOO=abc${FOO}def)
-    /// or cyclical (FOO=${BAR}, BAR=${FOO}) environment variables.
+    /// 注意：只替换原始字符串中出现的 pattern。若某个环境变量的值里再次包含 ${VAR}，
+    /// 不会递归替换。这样可以避免自引用（FOO=abc${FOO}def）或循环引用
+    ///（FOO=${BAR}, BAR=${FOO}）导致无限循环。
     fn resolve_env_vars(input: &str) -> Result<String, String> {
         let mut resolved = input.to_string();
         let mut search_start = 0;
 
-        // Find and replace ${ENV_VAR} patterns, advancing past each substitution
+        // 查找并替换 ${ENV_VAR} pattern；每次替换后跳过替换值，避免递归展开。
         while let Some(rel_start) = resolved[search_start..].find("${") {
             let start = search_start + rel_start;
             if let Some(rel_end) = resolved[start..].find('}') {
@@ -1029,7 +1015,7 @@ impl OnChainAuthConfig {
                     .map_err(|_| format!("Environment variable {} not set", env_var))?;
                 let value_len = value.len();
                 resolved = format!("{}{}{}", &resolved[..start], value, &resolved[end + 1..]);
-                // Continue searching after the substituted value to avoid infinite loops
+                // 从替换值之后继续搜索，避免展开替换值内部的 ${...}。
                 search_start = start + value_len;
             } else {
                 return Err("Malformed environment variable substitution".to_string());
@@ -1039,12 +1025,12 @@ impl OnChainAuthConfig {
         Ok(resolved)
     }
 
-    /// Resolve environment variables in the resource path
+    /// 解析 resource path 中的环境变量。
     pub fn resolve_resource_path(&self) -> Result<String, String> {
         Self::resolve_env_vars(&self.resource_path)
     }
 
-    /// Resolve environment variables in view function arguments
+    /// 解析 view function arguments 中的环境变量。
     pub fn resolve_view_function_args(&self) -> Result<Vec<String>, String> {
         self.view_function_args
             .iter()
@@ -1053,31 +1039,29 @@ impl OnChainAuthConfig {
     }
 }
 
-/// Log ingestion endpoint configuration for main telemetry service.
+/// 主 telemetry service 的 log ingestion endpoint 配置。
 ///
-/// Supports bearer tokens OR basic auth, configurable via `auth_type`.
+/// 支持 bearer token、basic auth 或 none，通过 `auth_type` 选择。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogIngestEndpoint {
-    /// Endpoint URL for log ingestion
+    /// log ingestion endpoint URL。
     pub endpoint_url: Url,
 
-    /// Authentication type (bearer, basic, or none). Defaults to bearer.
+    /// 认证类型：bearer、basic 或 none；默认 bearer。
     #[serde(default)]
     pub auth_type: SinkAuthType,
 
-    /// Environment variable containing the bearer token.
-    /// Used when auth_type is "bearer" (default).
-    /// Note: Optional for Loki backend (can operate without auth)
+    /// 保存 bearer token 的环境变量名。
+    /// auth_type 为 "bearer" 时使用；Loki backend 可在无 auth 时运行。
     pub key_env_var: String,
 
-    /// Environment variable containing basic auth credentials.
-    /// Format: "username:password"
-    /// Used when auth_type is "basic".
+    /// 保存 basic auth credentials 的环境变量名。
+    /// 格式："username:password"；auth_type 为 "basic" 时使用。
     #[serde(default)]
     pub basic_auth_env_var: Option<String>,
 
-    /// Backend type (humio or loki). Defaults to humio for backward compatibility.
+    /// backend 类型：humio 或 loki；为向后兼容默认 humio。
     #[serde(default)]
     pub backend_type: LogBackendType,
 }
@@ -1113,7 +1097,7 @@ impl LogIngestEndpoint {
         }
     }
 
-    /// Get Humio auth configuration based on auth_type
+    /// 根据 auth_type 构造 Humio 认证配置。
     fn get_humio_auth(&self) -> humio::HumioAuth {
         match self.auth_type {
             SinkAuthType::Bearer | SinkAuthType::None => {
@@ -1142,7 +1126,7 @@ impl LogIngestEndpoint {
         }
     }
 
-    /// Get Loki auth configuration based on auth_type
+    /// 根据 auth_type 构造 Loki 认证配置。
     fn get_loki_auth(&self) -> loki::LokiAuth {
         match self.auth_type {
             SinkAuthType::None => loki::LokiAuth::None,
@@ -1163,20 +1147,19 @@ impl LogIngestEndpoint {
     }
 }
 
-/// Log ingest configuration for different sources.
+/// 不同来源的 log ingest 配置。
 ///
-/// Supports multiple backends (humio, loki) via `backend_type` field in each endpoint.
-/// This enables gradual migration between log backends while maintaining backward compatibility.
+/// 每个 endpoint 可通过 `backend_type` 选择 humio 或 loki，便于在保持兼容的同时迁移日志 backend。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LogIngestConfig {
-    /// Log endpoint for known/trusted nodes (validators, whitelisted nodes, etc.)
+    /// known/trusted 节点（validator、allowlisted 节点等）的 log endpoint。
     pub known_logs_endpoint: LogIngestEndpoint,
 
-    /// Log endpoint for unknown/untrusted nodes
+    /// unknown/untrusted 节点的 log endpoint。
     pub unknown_logs_endpoint: LogIngestEndpoint,
 
-    /// Optional set of peer IDs to blacklist from log ingestion
+    /// 禁止 log ingestion 的 peer IDs，可选。
     #[serde(default)]
     pub blacklist_peers: Option<HashSet<PeerId>>,
 }
@@ -1191,24 +1174,24 @@ impl LogIngestConfig {
     }
 }
 
-/// Main telemetry service configuration.
+/// telemetry service 主配置。
 ///
-/// Configuration fields use consistent naming patterns:
-/// - `*_config` suffix for nested config structs
-/// - `backend_type` field to select between backends (e.g., victoria_metrics/prometheus, humio/loki)
-/// - Aliases are provided for backward compatibility when field names have been improved
+/// 配置字段遵循统一命名：
+/// - 嵌套配置结构使用 `*_config` 后缀；
+/// - `backend_type` 字段选择 backend（例如 victoria_metrics/prometheus、humio/loki）；
+/// - 字段更名时使用 alias 保持向后兼容。
 ///
 /// ## Custom-Contract-Only Mode
 ///
-/// For deployments that only need custom contract telemetry (no standard node auth),
-/// set `custom_contract_configs` and leave the standard auth fields at their defaults:
-/// - `trusted_full_node_addresses`: empty (no validator sets to fetch)
-/// - `pfn_allowlist`: empty (no public fullnode allowlist)
-/// - `metrics_endpoints_config`: None (no standard metrics ingestion)
-/// - `humio_ingest_config`: None (no standard log ingestion)
-/// - `custom_event_config`: None (optional, for BigQuery events)
+/// 只需要 custom contract telemetry、无需标准节点鉴权的部署，应设置
+/// `custom_contract_configs`，并让标准鉴权字段保持默认：
+/// - `trusted_full_node_addresses`：空，表示不拉取 validator set；
+/// - `pfn_allowlist`：空，表示没有 public fullnode allowlist；
+/// - `metrics_endpoints_config`：None，表示不启用标准 metrics ingest；
+/// - `humio_ingest_config`：None，表示不启用标准 log ingest；
+/// - `custom_event_config`：None，可选，仅 BigQuery events 使用。
 ///
-/// Example minimal config:
+/// 最小配置示例：
 /// ```yaml
 /// address: "0.0.0.0:8080"
 /// custom_contract_configs:
@@ -1221,42 +1204,40 @@ impl LogIngestConfig {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryServiceConfig {
-    /// Socket address to bind the service to (e.g., "0.0.0.0:8080")
+    /// 服务绑定的 Socket address，例如 "0.0.0.0:8080"。
     pub address: SocketAddr,
 
-    /// Optional TLS certificate path for HTTPS
+    /// HTTPS TLS certificate path，可选。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_cert_path: Option<String>,
 
-    /// Optional TLS key path for HTTPS (required if tls_cert_path is set)
+    /// HTTPS TLS key path，可选；设置 tls_cert_path 时必须提供。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_key_path: Option<String>,
 
-    /// Map of chain name to full node REST API URL for fetching validator sets.
-    /// Required for standard node authentication. Can be empty for custom-contract-only mode.
+    /// chain name 到 full node REST API URL 的映射，用于拉取 validator set。
+    /// 标准节点鉴权需要该字段；custom-contract-only 模式可为空。
     #[serde(default)]
     pub trusted_full_node_addresses: HashMap<ChainCommonName, String>,
 
-    /// Interval in seconds to update peer/validator caches.
-    /// Default: 60 seconds.
+    /// peer/validator caches 刷新间隔，单位秒；默认 60 秒。
     #[serde(default = "default_update_interval")]
     pub update_interval: u64,
 
-    /// Public full node allowlist: chain_id -> peer_id -> public_key.
-    /// Required for standard node authentication. Can be empty for custom-contract-only mode.
+    /// Public full node allowlist：chain_id -> peer_id -> public_key。
+    /// 标准节点鉴权需要该字段；custom-contract-only 模式可为空。
     #[serde(default)]
     pub pfn_allowlist: HashMap<ChainId, HashMap<PeerId, x25519::PublicKey>>,
 
-    /// BigQuery configuration for custom events (optional).
-    /// Required for `/ingest/custom-event` endpoint. Can be omitted for custom-contract-only mode.
+    /// custom events 的 BigQuery 配置，可选。
+    /// 标准 `/ingest/custom-event` endpoint 需要该字段；custom-contract-only 模式可省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_event_config: Option<CustomEventConfig>,
 
-    /// Log ingestion configuration for known/unknown nodes (optional).
-    /// Supports multiple backends (humio, loki) via `backend_type` field in endpoints.
-    /// Required for standard `/ingest/logs` endpoint. Can be omitted for custom-contract-only mode.
-    /// Note: Field name preserved as `humio_ingest_config` for backward compatibility;
-    /// use alias `log_ingest_config` in new configurations.
+    /// known/unknown 节点的 log ingestion 配置，可选。
+    /// endpoint 可通过 `backend_type` 选择 humio 或 loki。
+    /// 标准 `/ingest/logs` endpoint 需要该字段；custom-contract-only 模式可省略。
+    /// 字段名保留为 `humio_ingest_config` 以向后兼容，新配置可使用 alias `log_ingest_config`。
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1264,85 +1245,82 @@ pub struct TelemetryServiceConfig {
     )]
     pub humio_ingest_config: Option<LogIngestConfig>,
 
-    /// Map of chain_id -> peer_id -> environment name (for log routing).
-    /// Can be empty for custom-contract-only mode.
+    /// chain_id -> peer_id -> environment name 的映射，用于 log routing。
+    /// custom-contract-only 模式可为空。
     #[serde(default)]
     pub log_env_map: HashMap<ChainId, HashMap<PeerId, String>>,
 
-    /// Map of chain_id -> peer_id -> identity string (for peer identification).
-    /// Can be empty for custom-contract-only mode.
+    /// chain_id -> peer_id -> identity string 的映射，用于 peer identification。
+    /// custom-contract-only 模式可为空。
     #[serde(default)]
     pub peer_identities: HashMap<ChainId, HashMap<PeerId, String>>,
 
-    /// Metrics endpoints configuration for telemetry service, trusted, and untrusted nodes (optional).
-    /// Supports multiple backends (victoria_metrics, prometheus) via `backend_type` field.
-    /// Required for standard `/ingest/metrics` endpoint. Can be omitted for custom-contract-only mode.
+    /// telemetry service、trusted nodes 和 untrusted nodes 的 metrics endpoints 配置，可选。
+    /// 可通过 `backend_type` 选择 victoria_metrics 或 prometheus_remote_write。
+    /// 标准 `/ingest/metrics` endpoint 需要该字段；custom-contract-only 模式可省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_endpoints_config: Option<MetricsEndpointsConfig>,
 
-    /// Custom contract configurations (optional).
-    /// Each entry defines authentication and data sinks for a different custom contract client type.
+    /// custom contract 配置列表，可选。
+    /// 每个条目定义一种 custom contract client type 的鉴权和 data sinks。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_contract_configs: Vec<CustomContractConfig>,
 
-    /// Allowlist cache TTL in seconds (optional).
-    /// Controls how long on-chain allowlist data is cached before re-fetching.
-    /// Default: 300 seconds (5 minutes). Set lower for testing (e.g., 10 seconds).
+    /// allowlist cache 刷新间隔，单位秒，可选。
+    /// 控制后台多久重新拉取链上 allowlist 数据；默认 300 秒（5 分钟）。
+    /// 测试可设置更低，例如 10 秒。
     #[serde(default = "default_allowlist_cache_ttl_secs")]
     pub allowlist_cache_ttl_secs: u64,
 
-    /// Rate limit configuration for unknown/untrusted node metrics ingestion.
-    /// Controls rate limiting for standard unknown nodes (UnknownValidator, UnknownFullNode).
-    /// Default: 100 requests/second with 200 burst capacity.
+    /// unknown/untrusted 节点 metrics ingestion 的全局限流配置。
+    /// 作用于标准 unknown 节点（UnknownValidator、UnknownFullNode）。
+    /// 默认 100 requests/second，burst capacity 为 200。
     #[serde(default)]
     pub unknown_metrics_rate_limit: UnknownTelemetryRateLimitConfig,
 
-    /// Rate limit configuration for unknown/untrusted node logs ingestion.
-    /// Controls rate limiting for standard unknown nodes (Unknown, UnknownValidator, UnknownFullNode).
-    /// Default: 100 requests/second with 200 burst capacity.
+    /// unknown/untrusted 节点 logs ingestion 的全局限流配置。
+    /// 作用于标准 unknown 节点（Unknown、UnknownValidator、UnknownFullNode）。
+    /// 默认 100 requests/second，burst capacity 为 200。
     #[serde(default)]
     pub unknown_logs_rate_limit: UnknownTelemetryRateLimitConfig,
 }
 
 fn default_update_interval() -> u64 {
-    60 // 60 seconds default
+    60 // 默认 60 秒。
 }
 
 fn default_allowlist_cache_ttl_secs() -> u64 {
-    300 // 5 minutes default
+    300 // 默认 5 分钟。
 }
 
-/// Rate limit configuration for unknown/untrusted telemetry.
+/// unknown/untrusted telemetry 的限流配置。
 ///
-/// Controls how many requests per time window are allowed from unknown/untrusted nodes.
-/// Uses a token bucket algorithm for smooth rate limiting with burst capacity.
+/// 控制 unknown/untrusted 节点在时间窗口内允许的请求数量。
+/// 底层使用 token bucket 算法，允许短时间 burst，但不参与业务正确性判定。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnknownTelemetryRateLimitConfig {
-    /// Maximum requests per second allowed from unknown/untrusted nodes.
-    /// Set to 0 to disable rate limiting (allow unlimited requests).
-    /// Default: 100 requests per second.
+    /// unknown/untrusted 节点每秒最大请求数。
+    /// 设为 0 表示关闭限流并允许无限请求；默认 100 requests per second。
     #[serde(default = "default_unknown_rps")]
     pub requests_per_second: u32,
 
-    /// Burst capacity - maximum number of requests that can be made in a burst.
-    /// This allows short bursts above the sustained rate.
-    /// Default: 200 requests (2x the per-second rate).
+    /// burst capacity，即短时间突发可消费的最大 token 数。
+    /// 允许短时超过持续速率；默认 200 requests，为每秒速率的 2 倍。
     #[serde(default = "default_unknown_burst")]
     pub burst_capacity: u32,
 
-    /// Whether to enable rate limiting for unknown/untrusted nodes.
-    /// Default: true.
+    /// 是否启用 unknown/untrusted 节点限流；默认 true。
     #[serde(default = "default_rate_limit_enabled")]
     pub enabled: bool,
 }
 
 fn default_unknown_rps() -> u32 {
-    100 // 100 requests per second
+    100 // 默认 100 requests per second。
 }
 
 fn default_unknown_burst() -> u32 {
-    200 // 2x the per-second rate
+    200 // 默认每秒速率的 2 倍。
 }
 
 fn default_rate_limit_enabled() -> bool {
@@ -1405,13 +1383,12 @@ fn verify_tool() {
 mod resolve_env_vars_tests {
     use super::OnChainAuthConfig;
 
-    // SAFETY: These tests modify environment variables which is inherently unsafe
-    // in multi-threaded contexts. Tests should be run with --test-threads=1 or
-    // use unique variable names to avoid conflicts.
+    // SAFETY: 这些测试会修改进程环境变量，多线程上下文中天然不安全。
+    // 测试应使用 --test-threads=1 运行，或确保变量名唯一以避免冲突。
 
     #[test]
     fn test_basic_substitution() {
-        // SAFETY: Test-only env var modification with unique name
+        // SAFETY: 仅测试使用，并且变量名唯一。
         unsafe { std::env::set_var("TEST_VAR_BASIC", "hello") };
         let result = OnChainAuthConfig::resolve_env_vars("prefix_${TEST_VAR_BASIC}_suffix");
         assert_eq!(result.unwrap(), "prefix_hello_suffix");
@@ -1420,7 +1397,7 @@ mod resolve_env_vars_tests {
 
     #[test]
     fn test_multiple_substitutions() {
-        // SAFETY: Test-only env var modification with unique names
+        // SAFETY: 仅测试使用，并且变量名唯一。
         unsafe { std::env::set_var("TEST_VAR_A", "aaa") };
         unsafe { std::env::set_var("TEST_VAR_B", "bbb") };
         let result = OnChainAuthConfig::resolve_env_vars("${TEST_VAR_A}_${TEST_VAR_B}");
@@ -1431,23 +1408,23 @@ mod resolve_env_vars_tests {
 
     #[test]
     fn test_self_referential_no_infinite_loop() {
-        // Set env var whose value contains ${VAR} pattern - should NOT be recursively expanded
-        // SAFETY: Test-only env var modification with unique name
+        // 设置包含 ${VAR} pattern 的环境变量值，验证不会递归展开。
+        // SAFETY: 仅测试使用，并且变量名唯一。
         unsafe { std::env::set_var("TEST_SELF_REF", "value_with_${TEST_SELF_REF}_inside") };
         let result = OnChainAuthConfig::resolve_env_vars("${TEST_SELF_REF}");
-        // The inner ${TEST_SELF_REF} should NOT be substituted (prevents infinite loop)
+        // 内部 ${TEST_SELF_REF} 不应再被替换，从而避免无限循环。
         assert_eq!(result.unwrap(), "value_with_${TEST_SELF_REF}_inside");
         unsafe { std::env::remove_var("TEST_SELF_REF") };
     }
 
     #[test]
     fn test_cyclical_no_infinite_loop() {
-        // Set up cyclical references: FOO -> ${BAR}, BAR -> ${FOO}
-        // SAFETY: Test-only env var modification with unique names
+        // 设置循环引用：FOO -> ${BAR}, BAR -> ${FOO}。
+        // SAFETY: 仅测试使用，并且变量名唯一。
         unsafe { std::env::set_var("TEST_CYCLE_FOO", "${TEST_CYCLE_BAR}") };
         unsafe { std::env::set_var("TEST_CYCLE_BAR", "${TEST_CYCLE_FOO}") };
         let result = OnChainAuthConfig::resolve_env_vars("${TEST_CYCLE_FOO}");
-        // Should substitute once and stop - the value ${TEST_CYCLE_BAR} is NOT expanded
+        // 只应替换一次并停止，结果中的 ${TEST_CYCLE_BAR} 不应继续展开。
         assert_eq!(result.unwrap(), "${TEST_CYCLE_BAR}");
         unsafe { std::env::remove_var("TEST_CYCLE_FOO") };
         unsafe { std::env::remove_var("TEST_CYCLE_BAR") };

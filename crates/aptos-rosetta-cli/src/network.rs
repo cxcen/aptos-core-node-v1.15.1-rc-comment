@@ -5,11 +5,11 @@ use crate::common::{format_output, NetworkArgs, UrlArgs};
 use aptos_rosetta::types::{NetworkListResponse, NetworkOptionsResponse, NetworkStatusResponse};
 use clap::{Parser, Subcommand};
 
-/// Network APIs
+/// Network API 命令。
 ///
-/// Used to get status of the current network and what is supported on the API
+/// 用于查询当前 network 状态以及 Rosetta API 支持的能力。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/NetworkApi.html)
+/// [API 规范](https://www.rosetta-api.org/docs/NetworkApi.html)
 #[derive(Debug, Subcommand)]
 pub enum NetworkCommand {
     List(NetworkListCommand),
@@ -27,9 +27,9 @@ impl NetworkCommand {
     }
 }
 
-/// Get list of available networks
+/// 获取可用 network 列表。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/NetworkApi.html#networklist)
+/// [API 规范](https://www.rosetta-api.org/docs/NetworkApi.html#networklist)
 #[derive(Debug, Parser)]
 pub struct NetworkListCommand {
     #[clap(flatten)]
@@ -42,9 +42,9 @@ impl NetworkListCommand {
     }
 }
 
-/// Get network options
+/// 获取 network options。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/NetworkApi.html#networkoptions)
+/// [API 规范](https://www.rosetta-api.org/docs/NetworkApi.html#networkoptions)
 #[derive(Debug, Parser)]
 pub struct NetworkOptionsCommand {
     #[clap(flatten)]
@@ -60,9 +60,9 @@ impl NetworkOptionsCommand {
     }
 }
 
-/// Get network status
+/// 获取 network status。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/NetworkApi.html#networkstatus)
+/// [API 规范](https://www.rosetta-api.org/docs/NetworkApi.html#networkstatus)
 #[derive(Debug, Parser)]
 pub struct NetworkStatusCommand {
     #[clap(flatten)]

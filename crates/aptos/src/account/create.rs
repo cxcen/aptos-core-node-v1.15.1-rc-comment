@@ -9,17 +9,16 @@ use aptos_types::account_address::AccountAddress;
 use async_trait::async_trait;
 use clap::Parser;
 
-// 1 APT
+// 默认充值数量为 1 APT。
 pub const DEFAULT_FUNDED_COINS: u64 = 100_000_000;
 
-/// Create a new account on-chain
+/// 在链上创建新账号。
 ///
-/// An account can be created by transferring coins, or by making an explicit
-/// call to create an account.  This will create an account with no coins, and
-/// any coins will have to transferred afterwards.
+/// 账号既可以通过转账隐式创建，也可以显式调用 create account。此命令只构造并提交
+/// 显式创建账号交易；新账号不会自带余额，后续需另行转账或通过 faucet 充值。
 #[derive(Debug, Parser)]
 pub struct CreateAccount {
-    /// Address of the new account
+    /// 新账号地址。
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub(crate) account: AccountAddress,
 

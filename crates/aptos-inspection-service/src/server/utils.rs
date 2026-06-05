@@ -10,11 +10,11 @@ use prometheus::{
 };
 use std::collections::HashMap;
 
-// Useful string constants
+// 常用 string 常量
 pub const CONTENT_TYPE_JSON: &str = "application/json";
 pub const CONTENT_TYPE_TEXT: &str = "text/plain";
 
-/// Counter for the number of metrics in various states
+/// 统计各类状态下 metrics 数量的 counter
 pub static NUM_METRICS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!("aptos_metrics", "Number of metrics in certain states", &[
         "type"
@@ -22,15 +22,15 @@ pub static NUM_METRICS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// A simple utility function that returns all metrics as a HashMap
+/// 返回所有 metrics 的简单 utility function，格式为 HashMap
 pub fn get_all_metrics() -> HashMap<String, String> {
     let metric_families = get_metric_families();
     get_metrics_map(metric_families)
 }
 
-/// A simple utility function that encodes the metrics using the given encoder
+/// 使用给定 encoder 编码 metrics 的简单 utility function
 pub fn get_encoded_metrics(encoder: impl Encoder) -> Vec<u8> {
-    // Gather and encode the metrics
+    // 收集并编码 metrics
     let metric_families = get_metric_families();
     let mut encoded_buffer = vec![];
     if let Err(error) = encoder.encode(&metric_families, &mut encoded_buffer) {
@@ -38,7 +38,7 @@ pub fn get_encoded_metrics(encoder: impl Encoder) -> Vec<u8> {
         return vec![];
     }
 
-    // Update the total metric bytes counter
+    // 更新总 metric bytes counter
     NUM_METRICS
         .with_label_values(&["total_bytes"])
         .inc_by(encoded_buffer.len() as u64);
@@ -46,13 +46,13 @@ pub fn get_encoded_metrics(encoder: impl Encoder) -> Vec<u8> {
     encoded_buffer
 }
 
-/// A simple utility function that returns all metric families
+/// 返回所有 metric family 的简单 utility function
 fn get_metric_families() -> Vec<MetricFamily> {
     let metric_families = aptos_metrics_core::gather();
     let mut total: u64 = 0;
     let mut families_over_2000: u64 = 0;
 
-    // Take metrics of metric gathering so we know possible overhead of this process
+    // 记录 metric gathering 自身的指标，以了解该过程可能产生的开销
     for metric_family in &metric_families {
         let family_count = metric_family.get_metric().len();
         if family_count > 2000 {
@@ -69,7 +69,7 @@ fn get_metric_families() -> Vec<MetricFamily> {
         total = total.saturating_add(family_count as u64);
     }
 
-    // These metrics will be reported on the next pull, rather than create a new family
+    // 这些 metrics 会在下一次 pull 时上报，而不是创建新的 family
     NUM_METRICS.with_label_values(&["total"]).inc_by(total);
     NUM_METRICS
         .with_label_values(&["families_over_2000"])
@@ -78,13 +78,12 @@ fn get_metric_families() -> Vec<MetricFamily> {
     metric_families
 }
 
-/// A simple utility function that parses and collects all metrics
-/// associated with the given families.
+/// 解析并收集给定 family 关联的所有 metrics 的简单 utility function。
 fn get_metrics_map(metric_families: Vec<MetricFamily>) -> HashMap<String, String> {
-    // TODO: use an existing metric encoder (same as used by prometheus/metric-server)
+    // 待办：使用现有 metric encoder（与 prometheus/metric-server 使用的相同）
     let mut all_metrics = HashMap::new();
 
-    // Process each metric family
+    // 处理每个 metric family
     for metric_family in metric_families {
         let values: Vec<_> = match metric_family.get_field_type() {
             MetricType::COUNTER => metric_family

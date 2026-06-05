@@ -11,7 +11,10 @@ use tokio_stream::wrappers::IntervalStream;
 const MAX_BYTES: usize = 128 * 1024;
 const MAX_BATCH_TIME: Duration = Duration::from_secs(5);
 
-/// Buffered
+/// telemetry log 批量发送器。
+///
+/// 该结构从 logger 的异步通道接收日志，按字节上限或时间窗口 flush。
+/// 超过单批上限的单条日志会被直接丢弃并计数，不会阻塞节点执行路径。
 pub(crate) struct TelemetryLogSender {
     sender: TelemetrySender,
     batch: Vec<String>,
@@ -22,7 +25,7 @@ pub(crate) struct TelemetryLogSender {
 impl TelemetryLogSender {
     pub fn new(sender: TelemetrySender) -> Self {
         Self {
-            // TODO: use an existing sender?
+            // TODO: 评估是否复用外部 sender，避免重复保存客户端状态。
             sender,
             batch: Vec::new(),
             max_bytes: MAX_BYTES,
@@ -31,6 +34,7 @@ impl TelemetryLogSender {
     }
 
     fn drain_batch(&mut self) -> Vec<String> {
+        // drain 会重置当前批次大小；调用方随后负责异步发送。
         let batch: Vec<_> = self.batch.drain(..).collect();
         self.current_bytes = 0;
         batch
@@ -38,6 +42,7 @@ impl TelemetryLogSender {
 
     pub(crate) fn add_to_batch(&mut self, log: String) -> Option<Vec<String>> {
         if log.len() > self.max_bytes {
+            // 单条日志过大时直接忽略，避免一个日志占满 telemetry 发送缓冲。
             warn!("Log ignored, size: {}", log.len());
             increment_log_ingest_too_large_by(1);
             return None;
@@ -47,6 +52,7 @@ impl TelemetryLogSender {
         self.batch.push(log);
 
         if self.current_bytes > self.max_bytes {
+            // 达到批次上限后返回完整批次，由调用方立即发送。
             return Some(self.drain_batch());
         }
         None
@@ -60,6 +66,7 @@ impl TelemetryLogSender {
                 }
             },
             TelemetryLog::Flush(tx) => {
+                // Flush 请求要求尽力发送当前批次，然后通知调用方 flush 已处理。
                 self.flush_batch().await;
                 let _ = tx.send(());
             },
@@ -83,6 +90,7 @@ impl TelemetryLogSender {
                     self.handle_next_log(log).await;
                 },
                 _ = interval.select_next_some() => {
+                    // 时间窗口到达时 flush 当前批次，即使尚未达到字节上限。
                     self.flush_batch().await;
                 },
             }
@@ -110,11 +118,11 @@ mod tests {
         let mut sender = TelemetryLogSender::new(telemetry_sender);
 
         for _i in 0..2 {
-            // Large batch should not be allowed
+            // 超过上限的单条日志不应进入批次。
             let batch = sender.add_to_batch("a".repeat(MAX_BYTES + 1));
             assert!(batch.is_none());
 
-            // Batch is flushed before reaching size
+            // 未达到大小上限时不会自动 flush。
             let to_send = vec!["test"];
             let batch = sender.add_to_batch(to_send[0].to_string());
             assert!(batch.is_none());
@@ -122,7 +130,7 @@ mod tests {
             assert_eq!(batch.len(), 1);
             assert_eq!(batch, to_send);
 
-            // Create batch that reaches max bytes
+            // 构造会触发 max bytes 的批次。
             let bytes_per_string = 11;
             let mut num_strings = (MAX_BYTES + 1) / bytes_per_string;
             if !(MAX_BYTES + 1).is_multiple_of(bytes_per_string) {
@@ -130,7 +138,7 @@ mod tests {
             }
             let to_send: Vec<_> = (0..num_strings).map(|i| format!("{:11}", i)).collect();
             to_send.iter().enumerate().for_each(|(i, s)| {
-                // Large batch should not be allowed
+                // 每轮仍验证超大单条日志会被拒绝。
                 let batch = sender.add_to_batch("a".repeat(MAX_BYTES + 1));
                 assert!(batch.is_none());
 

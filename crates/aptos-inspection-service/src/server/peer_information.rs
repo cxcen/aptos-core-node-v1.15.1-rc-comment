@@ -13,19 +13,19 @@ use aptos_network::application::storage::PeersAndMetadata;
 use hyper::{Body, StatusCode};
 use std::{collections::BTreeMap, ops::Deref, sync::Arc};
 
-// The message to display when the peer information endpoint is disabled
+// 该 peer information endpoint 禁用时显示的消息
 pub const PEER_INFO_DISABLED_MESSAGE: &str =
     "This endpoint is disabled! Enable it in the node config at inspection_service.expose_peer_information: true";
 
-// The message to display while the node is still initializing
+// 该 node 仍在初始化时显示的消息
 pub const PEER_INFO_INITIALIZING_MESSAGE: &str =
     "Node is still initializing — peer information is not yet available";
 
-/// Handles a new peer information request.
+/// 处理新的 peer information request。
 ///
-/// `aptos_data_client` and `peers_and_metadata` are `None` during early startup
-/// (before the rest of the node has initialised). In that case the endpoint
-/// returns 503 so callers know to retry rather than treating it as a hard error.
+/// 早期启动期间（节点其余部分初始化完成前），`aptos_data_client`
+/// 和 `peers_and_metadata` 为 `None`。此时 endpoint 返回 503，
+/// 让调用方知道应重试，而不是将其视为硬错误。
 pub fn handle_peer_information_request(
     node_config: &NodeConfig,
     aptos_data_client: Option<AptosDataClient>,
@@ -49,20 +49,20 @@ pub fn handle_peer_information_request(
     (status_code, body, CONTENT_TYPE_TEXT.into())
 }
 
-/// Returns a simple text formatted string with peer and network information
+/// 返回包含 peer 和 network information 的简单 text 格式字符串
 fn get_peer_information(
     aptos_data_client: AptosDataClient,
     peers_and_metadata: Arc<PeersAndMetadata>,
 ) -> String {
-    // Get all registered networks
+    // 获取所有已注册 network
     let registered_networks: Vec<NetworkId> =
         peers_and_metadata.get_registered_networks().collect();
 
-    // Get all peers (sorted by peer ID)
+    // 获取所有 peer（按 peer ID 排序）
     let mut all_peers = peers_and_metadata.get_all_peers();
     all_peers.sort();
 
-    // Display a summary of all peers and networks
+    // 展示所有 peer 和 network 的摘要
     let mut peer_information_output = Vec::<String>::new();
     display_peer_information_summary(
         &mut peer_information_output,
@@ -71,7 +71,7 @@ fn get_peer_information(
     );
     peer_information_output.push("\n".into());
 
-    // Display connection metadata for each peer
+    // 展示每个 peer 的 connection metadata
     display_peer_connection_metadata(
         &mut peer_information_output,
         &all_peers,
@@ -79,7 +79,7 @@ fn get_peer_information(
     );
     peer_information_output.push("\n".into());
 
-    // Display the entire set of trusted peers
+    // 展示完整 trusted peer 集合
     display_trusted_peers(
         &mut peer_information_output,
         registered_networks,
@@ -87,7 +87,7 @@ fn get_peer_information(
     );
     peer_information_output.push("\n".into());
 
-    // Display basic peer metadata for each peer
+    // 展示每个 peer 的基础 peer metadata
     display_peer_monitoring_metadata(
         &mut peer_information_output,
         &all_peers,
@@ -95,11 +95,11 @@ fn get_peer_information(
     );
     peer_information_output.push("\n".into());
 
-    // Display state sync metadata for each peer
+    // 展示每个 peer 的 state sync metadata
     display_state_sync_metadata(&mut peer_information_output, &all_peers, aptos_data_client);
     peer_information_output.push("\n".into());
 
-    // Display detailed peer metadata for each peer
+    // 展示每个 peer 的详细 peer metadata
     display_detailed_monitoring_metadata(
         &mut peer_information_output,
         &all_peers,
@@ -107,17 +107,17 @@ fn get_peer_information(
     );
     peer_information_output.push("\n".into());
 
-    // Display the internal client state for each peer
+    // 展示每个 peer 的 internal client state
     display_internal_client_state(
         &mut peer_information_output,
         &all_peers,
         peers_and_metadata.deref(),
     );
 
-    peer_information_output.join("\n") // Separate each entry with a newline to construct the output
+    peer_information_output.join("\n") // 使用换行符分隔每个 entry 来构造输出
 }
 
-/// Displays detailed peer monitoring metadata for each peer
+/// 展示每个 peer 的详细 peer monitoring metadata
 fn display_detailed_monitoring_metadata(
     peer_information_output: &mut Vec<String>,
     all_peers: &Vec<PeerNetworkId>,
@@ -125,19 +125,19 @@ fn display_detailed_monitoring_metadata(
 ) {
     peer_information_output.push("Detailed monitoring metadata for each peer:".into());
 
-    // Fetch and display the detailed metadata for each peer
+    // 获取并展示每个 peer 的详细 metadata
     for peer in all_peers {
         if let Ok(peer_metadata) = peers_and_metadata.get_metadata_for_peer(*peer) {
             let peer_monitoring_metadata = peer_metadata.get_peer_monitoring_metadata();
             peer_information_output.push(format!(
-                "\t- Peer: {}, detailed metadata: {:?}", // Debug formatting for detailed metadata
+                "\t- Peer: {}, detailed metadata: {:?}", // 对详细 metadata 使用 Debug formatting
                 peer, peer_monitoring_metadata
             ));
         }
     }
 }
 
-/// Displays the internal client state for each peer
+/// 展示每个 peer 的 internal client state
 fn display_internal_client_state(
     peer_information_output: &mut Vec<String>,
     all_peers: &Vec<PeerNetworkId>,
@@ -145,7 +145,7 @@ fn display_internal_client_state(
 ) {
     peer_information_output.push("Internal client state for each peer:".into());
 
-    // Fetch and display the internal client state for each peer
+    // 获取并展示每个 peer 的 internal client state
     for peer in all_peers {
         if let Ok(peer_metadata) = peers_and_metadata.get_metadata_for_peer(*peer) {
             let peer_monitoring_metadata = peer_metadata.get_peer_monitoring_metadata();
@@ -157,7 +157,7 @@ fn display_internal_client_state(
     }
 }
 
-/// Displays connection metadata for each peer
+/// 展示每个 peer 的 connection metadata
 fn display_peer_connection_metadata(
     peer_information_output: &mut Vec<String>,
     all_peers: &Vec<PeerNetworkId>,
@@ -165,7 +165,7 @@ fn display_peer_connection_metadata(
 ) {
     peer_information_output.push("Connection metadata for each peer:".into());
 
-    // Fetch and display the connection metadata for each peer
+    // 获取并展示每个 peer 的 connection metadata
     for peer in all_peers {
         if let Ok(peer_metadata) = peers_and_metadata.get_metadata_for_peer(*peer) {
             let connection_metadata = peer_metadata.get_connection_metadata();
@@ -179,7 +179,7 @@ fn display_peer_connection_metadata(
     }
 }
 
-/// Displays a summary of all peers and registered networks
+/// 展示所有 peer 和已注册 network 的摘要
 fn display_peer_information_summary(
     peer_information_output: &mut Vec<String>,
     all_peers: &Vec<PeerNetworkId>,
@@ -194,7 +194,7 @@ fn display_peer_information_summary(
     peer_information_output.push(format!("\t- Peers and network IDs: {:?}", all_peers));
 }
 
-/// Displays peer monitoring metadata for each peer
+/// 展示每个 peer 的 peer monitoring metadata
 fn display_peer_monitoring_metadata(
     peer_information_output: &mut Vec<String>,
     all_peers: &Vec<PeerNetworkId>,
@@ -202,19 +202,19 @@ fn display_peer_monitoring_metadata(
 ) {
     peer_information_output.push("Basic monitoring metadata for each peer:".into());
 
-    // Fetch and display the basic metadata for each peer
+    // 获取并展示每个 peer 的基础 metadata
     for peer in all_peers {
         if let Ok(peer_metadata) = peers_and_metadata.get_metadata_for_peer(*peer) {
             let peer_monitoring_metadata = peer_metadata.get_peer_monitoring_metadata();
             peer_information_output.push(format!(
-                "\t- Peer: {}, basic metadata: {}", // Display formatting for basic metadata
+                "\t- Peer: {}, basic metadata: {}", // 对基础 metadata 使用 Display 格式化
                 peer, peer_monitoring_metadata
             ));
         }
     }
 }
 
-/// Displays state sync metadata for each peer
+/// 展示每个 peer 的 state sync metadata
 fn display_state_sync_metadata(
     peer_information_output: &mut Vec<String>,
     all_peers: &Vec<PeerNetworkId>,
@@ -222,40 +222,40 @@ fn display_state_sync_metadata(
 ) {
     peer_information_output.push("State sync metadata for each peer:".into());
 
-    // Fetch and display the priority and regular peers
+    // 获取并展示 priority peer 和 regular peer
     if let Ok((priority_peers, regular_peers)) = aptos_data_client.get_priority_and_regular_peers()
     {
-        // Sort the peer lists before displaying them
+        // 展示前先排序 peer list
         let mut priority_peers: Vec<_> = priority_peers.into_iter().collect();
         priority_peers.sort();
         let mut regular_peers: Vec<_> = regular_peers.into_iter().collect();
         regular_peers.sort();
 
-        // Display the priority and regular peers
+        // 展示 priority peer 和 regular peer
         peer_information_output.push(format!(
             "\t- Priority peers: {:?}, regular peers: {:?}",
             priority_peers, regular_peers
         ));
     }
 
-    // Fetch and display the global advertised data summary
+    // 获取并展示 global advertised data summary
     let global_data_summary = aptos_data_client.get_global_data_summary();
     peer_information_output.push(format!(
         "\t- Global advertised data summary: {:?}",
         global_data_summary
     ));
 
-    // Fetch and display the state sync metadata for each peer
+    // 获取并展示每个 peer 的 state sync metadata
     let peer_to_state = aptos_data_client.get_peer_states().get_peer_to_states();
     for peer in all_peers {
         if let Some(peer_state_entry) = peer_to_state.get(peer) {
-            // Get the peer states
+            // 获取 peer state
             let peer = *peer_state_entry.key();
             let peer_bucket_id = peer_states::get_bucket_id_for_peer(peer);
             let peer_score = peer_state_entry.get_score();
             let peer_storage_summary = peer_state_entry.get_storage_summary();
 
-            // Display the peer states
+            // 展示 peer state
             peer_information_output.push(format!(
                 "\t- Peer: {}, score: {}, bucket ID: {}",
                 peer, peer_score, peer_bucket_id
@@ -265,11 +265,11 @@ fn display_state_sync_metadata(
                 peer_storage_summary
             ));
 
-            // Get the peer's request/response counts
+            // 获取 peer 的 request/response count
             let sent_requests_by_type = peer_state_entry.get_sent_requests_by_type();
             let received_responses_by_type = peer_state_entry.get_received_responses_by_type();
 
-            // Display the peer's request/response counts
+            // 展示 peer 的 request/response count
             peer_information_output.push(format!(
                 "\t\t- Sent requests by type: {:?}",
                 sent_requests_by_type
@@ -282,7 +282,7 @@ fn display_state_sync_metadata(
     }
 }
 
-/// Displays the entire set of trusted peers
+/// 展示完整 trusted peer 集合
 fn display_trusted_peers(
     peer_information_output: &mut Vec<String>,
     registered_networks: Vec<NetworkId>,
@@ -290,17 +290,17 @@ fn display_trusted_peers(
 ) {
     peer_information_output.push("Trusted peers (validator set & seeds):".into());
 
-    // Fetch and display the trusted peers for each network
+    // 获取并展示每个 network 的 trusted peer
     for network in registered_networks {
         peer_information_output.push(format!("\t- Network: {}", network));
         if let Ok(trusted_peers) = peers_and_metadata.get_trusted_peers(&network) {
-            // Sort the peers before displaying them
+            // 展示前先排序 peer
             let mut sorted_trusted_peers = BTreeMap::new();
             for (peer_id, peer_info) in trusted_peers {
                 sorted_trusted_peers.insert(peer_id, peer_info);
             }
 
-            // Display the trusted peers
+            // 展示 trusted peer
             for (peer_id, peer_info) in sorted_trusted_peers {
                 peer_information_output.push(format!(
                     "\t\t- Peer: {:?}, peer information: {:?}",

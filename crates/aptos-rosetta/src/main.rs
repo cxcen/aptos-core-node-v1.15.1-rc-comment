@@ -1,7 +1,8 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Runs the Rosetta server directly.
+//! 直接运行 Aptos Rosetta server。该进程提供 Rosetta 外部 API 表示层，
+//! online 模式会连接 fullnode，offline 模式只提供不依赖链上读取的接口。
 
 #![forbid(unsafe_code)]
 
@@ -27,9 +28,9 @@ use std::{
 };
 use tokio::time::Instant;
 
-/// Poll every 100 ms
+/// 每 100ms 轮询一次本地 fullnode REST API。
 const DEFAULT_REST_API_WAIT_INTERVAL_MS: u64 = 100;
-/// Log failures every 10 seconds
+/// fullnode 尚未就绪时每 10 秒采样记录一次失败。
 const LOG_INTERVAL_MS: u64 = 10_000;
 
 #[tokio::main]
@@ -46,7 +47,7 @@ async fn main() {
         CommandArgs::Offline(_) => println!("aptos-rosetta: Starting Rosetta in Offline mode"),
     }
 
-    // If we're in online mode, we run a full node side by side, the fullnode sets up the logger
+    // online local 模式会并排启动 fullnode；此时 fullnode 负责初始化 logger。
     let _maybe_node = if let CommandArgs::Online(OnlineLocalArgs {
         ref node_args,
         ref online_args,
@@ -56,7 +57,7 @@ async fn main() {
         let node_args = node_args.clone();
         let runtime = thread::spawn(move || node_args.run());
 
-        // Wait and ensure the node is running on the URL
+        // 等待本地 fullnode 的 REST API 可响应，再启动 Rosetta 代理层。
         let client = aptos_rest_client::Client::new(online_args.rest_api_url.clone());
         let start = Instant::now();
         loop {
@@ -82,13 +83,13 @@ async fn main() {
         println!("aptos-rosetta: Local full node started successfully");
         Some(runtime)
     } else {
-        // If we aren't running a full node, set up the logger now
+        // 没有本地 fullnode 时，由 Rosetta 进程自行初始化 logger。
         aptos_logger::Logger::new().init();
         None
     };
 
     println!("aptos-rosetta: Starting rosetta");
-    // Ensure runtime for Rosetta is up and running
+    // 启动 Rosetta HTTP runtime；失败说明 server 未能完成 bootstrap。
     let _rosetta = bootstrap(
         args.chain_id(),
         args.api_config(),
@@ -98,39 +99,40 @@ async fn main() {
     .expect("aptos-rosetta: Should bootstrap rosetta server");
 
     println!("aptos-rosetta: Rosetta started");
-    // Run until there is an interrupt
+    // 保持进程运行，直到外部中断。
     let term = Arc::new(AtomicBool::new(false));
     while !term.load(Ordering::Acquire) {
         std::thread::park();
     }
 }
 
-/// A trait to provide common values from both online and offline mode
+/// online/offline 参数的公共接口，用于把 CLI 模式转换成 Rosetta server 配置。
 trait ServerArgs {
-    /// Retrieve the API config for the local server
+    /// 获取本地 Rosetta HTTP server 的 API 配置。
     fn api_config(&self) -> ApiConfig;
 
-    /// Retrieve the optional rest client for the local server
+    /// 获取可选 fullnode REST client；offline 模式返回 None。
     fn rest_client(&self) -> Option<aptos_rest_client::Client>;
 
-    /// Retrieve the chain id
+    /// 获取 Rosetta 请求需要匹配的 chain id。
     fn chain_id(&self) -> ChainId;
 
-    /// Supported currencies for the service
+    /// 获取该 Rosetta 实例对外声明支持的 currency 集合。
     fn supported_currencies(&self) -> HashSet<Currency>;
 }
 
-/// Aptos Rosetta API Server
+/// Aptos Rosetta API Server。
 ///
-/// Provides an implementation of [Rosetta](https://www.rosetta-api.org/docs/Reference.html) on Aptos.
+/// 在 Aptos 上实现 [Rosetta](https://www.rosetta-api.org/docs/Reference.html)。
+/// 对外类型是 Rosetta JSON 表示，不等同于 Aptos VM 或 storage 内部类型。
 #[derive(Debug, Parser)]
 #[clap(name = "aptos-rosetta", author, version, propagate_version = true)]
 pub enum CommandArgs {
-    /// Run a local online server that connects to a fullnode endpoint
+    /// 运行连接远端 fullnode endpoint 的 online server。
     OnlineRemote(OnlineRemoteArgs),
-    /// Run a local full node in tandem with Rosetta
+    /// 同时运行本地 fullnode 和 Rosetta server。
     Online(OnlineLocalArgs),
-    /// Run a local online server that doesn't connect to a fullnode endpoint
+    /// 运行不连接 fullnode 的 offline server。
     Offline(OfflineArgs),
 }
 
@@ -170,30 +172,28 @@ impl ServerArgs for CommandArgs {
 
 #[derive(Debug, Parser)]
 pub struct OfflineArgs {
-    /// Listen address for the server. e.g. 0.0.0.0:8082
+    /// Rosetta server 监听地址，例如 `0.0.0.0:8082`。
     #[clap(long, default_value = "0.0.0.0:8082")]
     listen_address: SocketAddr,
-    /// Path to TLS cert for HTTPS support
+    /// HTTPS 使用的 TLS cert 路径。
     #[clap(long)]
     tls_cert_path: Option<String>,
-    /// Path to TLS key for HTTPS support
+    /// HTTPS 使用的 TLS key 路径。
     #[clap(long)]
     tls_key_path: Option<String>,
-    /// Limit to content length on all requests
+    /// 所有请求的 content length 上限。
     #[clap(long)]
     content_length_limit: Option<u64>,
-    /// ChainId to be used for the server e.g. TESTNET
+    /// server 使用的 chain id，例如 `TESTNET`。
     #[clap(long, default_value_t = ChainId::test())]
     chain_id: ChainId,
-    /// Page size for transactions APIs, must match the downstream node
-    ///
-    /// This can be configured to change performance characteristics
+    /// transactions API 的分页大小，必须和下游节点能力匹配；可用于调节性能。
     #[clap(long, default_value_t = DEFAULT_MAX_PAGE_SIZE)]
     transactions_page_size: u16,
 
-    /// A file of currencies to support other than APT
+    /// APT 之外额外支持的 currency 配置文件。
     ///
-    /// Example file for testnet:
+    /// testnet 示例文件：
     /// ```json
     /// [
     ///   {
@@ -246,7 +246,7 @@ impl ServerArgs for OfflineArgs {
             let file = File::open(filepath).unwrap();
             let currencies: Vec<Currency> = serde_json::from_reader(file).unwrap();
             for item in currencies.into_iter() {
-                // Do a safety check on possible currencies on startup
+                // 启动时对额外 currency 做基本校验，避免暴露不可解析配置。
                 if item.symbol.as_str() == "" {
                     warn!(
                         "Currency {:?} has an empty symbol, and is being skipped",
@@ -277,10 +277,10 @@ impl ServerArgs for OfflineArgs {
 pub struct OnlineRemoteArgs {
     #[clap(flatten)]
     offline_args: OfflineArgs,
-    /// URL for the Aptos REST API. e.g. https://fullnode.devnet.aptoslabs.com
+    /// Aptos REST API URL，例如 `https://fullnode.devnet.aptoslabs.com`。
     #[clap(long, default_value = "http://localhost:8080")]
     rest_api_url: url::Url,
-    /// DEPRECATED: Owner addresses file as a YAML file with a list
+    /// 已废弃：owner address YAML 列表文件。
     #[clap(long, value_parser)]
     owner_address_file: Option<PathBuf>,
 }

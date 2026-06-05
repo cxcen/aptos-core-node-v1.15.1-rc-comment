@@ -3,6 +3,10 @@
 use crate::shared::ids::Id;
 use thiserror::Error;
 
+/// batch encryption 本地检查中可能返回的错误。
+///
+/// 这些错误只描述本 crate 内的 digest、ciphertext、eval proof、key derivation 或对称加密
+/// 失败，不代表上层共识已经接受或拒绝某个 batch。
 #[derive(Debug, Error)]
 pub enum BatchEncryptionError {
     #[error("Error during digest key initialization: {0}")]
@@ -35,10 +39,12 @@ pub enum BatchEncryptionError {
     Hash2CurveFailure,
 }
 
+/// 缺少指定 ciphertext `Id` 的 eval proof。
 #[derive(Debug, Error)]
 #[error("Tried to decrypt a ciphertext whose eval proof wasn't yet computed")]
 pub struct MissingEvalProofError(pub Id);
 
+/// ciphertext 绑定校验失败的具体原因。
 #[derive(Debug, Error)]
 pub enum CTVerifyError {
     #[error(
@@ -53,6 +59,7 @@ pub enum CTVerifyError {
     SigVerificationFailed(ed25519_dalek::SignatureError),
 }
 
+/// decryption key 重构失败的原因。
 #[derive(Debug, Error)]
 pub enum ReconstructError {
     #[error("Tried to reconstruct with number of shares != t")]
@@ -61,6 +68,7 @@ pub enum ReconstructError {
     ReconstructDigestsDontMatch,
 }
 
+/// `DigestKey` 初始化失败的原因。
 #[derive(Debug, Error)]
 pub enum DigestKeyInitError {
     #[error(

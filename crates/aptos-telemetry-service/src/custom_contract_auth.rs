@@ -1,9 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-/// Custom contract authentication via on-chain allowlist verification.
+/// 通过链上 allowlist 验证 custom contract 客户端身份的鉴权入口。
 ///
-/// Flow: Challenge request → Sign challenge → Verify signature + on-chain allowlist → JWT token
+/// 流程：Challenge request → Sign challenge → Verify signature + on-chain allowlist → JWT token。
+/// JWT 只授权该 contract 的 telemetry ingest，不授予链上资源访问权限。
 use crate::{
     context::Context,
     debug, error,
@@ -40,24 +41,24 @@ pub struct ChallengeResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomAuthRequest {
     pub address: AccountAddress,
-    /// Chain ID
+    /// 客户端声明的 Chain ID。
     pub chain_id: ChainId,
-    /// The challenge that was signed
+    /// 客户端签名的服务端 challenge。
     pub challenge: String,
-    /// Ed25519 signature over the challenge
+    /// 针对 challenge 的 Ed25519 signature。
     pub signature: Vec<u8>,
-    /// Ed25519 public key used for signing (32 bytes)
+    /// 用于签名的 Ed25519 public key，必须为 32 bytes。
     pub public_key: Vec<u8>,
 }
 
-/// Authentication response with JWT token
+/// custom contract 鉴权成功后的 JWT 响应。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomAuthResponse {
-    /// JWT token for authenticated requests
+    /// 后续 ingest 请求携带的 JWT token。
     pub token: String,
 }
 
-/// Get authentication challenge endpoint
+/// 获取 custom contract challenge 的 HTTP 端点。
 pub fn auth_challenge(context: Context) -> BoxedFilter<(impl Reply,)> {
     warp::path!("custom-contract" / String / "auth-challenge")
         .and(warp::post())
@@ -67,7 +68,7 @@ pub fn auth_challenge(context: Context) -> BoxedFilter<(impl Reply,)> {
         .boxed()
 }
 
-/// Handle authentication challenge request
+/// 处理 challenge 请求，只为已配置的 contract 生成服务端 nonce。
 async fn handle_auth_challenge(
     contract_name: String,
     context: Context,
@@ -78,7 +79,7 @@ async fn handle_auth_challenge(
         contract_name, body
     );
 
-    // Verify the contract exists before issuing a challenge
+    // 只有配置中存在该 contract 时才签发 challenge，避免客户端绕过 contract 维度的隔离。
     if context.get_custom_contract(&contract_name).is_none() {
         warn!("custom contract '{}' not configured", contract_name);
         record_custom_contract_error(
@@ -94,10 +95,10 @@ async fn handle_auth_challenge(
         )));
     }
 
-    // Generate random challenge nonce
+    // 使用随机 UUID 作为一次性 challenge nonce。
     let challenge = Uuid::new_v4().to_string();
 
-    // Store the challenge in the cache and get the expiration timestamp
+    // 写入 challenge cache，并把过期时间返回给调用方用于本地提示。
     let expires_at = context.challenge_cache().store_challenge(
         &contract_name,
         &body.chain_id,
@@ -113,7 +114,7 @@ async fn handle_auth_challenge(
     Ok(reply::json(&response))
 }
 
-/// Custom contract authentication endpoint
+/// custom contract 正式鉴权端点。
 pub fn auth(context: Context) -> BoxedFilter<(impl Reply,)> {
     warp::path!("custom-contract" / String / "auth")
         .and(warp::post())
@@ -123,7 +124,7 @@ pub fn auth(context: Context) -> BoxedFilter<(impl Reply,)> {
         .boxed()
 }
 
-/// Handle custom contract authentication request
+/// 验证 challenge、签名和 allowlist 后签发该 contract 专属 JWT。
 async fn handle_auth(
     contract_name: String,
     context: Context,
@@ -134,7 +135,7 @@ async fn handle_auth(
         contract_name, body.address
     );
 
-    // Get the custom contract instance
+    // 读取 custom contract 配置；缺失配置时不接受该 contract 的任何 ingest 身份。
     let instance = context.get_custom_contract(&contract_name).ok_or_else(|| {
         warn!("custom contract '{}' not configured", contract_name);
         record_custom_contract_error(
@@ -150,8 +151,8 @@ async fn handle_auth(
         ))
     })?;
 
-    // Verify and consume the challenge BEFORE signature verification
-    // This prevents replay attacks and ensures the challenge was issued by this server
+    // 先验证并消费 challenge，再校验签名。
+    // 成功消费后同一个 challenge 不能再次使用，且客户端不能提交自造 challenge。
     context
         .challenge_cache()
         .verify_and_consume(
@@ -178,9 +179,8 @@ async fn handle_auth(
             ))
         })?;
 
-    // Verify the signature over the challenge
-    // This is ALWAYS required - even in open telemetry mode (no on_chain_auth),
-    // nodes must prove they control the claimed address
+    // 签名验证始终必需。即使处于未配置 on_chain_auth 的 open telemetry 模式，
+    // 客户端也必须证明自己控制声明的 address。
     verify_signature(&body).map_err(|e| {
         warn!("signature verification failed: {}", e);
         record_custom_contract_error(
@@ -193,28 +193,28 @@ async fn handle_auth(
         ))
     })?;
 
-    // Determine node type based on trust status
-    // Priority: 1) static_allowlist (config-based trust)
-    //           2) on_chain_auth allowlist (on-chain trust)
-    //           3) allow_unknown_nodes (untrusted)
-    //           4) reject
+    // 根据可信状态决定 JWT 中的 NodeType。优先级：
+    // 1. static_allowlist：配置文件直接信任；
+    // 2. on_chain_auth allowlist：链上 allowlist 信任；
+    // 3. allow_unknown_nodes：允许但标记为 untrusted；
+    // 4. 其余情况拒绝。
     let node_type = if instance.is_in_static_allowlist(&body.chain_id, &body.address) {
-        // Static allowlist: trusted via config without on-chain verification
+        // static_allowlist 命中时无需链上查询，直接进入 trusted sinks。
         debug!(
             "address {} in static_allowlist for contract '{}' chain {}: trusted",
             body.address, contract_name, body.chain_id
         );
         NodeType::Custom(contract_name.clone())
     } else if instance.config.is_none() {
-        // Open telemetry mode: no on_chain_auth configured, not in static_allowlist
-        // Treat as unknown (allow_unknown_nodes is required to be true in this mode)
+        // open telemetry 模式没有 on_chain_auth 且未命中 static_allowlist，
+        // 请求方会被归入 unknown/untrusted 路由。
         debug!(
             "open telemetry mode for contract '{}': treating address {} as unknown",
             contract_name, body.address
         );
         NodeType::CustomUnknown(contract_name.clone())
     } else {
-        // Standard mode: check on-chain allowlist status
+        // 标准模式依赖后台 allowlist cache，避免每个 auth 请求同步访问链上 REST。
         let allowlist_status =
             check_allowlist_status(&context, &contract_name, &body.address, &body.chain_id);
 
@@ -222,12 +222,12 @@ async fn handle_auth(
             AllowlistStatus::InAllowlist => NodeType::Custom(contract_name.clone()),
 
             AllowlistStatus::NotInAllowlist if instance.allow_unknown_nodes => {
-                // Issue token for unknown nodes - routed to untrusted sinks
+                // 允许 unknown 时仍签发 token，但后续 ingest 会路由到 untrusted sinks。
                 NodeType::CustomUnknown(contract_name.clone())
             },
 
             AllowlistStatus::NotInAllowlist => {
-                // Unknown nodes not allowed - reject
+                // 未在 allowlist 且配置不允许 unknown，直接拒绝。
                 warn!(
                     "address {} NOT in allowlist for contract '{}' and unknown nodes not allowed",
                     body.address, contract_name
@@ -249,7 +249,7 @@ async fn handle_auth(
             },
 
             AllowlistStatus::CacheMiss => {
-                // Can't verify - allowlist data not available yet
+                // cache miss 表示当前无法确认可信状态；为避免误接收，按拒绝处理。
                 record_custom_contract_error(
                     &contract_name,
                     CustomContractEndpoint::Auth,
@@ -268,17 +268,16 @@ async fn handle_auth(
         }
     };
 
-    // Create JWT token for the custom contract client
-    // IMPORTANT: Store the contract_name in JWT (not node_type_name) for auth verification
-    // This prevents cross-contract token reuse attacks where a user authenticated for
-    // contract_A could use their JWT to inject data into contract_B's sinks
+    // 为 custom contract 客户端签发 JWT。
+    // 关键点：JWT 中保存 contract_name，而不是展示用的 node_type_name。
+    // 这样 contract_A 的 token 不能拿去写入 contract_B 的 sinks，避免跨 contract 重放。
     let run_uuid = Uuid::new_v4();
     let token = create_jwt_token(
         context.jwt_service(),
         body.chain_id,
-        body.address, // Use address as PeerId
-        node_type,    // Custom for allowlisted, CustomUnknown for unknown
-        0,            // epoch not relevant for custom contract clients
+        body.address, // custom contract 客户端用 address 填入 PeerId 字段。
+        node_type,    // allowlisted 为 Custom，unknown/untrusted 为 CustomUnknown。
+        0,            // custom contract 客户端不依赖 validator epoch。
         run_uuid,
     )
     .map_err(|e| {
@@ -291,10 +290,10 @@ async fn handle_auth(
     Ok(reply::json(&CustomAuthResponse { token }))
 }
 
-/// Verify the Ed25519 signature over the challenge
+/// 校验 challenge 上的 Ed25519 signature。
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn verify_signature(request: &CustomAuthRequest) -> Result<()> {
-    // Parse the public key
+    // 先解析 public key，并保持错误分类清晰。
     if request.public_key.len() != 32 {
         return Err(anyhow!(
             "invalid public key length: expected 32 bytes, got {}",
@@ -305,17 +304,17 @@ pub(crate) fn verify_signature(request: &CustomAuthRequest) -> Result<()> {
     let public_key = Ed25519PublicKey::try_from(&request.public_key[..])
         .map_err(|e: CryptoMaterialError| anyhow!("invalid public key: {}", e))?;
 
-    // Verify the public key matches the address
+    // public key 必须能推导出请求中声明的 address。
     let derived_address = aptos_types::account_address::from_public_key(&public_key);
     if derived_address != request.address {
         return Err(anyhow!("public key does not match claimed address"));
     }
 
-    // Parse the signature
+    // 签名字节只在长度和编码合法时进入实际验签。
     let signature = Ed25519Signature::try_from(&request.signature[..])
         .map_err(|e: CryptoMaterialError| anyhow!("invalid signature: {}", e))?;
 
-    // Verify the signature over the challenge
+    // 只验证 challenge 原文，不绑定额外 payload；调用方负责保证 challenge 来自本服务缓存。
     signature
         .verify_arbitrary_msg(request.challenge.as_bytes(), &public_key)
         .map_err(|e| anyhow!("signature verification failed: {}", e))?;
@@ -323,21 +322,21 @@ pub(crate) fn verify_signature(request: &CustomAuthRequest) -> Result<()> {
     Ok(())
 }
 
-/// Result of checking an address against the on-chain allowlist cache.
+/// address 对链上 allowlist cache 的查询结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AllowlistStatus {
-    /// Address is confirmed to be in the allowlist
+    /// 已确认 address 在 allowlist 中。
     InAllowlist,
-    /// Address is confirmed to NOT be in the allowlist
+    /// 已确认 address 不在 allowlist 中。
     NotInAllowlist,
-    /// Cache miss - allowlist data not available (service just started, etc.)
+    /// cache miss，通常表示服务刚启动或后台刷新尚未成功。
     CacheMiss,
 }
 
-/// Verify that the address is registered in an on-chain allowlist.
+/// 查询 address 是否登记在链上 allowlist 的本地缓存中。
 ///
-/// Uses a simple cache lookup - the cache is kept fresh by AllowlistCacheUpdater
-/// running in the background (similar to PeerSetCacheUpdater for validators).
+/// 这里不发起链上请求，只读取 AllowlistCacheUpdater 后台维护的缓存。
+/// 因此 cache miss 会被视为不可验证状态，而不是临时放行。
 fn check_allowlist_status(
     context: &Context,
     contract_name: &str,
@@ -362,17 +361,14 @@ fn check_allowlist_status(
             AllowlistStatus::NotInAllowlist
         },
         None => {
-            // Cache miss - this shouldn't happen in normal operation since
-            // AllowlistCacheUpdater populates the cache before requests arrive.
-            // This could occur if:
-            // 1. Service just started and updater hasn't run yet
+            // 正常运行中后台任务应先填充缓存；刚启动或刷新失败时可能进入该分支。
             AllowlistStatus::CacheMiss
         },
     }
 }
 
-/// Fetch addresses using view function (recommended)
-/// Crate-public for cache pre-warming at startup.
+/// 通过 view function 读取 allowlist address 列表，推荐用于新集成。
+/// crate 内公开是为了启动时预热 cache。
 pub(crate) async fn fetch_addresses_via_view_function(
     rest_url: &reqwest::Url,
     function_path: &str,
@@ -382,27 +378,27 @@ pub(crate) async fn fetch_addresses_via_view_function(
     use aptos_rest_client::aptos_api_types::{EntryFunctionId, ViewRequest};
     use std::str::FromStr;
 
-    // Parse the function path into an EntryFunctionId
+    // 将 "0x...::module::function" 解析成 REST view 请求需要的 EntryFunctionId。
     let function_id = EntryFunctionId::from_str(function_path)
         .map_err(|e| anyhow!("invalid function path '{}': {}", function_path, e))?;
 
-    // Convert string args to JSON values for the view request
+    // 配置中的字符串参数按 JSON string 传入 view function。
     let arguments: Vec<serde_json::Value> = function_args
         .iter()
         .map(|arg| serde_json::Value::String(arg.clone()))
         .collect();
 
-    // Create the view request
+    // 当前只支持无 type_arguments 的 view request。
     let view_request = ViewRequest {
         function: function_id,
         type_arguments: vec![],
         arguments,
     };
 
-    // Use the REST client to call the view function
+    // 通过 Aptos REST client 调用 view function；错误文本保留英文以便现有调用方匹配。
     let client = RestClient::new(rest_url.clone());
     let response = client.view(&view_request, None).await.map_err(|e| {
-        // Provide user-friendly error messages for common failures
+        // 对常见 HTTP/节点错误给出更易诊断的错误分类。
         let error_msg = format!("{}", e);
         if error_msg.contains("404") || error_msg.contains("not found") {
             anyhow!(
@@ -429,10 +425,10 @@ pub(crate) async fn fetch_addresses_via_view_function(
         }
     })?;
 
-    // The response is a Vec<serde_json::Value>, we need to extract addresses
+    // REST view 返回 Vec<serde_json::Value>，后续按配置字段抽取 address。
     let result = response.inner();
 
-    // Check if result is empty
+    // 空结果通常意味着函数不存在、返回格式不对或当前链上没有数据。
     if result.is_empty() {
         return Err(anyhow!(
             "view function '{}' returned empty result - function may not exist or returned no data",
@@ -440,23 +436,22 @@ pub(crate) async fn fetch_addresses_via_view_function(
         ));
     }
 
-    // For view functions that return a list of objects/addresses,
-    // the result is typically wrapped in an array
+    // view function 返回 list 时常被外层数组包裹；统一转成 JSON 后交给字段路径解析。
     let result_json = serde_json::to_value(result)
         .map_err(|e| anyhow!("failed to convert view result to JSON: {}", e))?;
 
-    // Extract addresses from result
+    // 按 address_list_field 从结果中抽取 address。
     extract_address_list(&result_json, address_field)
 }
 
-/// Fetch addresses using get_account_resource (legacy)
-/// Crate-public for cache pre-warming at startup.
+/// 通过 get_account_resource 读取 allowlist address 列表，主要用于兼容旧配置。
+/// crate 内公开是为了启动时预热 cache。
 pub(crate) async fn fetch_addresses_via_resource(
     rest_url: &reqwest::Url,
     resource_path: &str,
     address_field: &str,
 ) -> Result<Vec<AccountAddress>> {
-    // Parse resource path: "0x123::module::Resource"
+    // 解析 resource path，格式必须为 "0x123::module::Resource"。
     let parts: Vec<&str> = resource_path.split("::").collect();
     if parts.len() != 3 {
         return Err(anyhow!(
@@ -476,12 +471,12 @@ pub(crate) async fn fetch_addresses_via_resource(
 
     let client = RestClient::new(rest_url.clone());
 
-    // Fetch the resource from on-chain
+    // 从链上 REST 读取 resource；失败只影响 allowlist 刷新，不改变链上状态。
     let response = client
         .get_account_resource(resource_address, &resource_type)
         .await
         .map_err(|e| {
-            // Provide user-friendly error messages for common failures
+            // 对常见 HTTP/节点错误给出更易诊断的错误分类。
             let error_msg = format!("{}", e);
             if error_msg.contains("404") || error_msg.contains("not found") {
                 anyhow!(
@@ -518,7 +513,7 @@ pub(crate) async fn fetch_addresses_via_resource(
             )
         })?;
 
-    // Extract the address list from the specified field path
+    // 按配置字段路径从 resource JSON 中抽取 address list。
     extract_address_list(&resource.data, address_field)
         .map_err(|e| {
             anyhow!(
@@ -528,25 +523,26 @@ pub(crate) async fn fetch_addresses_via_resource(
         })
 }
 
-/// Extract a list of addresses from a JSON value using a field path
-/// Supports:
-/// - "providers" - simple field
-/// - "data.providers" - nested path
-/// - "[0].address" - array at root, extract address field from each object
-/// - "" or "." - root is the array
+/// 使用字段路径从 JSON 中抽取 address 列表。
+///
+/// 支持：
+/// - "providers"：顶层字段；
+/// - "data.providers"：嵌套字段；
+/// - "[0].address"：根为数组，从每个对象读取 address 字段；
+/// - "" 或 "."：根节点本身就是数组。
 fn extract_address_list(json: &serde_json::Value, field_path: &str) -> Result<Vec<AccountAddress>> {
-    // Handle special case for array iteration syntax: "[0].field"
+    // 处理数组迭代语法："[0].field" 或 "[].field"。
     if field_path.starts_with("[0].") || field_path.starts_with("[].") {
         let field_in_object = field_path.split('.').nth(1).unwrap_or("address");
         return extract_addresses_from_array_of_objects(json, field_in_object);
     }
 
-    // Handle empty or root path
+    // 空路径和 "." 都表示直接使用根节点。
     if field_path.is_empty() || field_path == "." {
         return extract_addresses_from_value(json);
     }
 
-    // Navigate the field path
+    // 逐段沿字段路径向下查找。
     let mut current = json;
     for field in field_path.split('.') {
         if field.is_empty() {
@@ -560,25 +556,25 @@ fn extract_address_list(json: &serde_json::Value, field_path: &str) -> Result<Ve
     extract_addresses_from_value(current)
 }
 
-/// Extract addresses from a JSON value (array or single)
+/// 从 JSON array 中抽取 address；元素可以是字符串或带 address/account 字段的对象。
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn extract_addresses_from_value(
     json: &serde_json::Value,
 ) -> Result<Vec<AccountAddress>> {
-    // The value should be an array of addresses
+    // 当前格式要求该值是 address 数组。
     let array = json
         .as_array()
         .ok_or_else(|| anyhow!("expected an array, got {:?}", json))?;
 
-    // Parse each element as an address (either string or object with address field)
+    // 每个元素可直接是 address 字符串，也可以是包含 "address"/"account" 字段的对象。
     let mut addresses = Vec::new();
     for (i, item) in array.iter().enumerate() {
         let addr = if let Some(addr_str) = item.as_str() {
-            // Direct string address
+            // 直接的字符串 address。
             AccountAddress::from_hex_literal(addr_str)
                 .map_err(|e| anyhow!("invalid address at index {}: {}", i, e))?
         } else if let Some(obj) = item.as_object() {
-            // Object with 'address' or 'account' field
+            // 对象格式兼容 "address" 和 "account" 两种字段名。
             let addr_str = obj
                 .get("address")
                 .or_else(|| obj.get("account"))
@@ -595,7 +591,7 @@ pub(crate) fn extract_addresses_from_value(
     Ok(addresses)
 }
 
-/// Extract addresses from an array of objects, pulling specific field from each
+/// 从对象数组中按指定字段读取 address。
 fn extract_addresses_from_array_of_objects(
     json: &serde_json::Value,
     address_field: &str,
@@ -604,8 +600,7 @@ fn extract_addresses_from_array_of_objects(
         .as_array()
         .ok_or_else(|| anyhow!("expected an array at root"))?;
 
-    // View function results are wrapped: [[{...}]] - first element is the actual return value
-    // If the first element is also an array, unwrap it
+    // view function 结果常见形态是 [[{...}]]；首元素仍是数组时展开一层。
     let array = if outer_array.len() == 1 {
         if let Some(inner) = outer_array.first().and_then(|v| v.as_array()) {
             inner
@@ -639,16 +634,16 @@ fn extract_addresses_from_array_of_objects(
     Ok(addresses)
 }
 
-/// Get the REST API URL for a given chain
+/// 按 Chain ID 推导默认 REST URL，或优先读取环境变量覆盖。
 #[allow(dead_code)]
 fn get_rest_url_for_chain(chain_id: &ChainId) -> Result<reqwest::Url> {
-    // Check environment variable first
+    // 先检查 APTOS_REST_URL_CHAIN_<id> 环境变量。
     let env_var = format!("APTOS_REST_URL_CHAIN_{}", chain_id.id());
     if let Ok(url) = std::env::var(&env_var) {
         return reqwest::Url::parse(&url).map_err(|e| anyhow!("invalid URL in {}: {}", env_var, e));
     }
 
-    // Default URLs for known chains
+    // 已知网络使用内置默认 URL。
     let url_str = match chain_id.id() {
         1 => "https://api.mainnet.aptoslabs.com/v1",
         2 => "https://api.testnet.aptoslabs.com/v1",
@@ -664,10 +659,10 @@ fn get_rest_url_for_chain(chain_id: &ChainId) -> Result<reqwest::Url> {
     reqwest::Url::parse(url_str).map_err(|e| anyhow!("invalid default URL: {}", e))
 }
 
-/// Authorization filter for custom contract authenticated requests.
-/// Returns (contract_name, peer_id, chain_id, is_trusted) from JWT claims.
-/// The contract_name is extracted from NodeType::Custom or NodeType::CustomUnknown.
-/// is_trusted is true for Custom (allowlisted), false for CustomUnknown.
+/// custom contract ingest 请求的 JWT 鉴权 filter。
+///
+/// 从 JWT claims 返回 `(contract_name, peer_id, chain_id, is_trusted)`：
+/// contract_name 只从 NodeType::Custom/CustomUnknown 取出，is_trusted 表示是否命中 allowlist。
 pub fn with_custom_contract_auth(
     context: Context,
 ) -> impl Filter<Extract = ((String, aptos_types::PeerId, ChainId, bool),), Error = Rejection> + Clone
@@ -678,11 +673,10 @@ pub fn with_custom_contract_auth(
         .and_then(authorize_custom_contract_jwt)
 }
 
-/// Authorize a custom contract JWT token.
-/// Returns (contract_name, peer_id, chain_id, is_trusted) from claims for use in data ingestion.
-/// The contract_name is stored in NodeType::Custom or NodeType::CustomUnknown to prevent
-/// cross-contract token reuse attacks.
-/// is_trusted indicates whether the node is in the on-chain allowlist (Custom) or not (CustomUnknown).
+/// 校验 custom contract JWT，并提取 ingest 路由所需的身份信息。
+///
+/// contract_name 存在 NodeType::Custom/CustomUnknown 内，用于防止跨 contract token 复用。
+/// is_trusted 为 true 时表示 allowlisted，false 时表示 CustomUnknown，需要写入 untrusted sinks。
 async fn authorize_custom_contract_jwt(
     token: String,
     context: Context,
@@ -703,9 +697,7 @@ async fn authorize_custom_contract_jwt(
         })?
         .claims;
 
-    // Extract and verify the contract_name from NodeType::Custom or NodeType::CustomUnknown
-    // This prevents cross-contract token reuse attacks
-    // CustomUnknown nodes are allowed but will be routed to untrusted sinks
+    // 只接受 custom contract 专属 NodeType；CustomUnknown 可以通过，但后续会被路由到 untrusted sinks。
     let (jwt_contract_name, is_trusted) = match &claims.node_type {
         NodeType::Custom(name) => (name.clone(), true),
         NodeType::CustomUnknown(name) => (name.clone(), false),

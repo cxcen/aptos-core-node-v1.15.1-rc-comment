@@ -20,10 +20,10 @@ use clap_complete::Shell;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt::Formatter, path::PathBuf, str::FromStr};
 
-/// Tool for interacting with configuration of the Aptos CLI tool
+/// 与 Aptos CLI 配置交互的命令集合。
 ///
-/// This tool handles the global configuration of the CLI tool for
-/// default configuration, and user specific settings.
+/// 这些命令只读写本地 CLI 配置，包括 global config、workspace profile 和 shell completion；
+/// 除非另有子命令，否则不会访问 REST 或提交交易。
 #[derive(Parser)]
 pub enum ConfigTool {
     GenerateShellCompletions(GenerateShellCompletions),
@@ -49,17 +49,16 @@ impl ConfigTool {
     }
 }
 
-/// Generate shell completion files
+/// 生成 shell completion 文件。
 ///
-/// First generate the completion file, then follow the shell specific directions on how
-/// to install the completion file.
+/// 该命令只写出 completion 文件；安装方式由具体 shell 决定。
 #[derive(Parser)]
 pub struct GenerateShellCompletions {
-    /// Shell to generate completions
+    /// 要生成 completions 的 shell。
     #[clap(long, value_enum, ignore_case = true)]
     shell: Shell,
 
-    /// File to output shell completions to
+    /// shell completions 输出文件。
     #[clap(long, value_parser)]
     output_file: PathBuf,
 }
@@ -76,21 +75,20 @@ impl CliCommand<()> for GenerateShellCompletions {
     }
 }
 
-/// Set global configuration settings
+/// 设置 global configuration。
 ///
-/// Any configuration flags that are not provided will not be changed
+/// 未提供的配置项不会被修改。
 #[derive(Parser, Debug)]
 pub struct SetGlobalConfig {
-    /// A configuration for where to place and use the config
+    /// 配置文件的放置和读取位置。
     ///
-    /// `Workspace` will put the `.aptos/` folder in the current directory, where
-    /// `Global` will put the `.aptos/` folder in your home directory
+    /// `Workspace` 会把 `.aptos/` 放在当前目录；`Global` 会把 `.aptos/` 放在用户 home 目录。
     #[clap(long)]
     config_type: Option<ConfigType>,
-    /// A configuration for how to expect the prompt response
+    /// prompt 的默认响应策略。
     ///
-    /// Option can be one of ["yes", "no", "prompt"], "yes" runs cli with "--assume-yes", where
-    /// "no" runs cli with "--assume-no", default: "prompt"
+    /// 可选值为 ["yes", "no", "prompt"]；"yes" 等价于带 `--assume-yes` 运行，
+    /// "no" 等价于带 `--assume-no` 运行，默认值为 "prompt"。
     #[clap(long)]
     default_prompt_response: Option<PromptResponseType>,
 }
@@ -102,10 +100,10 @@ impl CliCommand<GlobalConfig> for SetGlobalConfig {
     }
 
     async fn execute(self) -> CliTypedResult<GlobalConfig> {
-        // Load the global config
+        // 先加载已有 global config，再只更新用户显式提供的字段。
         let mut config = GlobalConfig::load()?;
 
-        // Enable all features that are actually listed
+        // 只覆盖命令行中实际列出的配置项。
         if let Some(config_type) = self.config_type {
             config.config_type = Some(config_type);
         }
@@ -119,10 +117,10 @@ impl CliCommand<GlobalConfig> for SetGlobalConfig {
     }
 }
 
-/// Show the private key for the given profile
+/// 展示指定 profile 的私钥。
 #[derive(Parser, Debug)]
 pub struct ShowPrivateKey {
-    /// Which profile's private key to show
+    /// 要展示私钥的 profile。
     #[clap(long)]
     profile: String,
 }
@@ -160,15 +158,14 @@ impl CliCommand<String> for ShowPrivateKey {
     }
 }
 
-/// Shows the current profiles available
+/// 展示当前可用的 profiles。
 ///
-/// This will only show public information and will not show
-/// private information
+/// 该命令只展示公开信息，不会输出私钥。
 #[derive(Parser, Debug)]
 pub struct ShowProfiles {
-    /// Which profile to show
+    /// 要展示的 profile。
     ///
-    /// If provided, show only this profile
+    /// 设置后只展示该 profile。
     #[clap(long)]
     profile: Option<String>,
 }
@@ -180,7 +177,7 @@ impl CliCommand<BTreeMap<String, ProfileSummary>> for ShowProfiles {
     }
 
     async fn execute(self) -> CliTypedResult<BTreeMap<String, ProfileSummary>> {
-        // Load the profile config
+        // 从当前目录模式加载 profile config。
         let config = CliConfig::load(ConfigSearchMode::CurrentDir)?;
         Ok(config
             .profiles
@@ -198,10 +195,10 @@ impl CliCommand<BTreeMap<String, ProfileSummary>> for ShowProfiles {
     }
 }
 
-/// Delete the specified profile.
+/// 删除指定 profile。
 #[derive(Parser, Debug)]
 pub struct DeleteProfile {
-    /// Which profile to delete
+    /// 要删除的 profile。
     #[clap(long)]
     profile: String,
 }
@@ -238,14 +235,14 @@ impl CliCommand<String> for DeleteProfile {
     }
 }
 
-/// Rename the specified profile.
+/// 重命名指定 profile。
 #[derive(Parser, Debug)]
 pub struct RenameProfile {
-    /// Which profile to rename
+    /// 要重命名的 profile。
     #[clap(long)]
     profile: String,
 
-    /// New profile name
+    /// 新 profile 名称。
     #[clap(long)]
     new_profile_name: String,
 }
@@ -291,7 +288,7 @@ impl CliCommand<String> for RenameProfile {
     }
 }
 
-/// Shows the properties in the global config
+/// 展示 global config 中的属性。
 #[derive(Parser, Debug)]
 pub struct ShowGlobalConfig {}
 
@@ -302,7 +299,7 @@ impl CliCommand<GlobalConfig> for ShowGlobalConfig {
     }
 
     async fn execute(self) -> CliTypedResult<GlobalConfig> {
-        // Load the global config
+        // 加载 global config，并为缺省字段填入展示用默认值。
         let config = GlobalConfig::load()?;
 
         config.display()
@@ -311,19 +308,19 @@ impl CliCommand<GlobalConfig> for ShowGlobalConfig {
 
 const GLOBAL_CONFIG_FILE: &str = "global_config.yaml";
 
-/// A global configuration for global settings related to a user
+/// 面向当前系统用户的全局 CLI 设置。
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct GlobalConfig {
-    /// Whether to be using Global or Workspace mode
+    /// 使用 Global 还是 Workspace 配置模式。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_type: Option<ConfigType>,
-    /// Prompt response type
+    /// 默认 prompt 响应模式。
     #[serde(default)]
     pub default_prompt_response: PromptResponseType,
 }
 
 impl GlobalConfig {
-    /// Fill in defaults for display via the CLI
+    /// 为 CLI 展示填充默认值，不改变磁盘上的配置。
     pub fn display(mut self) -> CliTypedResult<Self> {
         if self.config_type.is_none() {
             self.config_type = Some(ConfigType::default());
@@ -337,15 +334,14 @@ impl GlobalConfig {
         if path.exists() {
             from_yaml(&String::from_utf8(read_from_file(path.as_path())?)?)
         } else {
-            // If we don't have a config, let's load the default
-            // Let's create the file if it doesn't exist
+            // 没有全局配置时创建默认配置文件，后续命令可直接读取。
             let config = GlobalConfig::default();
             config.save()?;
             Ok(config)
         }
     }
 
-    /// Get the config location based on the type
+    /// 根据 Global / Workspace 模式返回配置目录。
     pub fn get_config_location(&self, mode: ConfigSearchMode) -> CliTypedResult<PathBuf> {
         match self.config_type.unwrap_or_default() {
             ConfigType::Global => global_folder(),
@@ -353,12 +349,12 @@ impl GlobalConfig {
         }
     }
 
-    /// Get the prompt options from global config
+    /// 将全局 prompt 配置转换为命令执行时的默认回答。
     pub fn get_default_prompt_response(&self) -> Option<bool> {
         match self.default_prompt_response {
-            PromptResponseType::Prompt => None,    // prompt
-            PromptResponseType::Yes => Some(true), // assume_yes
-            PromptResponseType::No => Some(false), // assume_no
+            PromptResponseType::Prompt => None,    // 继续交互式 prompt
+            PromptResponseType::Yes => Some(true), // 等价于 assume_yes
+            PromptResponseType::No => Some(false), // 等价于 assume_no
         }
     }
 
@@ -371,7 +367,7 @@ impl GlobalConfig {
             "Global Config",
             &to_yaml(&self)?.into_bytes(),
         )?;
-        // Let's also write a .gitignore that ignores this folder
+        // 同步写入 .gitignore，避免全局配置目录中的敏感信息被误提交。
         write_to_user_only_file(
             global_folder.join(GIT_IGNORE).as_path(),
             ".gitignore",
@@ -403,7 +399,7 @@ fn find_workspace_config(
                 if current_path.is_dir() {
                     break Ok(current_path);
                 } else if !(current_path.pop() && current_path.pop()) {
-                    // If we aren't able to find the folder, we'll create a new one right here
+                    // 找不到现有 workspace 配置时，在起始目录下创建新的 `.aptos`。
                     break Ok(starting_path.join(CONFIG_FOLDER));
                 }
             }
@@ -414,16 +410,15 @@ fn find_workspace_config(
 const GLOBAL: &str = "global";
 const WORKSPACE: &str = "workspace";
 
-/// A configuration for where to place and use the config
+/// 决定 CLI 配置应放置并读取自哪个目录层级。
 ///
-/// Workspace allows for multiple configs based on location, where
-/// Global allows for one config for every part of the code
+/// Workspace 模式允许不同目录使用不同配置；Global 模式则为同一系统用户共享一份配置。
 #[derive(Debug, Copy, Clone, Default, Serialize, Deserialize, ValueEnum)]
 pub enum ConfigType {
-    /// Per system user configuration put in `<HOME>/.aptos`
+    /// 每个系统用户一份配置，位于 `<HOME>/.aptos`。
     Global,
-    /// Per directory configuration put in `<CURRENT_DIR>/.aptos`
-    // TODO: When we version up, we can change this to global
+    /// 每个工作目录一份配置，位于 `<CURRENT_DIR>/.aptos`。
+    // TODO: 升级版本时可以考虑把默认值改为 global。
     #[default]
     Workspace,
 }
@@ -455,13 +450,13 @@ const PROMPT: &str = "prompt";
 const ASSUME_YES: &str = "yes";
 const ASSUME_NO: &str = "no";
 
-/// A configuration for how to expect the prompt response
+/// 配置 CLI prompt 的默认回答方式。
 ///
-/// Option can be one of ["yes", "no", "prompt"], "yes" runs cli with "--assume-yes", where
-/// "no" runs cli with "--assume-no", default: "prompt"
+/// 可选值为 ["yes", "no", "prompt"]；"yes" 等价于带 `--assume-yes` 运行，
+/// "no" 等价于带 `--assume-no` 运行，默认值为 "prompt"。
 #[derive(Debug, Copy, Clone, Default, Serialize, Deserialize, ValueEnum)]
 pub enum PromptResponseType {
-    /// normal prompt
+    /// 保持普通交互式 prompt。
     #[default]
     Prompt,
     /// `--assume-yes`

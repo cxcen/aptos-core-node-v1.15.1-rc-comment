@@ -34,26 +34,30 @@ use std::{
     time::Duration,
 };
 
-/// `JWKManager` executes per-issuer JWK consensus sessions
-/// and updates validator txn pool with quorum-certified JWK updates.
+/// 执行 per-issuer JWK consensus session 的 manager。
+///
+/// 每个 issuer 对应一个状态机：本地 observer 发现与 on-chain 不同的 JWK 集合后，manager
+/// 签名自己的 `ObservedUpdate`，交给 `update_certifier` 聚合 peer 观测，最后把
+/// quorum-certified update 写入 validator transaction pool。该流程只认证 validator 观测结果，
+/// 不证明 issuer 或 HTTP/JWK 来源本身的外部真实性。
 pub struct IssuerLevelConsensusManager {
-    /// Some useful metadata.
+    /// 当前 validator 与 epoch 元数据。
     my_addr: AccountAddress,
     epoch_state: Arc<EpochState>,
 
-    /// Used to sign JWK observations before sharing them with peers.
+    /// 在与 peer 分享 JWK observation 前用于签名的 consensus key。
     consensus_key: Arc<PrivateKey>,
 
-    /// The sub-process that collects JWK updates from peers and aggregate them into a quorum-certified JWK update.
+    /// 收集 peer JWK observation 并聚合成 quorum-certified update 的子流程。
     update_certifier: Arc<dyn TUpdateCertifier<PerIssuerMode>>,
 
-    /// When a quorum-certified JWK update is available, use this to put it into the validator transaction pool.
+    /// quorum-certified JWK update 可用后，用它写入 validator transaction pool。
     vtxn_pool: VTxnPoolState,
 
-    /// The JWK consensus states of all the issuers.
+    /// 每个 issuer 的 JWK consensus 状态。
     states_by_issuer: HashMap<Issuer, PerProviderState>,
 
-    /// Whether a CLOSE command has been received.
+    /// 是否已经收到 CLOSE 命令；收到后退出事件循环并关闭 observer。
     stopped: bool,
 
     qc_update_tx: aptos_channel::Sender<Issuer, QuorumCertifiedUpdate>,
@@ -180,7 +184,10 @@ impl IssuerLevelConsensusManager {
         Ok(())
     }
 
-    /// Triggered by an observation thread periodically.
+    /// 由 observer 周期性触发，处理本地看到的 issuer JWK 集合。
+    ///
+    /// 只有本地观测与 on-chain 缓存不同才会启动 certification；如果只是外部 provider
+    /// 返回相同集合，本地状态保持不变。
     pub fn process_new_observation(
         &mut self,
         issuer: Issuer,
@@ -227,7 +234,10 @@ impl IssuerLevelConsensusManager {
         Ok(())
     }
 
-    /// Invoked on start, or on on-chain JWK updated event.
+    /// 在启动或收到 on-chain JWK updated event 时调用。
+    ///
+    /// 该函数用链上状态重置 per-issuer 状态机。链上未触碰的 provider 会保留本地状态；
+    /// 已更新/插入的 provider 会重新开始观测比较边界。
     pub fn reset_with_on_chain_state(&mut self, on_chain_state: AllProvidersJWKs) -> Result<()> {
         info!(
             epoch = self.epoch_state.epoch,
@@ -258,8 +268,7 @@ impl IssuerLevelConsensusManager {
                 .get(&on_chain_provider_jwks.issuer)
                 .and_then(|s| s.on_chain.as_ref());
             if locally_cached == Some(&on_chain_provider_jwks) {
-                // The on-chain update did not touch this provider.
-                // The corresponding local state does not have to be reset.
+                // 本次 on-chain update 未触碰该 provider，对应本地状态无需重置。
                 info!(
                     epoch = self.epoch_state.epoch,
                     op = "no-op",
@@ -319,7 +328,10 @@ impl IssuerLevelConsensusManager {
         }
     }
 
-    /// Triggered once the `update_certifier` produced a quorum-certified update.
+    /// `update_certifier` 产出 quorum-certified update 后触发。
+    ///
+    /// 只有 `InProgress` 状态接受该结果，并转为 `Finished`，同时通过 `TxnGuard` 保持
+    /// validator transaction pool 中的更新存在。
     pub fn process_quorum_certified_update(&mut self, update: QuorumCertifiedUpdate) -> Result<()> {
         let issuer = update.update.issuer.clone();
         info!(
@@ -331,7 +343,7 @@ impl IssuerLevelConsensusManager {
         let state = self.states_by_issuer.entry(issuer.clone()).or_default();
         match &state.consensus_state {
             ConsensusState::InProgress { my_proposal, .. } => {
-                //TODO: counters
+                // TODO: 补充 per-issuer certified update counter。
                 let txn = ValidatorTransaction::ObservedJWKUpdate(update.clone());
                 let vtxn_guard =
                     self.vtxn_pool
@@ -360,8 +372,11 @@ impl IssuerLevelConsensusManager {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PerProviderState {
+    /// 当前链上缓存的 provider JWK 集合。
     pub on_chain: Option<ProviderJWKs>,
+    /// 最近一次本地 observer 看到的 JWK 集合。
     pub observed: Option<Vec<JWKMoveStruct>>,
+    /// 该 issuer 的 certification 状态机。
     pub consensus_state: ConsensusState<ObservedUpdate>,
 }
 

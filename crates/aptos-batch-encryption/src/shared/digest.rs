@@ -1,7 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
-//! This module deals with computing and generating opening proofs for "digests",
-//! which are KZG polynomial commitments which commit to a set of IDs.
+//! `Digest` 的计算与 opening proof 生成。
+//!
+//! 这里的 `Digest` 是对一组 ciphertext `Id` 的 KZG 多项式承诺；它只承诺该 batch 的
+//! `Id` 集合和 round，不承诺 ciphertext 的 associated data 是否已被上层验证。
 use super::ids::{ComputedCoeffs, Id, IdSet};
 use crate::{
     errors::{BatchEncryptionError, DigestKeyInitError},
@@ -22,7 +24,10 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-/// The digest public parameters.
+/// digest 的公共参数。
+///
+/// `tau_g2` 与每个 round 的 randomized powers of tau 必须来自同一次 trusted setup；
+/// `fk_domain` 是为这些 powers of tau 预处理出的 FK 加速结构。
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct DigestKey {
     pub tau_g2: G2Affine,
@@ -30,8 +35,10 @@ pub struct DigestKey {
     pub fk_domain: FKDomain<Fr, G1Projective>,
 }
 
-/// A succinct commitment to a set of IDs. Internally, a KZG commitment over a shifted
-/// powers-of-tau.
+/// 对一组 `Id` 的 succinct commitment。
+///
+/// 内部是基于 shifted powers-of-tau 的 KZG commitment，`round` 指明使用 `DigestKey` 中哪一组
+/// randomized powers。
 #[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Digest {
     #[serde(serialize_with = "ark_se", deserialize_with = "ark_de")]
@@ -54,6 +61,10 @@ impl Digest {
 }
 
 impl DigestKey {
+    /// 生成测试或本地构造用的 `DigestKey`。
+    ///
+    /// `batch_size` 必须是 2 的幂，`num_rounds` 决定可用 round 数；生产路径应使用 trusted
+    /// setup 产生并持久化的 powers of tau，而不是直接调用随机生成。
     pub fn new(rng: &mut impl RngCore, batch_size: usize, num_rounds: usize) -> Result<Self> {
         let mut i = batch_size;
         while i > 1 {
@@ -116,6 +127,7 @@ impl DigestKey {
         randomized_tau_powers_g1: Vec<Vec<G1Affine>>,
         tau_g2: G2Affine,
     ) -> Result<Self> {
+        // 从外部 trusted setup 载入 DigestKey 时，所有 round 的 powers of tau 形状必须一致。
         if randomized_tau_powers_g1.is_empty() {
             Err(BatchEncryptionError::DigestInitError(
                 DigestKeyInitError::NumRoundsMustBeNonzero,
@@ -172,6 +184,8 @@ impl DigestKey {
         ids: &mut IdSet<UncomputedCoeffs>,
         round: u64,
     ) -> Result<(Digest, EvalProofsPromise)> {
+        // `round` 选择一行 randomized powers of tau；调用方需要保证它和待解密 batch 的 round
+        // 完全一致。
         let round: usize = round as usize;
         if round >= self.tau_powers_g1.len() {
             Err(anyhow!(
@@ -233,6 +247,7 @@ impl EvalProofsPromise {
     }
 
     pub fn compute_all(&self, digest_key: &DigestKey) -> EvalProofs {
+        // 默认路径使用当前参数下更快的 naive multi-point-eval 实现。
         EvalProofs {
             computed_proofs: self
                 .ids
@@ -241,6 +256,7 @@ impl EvalProofsPromise {
     }
 
     pub fn compute_all_vzgg_multi_point_eval(&self, digest_key: &DigestKey) -> EvalProofs {
+        // 该路径保留 von zur Gathen/Gerhardt 算法用于 benchmark 和交叉校验。
         EvalProofs {
             computed_proofs: self
                 .ids
@@ -259,12 +275,12 @@ pub struct EvalProofs {
 
 impl EvalProofs {
     pub fn get(&self, i: &Id) -> Option<EvalProof> {
-        // TODO(ibalajiarun): No need to copy here
+        // TODO(ibalajiarun): 这里可以避免复制 proof。
         Some(EvalProof(self.computed_proofs.get(i).copied()?))
     }
 }
 
-/// Wrapper struct to allow for easy use of serde
+/// 便于 serde 使用的单个 eval proof 包装类型。
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct EvalProof(#[serde(serialize_with = "ark_se", deserialize_with = "ark_de")] G1Affine);
 

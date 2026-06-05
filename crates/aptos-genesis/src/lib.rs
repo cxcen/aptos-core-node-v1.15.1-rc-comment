@@ -36,40 +36,40 @@ use aptos_vm::aptos_vm::AptosVMBlockExecutor;
 use aptos_vm_genesis::Validator;
 use std::convert::TryInto;
 
-/// Holder object for all pieces needed to generate a genesis transaction
+/// 保存生成 genesis transaction 所需全部片段的对象
 #[derive(Clone)]
 pub struct GenesisInfo {
-    /// ChainId for identifying the network
+    /// 用于标识网络的 ChainId
     chain_id: ChainId,
-    /// Key used for minting tokens
+    /// 用于 mint token 的 key
     root_key: Ed25519PublicKey,
-    /// Set of configurations for validators on the network
+    /// 网络中 validator 的配置集合
     validators: Vec<Validator>,
-    /// Released framework packages
+    /// 已发布的 framework package
     framework: ReleaseBundle,
-    /// The genesis transaction, once it's been generated
+    /// 已生成的 genesis transaction
     genesis: Option<Transaction>,
 
-    /// Whether to allow new validators to join the set after genesis
+    /// 是否允许新 validator 在 genesis 后加入集合
     pub allow_new_validators: bool,
-    /// Duration of an epoch
+    /// 纪元的持续时间
     pub epoch_duration_secs: u64,
     pub is_test: bool,
-    /// Minimum stake to be in the validator set
+    /// 进入 validator set 所需的最小质押
     pub min_stake: u64,
-    /// Minimum number of votes to consider a proposal valid.
+    /// 将提案视为有效所需的最小投票数。
     pub min_voting_threshold: u128,
-    /// Maximum stake to be in the validator set
+    /// 进入 validator set 允许的最大质押
     pub max_stake: u64,
-    /// Minimum number of seconds to lockup staked coins
+    /// 质押 coin 的最小锁定秒数
     pub recurring_lockup_duration_secs: u64,
-    /// Required amount of stake to create proposals.
+    /// 创建提案所需的质押数量。
     pub required_proposer_stake: u64,
-    /// Percentage of stake given out as rewards a year (0-100%).
+    /// 每年作为奖励发放的质押百分比 (0-100%)。
     pub rewards_apy_percentage: u64,
-    /// Voting duration for a proposal in seconds.
+    /// 提案投票持续时间，单位为秒。
     pub voting_duration_secs: u64,
-    /// Percent of current epoch's total voting power that can be added in this epoch.
+    /// 当前 epoch 可新增的总 voting power 百分比。
     pub voting_power_increase_limit: u64,
 
     pub consensus_config: OnChainConsensusConfig,
@@ -154,7 +154,7 @@ impl GenesisInfo {
                 voting_duration_secs: self.voting_duration_secs,
                 voting_power_increase_limit: self.voting_power_increase_limit,
                 employee_vesting_start: 1663456089,
-                employee_vesting_period_duration: 5 * 60, // 5 minutes
+                employee_vesting_period_duration: 5 * 60, // 5 分钟
                 initial_features_override: self.initial_features_override.clone(),
                 randomness_config_override: self.randomness_config_override.clone(),
                 chunky_dkg_config_override: self.chunky_dkg_config_override.clone(),

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// Fail messages
+// 断言失败消息。
 
 pub const FAIL_WRONG_ACCOUNT_DATA: &str = "wrong account data";
 pub const FAIL_WRONG_BALANCE: &str = "wrong balance";
@@ -12,7 +12,7 @@ pub const FAIL_WRONG_MODULE: &str = "wrong module";
 pub const FAIL_WRONG_TOKEN_BALANCE: &str = "wrong token balance";
 pub const FAIL_WRONG_TOKEN_DATA: &str = "wrong token data";
 
-// Error messages
+// 测试工具错误消息。
 
 pub const ERROR_BAD_BALANCE_STRING: &str = "bad balance string";
 pub const ERROR_COULD_NOT_BUILD_PACKAGE: &str = "failed to build package";
@@ -36,7 +36,7 @@ pub const ERROR_NO_TOKEN_BALANCE: &str = "can't find token balance";
 pub const ERROR_NO_TOKEN_DATA: &str = "can't find token data";
 pub const ERROR_NO_VERSION: &str = "can't find transaction version";
 
-// Step names
+// 测试步骤名称。
 
 pub const SETUP: &str = "setup";
 pub const CHECK_ACCOUNT_DATA: &str = "check_account_data";

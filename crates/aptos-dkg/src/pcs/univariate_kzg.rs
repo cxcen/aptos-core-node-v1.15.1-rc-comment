@@ -11,16 +11,18 @@ use ark_ec::{pairing::Pairing, CurveGroup, VariableBaseMSM};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use std::fmt::Debug;
 
-/// Homomorphism for univariate KZG commitments using a Lagrange basis.
+/// 使用 Lagrange basis 的 univariate KZG commitment homomorphism。
 ///
-/// # Description
-/// - Maps values (domain), combined with randomness, to a G1 group element (codomain).
-/// - Input domain:
-///   - `E::ScalarField`: blinding factor, thought of as f(omega^0)
-///   - `Vec<E::ScalarField>`: the remaining values, which will correspond to f(omega^i) for i > 0
-/// - Uses `lagr_g1` because the input represents **evaluations**, not coefficients.
+/// # 说明
+/// - 将 domain 中的 values 与 randomness 映射到 G1 group element。
+/// - 输入 domain：
+///   - `E::ScalarField`: blinding factor，可视为 `f(omega^0)`。
+///   - `Vec<E::ScalarField>`: 后续 values，对应 `i > 0` 的 `f(omega^i)`。
+/// - 使用 `lagr_g1`，因为输入表示 **evaluations** 而不是 coefficients。
 ///
-/// For the sake of modularity, we might refactor this in the future to have this homomorphism feed into a homomorphism whose input are only values (by concatenating the inputs into one Vec).
+/// 该 helper 只表达 PCS/KZG commitment 的局部 MSM 关系；调用方仍需保证 public parameters、
+/// evaluation domain、Fiat-Shamir transcript 和打开点上下文一致。后续若需要更模块化，可以把
+/// blinding factor 与 values 拼成单个 vector，再交给只接收 values 的 homomorphism。
 #[derive(CanonicalSerialize)]
 pub struct Homomorphism<'a, E: Pairing> {
     pub lagr_g1: &'a [E::G1Affine],
@@ -29,7 +31,7 @@ pub struct Homomorphism<'a, E: Pairing> {
 impl<'a, E: Pairing> homomorphism::Trait for Homomorphism<'a, E> {
     type Codomain = CodomainShape<E::G1>;
     type CodomainNormalized = CodomainShape<E::G1Affine>;
-    /// Input domain: (blinding factor, remaining values)
+    /// 输入 domain：`(blinding factor, remaining values)`。
     type Domain = (E::ScalarField, Vec<E::ScalarField>);
 
     fn apply(&self, input: &Self::Domain) -> Result<Self::Codomain> {

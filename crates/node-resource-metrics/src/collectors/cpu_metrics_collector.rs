@@ -20,7 +20,7 @@ const CPU_ID_LABEL: &str = "cpu_id";
 const CPU_BRAND_LABEL: &str = "brand";
 const CPU_VENDOR_LABEL: &str = "vendor";
 
-/// A Collector for exposing CPU metrics
+/// 暴露 CPU 观测指标的 Collector。
 pub(crate) struct CpuMetricsCollector {
     system: Arc<Mutex<System>>,
     cpu: Desc,

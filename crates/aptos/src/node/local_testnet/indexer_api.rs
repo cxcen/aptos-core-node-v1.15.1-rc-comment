@@ -28,36 +28,30 @@ use tracing::{info, warn};
 
 const INDEXER_API_CONTAINER_NAME: &str = "local-testnet-indexer-api";
 
-/// Args related to running an indexer API for the localnet.
+/// localnet 中运行 indexer API 的参数。
 #[derive(Debug, Parser)]
 pub struct IndexerApiArgs {
-    /// If set, we will run a postgres DB using Docker (unless --use-host-postgres is
-    /// set), run the standard set of indexer processors (see --processors), and
-    /// configure them to write to this DB, and run an API that lets you access the data
-    /// they write to storage. This is opt in because it requires Docker to be installed
-    /// on the host system.
+    /// 设置后运行 indexer API stack。
+    ///
+    /// 默认会通过 Docker 运行 Postgres（除非设置 `--use-host-postgres`）、运行 `--processors`
+    /// 指定的标准 processors、让 processors 写入该 DB，并启动可查询这些数据的 API。
+    /// 该能力需要 host 系统安装 Docker，因此默认 opt in。
     #[clap(long, conflicts_with = "no_txn_stream")]
     pub with_indexer_api: bool,
 
-    /// The port at which to run the indexer API.
+    /// indexer API 监听端口。
     #[clap(long, default_value_t = 8090)]
     pub indexer_api_port: u16,
 
-    /// If set we will assume a Hasura instance is running at the given URL rather than
-    /// running our own.
+    /// 设置后假设给定 URL 已有 Hasura 实例运行，而不是由 localnet 启动容器。
     ///
-    /// If set, we will not run the indexer API, and will instead assume that a Hasura
-    /// instance is running at the given URL. We will wait for it to become healthy by
-    /// waiting for / to return 200 and then apply the Hasura metadata. The URL should
-    /// look something like this: http://127.0.0.1:8090, assuming the Hasura instance is
-    /// running at port 8090. When the localnet shuts down, we will not attempt to stop
-    /// the Hasura instance, this is up to you to handle. If you're using this, you
-    /// should probably use `--use-host-postgres` as well, otherwise you won't be able
-    /// to start your Hasura instance because the DB we create won't exist yet.
+    /// localnet 会等待 `/` 返回 200 后应用 Hasura metadata。URL 类似
+    /// `http://127.0.0.1:8090`。localnet shutdown 时不会停止该外部 Hasura，需要用户自行处理。
+    /// 通常应与 `--use-host-postgres` 一起使用，否则外部 Hasura 启动时可能找不到 localnet 创建的 DB。
     #[clap(long)]
     pub existing_hasura_url: Option<Url>,
 
-    /// If set, we will not try to apply the Hasura metadata.
+    /// 设置后不尝试应用 Hasura metadata。
     #[clap(long)]
     pub skip_metadata_apply: bool,
 }
@@ -111,16 +105,16 @@ impl ServiceManager for IndexerApiManager {
             return Ok(());
         }
 
-        // Confirm Docker is available.
+        // 确认 Docker 可用。
         get_docker().await?;
 
-        // Delete any existing indexer API container we find.
+        // 清理旧 indexer API 容器，避免端口或名称冲突。
         delete_container(INDEXER_API_CONTAINER_NAME).await?;
 
-        // Pull the image here so it is not subject to the 30 second startup timeout.
+        // 提前拉取镜像，避免受 30 秒启动超时影响。
         pull_docker_image(HASURA_IMAGE).await?;
 
-        // Warn the user about DOCKER_DEFAULT_PLATFORM.
+        // 提醒用户 DOCKER_DEFAULT_PLATFORM 可能导致镜像平台不匹配。
         if let Ok(var) = std::env::var("DOCKER_DEFAULT_PLATFORM") {
             eprintln!(
                 "WARNING: DOCKER_DEFAULT_PLATFORM is set to {}. This may cause problems \
@@ -133,15 +127,14 @@ impl ServiceManager for IndexerApiManager {
         Ok(())
     }
 
-    /// In this case we we return two HealthCheckers, one for whether the Hasura API
-    /// is up at all and one for whether the metadata is applied.
+    /// 返回 Hasura API 本身 ready 与 metadata 已应用两个 health checker。
     fn get_health_checkers(&self) -> HashSet<HealthChecker> {
         let mut checkers = hashset! {
-            // This first one just checks if the API is up at all.
+            // 第一个只检查 API 是否可访问。
             HealthChecker::Http(self.get_url(), "Indexer API".to_string()),
         };
         if !self.skip_metadata_apply {
-            // This second one checks if the metadata is applied.
+            // 第二个检查 metadata 是否已应用。
             checkers.insert(HealthChecker::IndexerApiMetadata(self.get_url()));
         }
         checkers
@@ -152,11 +145,10 @@ impl ServiceManager for IndexerApiManager {
     }
 
     async fn run_service(self: Box<Self>) -> Result<()> {
-        // If we're using an existing Hasura instance we just do nothing. If the Hasura
-        // instance becomes unhealthy we print an error and exit.
+        // 使用已有 Hasura 时不启动容器，只周期性检查该实例健康状态。
         if let Some(url) = self.existing_hasura_url {
             info!("Using existing Hasura instance at {}", url);
-            // Periodically check that the Hasura instance is healthy.
+            // 周期性检查外部 Hasura 是否仍然健康。
             let checker = HealthChecker::Http(url.clone(), "Indexer API".to_string());
             loop {
                 if let Err(e) = checker.wait(None).await {
@@ -173,12 +165,10 @@ impl ServiceManager for IndexerApiManager {
 
         setup_docker_logging(&self.test_dir, "indexer-api", INDEXER_API_CONTAINER_NAME)?;
 
-        // This is somewhat hard to maintain. If it requires any further maintenance we
-        // should just delete support for using Postgres on the host system.
+        // host Postgres 支持维护成本较高；若继续变复杂，应考虑移除该模式。
         let (postgres_connection_string, network_mode) =
-            // When connecting to postgres on the host via an IP from inside a
-            // container, we need to instead connect to host.docker.internal.
-            // There is no need to bind to a Docker network in this case.
+            // 容器内通过 IP 访问 host Postgres 时，需要改连 host.docker.internal。
+            // 这种情况下无需绑定 localnet Docker network。
             if self.postgres_connection_string.contains("127.0.0.1") {
                 (
                     self.postgres_connection_string
@@ -186,9 +176,7 @@ impl ServiceManager for IndexerApiManager {
                     None,
                 )
             } else {
-                // Otherwise we use the standard connection string (containing the name
-                // of the container) and bind to the Docker network we created earlier
-                // in the Postgres pre_run steps.
+                // 否则使用包含容器名的标准连接串，并绑定 Postgres pre_run 阶段创建的 Docker network。
                 (
                     self.postgres_connection_string,
                     Some(self.docker_network.clone()),
@@ -197,11 +185,9 @@ impl ServiceManager for IndexerApiManager {
 
         let exposed_ports = Some(hashmap! {self.indexer_api_port.to_string() => hashmap!{}});
         let host_config = HostConfig {
-            // Connect the container to the network we made in the postgres pre_run.
-            // This allows the indexer API to access the postgres container without
-            // routing through the host network.
+            // 连接到 Postgres pre_run 创建的 network，让 indexer API 直接访问 Postgres 容器。
             network_mode,
-            // This is necessary so connecting to the host postgres works on Linux.
+            // Linux 上访问 host Postgres 需要该 host-gateway 映射。
             extra_hosts: Some(vec!["host.docker.internal:host-gateway".to_string()]),
             port_bindings: Some(hashmap! {
                 self.indexer_api_port.to_string() => Some(vec![PortBinding {
@@ -233,8 +219,7 @@ impl ServiceManager for IndexerApiManager {
                 format!("INDEXER_V2_POSTGRES_URL={}", postgres_connection_string),
                 "HASURA_GRAPHQL_DEV_MODE=true".to_string(),
                 "HASURA_GRAPHQL_ENABLE_CONSOLE=true".to_string(),
-                // See the docs for the image, this is a magic path inside the
-                // container where they have already bundled in the UI assets.
+                // 这是镜像内已打包 UI assets 的固定路径，见镜像文档。
                 "HASURA_GRAPHQL_CONSOLE_ASSETS_DIR=/srv/console-assets".to_string(),
                 format!("HASURA_GRAPHQL_SERVER_PORT={}", self.indexer_api_port),
             ]),
@@ -259,7 +244,7 @@ impl ServiceManager for IndexerApiManager {
 
         info!("Started indexer API container {}", id);
 
-        // Wait for the container to stop (which it shouldn't).
+        // 等待容器停止；正常情况下它不应停止。
         let wait = docker
             .wait_container(
                 &id,
@@ -281,13 +266,11 @@ impl ServiceManager for IndexerApiManager {
             return vec![];
         }
 
-        /// There is no good way to apply Hasura metadata (the JSON format, anyway) to
-        /// an instance of Hasura in a container at startup:
+        /// 启动容器时没有可靠方式直接把 JSON 格式 Hasura metadata 注入 Hasura：
         ///
         /// https://github.com/hasura/graphql-engine/issues/8423
         ///
-        /// As such, the only way to do it is to apply it via the API after startup.
-        /// That is what this post healthy step does.
+        /// 因此只能在启动后通过 API 应用；这个 post healthy step 就负责该操作。
         #[derive(Debug)]
         struct PostMetdataPostHealthyStep {
             pub indexer_api_url: Url,
@@ -313,20 +296,17 @@ impl ServiceManager for IndexerApiManager {
             return vec![];
         }
 
-        // Unfortunately the Hasura container does not shut down when the CLI does and
-        // there doesn't seem to be a good way to make it do so. To work around this,
-        // we register a step that will stop the container on shutdown.
-        // Read more here: https://stackoverflow.com/q/77171786/3846032.
+        // Hasura 容器不会随 CLI 自动退出，也没有可靠配置能让它做到这一点。
+        // 因此注册 shutdown step 手动停止容器。参考：https://stackoverflow.com/q/77171786/3846032。
         vec![Box::new(StopContainerShutdownStep::new(
             INDEXER_API_CONTAINER_NAME,
         ))]
     }
 }
 
-/// This confirms that the metadata has been applied. We use this in the health
-/// checker.
+/// 确认 Hasura metadata 已应用；供 health checker 使用。
 pub async fn confirm_metadata_applied(url: Url) -> Result<()> {
-    // Make the request.
+    // 向 Hasura metadata API 发起查询。
     info!("Confirming Hasura metadata applied...");
     let response = make_hasura_metadata_request(url, "export_metadata", None).await?;
     info!(
@@ -334,7 +314,7 @@ pub async fn confirm_metadata_applied(url: Url) -> Result<()> {
         response
     );
 
-    // If the sources field is set it means the metadata was applied successfully.
+    // sources 字段非空表示 metadata 已成功应用。
     if let Some(obj) = response.as_object() {
         if let Some(sources) = obj.get("sources") {
             if let Some(sources) = sources.as_array() {

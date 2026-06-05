@@ -5,7 +5,7 @@ use crate::elgamal::ElGamalFriendlyGroup;
 use rand_core::{CryptoRng, RngCore};
 use std::ops::Mul;
 
-/// ElGamal encryption over Curve25519.
+/// Curve25519 上的 ElGamal encryption。
 pub struct Curve25519 {}
 
 impl ElGamalFriendlyGroup for Curve25519 {

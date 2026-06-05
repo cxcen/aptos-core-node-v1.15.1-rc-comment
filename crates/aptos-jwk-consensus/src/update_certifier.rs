@@ -17,10 +17,11 @@ use futures_util::future::{AbortHandle, Abortable};
 use std::sync::Arc;
 use tokio_retry::strategy::ExponentialBackoff;
 
-/// A sub-process of the whole JWK consensus process.
-/// Once invoked by `JWKConsensusManager` to `start_produce`,
-/// it starts producing a `QuorumCertifiedUpdate` and returns an abort handle.
-/// Once an `QuorumCertifiedUpdate` is available, it is sent back via a channel given earlier.
+/// JWK consensus 中负责生产 `QuorumCertifiedUpdate` 的子流程接口。
+///
+/// `JWKConsensusManager` 调用 `start_produce` 后，本接口启动 reliable broadcast 并返回
+/// `AbortHandle`。如果后续 on-chain 状态变化或 manager 关闭，持有者可以 abort 该 session；
+/// 成功产出 QC 后结果会通过传入的 channel 返回。
 pub trait TUpdateCertifier<ConsensusMode: TConsensusMode>: Send + Sync {
     fn start_produce(
         &self,
@@ -60,6 +61,8 @@ impl<ConsensusMode: TConsensusMode> TUpdateCertifier<ConsensusMode> for UpdateCe
         let epoch = epoch_state.epoch;
         let req = ConsensusMode::new_rb_request(epoch, &payload)
             .context("UpdateCertifier::start_produce failed at rb request construction")?;
+        // aggregation state 固定本地 payload；只有 peer 返回完全相同的 observation 并通过签名
+        // 和 voting power 检查后才会形成 QC。
         let agg_state = Arc::new(ObservationAggregationState::<ConsensusMode>::new(
             epoch_state,
             payload,

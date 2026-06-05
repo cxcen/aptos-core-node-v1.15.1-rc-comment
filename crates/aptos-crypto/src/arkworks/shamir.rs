@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Contains a version of shamir secret sharing and `ThresholdConfig` for arkworks
+//! 包含面向 arkworks 的 Shamir secret sharing 和 `ThresholdConfig` 实现。
 
 use crate::{
     arkworks::{
@@ -22,41 +22,39 @@ use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 
-/// A Shamir share consisting of a player and their associated share value.
+/// 由 player 及其关联 share value 组成的 Shamir share。
 #[allow(type_alias_bounds)]
 pub type ShamirShare<F: WeightedSum> = (Player, F);
-/// A Shamir share specialized for elliptic curve groups.
+/// 面向 elliptic curve groups 的 Shamir share 特化。
 #[allow(type_alias_bounds)]
 pub type ShamirGroupShare<G: CurveGroup> = ShamirShare<G>;
 
-/// All dealt secret keys should be reconstructable from a subset of \[dealt secret key\] shares.
+/// 所有已分发 secret keys 都应能从满足阈值的 \[dealt secret key\] shares 子集中重构。
 pub trait Reconstructable<SSC: traits::TSecretSharingConfig>: Sized {
-    /// The "share" type. Minor nit: this is a slight misnomer; you can't actually reconstruct
-    /// using just a vec of shares, you need a vec of pairs (Player, Self::Share). So the pair
-    /// itself corresponds more closely to the definition of a share
+    /// "share" 类型。严格说这个命名略有偏差：仅有 share 值的 vec 不能重构，
+    /// 还需要 `(Player, Self::Share)` 对的 vec，因此这个 pair 更接近 share 的定义。
     type ShareValue: Clone;
 
-    /// The reconstruct function: given some shares, it attempts to reconstructs the underlying secret.
+    /// reconstruct 函数：给定若干 shares，尝试重构底层 secret。
     fn reconstruct(sc: &SSC, shares: &[ShamirShare<Self::ShareValue>]) -> Result<Self>;
 }
 
-/// Configuration for a threshold cryptography scheme. Usually one restricts `F` to `Primefield`
-/// but any field is theoretically possible.
+/// threshold cryptography scheme 的配置。通常会把 `F` 限制为 `PrimeField`，
+/// 但理论上任意 field 都可行。
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct ShamirThresholdConfig<F: FftField> {
-    /// Total number of participants (shares)
+    /// 参与者（shares）总数。
     pub n: usize,
-    /// Threshold number of shares required to reconstruct the secret. Note that in
-    /// MPC literature `t` usually denotes the maximal adversary threshold, so `t + 1`
-    /// shares would be required to reconstruct the secret
+    /// 重构 secret 所需的 shares 阈值。注意在 MPC literature 中，`t` 通常表示最大对手阈值，
+    /// 因而需要 `t + 1` 个 shares 才能重构 secret。
     pub t: usize,
-    /// Used for FFT-based polynomial operations. Recomputed from `n` on deserialize
+    /// 用于 FFT-based polynomial operations。反序列化时从 `n` 重新计算。
     #[serde(skip)]
     pub domain: Radix2EvaluationDomain<F>,
 }
 
 impl<F: FftField> traits::TSecretSharingConfig for ShamirThresholdConfig<F> {
-    /// For testing only.
+    /// 仅用于测试。
     fn get_random_player<R>(&self, rng: &mut R) -> Player
     where
         R: RngCore + CryptoRng,
@@ -66,7 +64,7 @@ impl<F: FftField> traits::TSecretSharingConfig for ShamirThresholdConfig<F> {
         }
     }
 
-    /// For testing only.
+    /// 仅用于测试。
     fn get_random_eligible_subset_of_players<R>(&self, mut rng: &mut R) -> Vec<Player>
     where
         R: RngCore,
@@ -89,7 +87,7 @@ impl<F: FftField> traits::TSecretSharingConfig for ShamirThresholdConfig<F> {
 
 impl<F: FftField> traits::ThresholdConfig for ShamirThresholdConfig<F> {
     fn new(t: usize, n: usize) -> Result<Self> {
-        let domain = Radix2EvaluationDomain::new(n) // Note that `new(n)` internally does `n.next_power_of_two()`
+        let domain = Radix2EvaluationDomain::new(n) // 注意 `new(n)` 内部会执行 `n.next_power_of_two()`。
             .expect("Invalid domain size: {}");
         Ok(Self { n, t, domain })
     }
@@ -118,20 +116,20 @@ impl<'de, F: FftField> Deserialize<'de> for ShamirThresholdConfig<F> {
 
         let BasicFields { n, t } = BasicFields::deserialize(deserializer)?;
 
-        let domain = Radix2EvaluationDomain::new(n) // Note that `new(n)` internally does `n.next_power_of_two()`
+        let domain = Radix2EvaluationDomain::new(n) // 注意 `new(n)` 内部会执行 `n.next_power_of_two()`。
             .ok_or_else(|| serde::de::Error::custom(format!("Invalid domain size: {}", n)))?;
 
         Ok(ShamirThresholdConfig { n, t, domain })
     }
 }
 
-// This one will be used for benchmarks only (TODO)
+// 这个函数仅用于 benchmark（TODO）。
 #[allow(dead_code)]
 fn naive_all_lagrange_coefficients<F: Field>(xs: &HashSet<F>) -> Vec<(F, F)> {
     let xs_vec: Vec<F> = xs.iter().cloned().collect();
     let n = xs_vec.len();
 
-    // Step 1: Collect denominators for all i
+    // Step 1: 收集所有 i 的分母。
     let mut denominators = Vec::with_capacity(n);
 
     for (i, &xi) in xs_vec.iter().enumerate() {
@@ -144,11 +142,11 @@ fn naive_all_lagrange_coefficients<F: Field>(xs: &HashSet<F>) -> Vec<(F, F)> {
         }
         denominators.push(denom);
     }
-    // Step 2: Invert all denominators at once
+    // Step 2: 一次性反转所有分母。
     let mut denom_invs = denominators.clone();
     batch_inversion(&mut denom_invs);
 
-    // Step 3: Compute numerators (product of -x_j for j != i)
+    // Step 3: 计算分子（j != i 时 -x_j 的乘积）。
     let mut results = Vec::with_capacity(n);
     for i in 0..n {
         let xi = xs_vec[i];
@@ -167,10 +165,10 @@ fn naive_all_lagrange_coefficients<F: Field>(xs: &HashSet<F>) -> Vec<(F, F)> {
     results
 }
 
-/// Computes the Lagrange denominators for a set of evaluation points in a Radix-2 FFT domain.
+/// 计算 Radix-2 FFT domain 中一组 evaluation points 的 Lagrange denominators。
 ///
-/// Specifically, for a polynomial evaluated at points `\omega^0, \dots, \omega^{n-1}` in `dom`,
-/// the Lagrange denominators are given by:
+/// 具体来说，对在 `dom` 中 `\omega^0, \dots, \omega^{n-1}` 这些点上求值的多项式，
+/// Lagrange denominators 为：
 ///
 /// ```text
 /// v_i = 1 / \prod_{j \ne i} (\omega^i - \omega^j)
@@ -198,7 +196,8 @@ pub fn all_lagrange_denominators<F: FftField>(
 
     //    use std::time::Instant;
     //    let start = Instant::now();
-    // This is **not** X^n - 1, because the \omega^i are not n-th roots of unity, they are N-th roots of unity where N is some power of 2
+    // 这 **不是** X^n - 1，因为 \omega^i 不是 n-th roots of unity；
+    // 它们是 N-th roots of unity，其中 N 是某个 2 的幂。
     let mut A = vanishing_poly::from_roots(&omegas);
     //    println!("vanishing_poly::from_roots took {:?}", start.elapsed());
 
@@ -210,14 +209,14 @@ pub fn all_lagrange_denominators<F: FftField>(
     let mut denoms = dom.fft(&A_prime);
     denoms.truncate(n);
 
-    // If `include_zero`, need to:
+    // 如果 `include_zero`，需要：
     if include_zero {
-        // 1. Augment A'(\omega_i) = A'(\omega_i) * \omega^i, for all i\ in [0, n)
+        // 1. 对所有 i \in [0, n)，增强为 A'(\omega_i) = A'(\omega_i) * \omega^i。
         for (i, denom) in denoms.iter_mut().enumerate().take(n) {
             *denom *= omegas[i];
         }
 
-        // 2. Compute A'(0) = \prod_{j \in [0, n)} (0 - \omega^j)
+        // 2. 计算 A'(0) = \prod_{j \in [0, n)} (0 - \omega^j)。
         denoms.push((0..n).map(|i| -omegas[i]).product());
     }
 
@@ -227,34 +226,35 @@ pub fn all_lagrange_denominators<F: FftField>(
 }
 
 impl<F: FftField> ShamirThresholdConfig<F> {
-    /// This initializes a `(t, n)` threshold scheme configuration.
-    /// The `domain` is automatically computed as a radix-2 evaluation domain
-    /// of size `n.next_power_of_two()` for use in FFT-based polynomial operations.
+    /// 初始化 `(t, n)` threshold scheme 配置。
+    /// `domain` 会自动计算为大小 `n.next_power_of_two()` 的 radix-2 evaluation domain，
+    /// 用于 FFT-based polynomial operations。
     pub fn new(t: usize, n: usize) -> Self {
         debug_assert!(t <= n, "Expected t <= n, but t = {} and n = {}", t, n);
         let domain = Radix2EvaluationDomain::new(n).unwrap();
         ShamirThresholdConfig { n, t, domain }
     }
 
-    /// Returns the threshold `t` for this `(t, n)` Shamir secret sharing scheme.
+    /// 返回该 `(t, n)` Shamir secret sharing scheme 的阈值 `t`。
     pub fn get_threshold(&self) -> usize {
         self.t
     }
 
-    /// Returns the total number of players `n` in this `(t, n)` Shamir secret sharing
+    /// 返回该 `(t, n)` Shamir secret sharing 中的 player 总数 `n`。
     pub fn get_total_num_players(&self) -> usize {
         self.n
     }
 
-    /// Fast lagrange coefficient computation algorithm, taken from the paper
+    /// 快速 Lagrange coefficient 计算算法，来自论文
     /// "Towards Scalable Threshold Cryptosystems" by Alin Tomescu, Robert Chen, Yiming Zheng, Ittai
     /// Abraham, Benny Pinkas, Guy Golan Gueta and Srinivas Devadas
-    /// (which I think takes it from Modern Computer Algebra, by von zur Gathen and Gerhard)
+    /// （该论文可能又引用自 Modern Computer Algebra, by von zur Gathen and Gerhard）
     ///
-    /// Takes as input a subset of the roots-of-unity domain, represented by a slice of indices.
-    /// Outputs the Lagrange coefficients of those x-coordinates.
+    /// 输入是 roots-of-unity domain 的一个子集，用 indices 切片表示。
+    /// 输出这些 x-coordinates 的 Lagrange coefficients。调用方必须保证 indices
+    /// 指向 domain 中的有效点，且至少包含阈值数量的不同参与者。
     pub fn lagrange_for_subset(&self, indices: &[usize]) -> Vec<F> {
-        // Step 0: check that subset is large enough
+        // Step 0: 检查子集是否足够大。
         assert!(
             indices.len() >= self.t,
             "subset size {} is smaller than threshold t={}",
@@ -264,11 +264,11 @@ impl<F: FftField> ShamirThresholdConfig<F> {
 
         let xs_vec: Vec<F> = indices.iter().map(|i| self.domain.element(*i)).collect();
 
-        // Step 1: compute poly w/ roots at all x in xs, compute eval at 0
+        // Step 1: 计算以 xs 中所有 x 为根的多项式，并计算其在 0 处的值。
         let vanishing_poly = vanishing_poly::from_roots(&xs_vec);
-        let vanishing_poly_at_0 = vanishing_poly.coeffs[0]; // vanishing_poly(0) = const term
+        let vanishing_poly_at_0 = vanishing_poly.coeffs[0]; // vanishing_poly(0) = 常数项。
 
-        // Step 2 (numerators): for each x in xs, divide poly eval from step 1 by (-x) using batch inversion
+        // Step 2（分子）：对 xs 中每个 x，用 batch inversion 将 step 1 的多项式求值除以 (-x)。
         let mut neg_xs: Vec<F> = xs_vec.iter().map(|&x| -x).collect();
         batch_inversion(&mut neg_xs);
         let numerators: Vec<F> = neg_xs
@@ -276,15 +276,15 @@ impl<F: FftField> ShamirThresholdConfig<F> {
             .map(|&inv_neg_x| vanishing_poly_at_0 * inv_neg_x)
             .collect();
 
-        // Step 3a (denominators): Compute derivative of poly from step 1, and its evaluations
+        // Step 3a（分母）：计算 step 1 多项式的导数及其求值。
         let derivative = vanishing_poly.differentiate();
-        let derivative_evals = derivative.evaluate_over_domain(self.domain).evals; // TODO: with a filter perhaps we don't have to store all evals, but then batch inversion becomes a bit more tedious
+        let derivative_evals = derivative.evaluate_over_domain(self.domain).evals; // TODO: 加 filter 后也许无需存储所有 evals，但 batch inversion 会更麻烦。
 
-        // Step 3b: Only keep the relevant evaluations, then perform a batch inversion
+        // Step 3b: 只保留相关求值，然后执行 batch inversion。
         let mut denominators: Vec<F> = indices.iter().map(|i| derivative_evals[*i]).collect();
         batch_inversion(&mut denominators);
 
-        // Step 4: compute Lagrange coefficients
+        // Step 4: 计算 Lagrange coefficients。
         numerators
             .into_iter()
             .zip(denominators)
@@ -292,27 +292,24 @@ impl<F: FftField> ShamirThresholdConfig<F> {
             .collect()
     }
 
-    /// This method creates `n` shares of a secret using
-    /// a `(t, n)` Shamir Secret Sharing scheme:
-    /// 1. A random polynomial of degree `t-1` is given as input. We are deliberately generating
-    /// it outside of this file so it won't depend on the specific version of the `rand` crate.
-    /// 2. The polynomial is evaluated over the `domain` using FFT to produce all evaluations,
-    ///    which are subsequently trunked.
+    /// 使用 `(t, n)` Shamir Secret Sharing scheme 创建 secret 的 `n` 个 shares：
+    /// 1. 输入一个 degree 为 `t-1` 的随机多项式。这里刻意在本文件外部生成它，
+    ///    使其不依赖特定 `rand` crate 版本。
+    /// 2. 使用 FFT 在 `domain` 上对该多项式求值，生成所有 evaluations，随后截断。
     pub fn share(&self, coeffs: &[F]) -> Vec<ShamirShare<F>> {
         debug_assert_eq!(coeffs.len(), self.t);
         let evals = self.domain.fft(coeffs);
         (0..self.n).map(|i| self.get_player(i)).zip(evals).collect()
     }
 
-    /// Samples a random polynomial with constant term `a0` and degree `t - 1`, evaluates it
-    /// over the config's domain via FFT, and returns the coefficient vector and the first `n`
-    /// evaluations. Useful for both classic and weighted Shamir (e.g. weighted PVSS where
-    /// the threshold config has `n = W`).
+    /// 采样常数项为 `a0`、degree 为 `t - 1` 的随机多项式，通过 FFT 在配置的 domain 上求值，
+    /// 并返回系数向量和前 `n` 个 evaluations。适用于 classic 和 weighted Shamir
+    /// （例如 threshold config 中 `n = W` 的 weighted PVSS）。
     ///
-    /// Note that this repository uses `t` to denote the reconstruction threshold (whereas MPC
-    /// literature perhaps more commonly uses `t` for the adversary threshold).
+    /// 注意本仓库使用 `t` 表示 reconstruction threshold，而 MPC literature 更常用 `t`
+    /// 表示 adversary threshold。
     ///
-    /// Returns a tuple containing the coefficients of the polynomial, and the shares
+    /// 返回包含多项式系数和 shares 的元组。
     #[allow(non_snake_case)]
     pub fn sample_polynomial_and_compute_shares<R: RngCore + CryptoRng>(
         &self,
@@ -320,7 +317,7 @@ impl<F: FftField> ShamirThresholdConfig<F> {
         rng: &mut R,
     ) -> (Vec<F>, Vec<F>)
     where
-        F: PrimeField, // `sample_field_elements()` needs this
+        F: PrimeField, // `sample_field_elements()` 需要此约束。
     {
         let mut coeffs = vec![a0];
         coeffs.extend(sample_field_elements::<F, _>(self.t - 1, rng));
@@ -334,7 +331,7 @@ impl<F: FftField> ShamirThresholdConfig<F> {
 impl<T: WeightedSum> Reconstructable<ShamirThresholdConfig<T::Scalar>> for T {
     type ShareValue = T;
 
-    // Can receive more than `sc.t` shares, but will only use the first `sc.t` shares for efficiency
+    // 可以接收超过 `sc.t` 个 shares，但为了效率只使用前 `sc.t` 个。
     fn reconstruct(
         sc: &ShamirThresholdConfig<T::Scalar>,
         shares: &[ShamirShare<Self::ShareValue>],
@@ -430,7 +427,7 @@ mod shamir_tests {
     fn test_reconstruct() {
         let mut rng = rand::thread_rng();
         for n in 2..6 {
-            // Can increase this a bit if desired, the test is very fast
+            // 如有需要可以把这个值调大一些；该测试很快。
             for t in 1..=n {
                 let (sharing_scheme, secret, shares) = sample_shares(&mut rng, t, n);
 
@@ -474,11 +471,11 @@ mod shamir_tests {
         for n in [4, 8, 16] {
             let dom = Radix2EvaluationDomain::<Fr>::new(n).unwrap();
 
-            // Compute denominators
+            // 计算 denominators。
             let denoms = all_lagrange_denominators(&dom, n, false);
             assert_eq!(denoms.len(), n);
 
-            // Manual check: for small n, v_i = 1 / Π_{j≠i} (ω^i - ω^j)
+            // 手工检查：对小 n，有 v_i = 1 / Π_{j≠i} (ω^i - ω^j)。
             let omegas: Vec<Fr> = dom.elements().collect();
             for i in 0..n {
                 let mut expected = Fr::one();
@@ -503,7 +500,7 @@ mod shamir_tests {
 
             let omegas: Vec<Fr> = dom.elements().collect();
 
-            // Check last element corresponds to point at zero
+            // 检查最后一个元素对应 zero 处的点。
             let expected_zero_term_inv: Fr = (0..n).map(|i| -omegas[i]).product();
             let expected_zero_term = expected_zero_term_inv.inverse().unwrap();
             assert_eq!(denoms[n], expected_zero_term);

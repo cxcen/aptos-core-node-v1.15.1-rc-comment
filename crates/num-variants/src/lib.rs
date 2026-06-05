@@ -1,7 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Add an associated constant to an enum describing the number of variants it has.
+//! 为 enum 添加表示 variant 数量的 associated constant。
+//!
+//! 该 proc macro 只在编译期读取 enum 的语法结构，不反映条件编译后以外的运行期状态，
+//! 也不会为 struct 或 union 生成任何代码。
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -15,10 +18,10 @@ use syn::{
     MetaNameValue, Result,
 };
 
-/// Derives an associated constant with the number of variants this enum has.
+/// 为 enum 派生一个记录 variant 数量的 associated constant。
 ///
-/// The default constant name is `NUM_VARIANTS`. This can be customized with `#[num_variants =
-/// "FOO")]`.
+/// 默认常量名是 `NUM_VARIANTS`。调用方可以通过 `#[num_variants = "FOO"]` 自定义名称；
+/// 重复指定 attribute 会在编译期报错。
 #[proc_macro_derive(NumVariants, attributes(num_variants))]
 pub fn derive_num_variants(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -38,7 +41,7 @@ fn derive_num_variants_impl(input: DeriveInput) -> Result<TokenStream> {
 
     let expanded = quote! {
         impl #impl_generics #name #ty_generics #where_clause {
-            /// The number of variants in this enum.
+            /// 该 enum 的 variant 数量。
             pub const #const_name: usize = #num_variants;
         }
     };
@@ -46,7 +49,7 @@ fn derive_num_variants_impl(input: DeriveInput) -> Result<TokenStream> {
     Ok(expanded)
 }
 
-/// Computes the number of variants for an enum.
+/// 统计 enum variant 数量；非 enum 输入返回编译期错误。
 fn compute_num_variants(data: &Data, span: Span) -> Result<usize> {
     match data {
         Data::Enum(data) => Ok(data.variants.len()),
@@ -57,7 +60,7 @@ fn compute_num_variants(data: &Data, span: Span) -> Result<usize> {
     }
 }
 
-/// Computes the name of the constant.
+/// 计算生成常量的名称，并校验 `#[num_variants = \"...\"]` 只出现一次。
 fn compute_const_name(attrs: Vec<Attribute>) -> Result<Ident> {
     let mut const_names: Vec<_> = attrs
         .iter()
@@ -72,7 +75,7 @@ fn compute_const_name(attrs: Vec<Attribute>) -> Result<Ident> {
             )),
         })
         .collect::<Result<_>>()?;
-    // There should only be zero or one constant names.
+    // 常量名 attribute 只能不存在或出现一次；多个名称无法确定生成哪个 impl。
 
     match const_names.len() {
         0 => Ok(Ident::new("NUM_VARIANTS", Span::call_site())),

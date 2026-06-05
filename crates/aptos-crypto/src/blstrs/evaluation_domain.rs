@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Evaluation domains and batched evaluation domains for radix-2 FFTs over the BLS12-381 scalar field.
+//! BLS12-381 标量域上 radix-2 FFT 使用的 evaluation domain 和 batch evaluation domain。
 
 use crate::CryptoMaterialError;
 use blstrs::Scalar;
@@ -9,43 +9,42 @@ use ff::{Field, PrimeField};
 use more_asserts::{assert_gt, assert_le};
 use serde::{Deserialize, Serialize};
 
-/// This struct abstracts the notion of an FFT evaluation domain over the scalar field of our curve.
-/// This consists of $N = 2^k$ and an $N$th root of unity. (The $\log_2{N}$ field is just handy in our FFT
-/// implementation.)
+/// 该结构抽象了曲线标量域上的 FFT evaluation domain。
+/// 它由 $N = 2^k$ 和一个 $N$ 次单位根组成。（$\log_2{N}$ 字段只是为了方便 FFT 实现。）
 #[allow(non_snake_case)]
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 pub struct EvaluationDomain {
-    /// The actual number $n$ of evaluations we want, which might not be a power of two.
+    /// 期望得到的实际 evaluation 数量 $n$，它不一定是 2 的幂。
     pub(crate) n: usize,
-    /// The smallest power of two $N \ge n$.
+    /// 满足 $N \ge n$ 的最小 2 的幂。
     pub(crate) N: usize,
     /// $\log_2{N}$
     pub(crate) log_N: usize,
-    /// An $N$th primitive root of unity $\omega$ that generates a multiplicative subgroup $\{\omega^0, \omega^1, \ldots, \omega^{N-1}\}$.
+    /// $N$ 次本原单位根 $\omega$，它生成乘法子群 $\{\omega^0, \omega^1, \ldots, \omega^{N-1}\}$。
     pub(crate) omega: Scalar,
-    /// The inverse $\omega^{-1}$.
+    /// 逆元 $\omega^{-1}$。
     pub(crate) omega_inverse: Scalar,
     // geninv: Scalar,
-    /// The inverse of $N$ when viewed as a scalar in the multiplicative group of the scalar field.
+    /// 把 $N$ 视为标量域乘法群元素时的逆元。
     pub(crate) N_inverse: Scalar,
 }
 
-/// A `BatchEvaluationDomain` struct encodes multiple `EvaluationDomain` structs in a more efficient way.
-/// This is very useful when doing FFTs of different sizes (e.g., 1, 2, 4, 8, 16, ... in an accumulator-style
-/// polynomial multiplication; see `accumulator_poly` function) and we want to avoid recomputing the
-/// same roots of unity multiple times, as well as other scalars.
+/// `BatchEvaluationDomain` 结构以更高效的方式编码多个 `EvaluationDomain`。
+/// 当需要执行不同大小的 FFT（例如 accumulator-style polynomial multiplication 中的
+/// 1, 2, 4, 8, 16, ...；见 `accumulator_poly` 函数）时很有用，可避免多次重复计算
+/// 相同的单位根以及其他标量。
 #[allow(non_snake_case)]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct BatchEvaluationDomain {
     /// $\log_2{N}$
     pub(crate) log_N: usize,
-    /// A vector of all $N$th roots of unity $\{\omega^0, \omega^1, \omega^2, \ldots, \omega^{N-1}\}$
+    /// 所有 $N$ 次单位根组成的向量 $\{\omega^0, \omega^1, \omega^2, \ldots, \omega^{N-1}\}$。
     omegas: Vec<Scalar>,
-    /// A vector of $i^{-1}$, for all $i \in \{1, 2, 4, 8, \ldots, N/2, N\}$
+    /// 所有 $i \in \{1, 2, 4, 8, \ldots, N/2, N\}$ 的 $i^{-1}$ 组成的向量。
     N_inverses: Vec<Scalar>,
 }
 
-/// Returns the highest $N = 2^k$ such that $N \ge n$.
+/// 返回满足 $N \ge n$ 的最小 $N = 2^k$。
 #[allow(non_snake_case)]
 pub fn smallest_power_of_2_greater_than_or_eq(n: usize) -> (usize, usize) {
     let mut N = 1;
@@ -57,30 +56,28 @@ pub fn smallest_power_of_2_greater_than_or_eq(n: usize) -> (usize, usize) {
     }
 
     (N, log_N)
-    // TODO: Replace with:
+    // TODO: 替换为：
     // let N = n.next_power_of_two();
     // let log_N = N.trailing_zeros() as usize;
     // (N, log_N)
 }
 
 impl EvaluationDomain {
-    /// `n` is the max number of evaluations at the roots of unity we want to get, but might not be
-    /// a power of two. So we find the smallest $N$ which a power of two such that $N >= n$.
+    /// `n` 是希望在单位根上得到的最大 evaluation 数量，但它可能不是 2 的幂。
+    /// 因此这里寻找满足 $N >= n$ 且为 2 的幂的最小 $N$。
     ///
-    /// For FFT-based multiplication, we set $n - 1$ to be the degree of the polynomials we are
-    /// multiplying.
+    /// 对基于 FFT 的乘法，会把 $n - 1$ 设为被乘多项式的次数。
     #[allow(non_snake_case)]
     pub fn new(n: usize) -> Result<EvaluationDomain, CryptoMaterialError> {
-        // Compute the size of our evaluation domain
+        // 计算 evaluation domain 的大小。
         let (N, log_N) = smallest_power_of_2_greater_than_or_eq(n);
 
-        // The pairing-friendly curve may not be able to support
-        // large enough (radix2) evaluation domains.
+        // pairing-friendly curve 可能无法支持足够大的 radix-2 evaluation domain。
         if log_N >= Scalar::S as usize {
             return Err(CryptoMaterialError::WrongLengthError);
         }
 
-        // Compute $\omega$, the $N$th primitive root of unity
+        // 计算 $\omega$，即 $N$ 次本原单位根。
         let omega = Self::get_Nth_root_of_unity(log_N);
 
         Ok(EvaluationDomain {
@@ -94,12 +91,12 @@ impl EvaluationDomain {
         })
     }
 
-    /// Efficiently returns the $N$th primitive root of unity that's been precomputed in this evaluation domain.
+    /// 高效返回该 evaluation domain 中预计算的 $N$ 次本原单位根。
     pub fn get_primitive_root_of_unity(&self) -> &Scalar {
         &self.omega
     }
 
-    /// Returns a primitive $N$th root of unity in the scalar field, given $\log_2{N}$ as an argument.
+    /// 给定 $\log_2{N}$，返回标量域中的 $N$ 次本原单位根。
     #[allow(non_snake_case)]
     fn get_Nth_root_of_unity(log_N: usize) -> Scalar {
         let mut omega = Scalar::ROOT_OF_UNITY;
@@ -111,11 +108,10 @@ impl EvaluationDomain {
 }
 
 impl BatchEvaluationDomain {
-    /// Returns a batch evaluation domain for FFTs of size $1, 2, 4, 8, 16, \ldots n$, where $n$ is the
-    /// number of coefficients in the polynomial $f(X) \cdot g(X)$.
+    /// 返回用于大小为 $1, 2, 4, 8, 16, \ldots n$ 的 FFT 的 batch evaluation domain，
+    /// 其中 $n$ 是多项式 $f(X) \cdot g(X)$ 的系数数量。
     ///
-    /// This then allows more efficient fetching of subdomains for any of those sizes than via
-    /// `get_evaluation_dom_for_multiplication`.
+    /// 相比 `get_evaluation_dom_for_multiplication`，这允许更高效地获取这些大小对应的 subdomain。
     #[allow(non_snake_case)]
     pub fn new(n: usize) -> Self {
         let (N, log_N) = smallest_power_of_2_greater_than_or_eq(n);
@@ -152,13 +148,13 @@ impl BatchEvaluationDomain {
         }
     }
 
-    /// Returns the size `N` of the batch evaluation domain.
+    /// 返回 batch evaluation domain 的大小 `N`。
     #[allow(non_snake_case)]
     pub fn N(&self) -> usize {
         self.omegas.len()
     }
 
-    /// Returns the equivalent of `EvaluationDomain::new(k)`, but much faster since everything is precomputed.
+    /// 返回等价于 `EvaluationDomain::new(k)` 的 domain，但由于所有内容都已预计算，所以更快。
     #[allow(non_snake_case)]
     pub fn get_subdomain(&self, k: usize) -> EvaluationDomain {
         assert_le!(k, self.omegas.len());
@@ -172,7 +168,7 @@ impl BatchEvaluationDomain {
 
         let mut idx = 1;
         for _ in log_K..self.log_N {
-            // i.e., omega = omega.square();
+            // 即 omega = omega.square();
             idx *= 2;
         }
         // TODO: idx == 2^(self.log_N - log_K)
@@ -194,23 +190,23 @@ impl BatchEvaluationDomain {
         }
     }
 
-    /// Efficiently returns the $i$th $N$th root of unity $\omega^i$, for $i\in[0, N)$.
+    /// 高效返回第 $i$ 个 $N$ 次单位根 $\omega^i$，其中 $i\in[0, N)$。
     pub fn get_root_of_unity(&self, i: usize) -> Scalar {
         self.omegas[i]
     }
 
-    /// Efficiently returns all the $N$th roots of unity.
+    /// 高效返回所有 $N$ 次单位根。
     pub fn get_all_roots_of_unity(&self) -> &Vec<Scalar> {
         self.omegas.as_ref()
     }
 
-    /// Asserts the order of $\omega$ is $K$.
+    /// 断言 $\omega$ 的阶为 $K$。
     #[allow(non_snake_case)]
     fn is_order(omega: &Scalar, K: usize) -> bool {
         assert_gt!(K, 0);
         let mut acc = *omega;
 
-        // First, check that \omega^1, \omega^2, \omega^{K-1} are NOT the identity.
+        // 首先检查 \omega^1, \omega^2, \omega^{K-1} 都不是 identity。
         for _ in 1..=K - 1 {
             // println!("\\omega^{i}: {acc}");
             if acc == Scalar::ONE {
@@ -219,7 +215,7 @@ impl BatchEvaluationDomain {
             acc *= omega;
         }
 
-        // Last, check that \omega^K = \omega^0, i.e., the identity
+        // 最后检查 \omega^K = \omega^0，即 identity。
         // println!("\\omega^{K}: {acc}");
         if acc != Scalar::ONE {
             return false;

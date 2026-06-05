@@ -4,6 +4,10 @@ use ark_ff::FftField;
 use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial};
 use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
 
+/// 根据一组根构造乘积树，根节点表示 `prod_i (X - roots[i])`。
+///
+/// `IdSet` 用它把 ciphertext `Id` 集合编码为 vanishing polynomial，并进一步派生每个
+/// `Id` 的 KZG eval proof。
 pub fn compute_mult_tree<F: FftField>(roots: &[F]) -> Vec<Vec<DensePolynomial<F>>> {
     let mut bases: Vec<DensePolynomial<F>> = roots
         .iter()
@@ -67,7 +71,7 @@ mod tests {
             let frs: Vec<Fr> = (0..num_roots).map(|_| Fr::rand(&mut rng)).collect();
             let mult_tree = compute_mult_tree(&frs);
 
-            // naive computation of root of tree
+            // 用直接相乘校验乘积树根节点。
             let result: DensePolynomial<Fr> = frs
                 .into_iter()
                 .map(|u| DenseUVPolynomial::from_coefficients_vec(vec![-u, Fr::one()]))

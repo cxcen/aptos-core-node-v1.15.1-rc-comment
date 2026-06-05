@@ -54,11 +54,11 @@ pub enum FibonacciFunctionType {
     Iterative,
 }
 
-/// Monotonically increasing counter test variants
+/// Monotonically increasing counter 原生函数的压测变体。
 #[derive(Debug, Copy, Clone)]
 pub enum MonotonicCounterType {
-    Single,                  // Call counter once per transaction
-    Multiple { count: u64 }, // Call counter multiple times per transaction
+    Single,                  // 每笔交易调用一次 counter。
+    Multiple { count: u64 }, // 每笔交易调用多次 counter。
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -86,66 +86,65 @@ impl OrderBookState {
 
 #[derive(Debug, Clone)]
 pub enum MoveVmMicroBenchmark {
-    /// Runs a function which creates many local variables (but do not do any expensive compute)
+    /// 调用创建大量局部变量的函数，但不执行昂贵计算。
     Locals,
-    /// Runs a function instantiation which creates many local variables (but do not do any
-    /// expensive compute)
+    /// 调用泛型实例化函数来创建大量局部变量，但不执行昂贵计算。
     LocalsGeneric,
 }
 
 //
-// List of entry points to expose
+// 暴露给 workload CLI/生成器的 entry point 列表。
 //
-// More info in the Simple.move
+// 更详细的 Move 端语义见 Simple.move。
 #[derive(Debug, Clone)]
 pub enum EntryPoints {
-    /// Republish the module
+    /// 重新发布当前 module，用于 package upgrade/republish 压测。
     Republish,
-    /// Empty (NoOp) function
+    /// 空操作函数。
     Nop,
-    /// Empty (NoOp) function, with replay protection nonce
+    /// 使用 replay protection nonce 的空操作函数。
     NopOrderless,
-    /// Empty (NoOp) function, signed by publisher as fee-payer
+    /// 空操作函数，由 publisher 作为 fee payer 签名。
     NopFeePayer,
-    /// Empty (NoOp) function, signed by 2 accounts
+    /// 需要 2 个账户签名的空操作函数。
     Nop2Signers,
-    /// Empty (NoOp) function, signed by 5 accounts
+    /// 需要 5 个账户签名的空操作函数。
     Nop5Signers,
-    /// Increment signer resource - COUNTER_STEP
+    /// 将 signer 资源按 `COUNTER_STEP` 递增。
     Step,
-    /// Fetch signer resource - COUNTER_STEP
+    /// 读取 signer 资源中的 counter。
     GetCounter,
-    /// Reset resource `Resource`
+    /// 重置 `Resource`。
     ResetData,
-    /// Double the size of `Resource`
+    /// 将 `Resource` 大小翻倍。
     Double,
-    /// Half the size of `Resource`
+    /// 将 `Resource` 大小减半。
     Half,
-    /// Return value from constant array (RANDOM)
+    /// 从常量数组 `RANDOM` 中读取值。
     GetFromConst {
         const_idx: Option<u64>,
     },
-    /// Set the `Resource.id`
+    /// 设置 `Resource.id`。
     SetId,
-    /// Set the `Resource.name`
+    /// 设置 `Resource.name`。
     SetName,
-    /// run a for loop
+    /// 运行指定类型的 for loop。
     Loop {
         loop_count: Option<u64>,
         loop_type: LoopType,
     },
-    /// Compute the n-th fibonacci number using the given function type.
+    /// 使用指定函数类型计算第 n 个 fibonacci 数。
     Fibonacci {
         n: u64,
         function_type: FibonacciFunctionType,
     },
-    // next 2 functions, second arg must be existing account address with data
-    // Sets `Resource` to the max from two addresses
+    // 接下来两个函数的第二个参数必须是已有且带数据的账户地址。
+    // 将 `Resource` 设置为两个地址中的较大值。
     Maximize,
-    // Sets `Resource` to the min from two addresses
+    // 将 `Resource` 设置为两个地址中的较小值。
     Minimize,
-    // 3 args
-    /// Explicitly change Resource
+    // 三参数 workload。
+    /// 显式修改 `Resource` 的内容。
     MakeOrChange {
         string_length: Option<usize>,
         data_length: Option<usize>,
@@ -164,15 +163,17 @@ pub enum EntryPoints {
         max_offset: u64,
         max_count: u64,
     },
-    /// Increment global (publisher) resource
+    /// 递增 publisher 地址下的全局资源。
     IncGlobal,
-    /// Increment global (publisher) AggregatorV2 resource
+    /// 递增 publisher 地址下的全局 `AggregatorV2` 资源。
     IncGlobalAggV2,
-    /// Modify (try_add(step) or try_sub(step)) AggregatorV2 bounded counter (counter with max_value=100)
+    /// 修改 `AggregatorV2` bounded counter，执行 `try_add(step)` 或 `try_sub(step)`。
+    ///
+    /// 该 counter 的 `max_value` 为 100。
     ModifyGlobalBoundedAggV2 {
         step: u64,
     },
-    /// Increment global (publisher) AggregatorV2 resource with Milestone (and conflict) every `milestone_every` increments.
+    /// 递增 publisher 全局 `AggregatorV2`，每 `milestone_every` 次递增触发 Milestone 和冲突。
     IncGlobalMilestoneAggV2 {
         milestone_every: u64,
     },
@@ -180,24 +181,27 @@ pub enum EntryPoints {
         milestone_every: u64,
     },
 
-    /// Modifying a single random tag in a resource group (which contains 8 tags),
-    /// from a global resource (at module publishers' address)
+    /// 修改 publisher 全局 resource group 中的一个随机 tag。
+    ///
+    /// 该 resource group 含 8 个 tag，存放在 module publisher 地址下。
     ResourceGroupsGlobalWriteTag {
         string_length: usize,
     },
-    /// Modifying a single random tag, and reading another random tag,
-    /// in a resource group (which contains 8 tags),
-    /// from a global resource (at module publishers' address)
+    /// 在 publisher 全局 resource group 中修改一个随机 tag，并读取另一个随机 tag。
+    ///
+    /// 该 resource group 含 8 个 tag，存放在 module publisher 地址下。
     ResourceGroupsGlobalWriteAndReadTag {
         string_length: usize,
     },
-    /// Modifying a single random tag in a resource group (which contains 8 tags)
-    /// from a user's resource (i.e. each user modifies their own resource)
+    /// 修改用户自身 resource group 中的一个随机 tag。
+    ///
+    /// 每个用户修改自己的资源，resource group 含 8 个 tag。
     ResourceGroupsSenderWriteTag {
         string_length: usize,
     },
-    /// Modifying 3 out of 8 random tags in a resource group
-    /// from a user's resource (i.e. each user modifies their own resource)
+    /// 修改用户自身 resource group 中 8 个 tag 里的 3 个随机 tag。
+    ///
+    /// 每个用户修改自己的资源。
     ResourceGroupsSenderMultiChange {
         string_length: usize,
     },
@@ -233,23 +237,23 @@ pub enum EntryPoints {
         repeats: u64,
         map_type: MapType,
     },
-    /// Initialize Token V1 NFT collection
+    /// 初始化 Token V1 NFT collection。
     TokenV1InitializeCollection,
-    /// Mint an NFT token. Should be called only after InitializeCollection is called
+    /// mint NFT token；必须在 `InitializeCollection` 之后调用。
     TokenV1MintAndStoreNFTParallel,
     TokenV1MintAndStoreNFTSequential,
     TokenV1MintAndTransferNFTParallel,
     TokenV1MintAndTransferNFTSequential,
     TokenV1MintAndStoreFT,
     TokenV1MintAndTransferFT,
-    // register if not registered already
+    // 如果尚未注册，则先注册所需资源。
     CoinInitAndMint,
     FungibleAssetMint,
 
     TokenV2AmbassadorMint {
         numbered: bool,
     },
-    /// Burn an NFT token, only works with numbered=false tokens.
+    /// burn NFT token；仅适用于 `numbered=false` 的 token。
     TokenV2AmbassadorBurn,
 
     LiquidityPoolSwapInit {
@@ -274,39 +278,40 @@ pub enum EntryPoints {
         num_points_per_txn: usize,
     },
     DeserializeU256,
-    /// No-op script with dependencies in *::simple.move. The script has unreachable code that is
-    /// there to slow down deserialization & verification, effectively making it more expensive to
-    /// load it into code cache.
+    /// 带有 `*::simple.move` 依赖的 no-op script。
+    ///
+    /// script 内包含不可达代码，用于增加反序列化和验证成本，使加载到 code cache 的路径更重。
     SimpleScript,
-    /// Set up an APT transfer permission and transfering APT by using that permissioned signer.
+    /// 设置 APT transfer permission，并使用 permissioned signer 转账。
     APTTransferWithPermissionedSigner,
-    /// Transfer APT using vanilla master signer to compare the performance.
+    /// 使用普通 master signer 转账，用于性能对照。
     APTTransferWithMasterSigner,
 
     OrderBook {
         state: Arc<OrderBookState>,
-        /// Number of markets to use.
+        /// 使用的市场数量。
         num_markets: u32,
-        /// Buy and sell price is picked randomly from their respective ranges.
-        ///  `overlap_ratio` defines what portion of the range they overlap on.
+        /// buy/sell price 分别从各自范围随机选择。
+        ///
+        /// `overlap_ratio` 定义两个价格范围的重叠比例。
         overlap_ratio: f64,
-        /// Portion of orders that are buys (rest are sells). 0.5 means equal for both.
+        /// buy order 占比，剩余为 sell order；0.5 表示买卖数量相等。
         buy_frequency: f64,
-        /// Sell size is picked randomly from [1, max_sell_size] range
+        /// sell size 从 `[1, max_sell_size]` 范围随机选择。
         max_sell_size: u64,
-        /// Buy size is picked randomly from [1, max_buy_size] range
+        /// buy size 从 `[1, max_buy_size]` 范围随机选择。
         max_buy_size: u64,
     },
 
-    /// Test monotonically increasing counter native function throughput
+    /// 测试 monotonically increasing counter native function 吞吐。
     MonotonicCounter {
         counter_type: MonotonicCounterType,
     },
 
-    /// Different microbenchmarks to stress-test Move VM.
+    /// 用于压测 Move VM 的不同 microbenchmark。
     MoveVmMicroBenchmark(MoveVmMicroBenchmark),
 
-    /// Roll a dice using on-chain randomness (#[randomness] entry function)
+    /// 使用链上 randomness 的 `#[randomness]` entry function 掷骰子。
     DiceRoll,
 }
 
@@ -478,7 +483,7 @@ impl EntryPointTrait for EntryPoints {
                     bcs::to_bytes(&code).unwrap(),
                 ])
             },
-            // 0 args
+            // 无参数 entry point。
             EntryPoints::Nop | EntryPoints::NopFeePayer => {
                 get_payload_void(module_id, ident_str!("nop").to_owned())
             },
@@ -502,7 +507,7 @@ impl EntryPointTrait for EntryPoints {
             EntryPoints::SimpleScript => {
                 package.script(*other.expect("Must provide sender's address"))
             },
-            // 1 arg
+            // 单参数 entry point。
             EntryPoints::Loop {
                 loop_count,
                 loop_type,
@@ -533,16 +538,16 @@ impl EntryPointTrait for EntryPoints {
             EntryPoints::GetFromConst { const_idx } => get_from_random_const(
                 module_id,
                 const_idx.unwrap_or_else(
-                    // TODO: get a value in range for the const array in Simple.move
+                    // TODO: 从 Simple.move 的常量数组范围内取值。
                     || rng.expect("Must provide RNG").gen_range(0u64, 1u64),
                 ),
             ),
             EntryPoints::SetId => set_id(rng.expect("Must provide RNG"), module_id),
             EntryPoints::SetName => set_name(rng.expect("Must provide RNG"), module_id),
-            // 2 args, second arg existing account address with data
+            // 两参数 entry point，第二个参数为已有数据的账户地址。
             EntryPoints::Maximize => maximize(module_id, other.expect("Must provide other")),
             EntryPoints::Minimize => minimize(module_id, other.expect("Must provide other")),
-            // 3 args
+            // 三参数 entry point。
             EntryPoints::MakeOrChange {
                 string_length,
                 data_length,
@@ -934,7 +939,7 @@ impl EntryPointTrait for EntryPoints {
                     (price_range as f64 * (1.0 - *overlap_ratio)) as u64
                 } + rng.gen_range(0, price_range);
 
-                // (account_order_id: u64, bid_price: u64, volume: u64, is_bid: bool)
+                // order book 下单参数：(account_order_id: u64, bid_price: u64, volume: u64, is_bid: bool)。
                 get_payload(module_id, ident_str!("place_order").to_owned(), vec![
                     bcs::to_bytes(&market_id).unwrap(),
                     bcs::to_bytes(&AccountAddress::random()).unwrap(),
@@ -1089,7 +1094,7 @@ impl EntryPointTrait for EntryPoints {
 }
 
 //
-// Entry points payload
+// entry point payload 构造 helper。
 //
 
 fn get_from_random_const(module_id: ModuleId, idx: u64) -> TransactionPayload {

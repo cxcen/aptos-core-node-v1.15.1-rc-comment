@@ -55,7 +55,7 @@ const PUBLIC_IDENTITY: &str = "public-identity.yaml";
 const CONFIG_FILE: &str = "node.yaml";
 const GENESIS_BLOB: &str = "genesis.blob";
 
-/// Configuration to run a local validator node
+/// 运行本地 validator node 的配置
 #[derive(Debug, Clone)]
 pub struct ValidatorNodeConfig {
     pub name: String,
@@ -68,7 +68,7 @@ pub struct ValidatorNodeConfig {
 }
 
 impl ValidatorNodeConfig {
-    /// Create a new validator and initialize keys appropriately
+    /// 创建新的 validator 并正确初始化密钥
     pub fn new(
         name: String,
         index: usize,
@@ -77,7 +77,7 @@ impl ValidatorNodeConfig {
         genesis_stake_amount: u64,
         commission_percentage: u64,
     ) -> anyhow::Result<ValidatorNodeConfig> {
-        // Create the data dir and set it appropriately
+        // 创建 data dir 并写入配置
         let dir = base_dir.join(&name);
         std::fs::create_dir_all(dir.as_path())?;
         config.override_config_mut().set_data_dir(dir.clone());
@@ -93,13 +93,13 @@ impl ValidatorNodeConfig {
         })
     }
 
-    /// Initializes keys and identities for a validator config
-    /// TODO: Put this all in storage rather than files?
+    /// 为 validator 配置初始化 keys 和 identities
+    /// 待办：将这些内容全部放入 storage，而不是文件？
     fn init_keys(&mut self, seed: Option<[u8; 32]>) -> anyhow::Result<()> {
         let (validator_identity, _, _, _) = self.get_key_objects(seed)?;
         self.account_private_key = validator_identity.account_private_key.map(ConfigKey::new);
 
-        // Init network identity
+        // 初始化 network identity
         let config = self.config.override_config_mut();
         let validator_network = config.validator_network.as_mut().unwrap();
         let validator_identity_file = self.dir.join(VALIDATOR_IDENTITY);
@@ -108,7 +108,7 @@ impl ValidatorNodeConfig {
         Ok(())
     }
 
-    /// Allows for on disk caching of already generated keys
+    /// 允许在磁盘上缓存已经生成的密钥
     pub fn get_key_objects(
         &self,
         seed: Option<[u8; 32]>,
@@ -119,7 +119,7 @@ impl ValidatorNodeConfig {
         let private_identity_file = dir.join(PRIVATE_IDENTITY);
         let public_identity_file = dir.join(PUBLIC_IDENTITY);
 
-        // If they all already exist, use them, otherwise generate new ones and overwrite
+        // 如果这些文件都已存在则复用，否则生成新文件并覆盖
         if val_identity_file.exists()
             && vfn_identity_file.exists()
             && private_identity_file.exists()
@@ -141,7 +141,7 @@ impl ValidatorNodeConfig {
             let (validator_identity, vfn_identity, private_identity, public_identity) =
                 generate_key_objects(&mut key_generator)?;
 
-            // Write identities in files
+            // 将 identities 写入文件
             write_yaml(val_identity_file.as_path(), &validator_identity)?;
             write_yaml(vfn_identity_file.as_path(), &vfn_identity)?;
             write_yaml(private_identity_file.as_path(), &private_identity)?;
@@ -165,7 +165,7 @@ impl ValidatorNodeConfig {
         let config = self.config.override_config_mut();
         let waypoint_config = WaypointConfig::FromConfig(*waypoint);
 
-        // Init safety rules
+        // 初始化 safety rules
         let validator_identity_file = self.dir.join(VALIDATOR_IDENTITY);
         config.consensus.safety_rules.initial_safety_rules_config =
             InitialSafetyRulesConfig::from_file(
@@ -177,12 +177,12 @@ impl ValidatorNodeConfig {
     }
 
     fn save_config(&mut self) -> anyhow::Result<()> {
-        // Save the execution config to disk along with the full config.
+        // 将 execution config 与完整配置一起保存到磁盘
         self.config
             .override_config_mut()
             .save_to_path(self.dir.join(CONFIG_FILE))?;
 
-        // Overwrite the full config with the override config
+        // 用 override config 覆盖完整配置
         self.config
             .save_config(self.dir.join(CONFIG_FILE))
             .map_err(Into::into)
@@ -234,7 +234,7 @@ impl TryFrom<&ValidatorNodeConfig> for ValidatorConfiguration {
             full_node_host,
             stake_amount: config.genesis_stake_amount,
             commission_percentage: config.commission_percentage,
-            // Default to joining the genesis validator set.
+            // 默认加入 genesis validator set。
             join_during_genesis: true,
         })
     }
@@ -311,7 +311,7 @@ impl FullnodeNodeConfig {
     }
 
     fn insert_genesis(&mut self, genesis: &Transaction) -> anyhow::Result<()> {
-        // Save genesis file in this validator's config dir
+        // 将 genesis 文件保存到该 validator 的配置目录
         let genesis_file_location = self.dir.join("genesis.blob");
         File::create(&genesis_file_location)?.write_all(&bcs::to_bytes(&genesis)?)?;
 
@@ -327,7 +327,7 @@ impl FullnodeNodeConfig {
         config.randomize_ports();
     }
 
-    /// Sets identity for a public full node.  Should only be run on a public full node
+    /// 为 public full node 设置 identity。应仅在 public full node 上运行
     fn set_identity(&mut self) -> anyhow::Result<()> {
         let config = self.config.override_config_mut();
 
@@ -349,7 +349,7 @@ impl FullnodeNodeConfig {
         Ok(())
     }
 
-    /// Attaches a Full node to a validator full node
+    /// 将 Full node 附加到 validator full node
     fn attach_to_validator(
         &mut self,
         public_network: &NetworkConfig,
@@ -370,8 +370,8 @@ impl FullnodeNodeConfig {
         fullnode_public_network.identity = public_network.identity.clone();
         fullnode_public_network.listen_address = public_network.listen_address.clone();
 
-        // Grab the validator's vfn network information and configure it as a seed for the VFN's
-        // vfn network
+        // 获取 validator 的 vfn network 信息，
+        // 并将其配置为 VFN 的 vfn network seed
         let validators_vfn_network = validator_config
             .full_node_networks
             .iter()
@@ -386,7 +386,7 @@ impl FullnodeNodeConfig {
         fullnode_vfn_network.seeds =
             build_seed_for_network(validators_vfn_network, PeerRole::Validator);
 
-        // Set the identity for the VFN port
+        // 为 VFN port 设置 identity
         set_identity_for_network(fullnode_vfn_network)?;
 
         Ok(())
@@ -452,7 +452,7 @@ pub type InitConfigFn = Arc<dyn Fn(usize, &mut NodeConfig, &mut NodeConfig) + Se
 pub type InitGenesisStakeFn = Arc<dyn Fn(usize, &mut u64) + Send + Sync>;
 pub type InitGenesisConfigFn = Arc<dyn Fn(&mut GenesisConfiguration) + Send + Sync>;
 
-/// Builder that builds a network of validator nodes that can run locally
+/// 构建可在本地运行的 validator node 网络的 Builder
 #[derive(Clone)]
 pub struct Builder {
     config_dir: PathBuf,
@@ -511,7 +511,7 @@ impl Builder {
         self
     }
 
-    /// Build all of the validators and save their configs
+    /// 构建所有 validator 并保存其配置
     pub fn build<R>(
         mut self,
         mut rng: R,
@@ -524,28 +524,28 @@ impl Builder {
     where
         R: rand::RngCore + rand::CryptoRng,
     {
-        // We use this print statement to allow debugging of local deployments
+        // 使用该日志便于调试本地部署
         info!(
             "Building genesis with {:?} validators. Directory of output: {:?}",
             self.num_validators.get(),
             self.config_dir
         );
 
-        // Generate root key
+        // 生成 root key
         let mut keygen = KeyGen::from_seed(rng.r#gen());
         let root_key = keygen.generate_ed25519_private_key();
 
-        // Generate validator configs
+        // 生成 validator 配置
         let template = NodeConfig::get_default_validator_config();
 
         let mut validators: Vec<ValidatorNodeConfig> = (0..self.num_validators.get())
             .map(|i| self.generate_validator_config(i, &mut rng, &template))
             .collect::<anyhow::Result<Vec<ValidatorNodeConfig>>>()?;
 
-        // Build genesis
+        // 构建 genesis
         let (genesis, waypoint) = self.genesis_ceremony(&mut validators, root_key.public_key())?;
 
-        // Save configs for validators so they can run
+        // 保存 validator 配置，使其可以运行
         for validator in validators.iter_mut() {
             validator.save_config()?;
         }
@@ -553,7 +553,7 @@ impl Builder {
         Ok((root_key, genesis, waypoint, validators))
     }
 
-    /// Generate a configuration for a single validator
+    /// 为单个 validator 生成配置
     fn generate_validator_config<R>(
         &mut self,
         index: usize,
@@ -576,15 +576,15 @@ impl Builder {
             index,
             self.config_dir.as_path(),
             OverrideNodeConfig::new(override_config, base_config),
-            // Default value. Can be overriden by init_genesis_stake
+            // 默认值。可由 init_genesis_stake 覆盖
             10,
-            // Default to 0% commission for local node building.
+            // 本地 node 构建默认使用 0% 佣金。
             0,
         )?;
 
         validator.init_keys(Some(rng.r#gen()))?;
 
-        // By default, we don't start with VFNs, so ensure that the REST port is open
+        // 默认不会从 VFN 启动，因此确保 REST port 对外开放
         let vfn_identity_path = validator.dir.join(VFN_IDENTITY);
 
         let config = &mut validator.config.override_config_mut();
@@ -604,7 +604,7 @@ impl Builder {
             ..Default::default()
         };
 
-        // VFN has the same credentials as the public full node identity
+        // 该 VFN 使用与 public full node identity 相同的凭据
         let vfn_network = NetworkConfig {
             listen_address: aptos_config::utils::get_available_port_in_multiaddr(true),
             network_id: NetworkId::Vfn,
@@ -615,10 +615,10 @@ impl Builder {
 
         config.full_node_networks = vec![fullnode_network, vfn_network];
 
-        // Ensure safety rules runs in a thread
+        // 确保 safety rules 在线程中运行
         config.consensus.safety_rules.service = SafetyRulesService::Thread;
 
-        // Use a file based storage backend for safety rules
+        // 为 safety rules 使用基于文件的 storage backend
         let mut storage = OnDiskStorageConfig::default();
         storage.set_data_dir(validator.dir.clone());
         config.consensus.safety_rules.backend = SecureBackend::OnDiskStorage(storage);
@@ -630,7 +630,7 @@ impl Builder {
         Ok(validator)
     }
 
-    /// Do the genesis ceremony and copy waypoint and genesis to each node
+    /// 执行 genesis ceremony，并将 waypoint 和 genesis 复制到每个 node
     fn genesis_ceremony(
         &mut self,
         validators: &mut Vec<ValidatorNodeConfig>,
@@ -675,7 +675,7 @@ impl Builder {
             (init_genesis_config)(&mut genesis_config);
         }
 
-        // Build genesis & waypoint
+        // 构建 genesis 和 waypoint
         let mut genesis_info = GenesisInfo::new(
             ChainId::test(),
             root_key,
@@ -686,8 +686,8 @@ impl Builder {
         let waypoint = genesis_info.generate_waypoint()?;
         let genesis = genesis_info.get_genesis();
 
-        // Insert genesis and waypoint into validators
-        // TODO: verify genesis?
+        // 将 genesis 和 waypoint 注入 validator
+        // 待办：验证 genesis？
         for validator in validators {
             validator.insert_waypoint(&waypoint);
             validator.insert_genesis(genesis);

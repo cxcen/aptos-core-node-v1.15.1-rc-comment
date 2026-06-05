@@ -1,7 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This submodule implements the *public parameters* for this "chunked_elgamal_field" PVSS scheme.
+//! `chunked_elgamal_field` PVSS scheme 的 public parameters。
+//! 这些参数同时绑定 chunk bit size、ElGamal bases、DeKART range proof key、BSGS dlog 表、
+//! commitment base 和预处理表。调用方必须保证同一 transcript 的 prover/verifier 使用完全相同的
+//! public parameters；反序列化会重建跳过序列化的预处理表。
 
 use crate::{
     dlog::BabyStepTable,
@@ -51,16 +54,16 @@ pub struct PublicParameters<E: Pairing> {
     #[serde(serialize_with = "ark_se")]
     pub pk_range_proof: dekart_univariate_v2::ProverKey<E>,
 
-    /// Base for the commitments to the polynomial evaluations (and for the dealt public key [shares])
+    /// polynomial evaluation commitment 的 base，同时用于 dealt public key share。
     #[serde(serialize_with = "ark_se")]
     G_2: E::G2Affine,
 
-    pub ell: usize, // Should be below 64 to prevent overflows etc
+    pub ell: usize, // 必须小于 64，避免 chunk radix 和 dlog range 计算溢出。
 
     pub max_num_shares: usize,
 
-    // Max number of transcripts that can be aggregated. Used to determine the BSGS dlog table
-    // size, since aggregation doubles the max possible exponent size that needs to be decrypted.
+    // 可聚合 transcript 数量上界。该值用于确定 BSGS dlog table 大小，因为聚合会放大需要解密的
+    // 最大 exponent 范围。
     pub max_aggregation: usize,
 
     pub dlog_table: BabyStepTable<E::G1Affine>,
@@ -82,7 +85,7 @@ impl<E: Pairing> Clone for PublicParameters<E> {
             ell: self.ell,
             max_aggregation: self.max_aggregation,
             dlog_table: self.dlog_table.clone(),
-            G2_table: BatchMulPreprocessing::new(self.G_2.into(), self.max_num_shares), // Recreate table because it doesn't allow for Copy/Clone? TODO: Fix this
+            G2_table: BatchMulPreprocessing::new(self.G_2.into(), self.max_num_shares), // 预处理表不可 Copy/Clone，因此这里重建。TODO: 优化该路径。
             powers_of_radix: compute_powers_of_radix::<E>(self.ell),
         }
     }
@@ -97,7 +100,7 @@ impl<E: Pairing> PartialEq for PublicParameters<E> {
             && self.max_num_shares == other.max_num_shares
             && self.max_aggregation == other.max_aggregation
             && self.dlog_table == other.dlog_table
-        // table, G2_table, and powers_of_radix are ignored
+        // `G2_table` 和 `powers_of_radix` 是可重建缓存，比较时忽略。
     }
 }
 
@@ -124,7 +127,8 @@ impl<'de, E: Pairing> Deserialize<'de> for PublicParameters<E> {
     where
         D: Deserializer<'de>,
     {
-        // Deserialize the serializable fields directly (pp_elgamal tables are skipped in wire format; we rebuild them from G, H and max_num_shares)
+        // 直接反序列化 wire format 中存在的字段；`pp_elgamal` 的预处理表不在线上传输，
+        // 会根据 G、H 和 max_num_shares 重建。
         #[derive(Deserialize)]
         struct PpElgamalBases<C: CurveGroup> {
             #[serde(deserialize_with = "ark_de")]
@@ -179,7 +183,7 @@ impl<E: Pairing> PublicParameters<E> {
         extra_bits: usize,
     ) -> BabyStepTable<E::G1Affine> {
         let table_size_exp: usize = extra_bits + ((ell + log2(max_aggregation) as usize) / 2);
-        assert!(table_size_exp < 32); // BabyStepTable stores exps as u32, so supports table size at most 2^32-1
+        assert!(table_size_exp < 32); // `BabyStepTable` 以 u32 存 exponent，表大小最多支持 2^32-1。
 
         eprintln!(
             "[build_dlog_table] table_size = {} (ell={}, max_aggregation={}, extra_bits={})",
@@ -212,8 +216,8 @@ impl<E: Pairing> traits::HasEncryptionPublicParams for PublicParameters<E> {
 impl<E: Pairing> traits::Convert<keys::DealtPubKey<E>, PublicParameters<E>>
     for InputSecret<E::ScalarField>
 {
-    /// Computes the public key associated with the given input secret.
-    /// NOTE: In the SCRAPE PVSS, a `DealtPublicKey` cannot be computed from a `DealtSecretKey` directly.
+    /// 计算给定 input secret 对应的 public key。
+    /// NOTE: 在 SCRAPE PVSS 中，`DealtPublicKey` 不能直接从 `DealtSecretKey` 计算得到。
     fn to(&self, pp: &PublicParameters<E>) -> keys::DealtPubKey<E> {
         keys::DealtPubKey::new(
             pp.get_commitment_base()
@@ -235,8 +239,8 @@ impl<E: Pairing> TryFrom<&[u8]> for PublicParameters<E> {
 
 #[allow(non_snake_case)]
 impl<E: Pairing> PublicParameters<E> {
-    /// Creates public parameters for chunky, with the underlying DeKart prover key generated
-    /// insecurely. Should be used only for testing.
+    /// 创建 chunky public parameters，并用不安全方式生成底层 DeKART prover key。
+    /// 仅限测试使用，不能作为生产 public parameters。
     pub fn new_for_testing<R: RngCore + CryptoRng>(
         max_num_shares: usize,
         ell: usize,
@@ -254,7 +258,8 @@ impl<E: Pairing> PublicParameters<E> {
         )
     }
 
-    /// Creates public parameters for chunky, with the provided DeKart prover key.
+    /// 使用调用方提供的 DeKART prover/verifier key 创建 chunky public parameters。
+    /// `hiding_kzg_setup` 必须与后续 range proof 和 PCS 验证使用的 public parameters 一致。
     pub fn new<R: RngCore + CryptoRng>(
         max_num_shares: usize,
         ell: usize,
@@ -287,9 +292,9 @@ impl<E: Pairing> PublicParameters<E> {
         )>,
         rng: &mut R,
     ) -> Self {
-        // ell >= 48 means a BabyStepTable of size >= 2^32, which causes an overflow:
-        // - in build_dlog_table(..), table_size_exp = 4 + ((48 + 8) / 2) = 32
-        // - BabyStepTable stores exponents as u32
+        // `ell >= 48` 会导致 BabyStepTable 大小至少为 2^32 并溢出：
+        // - 在 build_dlog_table(..) 中，table_size_exp = 4 + ((48 + 8) / 2) = 32
+        // - BabyStepTable 以 u32 保存 exponent。
         assert!(ell > 0 && ell <= 47);
 
         let num_chunks = num_chunks_per_scalar::<E::ScalarField>(ell);
@@ -336,7 +341,7 @@ impl<E: Pairing> ValidCryptoMaterial for PublicParameters<E> {
 }
 
 impl<E: Pairing> Default for PublicParameters<E> {
-    // This is only used for testing and benchmarking
+    // 仅用于测试和 benchmark。
     fn default() -> Self {
         use ark_ec::AffineRepr;
         let mut rng = thread_rng();
@@ -375,7 +380,7 @@ impl<E: Pairing> WithMaxNumShares for PublicParameters<E> {
         )
     }
 
-    // The only thing from `pp` that `generate()` uses is `pp.ell`, so make the rest as small as possible.
+    // `generate()` 只读取 `pp.ell`，其余字段尽量构造得小。
     fn with_max_num_shares_for_generate(_n: usize) -> Self {
         use ark_ec::AffineRepr;
         let mut rng = thread_rng();

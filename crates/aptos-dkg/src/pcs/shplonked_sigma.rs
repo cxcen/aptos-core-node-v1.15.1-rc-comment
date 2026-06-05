@@ -1,11 +1,15 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// Sigma protocol for the Shplonked ZK-PCS opening proof: proves knowledge of (rho, evals, u)
-// such that com_y = commitment(rho, evals), V = taus_1[0]*sum(alphas_i*evals_i) + xi_1*u, and φ(hidden_evals) = hom(hidden_evals).
-// Built from CurveGroupTupleHomomorphism (com_y, V) and a scalar homomorphism (SumHom or EvalHomLifted) via TupleHomomorphism.
+// Shplonked ZK-PCS opening proof 使用的 sigma protocol：证明 prover 知道
+// `(rho, evals, u)`，使得 `com_y = commitment(rho, evals)`、
+// `V = taus_1[0] * sum(alphas_i * evals_i) + xi_1 * u`，并且
+// `φ(hidden_evals) = hom(hidden_evals)`。这里通过 `CurveGroupTupleHomomorphism`
+// 组合 `(com_y, V)`，再通过 `TupleHomomorphism` 组合 scalar homomorphism
+// (`SumHom` 或 `EvalHomLifted`)。该文件只维护 proof 形状与局部关系；调用方仍需保证
+// PCS/SHPLONK public parameters、evaluation sets、domain separator 与 Fiat-Shamir transcript 一致。
 
-// TODO: maybe this should go inside shplonked.rs as a submodule called sigma_protocol?
+// TODO: 可考虑把该模块移入 `shplonked.rs`，作为 `sigma_protocol` 子模块。
 
 use crate::{
     pcs::{shplonked::Srs, univariate_hiding_kzg},
@@ -31,14 +35,16 @@ use homomorphism::tuple::TupleHomomorphism;
 use rand_core::{CryptoRng, RngCore};
 use std::{fmt::Debug, marker::PhantomData};
 
-/// Witness for the Shplonked opening sigma protocol: (rho, evals, u) such that
-/// C_y^hid = xi_1*rho + MSM(taus_1, hidden_evals), C_eval_hid = taus_1[0]*g_hid + xi_1*u, y_sum = sum(hidden_evals).
-/// evals is per polynomial: { y_i^hid }_i. Full C_eval = C_eval_hid + g_rev·τ_0 is built by the verifier for the pairing check.
+/// Shplonked opening sigma protocol 的 witness：`(rho, evals, u)`，满足
+/// `C_y^hid = xi_1*rho + MSM(taus_1, hidden_evals)`、
+/// `C_eval_hid = taus_1[0]*g_hid + xi_1*u`，且 `y_sum = sum(hidden_evals)`。
+/// `evals` 按 polynomial 分组，形如 `{ y_i^hid }_i`；完整 `C_eval` 由 verifier
+/// 用 `C_eval_hid + g_rev * τ_0` 构造后进入 pairing check。
 #[allow(non_snake_case)]
 #[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
 pub struct ShplonkedSigmaWitness<F: PrimeField> {
     pub C_y_hid_randomness: F,
-    /// Hidden evaluations per polynomial: { y_i^hid }_i.
+    /// 按 polynomial 分组的 hidden evaluations：`{ y_i^hid }_i`。
     pub hidden_evals: Vec<Vec<F>>,
     pub C_evals_randomness: F,
 }
@@ -79,7 +85,7 @@ impl<F: PrimeField> Witness<F> for ShplonkedSigmaWitness<F> {
 fn project_to_kzg_witness<F: PrimeField>(
     w: &ShplonkedSigmaWitness<F>,
 ) -> univariate_hiding_kzg::Witness<F> {
-    // To produce C_y^hid, we flatten the evals per polynomial into a single vector.
+    // 为生成 `C_y^hid`，先把按 polynomial 分组的 evals 展平成一个 vector。
     let values: Vec<F> = w.hidden_evals.iter().flatten().cloned().collect();
 
     univariate_hiding_kzg::Witness {
@@ -88,13 +94,13 @@ fn project_to_kzg_witness<F: PrimeField>(
     }
 }
 
-/// Homomorphism for C_y^hid: (rho, evals, u) -> commitment(rho, evals). Ignores u.
+/// `C_y^hid` 的 homomorphism：`(rho, evals, u) -> commitment(rho, evals)`，忽略 `u`。
 pub type ComYHom<'a, E> = homomorphism::LiftHomomorphism<
     univariate_hiding_kzg::CommitmentHomomorphism<'a, E>,
     ShplonkedSigmaWitness<<E as Pairing>::ScalarField>,
 >;
 
-/// Builds the C_y^hid homomorphism (lifted commitment) using only the first `taus_1.len()` bases.
+/// 使用前 `taus_1.len()` 个 bases 构造 `C_y^hid` homomorphism，也就是 lifted commitment。
 pub fn com_y_hom<'a, E: Pairing>(taus_1: &'a [E::G1Affine], xi_1: E::G1Affine) -> ComYHom<'a, E> {
     let inner = univariate_hiding_kzg::CommitmentHomomorphism::<E> {
         msm_basis: taus_1,
@@ -106,23 +112,24 @@ pub fn com_y_hom<'a, E: Pairing>(taus_1: &'a [E::G1Affine], xi_1: E::G1Affine) -
     }
 }
 
-/// Homomorphism for C_eval_hid: g_hid·τ_0 + ρ_eval·ξ_1 where
-/// g_hid = ∑_j weights[j] * (∑_i lagrange_at_x[j][i] * y_j^hid[i]) from the witness.
-/// The verifier builds full C_eval = C_eval_hid + g_rev·τ_0 for the batch pairing check.
+/// `C_eval_hid` 的 homomorphism：`g_hid * τ_0 + ρ_eval * ξ_1`。
+/// 其中 `g_hid = ∑_j weights[j] * (∑_i lagrange_at_x[j][i] * y_j^hid[i])`，
+/// 数据来自 witness。verifier 会构造完整
+/// `C_eval = C_eval_hid + g_rev * τ_0`，再执行 batch pairing check。
 #[derive(Clone, Debug, PartialEq, Eq, CanonicalSerialize, CanonicalDeserialize)]
 pub struct EvalPointCommitHom<E: Pairing> {
     pub tau_0: E::G1Affine,
     pub xi_1: E::G1Affine,
-    /// One weight per polynomial (c^{j-1} Z_{S\\S_j}(x)).
+    /// 每个 polynomial 一个 weight，形如 `c^{j-1} Z_{S\\S_j}(x)`。
     pub weights: Vec<E::ScalarField>,
-    /// Lagrange basis at x per (j, i): lagrange_at_x[j][i] = L_{j,s_i}(x) for s_i in S_j^hid.
-    /// We already computed the tilde_f_is in the main function, but we need to redo it here
-    /// for the sigma proof.
+    /// 每个 `(j, i)` 在 `x` 处的 Lagrange basis：
+    /// `lagrange_at_x[j][i] = L_{j,s_i}(x)`，其中 `s_i in S_j^hid`。
+    /// 主流程已计算过 `tilde_f_is`，但 sigma proof 的局部 relation 需要在这里重做。
     pub lagrange_at_x: Vec<Vec<E::ScalarField>>,
 }
 
 impl<E: Pairing> EvalPointCommitHom<E> {
-    /// Build from SRS (uses only `taus_1[0]` and `xi_1`).
+    /// 从 SRS 构造；实际只使用 `taus_1[0]` 和 `xi_1`。
     #[allow(dead_code)]
     pub fn from_srs(
         srs: &Srs<E>,
@@ -132,7 +139,7 @@ impl<E: Pairing> EvalPointCommitHom<E> {
         Self::new(srs.taus_1[0], srs.xi_1, weights, lagrange_at_x)
     }
 
-    /// Build from the minimal bases needed: tau_0 and xi_1 (avoids passing the full SRS).
+    /// 从最小所需 bases 构造：`tau_0` 和 `xi_1`，避免传入完整 SRS。
     pub fn new(
         tau_0: E::G1Affine,
         xi_1: E::G1Affine,
@@ -177,7 +184,7 @@ impl<E: Pairing> fixed_base_msms::Trait for EvalPointCommitHom<E> {
         &self,
         witness: &Self::Domain,
     ) -> Result<Self::CodomainShape<MsmInput<Self::Base, Self::Scalar>>> {
-        // C_eval_hid = g_hid·τ_0 + ρ_eval·ξ_1
+        // `C_eval_hid = g_hid * τ_0 + ρ_eval * ξ_1`。
         ensure!(
             self.weights.len() == witness.hidden_evals.len(),
             "weights and evals must have the same length (one per polynomial)"
@@ -230,11 +237,12 @@ impl<E: Pairing> sigma_protocol::CurveGroupTrait for EvalPointCommitHom<E> {
     }
 }
 
-/// (com_y, V) as a curve-group tuple homomorphism.
+/// 将 `(com_y, V)` 表示为 curve-group tuple homomorphism。
 pub type FirstTupleHom<'a, E> =
     CurveGroupTupleHomomorphism<<E as Pairing>::G1, ComYHom<'a, E>, EvalPointCommitHom<E>>;
 
-/// Homomorphism for y_sum: (rho, evals, u) -> sum(evals). Used as third component with TupleHomomorphism.
+/// `y_sum` 的 homomorphism：`(rho, evals, u) -> sum(evals)`。
+/// 它作为 `TupleHomomorphism` 的第三个 component，用于绑定 hidden evaluations 的和。
 #[derive(Clone, Debug, Default, PartialEq, Eq, CanonicalSerialize)]
 pub struct SumHom<F: PrimeField>(PhantomData<F>);
 
@@ -281,8 +289,8 @@ impl<F: PrimeField> SigmaTrait for SumHom<F> {
     }
 }
 
-/// Lifts a homomorphism φ with domain `Vec<Vec<F>>` (hidden evals) to the full sigma witness:
-/// apply(w) = hom.apply(&w.hidden_evals). So φ is a homomorphism on the witness.
+/// 将 domain 为 `Vec<Vec<F>>`（hidden evals）的 homomorphism `φ` lift 到完整 sigma witness：
+/// `apply(w) = hom.apply(&w.hidden_evals)`，因此 `φ` 可作为 witness 上的 homomorphism。
 #[derive(CanonicalSerialize, Clone, Debug)]
 pub struct EvalHomLifted<
     F: PrimeField,
@@ -334,10 +342,10 @@ impl<F: PrimeField, H: HomTrait<Domain = Vec<Vec<F>>, Codomain = F, CodomainNorm
     }
 }
 
-/// Full sigma homomorphism with scalar part = sum of hidden evals. Used for proof storage/deserialization.
+/// 完整 sigma homomorphism，scalar part 为 hidden evals 的和；用于 proof 存储和反序列化。
 pub type ShplonkedSigmaHom<'a, E> =
     TupleHomomorphism<FirstTupleHom<'a, E>, SumHom<<E as Pairing>::ScalarField>>;
 
-/// Full sigma homomorphism with scalar part = arbitrary φ(hidden_evals). Used at prove/verify.
+/// 完整 sigma homomorphism，scalar part 为任意 `φ(hidden_evals)`；用于 prove/verify 路径。
 pub type ShplonkedSigmaHomWithEval<'a, E, H> =
     TupleHomomorphism<FirstTupleHom<'a, E>, EvalHomLifted<<E as Pairing>::ScalarField, H>>;

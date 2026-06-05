@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! 标准 telemetry service 鉴权入口。
+//!
+//! 该模块使用 Noise 握手确认节点持有对应网络身份私钥，并结合 validator/VFN/PFN
+//! 缓存判断请求方的节点类型。成功后仅签发用于 telemetry ingest 的 JWT；它不替代链上
+//! 身份校验，也不改变共识、执行或存储路径。
+
 use crate::{
     context::Context,
     debug, error,
@@ -33,17 +39,16 @@ pub async fn handle_auth(context: Context, body: AuthRequest) -> Result<impl Rep
 
     let client_init_message = &body.handshake_msg;
 
-    // Check whether the client (validator) is using the correct server's public key, which the
-    // client includes in its request body.
-    // This is useful for returning a refined error response to the client if it is using an
-    // invalid server public key.
+    // 先检查客户端请求体中携带的 server public key 是否等于本服务的 Noise 公钥。
+    // 这一步让服务能在真正解析握手前返回更精确的错误，避免把“连错 telemetry service”
+    // 误报成普通 Noise 握手失败。
     if body.server_public_key != context.noise_config().public_key() {
         return Err(reject::custom(ServiceError::bad_request(
             ServiceErrorCode::AuthError(AuthError::InvalidServerPublicKey, body.chain_id),
         )));
     }
 
-    // build the prologue (chain_id | peer_id | public_key)
+    // 按客户端约定构造 Noise prologue：chain_id | peer_id | public_key。
     const CHAIN_ID_LENGTH: usize = 1;
     const ID_SIZE: usize = CHAIN_ID_LENGTH + PeerId::LENGTH;
     const PROLOGUE_SIZE: usize = CHAIN_ID_LENGTH + PeerId::LENGTH + x25519::PUBLIC_KEY_SIZE;
@@ -86,7 +91,8 @@ pub async fn handle_auth(context: Context, body: AuthRequest) -> Result<impl Rep
                     Ok((*epoch, peer.role))
                 },
                 None => {
-                    // if not, verify that their peerid is constructed correctly from their public key
+                    // 未在当前 peer set 中找到时，只允许自证明身份的 unknown 节点继续：
+                    // peer_id 必须能从 Noise 远端公钥推导出来，否则说明请求体身份与密钥不一致。
                     let derived_remote_peer_id =
                         aptos_types::account_address::from_identity_public_key(remote_public_key);
                     if derived_remote_peer_id != body.peer_id {

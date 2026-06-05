@@ -66,15 +66,14 @@ pub struct AdminService {
 }
 
 impl AdminService {
-    /// Starts the admin service that listens on the configured address and handles various endpoint
-    /// requests.
+    /// 启动 admin service，监听配置的地址并处理各种 endpoint request。
     pub fn new(node_config: &NodeConfig) -> Self {
         let config = node_config.admin_service.clone();
-        // Fetch the service port and address
+        // 获取 service port 和 address
         let service_port = config.port;
         let service_address = config.address.clone();
 
-        // Create the admin service socket address
+        // 创建 admin service socket address
         let address: SocketAddr = (service_address.as_str(), service_port)
             .to_socket_addrs()
             .unwrap_or_else(|_| {
@@ -86,10 +85,10 @@ impl AdminService {
             .next()
             .unwrap();
 
-        // Create a runtime for the admin service
+        // 为 admin service 创建 runtime
         let runtime = aptos_runtimes::spawn_named_runtime("admin".into(), config.num_threads);
 
-        // TODO(grao): Consider support enabling the service through an authenticated request.
+        // 待办(grao)：考虑支持通过 authenticated request 启用该 service。
         let enabled = config.enabled.unwrap_or(false);
         let admin_service = Self {
             runtime,

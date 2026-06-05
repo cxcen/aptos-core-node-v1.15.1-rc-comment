@@ -26,12 +26,12 @@ use std::{
 const POOL_ADDRESSES: &str = "pool-addresses.yaml";
 const EMPLOYEE_POOL_ADDRESSES: &str = "employee-pool-addresses.yaml";
 
-/// Get pool addresses from a mainnet genesis setup
+/// 从 mainnet genesis 设置中获取 pool 地址
 ///
-/// Outputs all pool addresses to a file from the genesis files
+/// 从 genesis 文件中导出所有 pool 地址到文件
 #[derive(Parser)]
 pub struct PoolAddresses {
-    /// Output directory for pool addresses
+    /// 输出目录，用于 pool 地址
     #[clap(long, value_parser)]
     output_dir: Option<PathBuf>,
 

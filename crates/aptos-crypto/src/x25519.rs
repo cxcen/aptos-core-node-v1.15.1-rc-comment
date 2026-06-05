@@ -1,11 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! An abstraction of x25519 elliptic curve keys required for
-//! [Diffie-Hellman key exchange](https://en.wikipedia.org/wiki/Diffie%E2%80%93Hellman_key_exchange)
+//! 对 [Diffie-Hellman key exchange](https://en.wikipedia.org/wiki/Diffie%E2%80%93Hellman_key_exchange)
+//! 所需 x25519 elliptic curve keys 的抽象。
 //!
-//! Ideally, only `x25519::PrivateKey` and `x25519::PublicKey` should be used throughout the
-//! codebase, until the bytes are actually used in cryptographic operations.
+//! 理想情况下，整个代码库都应只使用 `x25519::PrivateKey` 和 `x25519::PublicKey`，
+//! 直到字节确实进入 cryptographic operations。这样可避免把裸字节误用于错误的协议上下文。
 //!
 //! # Examples
 //!
@@ -14,12 +14,12 @@
 //! use aptos_crypto::{x25519, Uniform, test_utils::TEST_SEED};
 //! use rand::{rngs::StdRng, SeedableRng};
 //!
-//! // Derive an X25519 private key for testing.
+//! // 为测试派生 X25519 private key。
 //! let mut rng: StdRng = SeedableRng::from_seed(TEST_SEED);
 //! let private_key = x25519::PrivateKey::generate(&mut rng);
 //! let public_key = private_key.public_key();
 //!
-//! // Deserialize an hexadecimal private or public key
+//! // 反序列化 hex 编码的 private key 或 public key。
 //! use aptos_crypto::traits::ValidCryptoMaterialStringExt;
 //! let private_key = "404acc8ec6a0f18df7359a6ee7823f19dd95616b10fed8bdb0de030e891b945a";
 //! let private_key = x25519::PrivateKey::from_encoded_string(&private_key)?;
@@ -40,34 +40,33 @@ use proptest_derive::Arbitrary;
 use rand::{CryptoRng, RngCore};
 use std::convert::{TryFrom, TryInto};
 //
-// Underlying Implementation
+// 底层实现
 // =========================
 //
-// We re-export the dalek-x25519 library,
-// This makes it easier to uniformalize build dalek-x25519.
+// 重新导出 dalek-x25519 库，便于统一构建 dalek-x25519。
 //
 pub use x25519_dalek;
 
 //
-// Main types and constants
+// 主要类型和常量
 // ========================
 //
 
-/// Size of a X25519 private key
+/// X25519 private key 的大小。
 pub const PRIVATE_KEY_SIZE: usize = 32;
 
-/// Size of a X25519 public key
+/// X25519 public key 的大小。
 pub const PUBLIC_KEY_SIZE: usize = 32;
 
-/// Size of a X25519 shared secret
+/// X25519 shared secret 的大小。
 pub const SHARED_SECRET_SIZE: usize = 32;
 
-/// This type should be used to deserialize a received private key
+/// 该类型应用于反序列化收到的 private key。
 #[derive(DeserializeKey, SilentDisplay, SilentDebug, SerializeKey)]
 #[cfg_attr(any(test, feature = "fuzzing"), derive(Clone))]
 pub struct PrivateKey(x25519_dalek::StaticSecret);
 
-/// This type should be used to deserialize a received public key
+/// 该类型应用于反序列化收到的 public key。
 #[derive(
     Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, SerializeKey, DeserializeKey,
 )]
@@ -75,35 +74,32 @@ pub struct PrivateKey(x25519_dalek::StaticSecret);
 pub struct PublicKey([u8; PUBLIC_KEY_SIZE]);
 
 //
-// Handy implementations
+// 便捷实现
 // =====================
 //
 
 impl PrivateKey {
-    /// Obtain the public key part of a private key
+    /// 获取 private key 对应的 public key 部分。
     pub fn public_key(&self) -> PublicKey {
         let public_key: x25519_dalek::PublicKey = (&self.0).into();
         PublicKey(public_key.as_bytes().to_owned())
     }
 
-    /// To perform a key exchange with another public key
+    /// 与另一个 public key 执行 key exchange。
     pub fn diffie_hellman(&self, remote_public_key: &PublicKey) -> [u8; SHARED_SECRET_SIZE] {
         let remote_public_key = x25519_dalek::PublicKey::from(remote_public_key.0);
         let shared_secret = self.0.diffie_hellman(&remote_public_key);
         shared_secret.as_bytes().to_owned()
     }
 
-    /// Deserialize an X25519 PrivateKey given the sha512 pre-image of a hash
-    /// whose least significant half is a canonical X25519 scalar, following
-    /// the XEdDSA approach.
+    /// 根据某个 hash 的 sha512 pre-image 反序列化 X25519 PrivateKey；该 hash 的低半部分
+    /// 是 canonical X25519 scalar，遵循 XEdDSA 方法。
     ///
-    /// This will FAIL if the passed-in byte representation converts to a
-    /// non-canonical scalar in the X25519 sense (and thus cannot correspond to
-    /// a X25519 valid key without bit-mangling).
+    /// 如果传入的字节表示会转换为 X25519 意义下的 non-canonical scalar（因此不经 bit
+    /// mangling 就无法对应有效 X25519 key），则该函数会失败。
     ///
-    /// This is meant to compensate for the poor key storage capabilities of some
-    /// key management solutions, and NOT to promote double usage of keys under
-    /// several schemes, which would lead to BAD vulnerabilities.
+    /// 该函数用于弥补某些 key management solution 较弱的 key 存储能力，并不是鼓励在多个
+    /// scheme 下复用 key。跨 scheme 复用 key 可能导致严重漏洞。
     pub fn from_ed25519_private_bytes(private_slice: &[u8]) -> Result<Self, CryptoMaterialError> {
         let ed25519_secretkey = ed25519_dalek::SecretKey::from_bytes(private_slice)
             .map_err(|_| CryptoMaterialError::DeserializationError)?;
@@ -113,7 +109,7 @@ impl PrivateKey {
         expanded_keypart.copy_from_slice(&expanded_key.to_bytes()[..32]);
         let potential_x25519 = x25519::PrivateKey::from(expanded_keypart);
 
-        // This checks for x25519 clamping & reduction, which is an RFC requirement
+        // 检查 x25519 clamping 与 reduction，这是 RFC 要求。
         if potential_x25519.to_bytes()[..] != expanded_key.to_bytes()[..32] {
             Err(CryptoMaterialError::DeserializationError)
         } else {
@@ -123,16 +119,14 @@ impl PrivateKey {
 }
 
 impl PublicKey {
-    /// Obtain a slice reference to the underlying bytearray
+    /// 获取底层 bytearray 的 slice 引用。
     pub fn as_slice(&self) -> &[u8] {
         &self.0
     }
 
-    /// Deserialize an X25519 PublicKey from its representation as an
-    /// Ed25519PublicKey, following the XEdDSA approach. This is meant to
-    /// compensate for the poor key storage capabilities of key management
-    /// solutions, and NOT to promote double usage of keys under several
-    /// schemes, which would lead to BAD vulnerabilities.
+    /// 按 XEdDSA 方法，从 Ed25519PublicKey 表示反序列化 X25519 PublicKey。
+    /// 这用于弥补 key management solution 较弱的 key 存储能力，并不是鼓励在多个
+    /// scheme 下复用 key。跨 scheme 复用 key 可能导致严重漏洞。
     pub fn from_ed25519_public_bytes(ed25519_bytes: &[u8]) -> Result<Self, CryptoMaterialError> {
         if ed25519_bytes.len() != 32 {
             return Err(CryptoMaterialError::DeserializationError);
@@ -146,11 +140,11 @@ impl PublicKey {
 }
 
 //
-// Traits implementations
+// Trait 实现
 // ======================
 //
 
-// private key part
+// private key 部分
 
 impl std::convert::From<[u8; PRIVATE_KEY_SIZE]> for PrivateKey {
     fn from(private_key_bytes: [u8; PRIVATE_KEY_SIZE]) -> Self {
@@ -182,7 +176,7 @@ impl traits::Uniform for PrivateKey {
     }
 }
 
-// TODO: should this be gated under test flag? (mimoo)
+// TODO: 是否应放在 test flag 下？(mimoo)
 impl traits::ValidCryptoMaterial for PrivateKey {
     const AIP_80_PREFIX: &'static str = "x25519-priv-";
 
@@ -211,7 +205,7 @@ impl proptest::arbitrary::Arbitrary for PrivateKey {
     }
 }
 
-// public key part
+// public key 部分
 
 impl From<&PrivateKey> for PublicKey {
     fn from(private_key: &PrivateKey) -> Self {
@@ -265,7 +259,7 @@ use crate::test_utils::{self, KeyPair};
 #[cfg(any(test, feature = "fuzzing"))]
 use proptest::prelude::*;
 
-/// Produces a uniformly random ed25519 keypair from a seed
+/// 从 seed 产生均匀随机的 ed25519 keypair。
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn keypair_strategy() -> impl Strategy<Value = KeyPair<PrivateKey, PublicKey>> {
     test_utils::uniform_keypair_strategy::<PrivateKey, PublicKey>()

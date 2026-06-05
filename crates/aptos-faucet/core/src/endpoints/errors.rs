@@ -9,18 +9,18 @@ use std::fmt::Formatter;
 
 pub static USE_HELPFUL_ERRORS: OnceCell<bool> = OnceCell::new();
 
-/// This is the generic struct we use for all API errors, it contains a string
-/// message and a service specific error code.
+/// faucet API 的统一错误对象，会作为 JSON 返回给 `/fund` 等 OpenAPI 端点。
+/// `message` 是展示文本，`error_code` 是服务内错误分类，`rejection_reasons`
+/// 只在业务拒绝场景下携带更细粒度原因。
 #[derive(Debug, Clone, Object)]
 pub struct AptosTapError {
-    /// A message describing the error
+    /// 错误描述文本。
     pub message: String,
-    /// A code describing the error for programmatic use.
+    /// 供程序判断的 faucet 错误码。
     pub error_code: AptosTapErrorCode,
-    /// If we're returning a 403 because we're rejecting the mint request, this
-    /// contains additional reasons why.
+    /// 当请求因 checker 业务规则被拒绝时，记录具体拒绝原因。
     pub rejection_reasons: Vec<RejectionReason>,
-    /// Submitted transaction hashes, if it got to that point.
+    /// 如果已经构造或提交过交易，这里保留相关交易哈希。
     pub txn_hashes: Vec<String>,
 }
 
@@ -60,7 +60,7 @@ impl AptosTapError {
         self
     }
 
-    // If we're telling people to try again later, it's a 429.
+    // 业务拒绝中含有 UsageLimitExhausted 时返回 429，并设置 Retry-After。
     pub fn status_and_retry_after(&self) -> (StatusCode, Option<u64>) {
         let (mut status_code, mut retry_after) = (self.error_code.status(), None);
         for rejection_reason in &self.rejection_reasons {
@@ -86,8 +86,7 @@ impl std::fmt::Display for AptosTapError {
 
 impl std::error::Error for AptosTapError {}
 
-// This is only really necessary for the type of the error in the Result
-// returned by the endpoint handlers.
+// 该响应类型主要用于 endpoint handler 的 Result 错误分支。
 #[derive(Debug, ApiResponse)]
 pub enum AptosTapErrorResponse {
     Default(
@@ -99,75 +98,74 @@ pub enum AptosTapErrorResponse {
 
 impl From<AptosTapError> for AptosTapErrorResponse {
     fn from(error: AptosTapError) -> Self {
-        // We use this opportunity to bump metrics based on the specifics of
-        // this response, since this function is only called right when we're
-        // about to return this error to the client.
+        // 错误即将返回给客户端时按拒绝原因更新 metrics。
         bump_rejection_reason_counters(&error.rejection_reasons);
         let (status, retry_after) = error.status_and_retry_after();
         Self::Default(status, Json(error), retry_after)
     }
 }
 
-/// These codes provide more granular error information beyond just the HTTP
-/// status code of the response.
+/// faucet 内部错误分类，比 HTTP status 更细。Checker 返回的业务拒绝通常是
+/// `Rejected`，checker/bypasser 自身异常会分别归入 `CheckerError` 或
+/// `BypasserError`。
 #[derive(Copy, Clone, Debug, Enum, Eq, PartialEq)]
 #[repr(u32)]
 pub enum AptosTapErrorCode {
-    /// Intentionally unhelpful error code.
+    /// 故意不提供细节的错误码。
     YeahNahYeahYeahYeahNahYeahNah = 1,
 
-    /// The request itself was invalid.
+    /// 请求本身无效。
     InvalidRequest = 40,
 
-    /// The account to fund in the request did not exist.
+    /// 请求中的待注资账户不存在。
     AccountDoesNotExist = 41,
 
-    /// Client was rejected. See `rejection_reasons` for more details.
+    /// 请求被业务规则拒绝，详见 `rejection_reasons`。
     Rejected = 42,
 
-    /// There was no source IP in the request.
+    /// 请求中无法解析源 IP。
     SourceIpMissing = 43,
 
-    /// Transaction failed, likely because a precondition was violated.
+    /// 交易失败，通常是链上前置条件不满足。
     TransactionFailed = 44,
 
-    /// The user tried to call an endpoint that is not enabled.
+    /// 调用了未启用的端点。
     EndpointNotEnabled = 45,
 
-    /// The user provided an invalid auth token.
+    /// 请求提供的 auth token 无效。
     AuthTokenInvalid = 46,
 
-    /// Failed when making requests to the Aptos API.
+    /// 调用 Aptos API 失败。
     AptosApiError = 50,
 
-    /// One of the Bypassers failed.
+    /// 某个 Bypasser 自身执行失败。
     BypasserError = 51,
 
-    /// One of the validity checkers failed.
+    /// 某个 Checker 自身执行失败。
     CheckerError = 52,
 
-    /// Failed to read to / write from storage.
+    /// 读取或写入后端存储失败。
     StorageError = 53,
 
-    /// Something is wrong with the funder account.
+    /// Funder 账户存在余额或可用性问题。
     FunderAccountProblem = 54,
 
-    /// Transaction to fund account timed out.
+    /// 注资交易等待超时。
     TransactionTimedOut = 55,
 
-    /// Failed to serialize response.
+    /// 序列化响应失败。
     SerializationError = 56,
 
-    /// The server has hit its max concurrent requests limit.
+    /// 服务已达到最大并发请求上限。
     ServerOverloaded = 57,
 
-    /// Unexpected internal problem.
+    /// 未预期的内部错误。
     InternalError = 58,
 
-    /// The requested asset is disabled and cannot be minted.
+    /// 请求的 asset 被禁用，不能 mint。
     AssetDisabled = 59,
 
-    /// Error from the web framework.
+    /// Web 框架产生的错误。
     WebFrameworkError = 60,
 }
 
@@ -193,7 +191,7 @@ impl AptosTapErrorCode {
                 StatusCode::SERVICE_UNAVAILABLE
             },
             AptosTapErrorCode::YeahNahYeahYeahYeahNahYeahNah => StatusCode::IM_A_TEAPOT,
-            // We shouldn't get here, this code is only used in error_converter.rs.
+            // 该错误码只由 error_converter.rs 使用，正常不会走到这里。
             AptosTapErrorCode::WebFrameworkError => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -234,38 +232,38 @@ impl RejectionReason {
     }
 }
 
-// todo explain that the frontend may not want to display specifics here.
-// say this is only for the filters. maybe rename to say filters.
+// RejectionReasonCode 面向 checker/filter 的分类；前端不一定要逐字展示具体
+// reason，但可用这些 code 做本地化、归因和指标聚合。
 #[derive(Copy, Clone, Debug, Enum, Eq, Hash, PartialEq)]
 #[repr(u32)]
 pub enum RejectionReasonCode {
-    /// Intentionally unhelpful reason code.
+    /// 故意不提供细节的拒绝原因。
     Hehe = 1,
 
-    /// Account already has funds.
+    /// 账户已经存在或已有资金，不符合注资条件。
     AccountAlreadyExists = 100,
 
-    /// Key (IP / Firebase UID) has exhausted its usage limit.
+    /// 限流 key（IP 或 Firebase UID）已耗尽当日额度。
     UsageLimitExhausted = 101,
 
-    /// IP is in the blocklist.
+    /// 源 IP 命中 blocklist。
     IpInBlocklist = 102,
 
-    /// The origin of the request is from a VPN.
+    /// 请求来源被判定为 VPN。
     RequestFromVpn = 103,
 
-    /// The origin of the request is a cloud.
+    /// 请求来源被判定为云服务出口。
     RequestFromCloud = 104,
 
-    /// The request did not contain the required magic header.
+    /// 请求未包含必需的 magic header 或值不匹配。
     MagicHeaderIncorrect = 105,
 
-    /// The captcha was missing or incorrect.
+    /// captcha 缺失或答案不正确。
     CaptchaInvalid = 106,
 
-    /// Auth token was not given, is invalid, or is not allowed by the server.
+    /// auth token 缺失、格式无效，或不在服务端 allowlist 中。
     AuthTokenInvalid = 107,
 
-    /// Referer was in the blocklist.
+    /// `Referer` 命中 blocklist。
     RefererBlocklisted = 108,
 }

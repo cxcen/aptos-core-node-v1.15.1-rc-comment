@@ -43,9 +43,9 @@ pub fn status_route(
         .and_then(handle_request(network_status))
 }
 
-/// List [`NetworkIdentifier`]s supported by this proxy aka [`ChainId`]s
+/// 列出该 Rosetta proxy 支持的 NetworkIdentifier，也就是当前 ChainId。
 ///
-/// This should be able to run without a running full node connection
+/// 该接口不需要 fullnode 连接，offline 模式也可运行。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/NetworkApi.html#networklist)
 async fn network_list(
@@ -58,7 +58,7 @@ async fn network_list(
         "network_list",
     );
 
-    // Rosetta server always only supports one chain at a time
+    // 单个 Rosetta server 一次只服务一个 chain。
     let response = NetworkListResponse {
         network_identifiers: vec![server_context.chain_id.into()],
     };
@@ -66,10 +66,10 @@ async fn network_list(
     Ok(response)
 }
 
-/// Get Network options
+/// 获取 Rosetta network options。
 ///
-/// This lists out all errors, operations, and statuses, along with versioning information.
-/// This should be able to run without a running full node connection
+/// 响应声明该实例支持的错误、operation、状态与版本信息。该接口不需要
+/// fullnode 连接，offline 模式也可运行。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/NetworkApi.html#networkoptions)
 async fn network_options(
@@ -87,12 +87,12 @@ async fn network_options(
 
     let version = Version {
         rosetta_version: ROSETTA_VERSION.to_string(),
-        // TODO: Get from node via REST API
+        // TODO: 通过 REST API 从节点读取真实 node version。
         node_version: NODE_VERSION.to_string(),
         middleware_version: "0.1.0".to_string(),
     };
 
-    // Collect all possible responses allowed
+    // 收集 Rosetta spec 要求声明的可用状态、operation 和错误集合。
     let operation_statuses = OperationStatusType::all()
         .into_iter()
         .map(|status| status.into())
@@ -110,14 +110,14 @@ async fn network_options(
         operation_statuses,
         operation_types,
         errors,
-        // Historical balances are allowed to be looked up (pruning is handled on the API)
+        // 允许历史余额查询；剪枝场景由下游 API 返回错误。
         historical_balance_lookup: true,
-        // Timestamp starts on block 2 technically, since block 0 is genesis, and block 1 is the first block (without a timestamp)
+        // timestamp 实际从 block 2 开始，因为 block 0 是 genesis，block 1 没有有效 timestamp。
         timestamp_start_index: 2,
-        // No call methods supported, possibly could be used for view functions in the future
+        // 当前不支持 call methods；未来可能用于 view function。
         call_methods: vec![],
         balance_exemptions: vec![],
-        // Mempool lookup not supported
+        // 当前不支持 mempool 余额影响查询。
         mempool_coins: false,
     };
 
@@ -126,9 +126,9 @@ async fn network_options(
     Ok(response)
 }
 
-/// Get network status including the latest state
+/// 获取 network status，包括最新 block、genesis、剪枝边界等外部状态。
 ///
-/// This should respond with the latest ledger version, timestamp, and genesis information
+/// 该接口需要 fullnode 连接，从 REST API 读取当前 ledger 状态。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/NetworkApi.html#networkoptions)
 async fn network_status(
@@ -147,23 +147,23 @@ async fn network_status(
     let rest_client = server_context.rest_client()?;
     let block_cache = server_context.block_cache()?;
 
-    // Retrieve the genesis block info
+    // 读取 genesis block 信息。
     let genesis_block_identifier = block_cache
         .get_block_info_by_height(0, chain_id)
         .await?
         .block_id;
 
-    // Retrieve current ledger state
+    // 读取当前 ledger state。
     let response = rest_client.get_ledger_information().await?;
     let state = response.state();
 
-    // Get the oldest block
+    // 读取剪枝后仍可访问的最早 block。
     let oldest_block_identifier = block_cache
         .get_block_info_by_height(state.oldest_block_height, chain_id)
         .await?
         .block_id;
 
-    // Get the latest block
+    // 读取最新 block。
     let current_block = block_cache
         .get_block_info_by_height(state.block_height, chain_id)
         .await?;

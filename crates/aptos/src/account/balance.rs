@@ -15,16 +15,16 @@ use move_core_types::{
 };
 use serde::Serialize;
 
-/// Show the account's balance of different coins
+/// 查询账号中不同 coin 或 fungible asset 的余额。
 ///
-/// TODO: Fungible assets
+/// TODO: 完善 fungible assets 支持。
 #[derive(Debug, Parser)]
 pub struct Balance {
-    /// Address of the account you want to list resources/modules/balance for
+    /// 要查询余额的账号地址。
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub(crate) account: Option<AccountAddress>,
 
-    /// Coin type to lookup.  Defaults to 0x1::aptos_coin::AptosCoin
+    /// 要查询的 Coin type，默认是 0x1::aptos_coin::AptosCoin。
     #[clap(long)]
     pub(crate) coin_type: Option<String>,
 
@@ -82,7 +82,7 @@ impl Balance {
                 CliError::CommandArgumentError(format!("Invalid coin type '{}': {:#?}", coin, err))
             })?
         } else {
-            // If nothing is given, use the default APT
+            // 未指定 coin type 时查询默认 APT 余额。
             AptosCoinType::type_tag()
         };
 

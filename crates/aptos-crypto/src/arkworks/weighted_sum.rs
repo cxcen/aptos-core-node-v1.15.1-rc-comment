@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Weighted sum utilities for scalars and elliptic curve points.
+//! 标量和椭圆曲线点的加权和辅助工具。
 
 use ark_ec::{
     short_weierstrass::{Affine, SWCurveConfig},
@@ -9,13 +9,13 @@ use ark_ec::{
 };
 use ark_ff::{Fp, FpConfig, PrimeField};
 
-/// Trait for computing a **weighted sum** (linear combination) of elements.
+/// 用于计算元素 **weighted sum**（线性组合）的 trait。
 pub trait WeightedSum: Copy {
-    /// The type of scalar weights used in the linear combination.
+    /// 线性组合中使用的 scalar 权重类型。
     type Scalar: PrimeField;
 
-    /// Computes the weighted sum of the provided bases and scalars.
-    /// Returns the linear combination `∑ s_i * b_i`.
+    /// 计算给定 bases 和 scalars 的加权和。
+    /// 返回线性组合 `∑ s_i * b_i`；调用方必须保证两个切片长度一致且配对语义正确。
     fn weighted_sum(bases: &[Self], scalars: &[Self::Scalar]) -> Self;
 }
 

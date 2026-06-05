@@ -49,10 +49,10 @@ use std::{
 const WAYPOINT_FILE: &str = "waypoint.txt";
 const GENESIS_FILE: &str = "genesis.blob";
 
-/// Tool for setting up an Aptos chain Genesis transaction
+/// 用于设置 Aptos 链 Genesis transaction 的工具
 ///
-/// This tool sets up a space for multiple initial "validator"
-/// accounts to build a genesis transaction for a new chain.
+/// 此工具为多个初始 "validator" 账户准备协作空间，
+/// 用于为新链构建 genesis transaction。
 #[derive(Parser)]
 pub enum GenesisTool {
     GenerateAdminWriteSet(keys::GenerateAdminWriteSet),
@@ -78,18 +78,17 @@ impl GenesisTool {
     }
 }
 
-/// Generate genesis from a git repository
+/// 从 git repository 生成 genesis
 ///
-/// This will create a genesis.blob and a waypoint.txt to be used for
-/// running a network
+/// 这会创建运行网络所需的 genesis.blob 和 waypoint.txt
 #[derive(Parser)]
 pub struct GenerateGenesis {
-    /// Output directory for Genesis file and waypoint
+    /// 输出目录，用于 genesis 文件和 waypoint
     #[clap(long, value_parser)]
     output_dir: Option<PathBuf>,
-    /// Whether this is mainnet genesis.
+    /// 这是否是 mainnet genesis。
     ///
-    /// Default is false
+    /// 默认值为 false
     #[clap(long)]
     mainnet: bool,
 
@@ -112,7 +111,7 @@ impl CliCommand<Vec<PathBuf>> for GenerateGenesis {
         check_if_file_exists(genesis_file.as_path(), self.prompt_options)?;
         check_if_file_exists(waypoint_file.as_path(), self.prompt_options)?;
 
-        // Generate genesis and waypoint files
+        // 生成 genesis 和 waypoint 文件
         let (genesis_bytes, waypoint) = if self.mainnet {
             let mut mainnet_genesis = fetch_mainnet_genesis_info(self.git_options)?;
             let genesis_bytes = bcs::to_bytes(mainnet_genesis.clone().get_genesis())
@@ -134,7 +133,7 @@ impl CliCommand<Vec<PathBuf>> for GenerateGenesis {
     }
 }
 
-/// Retrieves all information for mainnet genesis from the Git repository
+/// 从 Git repository 读取 mainnet genesis 所需的全部信息
 pub fn fetch_mainnet_genesis_info(git_options: GitOptions) -> CliTypedResult<MainnetGenesisInfo> {
     let client = git_options.get_client()?;
     let layout: Layout = client.get(Path::new(LAYOUT_FILE))?;
@@ -152,7 +151,7 @@ pub fn fetch_mainnet_genesis_info(git_options: GitOptions) -> CliTypedResult<Mai
     let account_balance_map: AccountBalanceMap = client.get(Path::new(BALANCES_FILE))?;
     let accounts: Vec<AccountBalance> = account_balance_map.try_into()?;
 
-    // Check that the supply matches the total
+    // 检查供给是否匹配总量
     let total_balance_supply: u64 = accounts.iter().map(|inner| inner.balance).sum();
     if total_supply != total_balance_supply {
         return Err(CliError::UnexpectedError(format!(
@@ -161,8 +160,8 @@ pub fn fetch_mainnet_genesis_info(git_options: GitOptions) -> CliTypedResult<Mai
         )));
     }
 
-    // Check that the user has a reasonable amount of APT, since below the minimum gas amount is
-    // not useful 1 APT minimally
+    // 检查用户是否拥有合理数量的 APT；低于最低 gas 使用量时，
+    // 至少 1 APT 才有实际用途
     const MIN_USEFUL_AMOUNT: u64 = 200000000;
     let ten_percent_of_total = total_supply / 10;
     for account in accounts.iter() {
@@ -179,7 +178,7 @@ pub fn fetch_mainnet_genesis_info(git_options: GitOptions) -> CliTypedResult<Mai
         }
     }
 
-    // Keep track of accounts for later lookup of balances
+    // 记录账户，供后续查询余额使用
     let initialized_accounts: BTreeMap<AccountAddress, u64> = accounts
         .iter()
         .map(|inner| (inner.account_address, inner.balance))
@@ -267,7 +266,7 @@ pub fn fetch_mainnet_genesis_info(git_options: GitOptions) -> CliTypedResult<Mai
     )?)
 }
 
-/// Retrieves all information for genesis from the Git repository
+/// 从 Git repository 读取 genesis 所需的全部信息
 pub fn fetch_genesis_info(git_options: GitOptions) -> CliTypedResult<GenesisInfo> {
     let client = git_options.get_client()?;
     let layout: Layout = client.get(Path::new(LAYOUT_FILE))?;
@@ -350,19 +349,19 @@ fn get_validator_configs(
     }
 }
 
-/// Do proper parsing so more information is known about failures
+/// 进行明确解析，以便在失败时提供更多信息
 fn get_config(
     client: &Client,
     user: &str,
     is_mainnet: bool,
 ) -> CliTypedResult<ValidatorConfiguration> {
-    // Load a user's configuration files
+    // 加载用户配置文件
     let dir = PathBuf::from(user);
     let owner_file = dir.join(OWNER_FILE);
     let owner_file = owner_file.as_path();
     let owner_config = client.get::<StringOwnerConfiguration>(owner_file)?;
 
-    // Check and convert fields in owner file
+    // 检查并转换 owner 文件中的字段
     let owner_account_address: AccountAddress = parse_required_option(
         &owner_config.owner_account_address,
         owner_file,
@@ -412,7 +411,7 @@ fn get_config(
         u64::from_str,
     )?;
 
-    // Default to 0 for commission percentage if missing.
+    // 如果缺失，则 commission percentage 默认为 0。
     let commission_percentage = parse_optional_option(
         &owner_config.commission_percentage,
         owner_file,
@@ -421,7 +420,7 @@ fn get_config(
     )?
     .unwrap_or(0);
 
-    // Default to true for whether the validator should be joining during genesis.
+    // 如果缺失，则 validator 是否在 genesis 期间加入默认为 true。
     let join_during_genesis = parse_optional_option(
         &owner_config.join_during_genesis,
         owner_file,
@@ -430,7 +429,7 @@ fn get_config(
     )?
     .unwrap_or(true);
 
-    // We don't require the operator file if the validator is not joining during genesis.
+    // 如果 validator 不在 genesis 期间加入，则不要求存在 operator 文件。
     if is_mainnet && !join_during_genesis {
         return Ok(ValidatorConfiguration {
             owner_account_address: owner_account_address.into(),
@@ -455,7 +454,7 @@ fn get_config(
     let operator_file = operator_file.as_path();
     let operator_config = client.get::<StringOperatorConfiguration>(operator_file)?;
 
-    // Check and convert fields in operator file
+    // 检查并转换 operator 文件中的字段
     let operator_account_address_from_file: AccountAddress = parse_required_option(
         &operator_config.operator_account_address,
         operator_file,
@@ -494,7 +493,7 @@ fn get_config(
         |str| parse_key(ED25519_PUBLIC_KEY_LENGTH, str),
     )?;
 
-    // Verify owner & operator agree on operator
+    // 验证 owner 与 operator 文件中的 operator 信息一致
     if operator_account_address != operator_account_address_from_file {
         return Err(
             CliError::CommandArgumentError(
@@ -516,7 +515,7 @@ fn get_config(
                 )));
     }
 
-    // Build Validator configuration
+    // 构建 Validator 配置
     Ok(ValidatorConfiguration {
         owner_account_address: owner_account_address.into(),
         owner_account_public_key,
@@ -536,12 +535,12 @@ fn get_config(
     })
 }
 
-// TODO: Move into the Crypto libraries
+// 待办：移入 Crypto libraries
 fn parse_key<T: ValidCryptoMaterial>(num_bytes: usize, str: &str) -> anyhow::Result<T> {
     let num_chars: usize = num_bytes * 2;
     let mut working = str.trim();
 
-    // Checks if it has a 0x at the beginning, which is okay
+    // 检查开头是否带有 0x；带有 0x 是允许的
     if working.starts_with("0x") {
         working = &working[2..];
     }
@@ -631,7 +630,7 @@ fn validate_validators(
     seen_owners: &mut BTreeMap<AccountAddress, usize>,
     is_pooled_validator: bool,
 ) -> CliTypedResult<()> {
-    // check accounts for validators
+    // 检查 validator 账户
     let mut errors = vec![];
 
     for (i, validator) in validators.iter().enumerate() {
@@ -692,8 +691,8 @@ fn validate_validators(
         }
         unique_accounts.insert(validator.operator_account_address.into());
 
-        // Pooled validators have a combined balance
-        // TODO: Make this field optional but checked
+        // 池化 validator 使用合并余额
+        // 待办：将此字段设为可选但仍进行检查
         if !is_pooled_validator && *owner_balance < validator.stake_amount {
             errors.push(CliError::UnexpectedError(format!(
                 "Owner {} in validator {} has less in it's balance {} than the stake amount for the validator {}",
@@ -713,7 +712,7 @@ fn validate_validators(
             )));
         }
 
-        // Ensure that the validator is setup correctly if it's joining in genesis
+        // 如果 validator 在 genesis 中加入，确保其设置正确
         if validator.join_during_genesis {
             if validator.validator_network_public_key.is_none() {
                 errors.push(CliError::UnexpectedError(format!(
@@ -789,7 +788,7 @@ fn validate_validators(
                     )));
                 },
                 (Some(full_node_host), Some(full_node_network_public_key)) => {
-                    // Ensure that the validator and the full node aren't the same
+                    // 确保 validator 与 full node 不相同
                     let validator_host = validator.validator_host.as_ref().unwrap();
                     let validator_network_public_key =
                         validator.validator_network_public_key.as_ref().unwrap();
@@ -881,7 +880,7 @@ fn validate_employee_accounts(
     initialized_accounts: &BTreeMap<AccountAddress, u64>,
     unique_accounts: &mut BTreeSet<AccountAddress>,
 ) -> CliTypedResult<()> {
-    // Check accounts for employee accounts
+    // 检查 employee 账户
     for (i, pool) in employee_vesting_accounts.iter().enumerate() {
         let mut total_stake_pool_amount = 0;
         for (j, account) in pool.accounts.iter().enumerate() {

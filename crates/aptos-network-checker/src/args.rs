@@ -24,11 +24,11 @@ pub struct HandshakeArgs {
     #[clap(long, default_value_t = NetworkId::Public)]
     #[serde(default)]
     pub network_id: NetworkId,
-    /// Optional number of seconds to timeout attempting to connect to endpoint
+    /// 尝试连接 endpoint 时的可选 timeout 秒数
     #[clap(long, default_value_t = 5)]
     #[serde(default = "HandshakeArgs::default_timeout_seconds")]
     pub timeout_seconds: u64,
-    /// Skip handshake for network checking
+    /// 执行 network checking 时跳过 handshake
     #[clap(long)]
     #[serde(default)]
     pub no_handshake: bool,

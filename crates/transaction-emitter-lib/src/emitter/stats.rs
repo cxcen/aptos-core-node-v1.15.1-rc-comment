@@ -17,24 +17,24 @@ pub struct TxnStats {
     pub committed: u64,
     pub expired: u64,
     pub failed_submission: u64,
-    pub latency: u64,         // total milliseconds across all latency measurements
-    pub latency_samples: u64, // number of events with latency measured
-    pub latency_buckets: AtomicHistogramSnapshot, // millisecond snapshot buckets
+    pub latency: u64,                             // 所有延迟样本的毫秒数总和。
+    pub latency_samples: u64,                     // 记录了延迟的事件数量。
+    pub latency_buckets: AtomicHistogramSnapshot, // 毫秒级延迟直方图快照。
     pub lasted: Duration,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct TxnStatsRate {
-    pub submitted: f64,         // per second
-    pub committed: f64,         // per second
-    pub expired: f64,           // per second
-    pub failed_submission: f64, // per second
-    pub latency: f64,           // mean latency (milliseconds)
-    pub latency_samples: u64,   // number latency-measured events
-    pub p50_latency: u64,       // milliseconds, 50% this or better
-    pub p70_latency: u64,       // milliseconds, 70% this or better
-    pub p90_latency: u64,       // milliseconds, 90% this or better
-    pub p99_latency: u64,       // milliseconds, 99% this or better
+    pub submitted: f64,         // 每秒提交数。
+    pub committed: f64,         // 每秒 commit 数。
+    pub expired: f64,           // 每秒过期数。
+    pub failed_submission: f64, // 每秒提交失败数。
+    pub latency: f64,           // 平均延迟，单位毫秒。
+    pub latency_samples: u64,   // 有延迟测量的事件数量。
+    pub p50_latency: u64,       // 毫秒；50% 样本不超过该值。
+    pub p70_latency: u64,       // 毫秒；70% 样本不超过该值。
+    pub p90_latency: u64,       // 毫秒；90% 样本不超过该值。
+    pub p99_latency: u64,       // 毫秒；99% 样本不超过该值。
 }
 
 impl fmt::Display for TxnStatsRate {
@@ -123,9 +123,9 @@ pub struct StatsAccumulator {
     pub committed: AtomicU64,
     pub expired: AtomicU64,
     pub failed_submission: AtomicU64,
-    pub latency: AtomicU64, // total milliseconds across all latency measurements
-    pub latency_samples: AtomicU64, // number of events with latency measured
-    pub latencies: Arc<AtomicHistogramAccumulator>, // millisecond histogram buckets
+    pub latency: AtomicU64,         // 所有延迟样本的毫秒数总和。
+    pub latency_samples: AtomicU64, // 记录了延迟的事件数量。
+    pub latencies: Arc<AtomicHistogramAccumulator>, // 毫秒级延迟直方图 bucket。
 }
 
 impl StatsAccumulator {
@@ -143,9 +143,9 @@ impl StatsAccumulator {
     }
 }
 
-// have more slots than generally used txn expiration. (240s)
+// bucket 数量覆盖常见 txn expiration 以上的窗口（约 240s）。
 const DEFAULT_HISTOGRAM_CAPACITY: usize = 2400;
-// we don't have better precision than ~300 ms anyways.
+// 轮询和等待路径本身没有优于约 300ms 的精度，因此 100ms bucket 足够。
 const DEFAULT_HISTOGRAM_STEP_WIDTH: u64 = 100;
 
 #[derive(Debug)]
@@ -389,10 +389,8 @@ mod test {
     #[test]
     pub fn test_percentile_latency() {
         let histogram = AtomicHistogramAccumulator::default();
-        // set 10 commits, with latencies as:
-        // 100ms, 200ms, 300ms ... 900ms, 1000ms
-        // for p90 count is 9
-        // expected p90 = 900
+        // 构造 10 个 commit 样本，延迟分别为 100ms、200ms ... 1000ms。
+        // p90 对应第 9 个样本，因此预期结果为 900ms。
         for i in 1..11 {
             histogram.record_data_point(i as u64 * 100, 1);
         }

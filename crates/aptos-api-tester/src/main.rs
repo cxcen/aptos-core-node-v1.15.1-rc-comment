@@ -33,19 +33,19 @@ async fn test_flows(runtime: &Runtime, network_name: NetworkName) -> Result<()> 
         run_id
     );
 
-    // Flow 1: New account
+    // 流程 1：创建新账户。
     let test_time = run_id.clone();
     let handle_newaccount = runtime.spawn(async move {
         TestName::NewAccount.run(network_name, &test_time).await;
     });
 
-    // Flow 2: Coin transfer
+    // 流程 2：coin 转账。
     let test_time = run_id.clone();
     let handle_cointransfer = runtime.spawn(async move {
         TestName::CoinTransfer.run(network_name, &test_time).await;
     });
 
-    // Flow 3: NFT transfer
+    // 流程 3：NFT 转移。
     let test_time = run_id.clone();
     let handle_nfttransfer = runtime.spawn(async move {
         TestName::TokenV1Transfer
@@ -53,13 +53,13 @@ async fn test_flows(runtime: &Runtime, network_name: NetworkName) -> Result<()> 
             .await;
     });
 
-    // Flow 4: Publishing module
+    // 流程 4：发布 module。
     let test_time = run_id.clone();
     let handle_publishmodule = runtime.spawn(async move {
         TestName::PublishModule.run(network_name, &test_time).await;
     });
 
-    // Flow 5: View function
+    // 流程 5：view function。
     let test_time = run_id.clone();
     let handle_viewfunction = runtime.spawn(async move {
         TestName::ViewFunction.run(network_name, &test_time).await;
@@ -77,18 +77,18 @@ async fn test_flows(runtime: &Runtime, network_name: NetworkName) -> Result<()> 
 }
 
 fn main() -> Result<()> {
-    // create runtime
+    // 创建运行测试流程的 runtime。
     let runtime = Builder::new_multi_thread()
         .worker_threads(*NUM_THREADS)
         .enable_all()
         .thread_stack_size(*STACK_SIZE)
         .build()?;
 
-    // log metrics
+    // 初始化日志和本地 metrics 推送。
     Logger::builder().level(Level::Info).build();
     let _mp = MetricsPusher::start_for_local_run("api-tester");
 
-    // run tests
+    // 运行测试流程。
     runtime.block_on(async {
         let _ = test_flows(&runtime, *NETWORK_NAME).await;
     });

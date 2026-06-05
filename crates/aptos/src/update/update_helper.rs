@@ -36,7 +36,7 @@ pub fn build_updater(
     windows_name: &str,
     assume_yes: bool,
 ) -> Result<Box<dyn ReleaseUpdate>> {
-    // Determine the target we should download based on how the CLI itself was built.
+    // 根据 CLI 自身的构建方式确定应下载的 target。
     let arch_str = get_arch();
     let build_info = cli_build_information();
     let target = match build_info.get(BUILD_OS).context("Failed to determine build info of current CLI")?.as_str() {
@@ -52,7 +52,7 @@ pub fn build_updater(
         Some(dir) => dir,
         None => {
             let dir = get_additional_binaries_dir();
-            // Make the directory if it doesn't already exist.
+            // 如果目录不存在则创建。
             std::fs::create_dir_all(&dir)
                 .with_context(|| format!("Failed to create directory: {:?}", dir))?;
             dir
@@ -84,19 +84,19 @@ pub fn get_path(
     exe: &str,
     find_in_path: bool,
 ) -> Result<PathBuf> {
-    // Look at the environment variable first.
+    // 先查看环境变量。
     if let Ok(path) = std::env::var(exe_env) {
         return Ok(PathBuf::from(path));
     }
 
-    // See if it is present in the path where we usually install additional binaries.
+    // 查看它是否位于通常安装额外 binary 的路径中。
     let path = get_additional_binaries_dir().join(binary_name);
     if path.exists() && path.is_file() {
         return Ok(path);
     }
 
     if find_in_path {
-        // See if we can find the binary in the PATH.
+        // 查看能否在 PATH 中找到该 binary。
         if let Some(path) = pathsearch::find_executable_in_path(exe) {
             return Ok(path);
         }

@@ -1,7 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This library defines a BitVec struct that represents a bit vector.
+//! 提供面向 Aptos 内部编码场景的紧凑 bit vector。
+//!
+//! `BitVec` 只负责本地位图编码、集合运算和 Serde/BCS 形状约束，不参与上层协议校验。
+//! 调用方需要自行解释每个 bit index 的业务含义，并保证反序列化得到的位图不会被误用为
+//! 已完成的共识或执行验证结果。
 
 #[cfg(any(test, feature = "fuzzing"))]
 use proptest::{
@@ -15,31 +19,23 @@ use std::{
     ops::{BitAnd, BitOr},
 };
 
-// Every u8 is used as a bucket of 8 bits. Total max buckets = 65536 / 8 = 8192.
+// 每个 u8 作为 8 个 bit 的 bucket；支持的最大 bit index 是 u16::MAX，因此最多 65536 / 8 个 bucket。
 const BUCKET_SIZE: usize = 8;
 const MAX_BUCKETS: usize = 8192;
 
-/// BitVec represents a bit vector that supports 4 operations:
+/// 支持单调置位、查询、计数和最后置位位置查询的 bit vector。
 ///
-/// 1. Marking a position as set.
-/// 2. Checking if a position is set.
-/// 3. Count set bits.
-/// 4. Get the index of the last set bit.
+/// 内部使用 `Vec<u8>` 存储：
 ///
-/// Internally, it stores a vector of u8's (as `Vec<u8>`).
+/// * bit vector 的前 8 个位置编码在第一个元素中，接下来的 8 个位置编码在第二个元素中。
+/// * 每个 bucket 内从左到右读取 bit。例如
+///   `[0b0001_0000, 0b0000_0000, 0b0000_0000, 0b0000_0001]` 表示第 3 和第 31 位被置位。
+/// * 置位位置对应的 bit 为 1，未置位为 0。
+/// * 只允许 `u16::MAX` 以内的位置，因此内部 vector 长度限制为 8192。
+/// * `set` 是单调操作：bit 一旦被置位就不能通过该类型清除，内部 vector 也不会主动收缩。
+/// * 位置可以按任意顺序重复设置；重复设置同一位置保持幂等。
 ///
-/// * The first 8 positions of the bit vector are encoded in the first element of the vector, the
-///   next 8 are encoded in the second element, and so on.
-/// * Bits are read from left to right. For instance, in the following bitvec
-///   [0b0001_0000, 0b0000_0000, 0b0000_0000, 0b0000_0001], the 3rd and 31st positions are set.
-/// * Each bit of a u8 is set to 1 if the position is set and to 0 if it's not.
-/// * We only allow setting positions upto u16::MAX. As a result, the size of the inner vector is
-///   limited to 8192 (= 65536 / 8).
-/// * Once a bit has been set, it cannot be unset. As a result, the inner vector cannot shrink.
-/// * The positions can be set in any order.
-/// * A position can set more than once -- it remains set after the first time.
-///
-/// # Examples:
+/// # 示例
 /// ```
 /// use aptos_bitvec::BitVec;
 /// use std::ops::BitAnd;
@@ -53,7 +49,7 @@ const MAX_BUCKETS: usize = 8192;
 /// assert_eq!(bv.count_ones(), 2);
 /// assert_eq!(bv.last_set_bit(), Some(5));
 ///
-/// // A bitwise AND of BitVec can be performed by using the `&` operator.
+/// // 可以通过 `&` 运算符计算两个 BitVec 的按位交集。
 /// let mut bv1 = BitVec::default();
 /// bv1.set(2);
 /// bv1.set(3);
@@ -76,49 +72,49 @@ impl BitVec {
         }
     }
 
-    /// Initialize with buckets that can fit in num_bits.
+    /// 初始化一个足以容纳 `num_bits` 个 bit 的 `BitVec`。
     pub fn with_num_bits(num_bits: u16) -> Self {
         Self {
             inner: vec![0; Self::required_buckets(num_bits)],
         }
     }
 
-    /// Sets the bit at position @pos.
+    /// 将 `pos` 位置置为 1；如果对应 bucket 尚不存在，会扩展内部 vector。
     pub fn set(&mut self, pos: u16) {
-        // This is optimised to: let bucket = pos >> 3;
+        // 等价于 `pos >> 3`，这里保持除法写法便于读者看到 bucket 大小。
         let bucket: usize = pos as usize / BUCKET_SIZE;
         if self.inner.len() <= bucket {
             self.inner.resize(bucket + 1, 0);
         }
-        // This is optimized to: let bucket_pos = pos | 0x07;
+        // 计算 bucket 内从高位到低位的偏移。
         let bucket_pos = pos as usize - (bucket * BUCKET_SIZE);
         self.inner[bucket] |= 0b1000_0000 >> bucket_pos as u8;
     }
 
-    /// Checks if the bit at position @pos is set.
+    /// 检查 `pos` 位置是否为 1；超出当前 vector 长度的位置视为未置位。
     #[inline]
     pub fn is_set(&self, pos: u16) -> bool {
-        // This is optimised to: let bucket = pos >> 3;
+        // 等价于 `pos >> 3`，这里保持除法写法便于读者看到 bucket 大小。
         let bucket: usize = pos as usize / BUCKET_SIZE;
         if self.inner.len() <= bucket {
             return false;
         }
-        // This is optimized to: let bucket_pos = pos | 0x07;
+        // 计算 bucket 内从高位到低位的偏移。
         let bucket_pos = pos as usize - (bucket * BUCKET_SIZE);
         (self.inner[bucket] & (0b1000_0000 >> bucket_pos as u8)) != 0
     }
 
-    /// Return true if the BitVec is all zeros.
+    /// 如果所有已分配 bucket 都为 0，返回 true。
     pub fn all_zeros(&self) -> bool {
         self.inner.iter().all(|byte| *byte == 0)
     }
 
-    /// Returns the number of set bits.
+    /// 返回所有 bucket 中置位 bit 的总数。
     pub fn count_ones(&self) -> u32 {
         self.inner.iter().map(|a| a.count_ones()).sum()
     }
 
-    /// Returns the index of the last set bit.
+    /// 返回最高 index 的置位 bit；空位图或全零位图返回 `None`。
     pub fn last_set_bit(&self) -> Option<u16> {
         self.inner
             .iter()
@@ -130,17 +126,17 @@ impl BitVec {
             })
     }
 
-    /// Return an `Iterator` over all '1' bit indexes.
+    /// 返回所有值为 1 的 bit index 迭代器。
     pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.inner.len() * BUCKET_SIZE).filter(move |idx| self.is_set(*idx as u16))
     }
 
-    /// Return the number of buckets.
+    /// 返回当前已分配 bucket 数量，不等价于业务上的最大有效 index。
     pub fn num_buckets(&self) -> usize {
         self.inner.len()
     }
 
-    /// Number of buckets require for num_bits.
+    /// 计算容纳 `num_bits` 个 bit 所需的 bucket 数量。
     pub fn required_buckets(num_bits: u16) -> usize {
         num_bits
             .checked_sub(1)
@@ -151,7 +147,7 @@ impl BitVec {
 impl BitAnd for &BitVec {
     type Output = BitVec;
 
-    /// Returns a new BitVec that is a bitwise AND of two BitVecs.
+    /// 返回两个 `BitVec` 的按位交集；缺失 bucket 按 0 处理。
     fn bitand(self, other: Self) -> Self::Output {
         let len = std::cmp::min(self.inner.len(), other.inner.len());
         let mut ret = BitVec::with_capacity(len);
@@ -165,7 +161,7 @@ impl BitAnd for &BitVec {
 impl BitOr for &BitVec {
     type Output = BitVec;
 
-    /// Returns a new BitVec that is a bitwise OR of two BitVecs.
+    /// 返回两个 `BitVec` 的按位并集；缺失 bucket 按 0 处理。
     fn bitor(self, other: Self) -> Self::Output {
         let len = std::cmp::max(self.inner.len(), other.inner.len());
         let mut ret = BitVec::with_capacity(len);
@@ -270,7 +266,7 @@ mod test {
     fn test_count_ones() {
         let p0 = BitVec::default();
         assert_eq!(p0.count_ones(), 0);
-        // 7 = b'0000111' and 240 = b'00001111'
+        // 7 = b'00000111'，15 = b'00001111'。
         let p1 = BitVec {
             inner: vec![7u8, 15u8],
         };
@@ -281,13 +277,13 @@ mod test {
         };
         assert_eq!(p2.count_ones(), 3 * MAX_BUCKETS as u32);
 
-        // 255 = b'11111111'
+        // 255 = b'11111111'。
         let p3 = BitVec {
             inner: vec![255u8; MAX_BUCKETS],
         };
         assert_eq!(p3.count_ones(), 8 * MAX_BUCKETS as u32);
 
-        // 0 = b'00000000'
+        // 0 = b'00000000'。
         let p4 = BitVec {
             inner: vec![0u8; MAX_BUCKETS],
         };
@@ -298,12 +294,12 @@ mod test {
     fn test_last_set_bit() {
         let p0 = BitVec::default();
         assert_eq!(p0.last_set_bit(), None);
-        // 224 = b'11100000'
+        // 224 = b'11100000'。
         let p1 = BitVec { inner: vec![224u8] };
         assert_eq!(p1.inner.len(), 1);
         assert_eq!(p1.last_set_bit(), Some(2));
 
-        // 128 = 0b1000_0000
+        // 128 = 0b1000_0000。
         let p2 = BitVec {
             inner: vec![7u8, 128u8],
         };
@@ -321,7 +317,7 @@ mod test {
         };
         assert_eq!(p4.last_set_bit(), None);
 
-        // An extra test to ensure left to right encoding.
+        // 额外覆盖从左到右的 bucket 内编码顺序。
         let mut p5 = BitVec {
             inner: vec![0b0000_0001, 0b0100_0000],
         };
@@ -382,7 +378,7 @@ mod test {
         let raw = vec![0u8; 9000];
         let bytes = bcs::to_bytes(&raw).unwrap();
         assert!(bcs::from_bytes::<Vec<u8>>(&bytes).is_ok());
-        // 9000 > MAX_BUCKET:
+        // 9000 > MAX_BUCKETS，反序列化必须拒绝过长输入。
         assert!(bcs::from_bytes::<BitVec>(&bytes).is_err());
         let mut bytes = [0u8; 33];
         bytes[0] = 32;
@@ -392,7 +388,7 @@ mod test {
         assert_eq!(Ok(bv), bcs::from_bytes::<BitVec>(&bytes));
     }
 
-    // Test for bitwise AND operation on 2 bitvecs.
+    // 覆盖两个 bitvec 的按位 AND/OR 与迭代器行为。
     proptest! {
         #[test]
         fn test_and(bv1 in any::<BitVec>(), bv2 in any::<BitVec>()) {

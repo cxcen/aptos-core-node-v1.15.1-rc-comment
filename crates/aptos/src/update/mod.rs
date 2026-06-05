@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-// Note: We make use of the self_update crate to install / update additional binaries.
+// 注意：这里使用 self_update crate 安装或更新额外 binary。
 
 mod aptos;
 mod helpers;
@@ -19,23 +19,23 @@ pub use movefmt::get_movefmt_path;
 use self_update::{update::ReleaseUpdate, version::bump_is_greater, Status};
 pub use tool::UpdateTool;
 
-/// Things that implement this trait are able to update a binary.
+/// 实现该 trait 的类型可以更新 binary。
 trait BinaryUpdater {
-    /// For checking the version but not updating
+    /// 用于只检查版本而不更新
     fn check(&self) -> bool;
 
-    /// Only used for messages we print to the user.
+    /// 仅用于打印给用户的消息。
     fn pretty_name(&self) -> String;
 
-    /// Return information about whether an update is required.
+    /// 返回是否需要更新的信息。
     fn get_update_info(&self) -> Result<UpdateRequiredInfo>;
 
-    /// Build the updater from the self_update crate.
+    /// 从 self_update crate 构建 updater。
     fn build_updater(&self, info: &UpdateRequiredInfo) -> Result<Box<dyn ReleaseUpdate>>;
 
-    /// Update the binary. Install if not present, in the case of additional binaries.
+    /// 更新 binary；对额外 binary 来说，如果不存在则安装。
     fn update(&self) -> CliTypedResult<String> {
-        // Confirm that we need to update.
+        // 确认是否需要更新。
         let info = self
             .get_update_info()
             .context("Failed to check if we need to update")?;
@@ -43,10 +43,10 @@ trait BinaryUpdater {
             return Ok(format!("Already up to date (v{})", info.target_version));
         }
 
-        // Build the updater.
+        // 构建 updater。
         let updater = self.build_updater(&info)?;
 
-        // Update the binary.
+        // 更新 binary。
         let result = updater
             .update()
             .map_err(|e| anyhow!("Failed to update {}: {:#}", self.pretty_name(), e))?;
@@ -74,9 +74,8 @@ trait BinaryUpdater {
     }
 }
 
-/// Information used to determine if an update is required. The versions given to this
-/// struct should not have any prefix, it should just be the version. e.g. 2.5.0 rather
-/// than aptos-cli-v2.5.0.
+/// 用于判断是否需要更新的信息。提供给该 struct 的版本不应带任何前缀，
+/// 应仅为版本号，例如 2.5.0，而不是 aptos-cli-v2.5.0。
 #[derive(Debug)]
 pub struct UpdateRequiredInfo {
     pub current_version: Option<String>,
@@ -87,9 +86,9 @@ impl UpdateRequiredInfo {
     pub fn update_required(&self) -> Result<bool> {
         match self.current_version {
             Some(ref current_version) => {
-                // ignore ".beta" or ".rc" for version comparison
-                // because bump_is_greater only supports comparison between `x.y.z`
-                // as a result, `1.0.0.rc1` cannot be updated to `1.0.0.rc2`
+                // 版本比较时忽略 ".beta" 或 ".rc"，
+                // 因为 bump_is_greater 只支持比较 `x.y.z`
+                // 结果是 `1.0.0.rc1` 无法更新到 `1.0.0.rc2`
                 let target_version = if self.target_version.ends_with(".beta") {
                     &self.target_version[0..self.target_version.len() - 5]
                 } else if self.target_version.ends_with(".rc") {

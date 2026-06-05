@@ -5,11 +5,11 @@ use crate::common::{format_output, BlockArgs, NetworkArgs, UrlArgs};
 use aptos_rosetta::types::{BlockRequest, BlockRequestMetadata, BlockResponse};
 use clap::{Parser, Subcommand};
 
-/// Block APIs
+/// Block API 命令。
 ///
-/// Used for pulling blocks from the blockchain
+/// 用于通过 Rosetta API 拉取 blockchain 上的 block。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/BlockApi.html)
+/// [API 规范](https://www.rosetta-api.org/docs/BlockApi.html)
 #[derive(Debug, Subcommand)]
 pub enum BlockCommand {
     Get(GetBlockCommand),
@@ -23,9 +23,9 @@ impl BlockCommand {
     }
 }
 
-/// Get a block by transaction hash or version
+/// 按 transaction hash 或 version 获取 block。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/BlockApi.html#block)
+/// [API 规范](https://www.rosetta-api.org/docs/BlockApi.html#block)
 #[derive(Debug, Parser)]
 pub struct GetBlockCommand {
     #[clap(flatten)]

@@ -4,32 +4,34 @@
 use std::sync::RwLock as StdRwLock;
 pub use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 
-/// A simple wrapper around the lock() function of a std::sync::RwLock
-/// The only difference is that you don't need to call unwrap() on it.
+/// 对 `std::sync::RwLock` 读写加锁接口的轻量封装。
+///
+/// 正常路径不需要调用方手写 `unwrap()`；但如果锁已经 poisoned，本类型仍会 panic，并不会把
+/// poisoned lock 解释成可继续使用的业务状态。
 #[derive(Debug, Default)]
 pub struct RwLock<T>(StdRwLock<T>);
 
 impl<T> RwLock<T> {
-    /// creates a read-write lock
+    /// 创建一个新的 read-write lock。
     pub fn new(t: T) -> Self {
         Self(StdRwLock::new(t))
     }
 
-    /// lock the rwlock in read mode
+    /// 以读模式加锁；poisoned lock 会触发 panic。
     pub fn read(&self) -> RwLockReadGuard<'_, T> {
         self.0
             .read()
             .expect("Cannot currently handle a poisoned lock")
     }
 
-    /// lock the rwlock in write mode
+    /// 以写模式加锁；poisoned lock 会触发 panic。
     pub fn write(&self) -> RwLockWriteGuard<'_, T> {
         self.0
             .write()
             .expect("Cannot currently handle a poisoned lock")
     }
 
-    /// return the owned type consuming the lock
+    /// 消费 lock 并返回被保护的值；poisoned lock 会触发 panic。
     pub fn into_inner(self) -> T {
         self.0
             .into_inner()

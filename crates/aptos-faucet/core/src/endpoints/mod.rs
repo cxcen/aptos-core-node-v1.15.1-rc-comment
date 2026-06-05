@@ -18,15 +18,15 @@ pub use errors::{
 pub use fund::{mint, FundApi, FundApiComponents, FundRequest, FundResponse};
 use poem_openapi::Tags;
 
-/// API categories for the OpenAPI spec
+/// OpenAPI spec 中使用的 API 分类。
 #[derive(Tags)]
 pub enum ApiTags {
-    /// API for funding accounts.
+    /// 账户注资相关 API。
     Fund,
 
-    /// General information
+    /// 通用信息与健康检查。
     General,
 
-    /// Captcha API
+    /// Captcha 相关 API。
     Captcha,
 }

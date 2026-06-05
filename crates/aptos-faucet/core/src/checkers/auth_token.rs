@@ -34,7 +34,8 @@ impl CheckerTrait for AuthTokenChecker {
         data: CheckerData,
         _dry_run: bool,
     ) -> Result<Vec<RejectionReason>, AptosTapError> {
-        // Don't check if the request has X_IS_JWT_HEADER set.
+        // 带有 X_IS_JWT_HEADER 的请求走 Firebase JWT 语义，避免把 JWT 当作
+        // 普通 auth token 校验。
         if data.headers.contains_key(X_IS_JWT_HEADER) {
             return Ok(vec![]);
         }

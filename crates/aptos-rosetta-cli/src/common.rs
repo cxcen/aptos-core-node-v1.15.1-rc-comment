@@ -10,9 +10,9 @@ use aptos_types::chain_id::ChainId;
 use clap::Parser;
 use serde::Serialize;
 
-/// Aptos Rosetta CLI
+/// Aptos Rosetta CLI。
 ///
-/// Provides an implementation of [Rosetta](https://www.rosetta-api.org/docs/Reference.html) on Aptos.
+/// 面向 Aptos Rosetta API 的客户端/诊断命令入口。
 #[derive(Debug, Parser)]
 #[clap(name = "aptos-rosetta-cli", author, version, propagate_version = true)]
 pub enum RosettaCliArgs {
@@ -38,20 +38,20 @@ impl RosettaCliArgs {
     }
 }
 
-/// Format output to a human readable form
+/// 将输出格式化为便于人工阅读的形式。
 pub fn format_output<T: Serialize>(input: anyhow::Result<T>) -> anyhow::Result<String> {
     input.map(|value| serde_json::to_string_pretty(&value).unwrap())
 }
 
 #[derive(Debug, Parser)]
 pub struct UrlArgs {
-    /// URL for the Aptos Rosetta API. e.g. http://localhost:8082
+    /// Aptos Rosetta API 的 URL，例如 http://localhost:8082。
     #[clap(long, default_value = "http://localhost:8082")]
     rosetta_api_url: url::Url,
 }
 
 impl UrlArgs {
-    /// Retrieve a [`RosettaClient`]
+    /// 创建 [`RosettaClient`]。
     pub fn client(self) -> RosettaClient {
         RosettaClient::new(self.rosetta_api_url)
     }
@@ -59,7 +59,7 @@ impl UrlArgs {
 
 #[derive(Debug, Parser)]
 pub struct NetworkArgs {
-    /// ChainId to be used for the server e.g. TESTNET
+    /// server 使用的 ChainId，例如 TESTNET。
     #[clap(long, default_value_t = ChainId::test())]
     pub chain_id: ChainId,
 }
@@ -76,19 +76,19 @@ impl NetworkArgs {
     }
 }
 
-/// Wrapper so that it's easy to tell that the output is an error
+/// 用于让 CLI 输出显式标记为错误的包装对象。
 #[derive(Serialize)]
 pub struct ErrorWrapper {
     pub error: String,
 }
 
-/// Arguments for requesting a block
+/// 请求 block 时使用的参数。
 #[derive(Debug, Parser)]
 pub struct BlockArgs {
-    /// The height of the block to request
+    /// 要请求的 block height。
     #[clap(long)]
     block_index: Option<u64>,
-    /// The hash of the block to request
+    /// 要请求的 block hash。
     #[clap(long)]
     block_hash: Option<String>,
 

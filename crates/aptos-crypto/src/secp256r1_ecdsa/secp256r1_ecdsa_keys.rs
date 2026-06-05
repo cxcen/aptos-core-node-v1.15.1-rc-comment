@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file implements traits for Secp256r1 ECDSA private keys and public keys.
+//! 本文件为 Secp256r1 ECDSA private keys 和 public keys 实现相关 trait。
 
 #[cfg(any(test, feature = "fuzzing"))]
 use crate::test_utils::{self, KeyPair};
@@ -20,7 +20,7 @@ use proptest::prelude::*;
 use serde::Serialize;
 use std::fmt;
 
-/// A secp256r1_ecdsa private key
+/// secp256r1_ecdsa private key。
 #[derive(DeserializeKey, SerializeKey, SilentDebug, SilentDisplay)]
 #[key_name("Secp256r1EcdsaPrivateKey")]
 pub struct PrivateKey(pub(crate) p256::ecdsa::SigningKey);
@@ -36,7 +36,7 @@ impl Clone for PrivateKey {
     }
 }
 
-/// A secp256r1_ecdsa public key
+/// secp256r1_ecdsa public key。
 #[derive(DeserializeKey, Clone, SerializeKey)]
 #[key_name("Secp256r1EcdsaPublicKey")]
 pub struct PublicKey(pub(crate) p256::ecdsa::VerifyingKey);
@@ -50,16 +50,16 @@ impl<'a> arbitrary::Arbitrary<'a> for PublicKey {
 }
 
 impl PrivateKey {
-    /// The length of the PrivateKey
+    /// PrivateKey 的长度。
     pub const LENGTH: usize = PRIVATE_KEY_LENGTH;
 
-    /// Serialize a PrivateKey. Uses the SEC1 serialization format.
+    /// 序列化 PrivateKey。使用 SEC1 serialization format。
     pub fn to_bytes(&self) -> [u8; PRIVATE_KEY_LENGTH] {
         self.0.to_bytes().into()
     }
 
-    /// Deserialize a PrivateKey without any validation checks apart from expected key size.
-    /// Uses the SEC1 serialization format. Bytes are expected to be in big-endian form.
+    /// 反序列化 PrivateKey。除预期 key size 外，不执行额外验证检查。
+    /// 使用 SEC1 serialization format，字节应为 big-endian 形式。
     pub(crate) fn from_bytes_unchecked(
         bytes: &[u8],
     ) -> std::result::Result<PrivateKey, CryptoMaterialError> {
@@ -69,10 +69,10 @@ impl PrivateKey {
         }
     }
 
-    /// Private function aimed at minimizing code duplication between sign
-    /// methods of the SigningKey implementation. This should remain private.
-    /// This function uses the `RustCrypto` secp256r1_ecdsa signing library, which uses,
-    /// as of version 0.13.2, SHA2-256 as its hashing algorithm
+    /// 私有函数，用于减少 SigningKey 实现中不同 sign 方法之间的重复代码。
+    /// 该函数应保持私有，避免调用方绕过类型化签名入口。
+    /// 此函数使用 `RustCrypto` secp256r1_ecdsa 签名库；截至 0.13.2 版本，
+    /// 该库使用 SHA2-256 作为 hashing algorithm。
     fn sign_arbitrary_message(&self, message: &[u8]) -> Signature {
         let secret_key = &self.0;
         let sig = Signature(secret_key.sign(message.as_ref()));
@@ -81,15 +81,14 @@ impl PrivateKey {
 }
 
 impl PublicKey {
-    /// Serialize a PublicKey. Uses the SEC1 serialization format.
+    /// 序列化 PublicKey。使用 SEC1 serialization format。
     pub fn to_bytes(&self) -> [u8; PUBLIC_KEY_LENGTH] {
-        // The RustCrypto P256 `to_sec1_bytes` call here should never return an array of the wrong length and cause a panic
+        // RustCrypto P256 的 `to_sec1_bytes` 调用不应返回错误长度的数组并导致 panic。
         (*self.0.to_sec1_bytes()).try_into().unwrap()
     }
 
-    /// Deserialize a P256PublicKey, checking expected key size
-    /// and that it is a valid curve point.
-    /// Uses the SEC1 serialization format.
+    /// 反序列化 P256PublicKey，检查预期 key size，并确认它是有效 curve point。
+    /// 使用 SEC1 serialization format。
     pub(crate) fn from_bytes_unchecked(
         bytes: &[u8],
     ) -> std::result::Result<PublicKey, CryptoMaterialError> {
@@ -129,9 +128,9 @@ impl SigningKey for PrivateKey {
 }
 
 impl Uniform for PrivateKey {
-    // Returns a random field element as a private key indistinguishable from uniformly random.
-    // Uses a hack to get around the incompatability of the `aptos-crypto` RngCore trait and the
-    // `RustCrypto` RngCore trait
+    // 返回一个随机 field element 作为 private key，其分布与均匀随机不可区分。
+    // 这里使用一个 workaround 来绕过 `aptos-crypto` RngCore trait 与 `RustCrypto`
+    // RngCore trait 的不兼容。
     fn generate<R>(rng: &mut R) -> Self
     where
         R: ::rand::RngCore + ::rand::CryptoRng + ::rand_core::CryptoRng + ::rand_core::RngCore,
@@ -156,11 +155,10 @@ impl Eq for PrivateKey {}
 impl TryFrom<&[u8]> for PrivateKey {
     type Error = CryptoMaterialError;
 
-    /// Deserialize a PrivateKey. This method will check for private key validity: i.e.,
-    /// correct key length.
+    /// 反序列化 PrivateKey。此方法会检查 private key 有效性，即 key 长度正确。
     fn try_from(bytes: &[u8]) -> std::result::Result<PrivateKey, CryptoMaterialError> {
-        // Note that the only requirement is that the size of the key is 32 bytes, something that
-        // is already checked during deserialization of p256::ecdsa::SigningKey
+        // 注意，唯一要求是 key 大小为 32 字节；这一点已在 p256::ecdsa::SigningKey
+        // 反序列化过程中检查。
         PrivateKey::from_bytes_unchecked(bytes)
     }
 }
@@ -191,7 +189,7 @@ impl Genesis for PrivateKey {
 // PublicKey Traits //
 //////////////////////
 
-// Implementing From<&PrivateKey<...>> allows to derive a public key in a more elegant fashion
+// 实现 From<&PrivateKey<...>>，可更自然地派生 public key。
 impl From<&PrivateKey> for PublicKey {
     fn from(private_key: &PrivateKey) -> Self {
         let secret = &private_key.0;
@@ -200,7 +198,7 @@ impl From<&PrivateKey> for PublicKey {
     }
 }
 
-// We deduce PublicKey from this
+// 由此推导 PublicKey。
 impl PublicKeyTrait for PublicKey {
     type PrivateKeyMaterial = PrivateKey;
 }
@@ -212,7 +210,7 @@ impl std::hash::Hash for PublicKey {
     }
 }
 
-// Those are required by the implementation of hash above
+// 上面的 hash 实现需要这些实现。
 impl PartialEq for PublicKey {
     fn eq(&self, other: &PublicKey) -> bool {
         self.to_bytes() == other.to_bytes()
@@ -221,8 +219,8 @@ impl PartialEq for PublicKey {
 
 impl Eq for PublicKey {}
 
-// We deduce VerifyingKey from pointing to the signature material
-// we get the ability to do `pubkey.validate(msg, signature)`
+// 通过指向 signature material 推导 VerifyingKey，
+// 从而获得执行 `pubkey.validate(msg, signature)` 的能力。
 impl VerifyingKey for PublicKey {
     type SignatureMaterial = Signature;
     type SigningKeyMaterial = PrivateKey;
@@ -243,7 +241,7 @@ impl fmt::Debug for PublicKey {
 impl TryFrom<&[u8]> for PublicKey {
     type Error = CryptoMaterialError;
 
-    /// Deserialize a PublicKey.
+    /// 反序列化 PublicKey。
     fn try_from(bytes: &[u8]) -> std::result::Result<PublicKey, CryptoMaterialError> {
         PublicKey::from_bytes_unchecked(bytes)
     }
@@ -267,13 +265,13 @@ impl ValidCryptoMaterial for PublicKey {
 // Fuzzing //
 /////////////
 
-/// Produces a uniformly random secp256r1_ecdsa keypair from a seed
+/// 从 seed 产生均匀随机的 secp256r1_ecdsa keypair。
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn keypair_strategy() -> impl Strategy<Value = KeyPair<PrivateKey, PublicKey>> {
     test_utils::uniform_keypair_strategy::<PrivateKey, PublicKey>()
 }
 
-/// Produces a uniformly random secp256r1_ecdsa public key
+/// 产生均匀随机的 secp256r1_ecdsa public key。
 #[cfg(any(test, feature = "fuzzing"))]
 impl proptest::arbitrary::Arbitrary for PublicKey {
     type Parameters = ();

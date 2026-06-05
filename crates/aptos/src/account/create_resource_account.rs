@@ -16,13 +16,13 @@ use clap::Parser;
 use serde::Serialize;
 use std::str::FromStr;
 
-/// Create a resource account on-chain
+/// 在链上创建 resource account。
 ///
-/// This will create a resource account which can be used as an autonomous account
-/// not controlled directly by one account.
+/// 该命令构造 `resource_account_create_resource_account` 交易并提交；resource account
+/// 地址、签名权限和认证密钥设置最终由链上模块验证。
 #[derive(Debug, Parser)]
 pub struct CreateResourceAccount {
-    /// Optional Resource Account authentication key.
+    /// 可选的 Resource Account authentication key。
     #[clap(long, value_parser = AuthenticationKey::from_str)]
     pub(crate) authentication_key: Option<AuthenticationKey>,
 
@@ -32,7 +32,7 @@ pub struct CreateResourceAccount {
     pub(crate) txn_options: TransactionOptions,
 }
 
-/// A shortened create resource account output
+/// 精简后的 resource account 创建输出。
 #[derive(Clone, Debug, Serialize)]
 pub struct CreateResourceAccountSummary {
     pub resource_account: Option<AccountAddress>,

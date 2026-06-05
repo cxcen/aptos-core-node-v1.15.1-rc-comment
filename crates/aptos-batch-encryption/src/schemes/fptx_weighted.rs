@@ -35,6 +35,10 @@ use serde::{Deserialize, Serialize};
 
 pub struct FPTXWeighted {}
 
+/// weighted player 的 BIBE decryption key share。
+///
+/// 第一个元素是真实 validator player，第二个元素是该 validator 权重展开后的 virtual player
+/// share 列表。
 pub type WeightedBIBEDecryptionKeyShare = (Player, Vec<BIBEDecryptionKeyShareValue>);
 
 impl DecryptionKeyShare for WeightedBIBEDecryptionKeyShare {
@@ -53,6 +57,7 @@ pub struct WeightedBIBEMasterSecretKeyShare {
 }
 
 impl WeightedBIBEMasterSecretKeyShare {
+    /// 将同一个真实 player 的 virtual Shamir secret share 合并为 weighted 形态。
     pub fn from_virtualized_sk_shares(
         weighted_player: Player,
         virtualized_msk_shares: &[BIBEMasterSecretKeyShare],
@@ -71,10 +76,8 @@ impl WeightedBIBEMasterSecretKeyShare {
         &self,
         tc: &WeightedConfigArkworks<Fr>,
     ) -> Vec<BIBEMasterSecretKeyShare> {
-        // TODO: propagate Result so a deserialized weighted_player with an
-        // out-of-bounds id cannot panic. Safe today because instances are
-        // only constructed locally via FPTXWeighted::setup, not decoded from
-        // untrusted input.
+        // TODO: 这里应继续向外传播 Result，避免反序列化得到越界 weighted_player 时 panic。
+        // 当前安全性依赖这些实例只由本地 FPTXWeighted::setup 构造，而不是从不可信输入解码。
         tc.get_all_virtual_players(&self.weighted_player)
             .expect("weighted_player id is in bounds")
             .into_iter()
@@ -97,7 +100,7 @@ impl WeightedBIBEMasterSecretKeyShare {
             .map(|eval| {
                 Ok(BIBEMasterSecretKeyShare {
                     mpk_g2: self.mpk_g2,
-                    player: self.weighted_player, // arbitrary
+                    player: self.weighted_player, // 这里只需要 share value，player 字段不会参与验证。
                     shamir_share_eval: *eval,
                 }
                 .derive_decryption_key_share(digest)?
@@ -128,6 +131,7 @@ pub struct WeightedBIBEVerificationKey {
 }
 
 impl WeightedBIBEVerificationKey {
+    /// 将同一个真实 player 的 virtual verification key 合并为 weighted 形态。
     pub fn from_virtualized_vks(
         weighted_player: Player,
         virtualized_vks: &[BIBEVerificationKey],
@@ -140,10 +144,8 @@ impl WeightedBIBEVerificationKey {
     }
 
     pub fn virtualized_vks(&self, tc: &WeightedConfigArkworks<Fr>) -> Vec<BIBEVerificationKey> {
-        // TODO: propagate Result so a deserialized weighted_player with an
-        // out-of-bounds id cannot panic. Safe today because instances are
-        // only constructed locally via FPTXWeighted::setup, not decoded from
-        // untrusted input.
+        // TODO: 这里应继续向外传播 Result，避免反序列化得到越界 weighted_player 时 panic。
+        // 当前安全性依赖这些实例只由本地 FPTXWeighted::setup 构造，而不是从不可信输入解码。
         tc.get_all_virtual_players(&self.weighted_player)
             .expect("weighted_player id is in bounds")
             .into_iter()
@@ -174,7 +176,7 @@ impl WeightedBIBEVerificationKey {
             })
             .zip(&dk_share.1)
             .try_for_each(|(vk, dk_share)| {
-                // TODO could use a multipairing to do this more quickly
+                // TODO: 可改用 multipairing 降低每个 virtual share 逐个验证的开销。
                 vk.verify_decryption_key_share(digest, &(self.weighted_player, dk_share.clone()))
             })
     }

@@ -20,10 +20,9 @@ pub struct BasicApi {
 
 #[OpenApi]
 impl BasicApi {
-    /// Show OpenAPI explorer
+    /// 展示 OpenAPI explorer。
     ///
-    /// Provides a UI that you can use to explore the API. You can also
-    /// retrieve the API directly at `/spec.yaml` and `/spec.json`.
+    /// 提供可浏览 API 的 UI；也可直接请求 `/spec.yaml` 和 `/spec.json` 获取 spec。
     #[oai(
         path = "/spec",
         method = "get",
@@ -34,9 +33,10 @@ impl BasicApi {
         Html(OPEN_API_HTML.to_string())
     }
 
-    /// Check API health
+    /// 检查 API 健康状态。
     ///
-    /// Basic endpoint that always returns Ok for health.
+    /// 健康检查会同时看并发容量和 Funder 健康状态；任一不可用都会返回
+    /// service unavailable。
     #[oai(
         path = "/",
         method = "get",
@@ -44,7 +44,7 @@ impl BasicApi {
         tag = "ApiTags::General"
     )]
     async fn root(&self) -> poem::Result<PlainText<String>> {
-        // Confirm that we haven't hit the max concurrent requests.
+        // 确认当前实例没有耗尽并发请求额度。
         if let Some(ref semaphore) = self.concurrent_requests_semaphore {
             if semaphore.available_permits() == 0 {
                 return Err(poem::Error::from((
@@ -54,7 +54,7 @@ impl BasicApi {
             }
         }
 
-        // Confirm that the Funder is healthy.
+        // 确认 Funder 仍可处理请求。
         let funder_health = self.funder.is_healthy().await;
         if !funder_health.can_process_requests {
             return Err(poem::Error::from((

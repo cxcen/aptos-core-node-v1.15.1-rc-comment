@@ -1,9 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Objects of the Rosetta spec
+//! Rosetta spec 的对象类型。
 //!
-//! [Spec](https://www.rosetta-api.org/docs/api_objects.html)
+//! 这些结构是 Rosetta 对外 API 的序列化表示，不是 Aptos VM 或 storage
+//! 内部类型的权威定义。
+//!
+//! [规范](https://www.rosetta-api.org/docs/api_objects.html)
 
 use crate::{
     common::{find_coin_currency, find_fa_currency, native_coin},
@@ -77,42 +80,39 @@ static DISTRIBUTE_STAKING_REWARDS_TAG: Lazy<TypeTag> =
 static UPDATE_COMMISSION_TAG: Lazy<TypeTag> =
     Lazy::new(|| parse_type_tag("0x1::staking_contract::UpdateCommission").unwrap());
 
-/// A description of all types used by the Rosetta implementation.
+/// Rosetta 实现暴露给客户端的能力描述。
 ///
-/// This is used to verify correctness of the implementation and to check things like
-/// operation names, and error names.
+/// 客户端可用它校验实现正确性，并检查 operation 名称、错误名称等外部 API 约定。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/models/Allow.html)
+/// [API 规范](https://www.rosetta-api.org/docs/models/Allow.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Allow {
-    /// List of all possible operation statuses
+    /// 所有可能的 operation status。
     pub operation_statuses: Vec<OperationStatus>,
-    /// List of all possible writeset types
+    /// 所有可能的 write set operation type。
     pub operation_types: Vec<String>,
-    /// List of all possible errors
+    /// 所有可能的 Rosetta 错误。
     pub errors: Vec<Error>,
-    /// If the server is allowed to lookup historical transactions
+    /// server 是否允许查询历史交易余额。
     pub historical_balance_lookup: bool,
-    /// All times after this are valid timestamps
+    /// 大于等于该值的时间戳都有效。
     pub timestamp_start_index: u64,
-    /// All call methods supported
+    /// 支持的所有 call method。
     pub call_methods: Vec<String>,
-    /// A list of balance exemptions.  These should be as minimal as possible, otherwise it becomes
-    /// more complicated for users
+    /// 余额例外列表；应尽量保持最小，否则会增加客户端理解成本。
     pub balance_exemptions: Vec<BalanceExemption>,
-    /// Determines if mempool can change the balance on an account
-    /// This should be set to false
+    /// mempool 是否可能改变账户余额；Aptos Rosetta 应设置为 false。
     pub mempool_coins: bool,
 }
 
-/// Amount of a [`Currency`] in atomic units
+/// 以最小原子单位表示的 [`Currency`] 数量。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/models/Amount.html)
+/// [API 规范](https://www.rosetta-api.org/docs/models/Amount.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Amount {
-    /// Value of transaction as a String representation of an integer
+    /// 用整数字符串表示的金额。
     pub value: String,
-    /// [`Currency`]
+    /// 该金额所属的 [`Currency`]。
     pub currency: Currency,
 }
 
@@ -130,45 +130,46 @@ impl Amount {
     }
 }
 
-/// [API Spec](https://www.rosetta-api.org/docs/models/BalanceExemption.html)
+/// [API 规范](https://www.rosetta-api.org/docs/models/BalanceExemption.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BalanceExemption {}
 
-/// Representation of a Block for a blockchain.
+/// Rosetta block 的外部表示。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/models/Block.html)
+/// [API 规范](https://www.rosetta-api.org/docs/models/Block.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Block {
-    /// Block identifier of the current block
+    /// 当前 block 的标识符。
     pub block_identifier: BlockIdentifier,
-    /// Block identifier of the previous block
+    /// 前一个 block 的标识符。
     pub parent_block_identifier: BlockIdentifier,
-    /// Timestamp in milliseconds to the block from the UNIX_EPOCH
+    /// 从 UNIX_EPOCH 到该 block 的毫秒时间戳。
     pub timestamp: u64,
-    /// Transactions associated with the version.  In aptos there should only be one transaction
+    /// 与该 Rosetta block 关联的交易；Aptos 当前每个 version 通常只有一笔交易。
     pub transactions: Vec<Transaction>,
 }
 
-/// A combination of a transaction and the block associated.  In Aptos, this is just the same
-/// as the version associated with the transaction
+/// 交易及其关联 block 的组合。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/models/BlockTransaction.html)
+/// 在 Aptos Rosetta 中，这通常等同于交易关联的 version。
+///
+/// [API 规范](https://www.rosetta-api.org/docs/models/BlockTransaction.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BlockTransaction {
-    /// Block associated with transaction
+    /// 交易关联的 block。
     block_identifier: BlockIdentifier,
-    /// Transaction associated with block
+    /// block 中的 Rosetta transaction。
     transaction: Transaction,
 }
 
-/// Currency represented as atomic units including decimals
+/// currency 的外部表示，包含原子单位精度信息。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/models/Currency.html)
+/// [API 规范](https://www.rosetta-api.org/docs/models/Currency.html)
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct Currency {
-    /// Symbol of currency
+    /// currency symbol。
     pub symbol: String,
-    /// Number of decimals to be considered in the currency
+    /// currency 使用的小数位数。
     pub decimals: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<CurrencyMetadata>,
@@ -176,46 +177,45 @@ pub struct Currency {
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct CurrencyMetadata {
-    /// Move coin type e.g. 0x1::aptos_coin::AptosCoin
+    /// Move coin type，例如 0x1::aptos_coin::AptosCoin。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub move_type: Option<String>,
-    /// Fungible Asset Address e.g. 0xA
+    /// fungible asset metadata address，例如 0xA。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fa_address: Option<String>,
 }
 
-/// Various signing curves supported by Rosetta.
+/// Rosetta 支持的签名曲线。
 ///
-/// We only use [`CurveType::Edwards25519`]
-/// [API Spec](https://www.rosetta-api.org/docs/models/CurveType.html)
+/// Aptos Rosetta 只使用 [`CurveType::Edwards25519`]。
+/// [API 规范](https://www.rosetta-api.org/docs/models/CurveType.html)
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CurveType {
     Edwards25519,
 }
 
-/// A representation of a single account change in a transaction
+/// 交易中单个账户变更的 Rosetta operation 表示。
 ///
-/// This is known as a write set change within Aptos
-/// [API Spec](https://www.rosetta-api.org/docs/models/Operation.html)
+/// 在 Aptos 内部它通常来自 write set change，但这里表示的是外部 API 视图。
+/// [API 规范](https://www.rosetta-api.org/docs/models/Operation.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Operation {
-    /// Identifier of an operation within a transaction
+    /// transaction 内 operation 的标识符。
     pub operation_identifier: OperationIdentifier,
-    /// Type of operation
+    /// operation 类型。
     #[serde(rename = "type")]
     pub operation_type: String,
-    /// Status of operation.  Must be populated if the transaction is in the past.  If submitting
-    /// new transactions, it must NOT be populated.
+    /// operation status。历史交易必须填充；提交新交易时必须不填。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    /// AccountIdentifier should be provided to point at which account the change is
+    /// 指向该变更所属账户的 AccountIdentifier。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountIdentifier>,
-    /// Amount in the operation
+    /// operation 中的金额。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount: Option<Amount>,
-    /// Operation specific metadata for any operation that's missing information it needs
+    /// operation 专用 metadata，用于补充 operation 字段无法承载的信息。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<OperationMetadata>,
 }
@@ -638,7 +638,7 @@ impl std::cmp::Ord for Operation {
         match (self_op, other_op) {
             (Some(self_op), Some(other_op)) => {
                 match self_op.cmp(&other_op) {
-                    // Keep the order stable if there's a difference
+                    // operation type 相同时保留原始 index 顺序。
                     Ordering::Equal => self
                         .operation_identifier
                         .index
@@ -653,8 +653,7 @@ impl std::cmp::Ord for Operation {
     }
 }
 
-/// This object is needed for flattening all the types into a
-/// single json object used by Rosetta
+/// 将多种 operation metadata 展平到 Rosetta 使用的单个 JSON 对象中。
 #[derive(Clone, Default, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OperationMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -788,15 +787,16 @@ impl OperationMetadata {
     }
 }
 
-/// Public key used for the rosetta implementation.  All private keys will never be handled
-/// in the Rosetta implementation.
+/// Rosetta 实现使用的公钥表示。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/models/PublicKey.html)
+/// Rosetta server 只处理公钥，不处理私钥。
+///
+/// [API 规范](https://www.rosetta-api.org/docs/models/PublicKey.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PublicKey {
-    /// Hex encoded public key bytes
+    /// 十六进制编码的公钥 bytes。
     pub hex_bytes: String,
-    /// Curve type associated with the key
+    /// 与该 key 关联的曲线类型。
     pub curve_type: CurveType,
 }
 
@@ -825,52 +825,53 @@ impl TryFrom<PublicKey> for Ed25519PublicKey {
     }
 }
 
-/// Signature containing the signed payload and the encoded signed payload
+/// 签名对象，包含签名 payload、public key 与签名 bytes。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/models/Signature.html)
+/// [API 规范](https://www.rosetta-api.org/docs/models/Signature.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Signature {
-    /// Payload to be signed
+    /// 需要签名的 payload。
     pub signing_payload: SigningPayload,
-    /// Public key related to the signature
+    /// 该签名对应的公钥。
     pub public_key: PublicKey,
-    /// Cryptographic signature type
+    /// 密码学签名类型。
     pub signature_type: SignatureType,
-    /// Hex bytes of the signature
+    /// 十六进制编码的签名 bytes。
     pub hex_bytes: String,
 }
 
-/// Cryptographic signature type used for signing transactions.  Aptos only uses
-/// [`SignatureType::Ed25519`]
+/// 交易签名使用的密码学签名类型。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/models/SignatureType.html)
+/// Aptos Rosetta 只使用 [`SignatureType::Ed25519`]。
+///
+/// [API 规范](https://www.rosetta-api.org/docs/models/SignatureType.html)
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignatureType {
     Ed25519,
 }
 
-/// Signing payload should be signed by the client with their own private key
+/// 客户端需要使用自己的私钥签名的 payload。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/models/SigningPayload.html)
+/// [API 规范](https://www.rosetta-api.org/docs/models/SigningPayload.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SigningPayload {
-    /// Account identifier of the signer
+    /// signer 的 account identifier。
     pub account_identifier: AccountIdentifier,
-    /// Hex encoded string of payload bytes to be signed
+    /// 待签名 payload bytes 的十六进制字符串。
     pub hex_bytes: String,
-    /// Signature type to sign with
+    /// 签名时使用的 signature type。
     pub signature_type: Option<SignatureType>,
 }
 
-/// A representation of a transaction by it's underlying operations (write set changes)
+/// 用 Rosetta operations 表示的一笔 transaction。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/models/Transaction.html)
+/// [API 规范](https://www.rosetta-api.org/docs/models/Transaction.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Transaction {
-    /// The identifying hash of the transaction
+    /// transaction 的标识 hash。
     pub transaction_identifier: TransactionIdentifier,
-    /// Individual operations (write set changes) in a transaction
+    /// transaction 中的独立 operations。
     pub operations: Vec<Operation>,
     pub metadata: TransactionMetadata,
 }
@@ -914,7 +915,7 @@ impl Transaction {
         server_context: &RosettaContext,
         txn: TransactionOnChainData,
     ) -> ApiResult<Transaction> {
-        // Parses the events, changesets, and metadata out of each transaction
+        // 从链上交易中解析 events、change set 和 metadata，并映射成 Rosetta transaction。
         use aptos_types::transaction::Transaction::*;
         let (txn_type, maybe_user_txn, txn_info, events) = match &txn.transaction {
             UserTransaction(user_txn) => {
@@ -939,8 +940,7 @@ impl Transaction {
                 .unwrap_or_else(|| txn.sender())
         });
 
-        // Operations must be sequential and operation index must always be in the same order
-        // with no gaps
+        // operations 必须连续，operation index 的顺序必须稳定且不能有空洞。
         let successful = txn_info.status().is_success();
         let mut operations = vec![];
         let mut operation_index: u64 = 0;
@@ -948,7 +948,7 @@ impl Transaction {
             let mut object_to_owner = HashMap::new();
             let mut store_to_currency = HashMap::new();
             let mut framework_changes = vec![];
-            // Not the most efficient, parse all store owners, and assets associated with stores
+            // 这里先解析全部 store owner 与 store 关联 asset，便于第二遍生成 operation。
             for (state_key, write_op) in txn.changes.write_op_iter() {
                 let new_changes = preprocess_write_set(
                     server_context,
@@ -962,7 +962,7 @@ impl Transaction {
                 framework_changes.extend(new_changes);
             }
 
-            // Parse all operations from the writeset changes in a success
+            // 成功交易可直接从 write set changes 中解析所有 operations。
             for (struct_tag, account_address, data) in &framework_changes {
                 let mut ops = parse_operations_from_write_set(
                     server_context,
@@ -982,7 +982,7 @@ impl Transaction {
                 operations.append(&mut ops);
             }
 
-            // For storage fee refund
+            // 处理 storage fee refund。
             if let Some(refund_recipient) = gas_payer {
                 let fee_events = get_fee_statement_from_event(&events)
                     .into_iter()
@@ -999,7 +999,7 @@ impl Transaction {
                 }
             }
         } else {
-            // Parse all failed operations from the payload
+            // 失败交易没有可靠 state change，只能从 payload 中尽量还原 operations。
             if let Some(user_txn) = maybe_user_txn {
                 let mut ops = parse_failed_operations_from_txn_payload(
                     &server_context.currencies,
@@ -1012,14 +1012,14 @@ impl Transaction {
             }
         };
 
-        // Reorder operations by type so that there's no invalid ordering
-        // (Create before transfer) (Withdraw before deposit)
+        // 按 operation type 重新排序，避免无效顺序：
+        // Create 在 transfer 前，Withdraw 在 Deposit 前。
         operations.sort();
         for (i, operation) in operations.iter_mut().enumerate() {
             operation.operation_identifier.index = i as u64;
         }
 
-        // Everything committed costs gas
+        // 所有已提交的用户交易都会产生 gas 费用。
         if let Some((payer, txn)) = gas_payer.zip(maybe_user_txn) {
             operations.push(Operation::gas_fee(
                 operation_index,
@@ -1029,7 +1029,7 @@ impl Transaction {
             ));
         }
 
-        // TODO: Handle storage gas refund (though nothing currently in Rosetta refunds)
+        // TODO: 处理 storage gas refund；当前 Rosetta 还没有 refund 对应能力。
 
         Ok(Transaction {
             transaction_identifier: (&txn_info).into(),
@@ -1044,10 +1044,9 @@ impl Transaction {
     }
 }
 
-/// Parses operations from the transaction payload
+/// 从 transaction payload 中解析 Rosetta operations。
 ///
-/// This case only occurs if the transaction failed, and that's because it's less accurate
-/// than just following the state changes
+/// 该路径只用于失败交易，因为它比跟随 state changes 更不精确。
 fn parse_failed_operations_from_txn_payload(
     currencies: &HashSet<Currency>,
     operation_index: u64,
@@ -1063,9 +1062,9 @@ fn parse_failed_operations_from_txn_payload(
         ) {
             (AccountAddress::ONE, COIN_MODULE, TRANSFER_FUNCTION)
             | (AccountAddress::ONE, APTOS_ACCOUNT_MODULE, TRANSFER_COINS_FUNCTION) => {
-                // We could add a create here as well on transfer_coins, but we don't know if it will actually happen
+                // transfer_coins 可能创建账户，但失败路径无法确认是否真的会发生。
                 if let Some(type_tag) = inner.ty_args().first() {
-                    // Find currency from type tag
+                    // 从 type tag 查找 Rosetta currency。
                     let maybe_currency = find_coin_currency(currencies, type_tag);
 
                     if let Some(currency) = maybe_currency {
@@ -1079,7 +1078,7 @@ fn parse_failed_operations_from_txn_payload(
                 }
             },
             (AccountAddress::ONE, APTOS_ACCOUNT_MODULE, TRANSFER_FUNCTION) => {
-                // We could add a create here as well, but we don't know if it will actually happen
+                // 这里也可能创建账户，但失败路径无法确认是否真的会发生。
                 operations = parse_coin_transfer_from_txn_payload(
                     inner,
                     native_coin(),
@@ -1089,13 +1088,14 @@ fn parse_failed_operations_from_txn_payload(
             },
             (AccountAddress::ONE, PRIMARY_FUNGIBLE_STORE_MODULE, TRANSFER_FUNCTION)
             | (AccountAddress::ONE, APTOS_ACCOUNT_MODULE, TRANSFER_FUNGIBLE_ASSETS_FUNCTION) => {
-                // Primary transfer has the same interface as coin transfer, but it's a metadata address instead of a coin type generic
+                // primary transfer 的接口类似 coin transfer，但第一个参数是 metadata address，
+                // 不是 coin type generic。
                 let maybe_metadata_address = inner
                     .args()
                     .first()
                     .map(|encoded| bcs::from_bytes::<AccountAddress>(encoded));
                 if let Some(Ok(addr)) = maybe_metadata_address {
-                    // Find currency from type tag
+                    // 从 metadata address 查找 Rosetta currency。
                     let maybe_currency = find_fa_currency(currencies, addr);
 
                     if let Some(currency) = maybe_currency {
@@ -1109,7 +1109,7 @@ fn parse_failed_operations_from_txn_payload(
                 }
             },
             (AccountAddress::ONE, DISPATCHABLE_FUNGIBLE_ASSET_MODULE, TRANSFER_FUNCTION) => {
-                // TODO: This isn't really easy to handle atm, objects get messy, need owners etc.
+                // TODO: 当前不易处理 dispatchable FA；object owner 等信息会变复杂。
             },
             (AccountAddress::ONE, ACCOUNT_MODULE, CREATE_ACCOUNT_FUNCTION) => {
                 if let Some(Ok(address)) = inner
@@ -1244,14 +1244,14 @@ fn parse_failed_operations_from_txn_payload(
                 }
             },
             _ => {
-                // If we don't recognize the transaction payload, then we can't parse operations
+                // 无法识别 payload 时，不能可靠解析 operations。
             },
         }
     }
     operations
 }
 
-/// Parses a 0x1::coin::transfer to a Withdraw and Deposit
+/// 将 0x1::coin::transfer 解析成 Withdraw 和 Deposit。
 fn parse_coin_transfer_from_txn_payload(
     payload: &EntryFunction,
     currency: Currency,
@@ -1274,7 +1274,7 @@ fn parse_coin_transfer_from_txn_payload(
     )
 }
 
-/// Parses a 0x1::primary_fungible_store::transfer to a Withdraw and Deposit
+/// 将 0x1::primary_fungible_store::transfer 解析成 Withdraw 和 Deposit。
 fn parse_primary_fa_transfer_from_txn_payload(
     payload: &EntryFunction,
     currency: Currency,
@@ -1297,7 +1297,7 @@ fn parse_primary_fa_transfer_from_txn_payload(
     )
 }
 
-/// Builds operations for a coin or FA transfer
+/// 为 coin 或 FA transfer 构造 Rosetta operations。
 fn build_transfer_operations(
     payload: &EntryFunction,
     operation_index: u64,
@@ -1333,10 +1333,9 @@ fn build_transfer_operations(
     operations
 }
 
-/// Parses operations from the write set
+/// 从 write set 中解析 Rosetta operations。
 ///
-/// This can only be done during a successful transaction because there are actual state changes.
-/// It is more accurate because untracked scripts are included in balance operations
+/// 只有成功交易才有实际 state changes，因此该路径更精确，也能覆盖未显式跟踪脚本的余额变动。
 async fn parse_operations_from_write_set(
     server_context: &RosettaContext,
     struct_tag: &StructTag,
@@ -1350,14 +1349,14 @@ async fn parse_operations_from_write_set(
     object_to_owner: &mut HashMap<AccountAddress, AccountAddress>,
     store_to_currency: &mut HashMap<AccountAddress, Currency>,
 ) -> ApiResult<Vec<Operation>> {
-    // Determine operation
+    // 根据 resource 类型决定要生成的 operation。
     match (
         struct_tag.address,
         struct_tag.module.as_str(),
         struct_tag.name.as_str(),
         struct_tag.type_args.len(),
     ) {
-        // TODO: Handle object transfer for transfer of fungible asset stores
+        // TODO: 处理 fungible asset store 本身的 object transfer。
         (AccountAddress::ONE, ACCOUNT_MODULE, ACCOUNT_RESOURCE, 0) => {
             parse_account_resource_changes(version, address, data, maybe_sender, operation_index)
         },
@@ -1387,7 +1386,7 @@ async fn parse_operations_from_write_set(
         },
         (AccountAddress::ONE, COIN_MODULE, COIN_STORE_RESOURCE, 1) => {
             if let Some(type_tag) = struct_tag.type_args.first() {
-                // Find the currency and parse it accordingly
+                // 查找 currency 并按对应类型解析。
                 let maybe_currency = find_coin_currency(&server_context.currencies, type_tag);
 
                 if let Some(currency) = maybe_currency {
@@ -1422,7 +1421,7 @@ async fn parse_operations_from_write_set(
             )
         },
         _ => {
-            // Any unknown type will just skip the operations
+            // 未知类型直接跳过，不生成 operation。
             Ok(vec![])
         },
     }
@@ -1439,7 +1438,7 @@ fn parse_write_set<'a>(
             _ => return None,
         },
         _ => {
-            // Ignore all but access path
+            // 只处理 access path。
             return None;
         },
     };
@@ -1464,7 +1463,7 @@ fn preprocess_write_set<'a>(
     }
     let (struct_tag, address, data) = write_set_data.unwrap();
 
-    // Determine owners of stores, and metadata addresses for stores
+    // 预先确定 store owner 以及 store 对应的 metadata address。
     let mut resources = vec![];
     match (
         struct_tag.address,
@@ -1472,7 +1471,7 @@ fn preprocess_write_set<'a>(
         struct_tag.name.as_str(),
     ) {
         (AccountAddress::ONE, OBJECT_MODULE, OBJECT_RESOURCE_GROUP) => {
-            // Parse the underlying resources in the group
+            // 解析 resource group 中的底层 resources。
             let maybe_resource_group = bcs::from_bytes::<ResourceGroup>(data);
             let resource_group = match maybe_resource_group {
                 Ok(resource_group) => resource_group,
@@ -1506,15 +1505,15 @@ fn preprocess_write_set<'a>(
                     _ => {},
                 }
 
-                // Filter out transactions that are not framework
+                // 只保留 framework address 下的资源变更。
                 if struct_tag.address == AccountAddress::ONE {
                     resources.push((struct_tag.clone(), address, bytes.clone()));
                 }
             }
         },
         (AccountAddress::ONE, ..) => {
-            // Filter out transactions that are not framework
-            // TODO: maybe be more strict on what we filter
+            // 只保留 framework address 下的资源变更。
+            // TODO: 这里的过滤条件后续可以更严格。
             resources.push((struct_tag.clone(), address, data.to_vec()));
         },
         _ => {},
@@ -1533,7 +1532,7 @@ fn parse_object_owner(
     }
 }
 
-/// Parses any account resource changes, in this case only create account is supported
+/// 解析 account resource changes；当前仅支持 create account。
 fn parse_account_resource_changes(
     version: u64,
     address: AccountAddress,
@@ -1541,11 +1540,11 @@ fn parse_account_resource_changes(
     maybe_sender: Option<AccountAddress>,
     operation_index: u64,
 ) -> ApiResult<Vec<Operation>> {
-    // TODO: Handle key rotation
+    // TODO: 处理 key rotation。
     let mut operations = Vec::new();
     if let Ok(account) = bcs::from_bytes::<AccountResource>(data) {
-        // Account sequence number increase (possibly creation)
-        // Find out if it's the 0th sequence number (creation)
+        // account sequence number 增加可能代表账户创建。
+        // sequence number 为 0 时视为 create account。
         if 0 == account.sequence_number() {
             operations.push(Operation::create_account(
                 operation_index,
@@ -1574,8 +1573,8 @@ fn parse_stake_pool_resource_changes(
 ) -> ApiResult<Vec<Operation>> {
     let operations = Vec::new();
 
-    // We at this point only care about balance changes from the stake pool
-    // TODO: Balance changes are not supported for staking at this time
+    // 此处只关注 stake pool 带来的余额变动。
+    // TODO: 当前尚不支持 staking 余额变更。
     /*    if let Some(owner_address) = server_context.pool_address_to_owner.get(&pool_address) {
             if let Ok(stakepool) = bcs::from_bytes::<StakePool>(data) {
                 let total_stake_account = AccountIdentifier::total_stake_account(*owner_address);
@@ -1584,7 +1583,7 @@ fn parse_stake_pool_resource_changes(
                     stakepool.operator_address,
                 );
 
-                // Retrieve add stake events
+                // 读取 add stake events。
                 let add_stake_events = filter_events(
                     events,
                     stakepool.add_stake_events.key(),
@@ -1604,8 +1603,7 @@ fn parse_stake_pool_resource_changes(
                     },
                 );
 
-                // For every stake event, we distribute to the two sub balances.  The withdrawal from the account
-                // is handled in coin
+                // 每个 stake event 都分发到两个 sub balance；账户侧 withdraw 由 coin 解析处理。
                 for event in add_stake_events {
                     operations.push(Operation::deposit(
                         operation_index,
@@ -1625,7 +1623,7 @@ fn parse_stake_pool_resource_changes(
                     operation_index += 1;
                 }
 
-                // Retrieve withdraw stake events
+                // 读取 withdraw stake events。
                 let withdraw_stake_events = filter_events(
                     events,
                     stakepool.withdraw_stake_events.key(),
@@ -1643,7 +1641,7 @@ fn parse_stake_pool_resource_changes(
                     },
                 );
 
-                // For every withdraw event, we have to remove the amounts from the stake pools
+                // 每个 withdraw event 都需要从 stake pool 余额中扣除金额。
                 for event in withdraw_stake_events {
                     operations.push(Operation::withdraw(
                         operation_index,
@@ -1663,7 +1661,7 @@ fn parse_stake_pool_resource_changes(
                     operation_index += 1;
                 }
 
-                // Retrieve staking rewards events
+                // 读取 staking rewards events。
                 let distribute_rewards_events = filter_events(
                     events,
                     stakepool.distribute_rewards_events.key(),
@@ -1682,7 +1680,7 @@ fn parse_stake_pool_resource_changes(
                     },
                 );
 
-                // For every distribute rewards events, add to the staking pools
+                // 每个 distribute rewards event 都把奖励加到 staking pools。
                 for event in distribute_rewards_events {
                     operations.push(Operation::staking_reward(
                         operation_index,
@@ -1702,9 +1700,9 @@ fn parse_stake_pool_resource_changes(
                     operation_index += 1;
                 }
 
-                // Set voter has to be done at the `staking_contract` because there's no event for it here...
+                // set voter 必须在 `staking_contract` 处理，因为这里没有对应 event。
 
-                // Handle set operator events
+                // 处理 set operator events。
                 let set_operator_events = filter_events(
                     events,
                     stakepool.set_operator_events.key(),
@@ -1714,7 +1712,7 @@ fn parse_stake_pool_resource_changes(
                         ) {
                             Some(event)
                         } else {
-                            // If we can't parse the withdraw event, then there's nothing
+                            // 解析失败时无法生成对应 operation。
                             warn!(
                                 "Failed to parse set operator event!  Skipping for {}:{}",
                                 event_key.get_creator_address(),
@@ -1725,8 +1723,8 @@ fn parse_stake_pool_resource_changes(
                     },
                 );
 
-                // For every set operator event, change the operator, and transfer the money between them
-                // We do this after balance transfers so the balance changes are easier
+                // 每个 set operator event 都变更 operator，并在新旧 operator 间转移 stake 余额。
+                // 放在余额转移之后处理，便于计算最终余额变化。
                 let final_staked_amount = stakepool.get_total_staked_amount();
                 for event in set_operator_events {
                     operations.push(Operation::set_operator(
@@ -1770,7 +1768,7 @@ fn parse_stake_pool_resource_changes(
     Ok(operations)
 }
 
-/// Handles 0x1::staking_contract resource changes
+/// 处理 0x1::staking_contract resource changes。
 async fn parse_staking_contract_resource_changes(
     owner_address: AccountAddress,
     data: &[u8],
@@ -1780,10 +1778,9 @@ async fn parse_staking_contract_resource_changes(
 ) -> ApiResult<Vec<Operation>> {
     let mut operations = Vec::new();
 
-    // This only handles the voter events from the staking contract
-    // If there are direct events on the pool, they will be ignored
+    // 这里只处理 staking contract 上的 voter events；pool 上的 direct events 会被忽略。
     if let Ok(store) = bcs::from_bytes::<Store>(data) {
-        // Collect all the stake pools that were created
+        // 收集本次交易创建的所有 stake pools。
         let stake_pools: BTreeMap<AccountAddress, StakePool> = changes
             .write_op_iter()
             .filter_map(|(state_key, write_op)| {
@@ -1808,18 +1805,18 @@ async fn parse_staking_contract_resource_changes(
             })
             .collect();
 
-        // Collect all operator events for all the stake pools, and add the total stake
+        // 收集所有 stake pool 的 operator events，并汇总 total stake。
         let mut set_operator_operations = vec![];
         let mut total_stake = 0;
         for (operator, staking_contract) in store.staking_contracts {
             if let Some(stake_pool) = stake_pools.get(&staking_contract.pool_address) {
-                // Skip mismatched operators
+                // 跳过 operator 不匹配的 pool。
                 if operator != stake_pool.operator_address {
                     continue;
                 }
                 total_stake += stake_pool.get_total_staked_amount();
 
-                // Get all set operator events for this stake pool
+                // 获取该 stake pool 的所有 set operator events。
                 let set_operator_events = filter_events(
                     events,
                     stake_pool.set_operator_events.key(),
@@ -1827,7 +1824,7 @@ async fn parse_staking_contract_resource_changes(
                         if let Ok(event) = bcs::from_bytes::<SetOperatorEvent>(event.event_data()) {
                             Some(event)
                         } else {
-                            // If we can't parse the withdraw event, then there's nothing
+                            // 解析失败时无法生成对应 operation。
                             warn!(
                                 "Failed to parse set operator event!  Skipping for {}:{}",
                                 event_key.get_creator_address(),
@@ -1842,7 +1839,7 @@ async fn parse_staking_contract_resource_changes(
                         if let Ok(event) = bcs::from_bytes::<SetOperatorEvent>(event.event_data()) {
                             Some(event)
                         } else {
-                            // If we can't parse the withdraw event, then there's nothing
+                            // 解析失败时无法生成对应 operation。
                             warn!("Failed to parse set operator event!  Skipping",);
                             None
                         }
@@ -1865,7 +1862,7 @@ async fn parse_staking_contract_resource_changes(
             }
         }
 
-        // Handle set voter events, there are no events on the stake pool
+        // 处理 set voter events；stake pool 上没有对应 events。
         let set_voter_events = filter_events(
             events,
             store.update_voter_events.key(),
@@ -1873,7 +1870,7 @@ async fn parse_staking_contract_resource_changes(
                 if let Ok(event) = bcs::from_bytes::<UpdateVoterEvent>(event.event_data()) {
                     Some(event)
                 } else {
-                    // If we can't parse the withdraw event, then there's nothing
+                    // 解析失败时无法生成对应 operation。
                     warn!(
                         "Failed to parse update voter event!  Skipping for {}:{}",
                         event_key.get_creator_address(),
@@ -1887,13 +1884,13 @@ async fn parse_staking_contract_resource_changes(
             if let Ok(event) = bcs::from_bytes::<UpdateVoterEvent>(event.event_data()) {
                 Some(event)
             } else {
-                // If we can't parse the withdraw event, then there's nothing
+                // 解析失败时无法生成对应 operation。
                 warn!("Failed to parse update_voter event!  Skipping",);
                 None
             }
         });
 
-        // Parse all set voter events
+        // 解析所有 set voter events。
         for event in set_voter_events.into_iter().chain(set_voter_events_v2) {
             operations.push(Operation::set_voter(
                 operation_index,
@@ -1905,7 +1902,7 @@ async fn parse_staking_contract_resource_changes(
             operation_index += 1;
         }
 
-        // Attach all set operators now, but with the total stake listed
+        // 现在附加所有 set operator operations，并带上 total stake。
         for mut operation in set_operator_operations.into_iter() {
             if let Some(inner) = operation.metadata.as_mut() {
                 inner.staked_balance = Some(total_stake.into())
@@ -1913,13 +1910,13 @@ async fn parse_staking_contract_resource_changes(
             operations.push(operation);
         }
 
-        // Handle distribute events, there are no events on the stake pool
+        // 处理 distribute events；stake pool 上没有对应 events。
         let distribute_staking_rewards_events =
             filter_events(events, store.distribute_events.key(), |event_key, event| {
                 if let Ok(event) = bcs::from_bytes::<DistributeEvent>(event.event_data()) {
                     Some(event)
                 } else {
-                    // If we can't parse the withdraw event, then there's nothing
+                    // 解析失败时无法生成对应 operation。
                     warn!(
                         "Failed to parse distribute event!  Skipping for {}:{}",
                         event_key.get_creator_address(),
@@ -1933,13 +1930,13 @@ async fn parse_staking_contract_resource_changes(
                 if let Ok(event) = bcs::from_bytes::<DistributeEvent>(event.event_data()) {
                     Some(event)
                 } else {
-                    // If we can't parse the withdraw event, then there's nothing
+                    // 解析失败时无法生成对应 operation。
                     warn!("Failed to parse distribute_rewards event!  Skipping");
                     None
                 }
             });
 
-        // For every distribute events, add staking reward operation
+        // 每个 distribute event 都生成 staking reward operation。
         for event in distribute_staking_rewards_events
             .into_iter()
             .chain(distribute_staking_rewards_events_v2)
@@ -1958,7 +1955,7 @@ async fn parse_staking_contract_resource_changes(
     Ok(operations)
 }
 
-/// Parses 0x1::staking_contract commission updates
+/// 解析 0x1::staking_contract commission updates。
 async fn parse_update_commission(
     _owner_address: AccountAddress,
     data: &[u8],
@@ -1968,8 +1965,7 @@ async fn parse_update_commission(
 ) -> ApiResult<Vec<Operation>> {
     let mut operations = Vec::new();
 
-    // This only handles the voter events from the staking contract
-    // If there are direct events on the pool, they will be ignored
+    // 这里只处理 staking contract 上的 commission events；pool 上的 direct events 会被忽略。
     if let Ok(event_holder) = bcs::from_bytes::<StakingGroupUpdateCommissionEvent>(data) {
         let update_commission_events = filter_events(
             events,
@@ -1978,7 +1974,7 @@ async fn parse_update_commission(
                 if let Ok(event) = bcs::from_bytes::<UpdateCommissionEvent>(event.event_data()) {
                     Some(event)
                 } else {
-                    // If we can't parse the withdraw event, then there's nothing
+                    // 解析失败时无法生成对应 operation。
                     warn!(
                         "Failed to parse update commission event!  Skipping for {}:{}",
                         event_key.get_creator_address(),
@@ -1994,13 +1990,13 @@ async fn parse_update_commission(
                 if let Ok(event) = bcs::from_bytes::<UpdateCommissionEvent>(event.event_data()) {
                     Some(event)
                 } else {
-                    // If we can't parse the withdraw event, then there's nothing
+                    // 解析失败时无法生成对应 operation。
                     warn!("Failed to parse update commission event!  Skipping",);
                     None
                 }
             });
 
-        // For every distribute events, add staking reward operation
+        // 每个 update commission event 都生成 update commission operation。
         for event in update_commission_events
             .into_iter()
             .chain(update_commission_events_v2)
@@ -2018,7 +2014,7 @@ async fn parse_update_commission(
     Ok(operations)
 }
 
-/// Parses delegation pool changes to resources
+/// 解析 delegation pool resource changes。
 async fn parse_delegation_pool_resource_changes(
     _owner_address: AccountAddress,
     _data: &[u8],
@@ -2069,7 +2065,7 @@ async fn parse_delegation_pool_resource_changes(
     Ok(operations)
 }
 
-/// Parses coin store direct changes, for withdraws and deposits
+/// 解析 coin store 的直接变更，生成 withdraw 和 deposit operations。
 fn parse_coinstore_changes(
     currency: Currency,
     coin_type: String,
@@ -2091,7 +2087,7 @@ fn parse_coinstore_changes(
 
     let mut operations = vec![];
 
-    // Skip if there is no currency that can be found
+    // 找不到 currency 时跳过对应余额变更。
     let mut withdraw_amounts = get_amount_from_event(events, coin_store.withdraw_events().key());
     withdraw_amounts.append(&mut get_amount_from_event_v2(
         events,
@@ -2157,9 +2153,9 @@ fn parse_fungible_store_metadata(
     }
 }
 
-/// Parses fungible store direct changes, for withdraws and deposits
+/// 解析 fungible store 的直接变更，生成 withdraw 和 deposit operations。
 ///
-/// Note that, we don't know until we introspect the change, which fa it is
+/// 需要先检查变更内容，才能知道它对应哪个 FA。
 fn parse_fungible_store_changes(
     object_to_owner: &HashMap<AccountAddress, AccountAddress>,
     store_to_currency: &HashMap<AccountAddress, Currency>,
@@ -2169,15 +2165,14 @@ fn parse_fungible_store_changes(
 ) -> ApiResult<Vec<Operation>> {
     let mut operations = vec![];
 
-    // Find the fungible asset currency association
+    // 查找 fungible asset 与 currency 的关联。
     let maybe_currency = store_to_currency.get(&address);
     if maybe_currency.is_none() {
         return Ok(operations);
     }
     let currency = maybe_currency.unwrap();
 
-    // If there's a currency, let's fill in operations
-    // If we don't have an owner here, there's missing data on the writeset
+    // 找到 currency 后填充 operations；如果没有 owner，说明 write set 缺少所需数据。
     let maybe_owner = object_to_owner.get(&address);
     if maybe_owner.is_none() {
         warn!(
@@ -2216,13 +2211,13 @@ fn parse_fungible_store_changes(
     Ok(operations)
 }
 
-/// Pulls the balance change from a withdraw or deposit event
+/// 从 withdraw 或 deposit event 中提取余额变动。
 fn get_amount_from_event(events: &[ContractEvent], event_key: &EventKey) -> Vec<u64> {
     filter_events(events, event_key, |event_key, event| {
         if let Ok(event) = bcs::from_bytes::<WithdrawEvent>(event.event_data()) {
             Some(event.amount())
         } else {
-            // If we can't parse the withdraw event, then there's nothing
+            // 解析失败时无法生成对应余额变动。
             warn!(
                 "Failed to parse coin store withdraw event!  Skipping for {}:{}",
                 event_key.get_creator_address(),
@@ -2247,21 +2242,21 @@ fn get_amount_from_event_v2(
                 None
             }
         } else {
-            // If we can't parse the withdraw event, then there's nothing
+            // 解析失败时无法生成对应余额变动。
             warn!("Failed to parse fungible store event!  Skipping");
             None
         }
     })
 }
 
-/// Pulls the balance change from a withdraw or deposit event
+/// 从 FA withdraw 或 deposit event 中提取余额变动。
 fn get_amount_from_fa_event(
     events: &[ContractEvent],
     type_tag: &TypeTag,
     store_address: AccountAddress,
 ) -> Vec<u64> {
     filter_v2_events(type_tag, events, |event| {
-        // since we are only deserializing, both DepositFAEvent and WithdrawFAEvent have identical fields
+        // 这里只做反序列化，DepositFAEvent 与 WithdrawFAEvent 的字段相同。
         if let Ok(event) = bcs::from_bytes::<DepositFAEvent>(event.event_data()) {
             if event.store == store_address {
                 Some(event.amount)
@@ -2269,14 +2264,14 @@ fn get_amount_from_fa_event(
                 None
             }
         } else {
-            // If we can't parse the withdraw event, then there's nothing
+            // 解析失败时无法生成对应余额变动。
             warn!("Failed to parse fungible store event!  Skipping");
             None
         }
     })
 }
 
-/// Filter v2 FeeStatement events with non-zero storage_fee_refund
+/// 过滤 storage_fee_refund 非零的 v2 FeeStatement events。
 fn get_fee_statement_from_event(events: &[ContractEvent]) -> Vec<FeeStatement> {
     events
         .iter()
@@ -2290,7 +2285,7 @@ fn get_fee_statement_from_event(events: &[ContractEvent]) -> Vec<FeeStatement> {
         .collect()
 }
 
-/// Filters events given a specific event key
+/// 按指定 event key 过滤 events。
 fn filter_events<F: Fn(&EventKey, &ContractEvent) -> Option<T>, T>(
     events: &[ContractEvent],
     event_key: &EventKey,
@@ -2324,7 +2319,7 @@ fn filter_v2_events<F: Fn(&ContractEventV2) -> Option<T>, T>(
         .collect()
 }
 
-/// An enum for processing which operation is in a transaction
+/// 辅助判断 transaction 中 operation 类型的枚举。
 pub enum OperationDetails {
     CreateAccount,
     TransferCoin {
@@ -2334,8 +2329,9 @@ pub enum OperationDetails {
     },
 }
 
-/// A holder for all information related to a specific transaction
-/// built from [`Operation`]s
+/// 从 [`Operation`] 集合提取出的内部构造操作。
+///
+/// 这是 Rosetta construction 流程的中间表示，不是链上交易类型。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum InternalOperation {
     CreateAccount(CreateAccount),
@@ -2353,14 +2349,14 @@ pub enum InternalOperation {
 }
 
 impl InternalOperation {
-    /// Pulls the [`InternalOperation`] from the set of [`Operation`]
-    /// TODO: this needs to be broken up
+    /// 从一组 [`Operation`] 提取 [`InternalOperation`]。
+    /// TODO: 这里的解析逻辑需要拆分。
     pub fn extract(
         server_context: &RosettaContext,
         operations: &Vec<Operation>,
     ) -> ApiResult<InternalOperation> {
         match operations.len() {
-            // Single operation actions
+            // 单个 operation 对应的动作。
             1 => {
                 if let Some(operation) = operations.first() {
                     match OperationType::from_str(&operation.operation_type) {
@@ -2599,18 +2595,18 @@ impl InternalOperation {
                     }
                 }
 
-                // Return invalid operations if for any reason parsing fails
+                // 任意解析失败都返回 invalid operations。
                 Err(ApiError::InvalidOperations(Some(format!(
                     "Unrecognized single operation {:?}",
                     operations
                 ))))
             },
-            // Double operation actions (only coin transfer)
+            // 两个 operation 只支持 coin transfer。
             2 => Ok(Self::Transfer(Transfer::extract_transfer(
                 server_context,
                 operations,
             )?)),
-            // Anything else is not expected
+            // 其他组合都不是预期输入。
             _ => Err(ApiError::InvalidOperations(Some(format!(
                 "Unrecognized operation combination {:?}",
                 operations
@@ -2618,7 +2614,7 @@ impl InternalOperation {
         }
     }
 
-    /// The sender of the transaction
+    /// transaction sender。
     pub fn sender(&self) -> AccountAddress {
         match self {
             Self::CreateAccount(inner) => inner.sender,
@@ -2645,10 +2641,10 @@ impl InternalOperation {
                 create_account.sender,
             ),
             InternalOperation::Transfer(transfer) => {
-                // Check if the currency is known
+                // 检查 currency 是否已知。
                 let currency = &transfer.currency;
 
-                // We special case APT, because we don't want the behavior to change
+                // 对 APT 保留特殊处理，避免改变既有行为。
                 if currency == &native_coin() {
                     return Ok((
                         aptos_stdlib::aptos_account_transfer(transfer.receiver, transfer.amount.0),
@@ -2656,10 +2652,10 @@ impl InternalOperation {
                     ));
                 }
 
-                // For all other coins and FAs we need to handle them accordingly
+                // 其他 coin 与 FA 按 metadata 分别处理。
                 if let Some(ref metadata) = currency.metadata {
                     match (&metadata.move_type, &metadata.fa_address) {
-                        // For currencies with the coin type, we will always use the coin functionality, even if migrated
+                        // 带 coin type 的 currency 始终使用 coin 路径，即使它已迁移。
                         (Some(coin_type), Some(_)) | (Some(coin_type), None) => {
                             let coin_type_tag = parse_type_tag(coin_type)
                                 .map_err(|err| ApiError::InvalidInput(Some(err.to_string())))?;
@@ -2672,7 +2668,7 @@ impl InternalOperation {
                                 transfer.sender,
                             )
                         },
-                        // For FA only currencies, we use the FA functionality
+                        // 仅有 FA metadata address 的 currency 使用 FA 路径。
                         (None, Some(fa_address_str)) => {
                             let fa_address = AccountAddress::from_str(fa_address_str)?;
 
@@ -2706,7 +2702,7 @@ impl InternalOperation {
                         },
                     }
                 } else {
-                    // This should never happen unless the server's currency list is improperly set
+                    // 只有 server currency 列表配置错误时才会走到这里。
                     return Err(ApiError::InvalidInput(Some(format!(
                         "{} does not have a currency information provided",
                         currency.symbol
@@ -2801,14 +2797,14 @@ impl InternalOperation {
     }
 }
 
-/// Operation to create an account
+/// 创建账户的 construction operation。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CreateAccount {
     pub sender: AccountAddress,
     pub new_account: AccountAddress,
 }
 
-/// Operation to transfer coins between accounts
+/// 账户之间转账的 construction operation。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Transfer {
     pub sender: AccountAddress,
@@ -2822,8 +2818,7 @@ impl Transfer {
         server_context: &RosettaContext,
         operations: &Vec<Operation>,
     ) -> ApiResult<Transfer> {
-        // Only support 1:1 P2P transfer
-        // This is composed of a Deposit and a Withdraw operation
+        // 只支持 1:1 P2P transfer，由一个 Deposit 和一个 Withdraw operation 组成。
         if operations.len() != 2 {
             return Err(ApiError::InvalidTransferOperations(Some(
                 "Must have exactly 2 operations a withdraw and a deposit",
@@ -2842,7 +2837,7 @@ impl Transfer {
             )));
         }
 
-        // Verify accounts and amounts
+        // 校验账户与金额。
         let (sender, withdraw_amount) = if let Some(withdraw) = op_map.get(&OperationType::Withdraw)
         {
             if let (Some(account), Some(amount)) = (&withdraw.account, &withdraw.amount) {
@@ -2885,14 +2880,14 @@ impl Transfer {
             )));
         };
 
-        // Currencies have to be the same
+        // withdraw 与 deposit 的 currency 必须相同。
         if withdraw_amount.currency != deposit_amount.currency {
             return Err(ApiError::InvalidTransferOperations(Some(
                 "Currency mismatch between withdraw and deposit",
             )));
         }
 
-        // Check that the currency is supported
+        // 确认 server 支持该 currency。
         if !server_context
             .currencies
             .contains(&withdraw_amount.currency)
@@ -2907,15 +2902,14 @@ impl Transfer {
         let deposit_value = i128::from_str(&deposit_amount.value)
             .map_err(|_| ApiError::InvalidTransferOperations(Some("Deposit amount is invalid")))?;
 
-        // We can't create or destroy coins, they must be negatives of each other
+        // 转账不能创建或销毁 coin，withdraw 与 deposit 必须互为相反数。
         if -withdraw_value != deposit_value {
             return Err(ApiError::InvalidTransferOperations(Some(
                 "Withdraw amount must be equal to negative of deposit amount",
             )));
         }
 
-        // We converted to u128 to ensure no loss of precision in comparison,
-        // but now we actually have to check it's a u64
+        // 前面使用 i128 避免比较时丢失精度；这里再确认实际金额可放入 u64。
         if deposit_value > u64::MAX as i128 {
             return Err(ApiError::InvalidTransferOperations(Some(
                 "Transfer amount must not be greater than u64 max",
@@ -2933,7 +2927,7 @@ impl Transfer {
     }
 }
 
-/// Set operator
+/// 设置 staking operator 的 construction operation。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SetOperator {
     pub owner: AccountAddress,

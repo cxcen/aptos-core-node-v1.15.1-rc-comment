@@ -8,6 +8,10 @@ use crate::{
 };
 use warp::{filters::BoxedFilter, reply, Filter, Rejection, Reply};
 
+/// telemetry log remote config 读取端点。
+///
+/// 只有已鉴权的 validator/VFN/PFN 可以读取自己的日志环境字符串。
+/// 返回值为配置快照，服务端不主动推送，也不会直接修改客户端进程的 log filter。
 pub fn telemetry_log_env(context: Context) -> BoxedFilter<(impl Reply,)> {
     warp::path!("config" / "env" / "telemetry-log")
         .and(warp::get())
@@ -25,6 +29,7 @@ async fn handle_telemetry_log_env(
     claims: Claims,
     context: Context,
 ) -> Result<impl Reply, Rejection> {
+    // remote config 按 chain_id 和 peer_id 精确匹配；未配置时返回 JSON null。
     let env: Option<String> = context
         .log_env_map()
         .get(&claims.chain_id)

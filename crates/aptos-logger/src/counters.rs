@@ -1,16 +1,16 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Logging metrics for determining quality of log submission
+//! 用于观测日志提交质量的日志指标。
 use once_cell::sync::Lazy;
 use prometheus::{register_int_counter, IntCounter};
 
-/// Count of the struct logs submitted by macro
+/// 日志宏提交的结构化日志数量。
 pub static STRUCT_LOG_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!("aptos_struct_log_count", "Count of the struct logs.").unwrap()
 });
 
-/// Count of struct logs processed, but not necessarily sent
+/// 已处理的结构化日志数量，但不保证已发送到远端。
 pub static PROCESSED_STRUCT_LOG_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_struct_log_processed_count",
@@ -19,7 +19,7 @@ pub static PROCESSED_STRUCT_LOG_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counts of logs
+/// 按日志级别统计的日志数量。
 pub static ERROR_LOG_COUNT: Lazy<IntCounter> =
     Lazy::new(|| register_int_counter!("aptos_error_log_count", "Count of error!() logs").unwrap());
 pub static WARN_LOG_COUNT: Lazy<IntCounter> =
@@ -27,7 +27,7 @@ pub static WARN_LOG_COUNT: Lazy<IntCounter> =
 pub static INFO_LOG_COUNT: Lazy<IntCounter> =
     Lazy::new(|| register_int_counter!("aptos_info_log_count", "Count of info!() logs").unwrap());
 
-/// Metric for when we fail to log during sending to the queue
+/// 日志发送到队列失败时递增的指标。
 pub static STRUCT_LOG_QUEUE_ERROR_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_struct_log_queue_error_count",
@@ -44,7 +44,7 @@ pub static STRUCT_LOG_PARSE_ERROR_COUNT: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for failed log ingest writes (see also: aptos-telemetry for sender metrics)
+/// 日志 ingest 写入失败计数器；发送侧指标见 aptos-telemetry。
 pub static APTOS_LOG_INGEST_WRITER_FULL: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_log_ingest_writer_full",
@@ -53,7 +53,7 @@ pub static APTOS_LOG_INGEST_WRITER_FULL: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for failed log ingest writes (see also: aptos-telemetry for sender metrics)
+/// 日志 ingest 写入失败计数器；发送侧指标见 aptos-telemetry。
 pub static APTOS_LOG_INGEST_WRITER_DISCONNECTED: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_log_ingest_writer_disconnected",

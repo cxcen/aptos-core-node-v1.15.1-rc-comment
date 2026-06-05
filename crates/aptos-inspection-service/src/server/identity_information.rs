@@ -5,13 +5,13 @@ use crate::server::utils::CONTENT_TYPE_TEXT;
 use aptos_config::config::NodeConfig;
 use hyper::{Body, StatusCode};
 
-// The message to display when the identity information endpoint is disabled
+// 该 identity information endpoint 禁用时显示的消息
 pub const IDENTITY_INFO_DISABLED_MESSAGE: &str =
     "This endpoint is disabled! Enable it in the node config at inspection_service.expose_identity_information: true";
 
-/// Handles a new identity information request
+/// 处理新的 identity information request
 pub fn handle_identity_information_request(node_config: &NodeConfig) -> (StatusCode, Body, String) {
-    // Only return identity information if the endpoint is enabled
+    // 仅当 endpoint 启用时返回 identity information
     let (status_code, body) = if node_config.inspection_service.expose_identity_information {
         let identity_information = get_identity_information(node_config);
         (StatusCode::OK, Body::from(identity_information))
@@ -25,12 +25,12 @@ pub fn handle_identity_information_request(node_config: &NodeConfig) -> (StatusC
     (status_code, body, CONTENT_TYPE_TEXT.into())
 }
 
-/// Returns a simple text formatted string with identity information
+/// 返回包含 identity information 的简单 text 格式字符串
 fn get_identity_information(node_config: &NodeConfig) -> String {
     let mut identity_information = Vec::<String>::new();
     identity_information.push("Identity Information:".into());
 
-    // If the validator network is configured, fetch the identity information
+    // 如果配置了 validator network，则获取 identity information
     if let Some(validator_network) = &node_config.validator_network {
         identity_information.push(format!(
             "\t- Validator network ({}), peer ID: {}",
@@ -39,7 +39,7 @@ fn get_identity_information(node_config: &NodeConfig) -> String {
         ));
     }
 
-    // For each fullnode network, fetch the identity information
+    // 对每个 fullnode network 获取 identity information
     for fullnode_network in &node_config.full_node_networks {
         identity_information.push(format!(
             "\t- Fullnode network ({}), peer ID: {}",
@@ -48,5 +48,5 @@ fn get_identity_information(node_config: &NodeConfig) -> String {
         ));
     }
 
-    identity_information.join("\n") // Separate each entry with a newline to construct the output
+    identity_information.join("\n") // 使用换行符分隔每个 entry 来构造输出
 }

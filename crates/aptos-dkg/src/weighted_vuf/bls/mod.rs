@@ -20,6 +20,10 @@ use std::ops::{Mul, Neg};
 
 pub const BLS_WVUF_DST: &[u8; 18] = b"APTOS_BLS_WVUF_DST";
 
+/// BLS 风格 weighted VUF。
+/// 该实现把每个 player 的 weighted shares 展开为 virtual players，再用 threshold domain
+/// 上的 Lagrange coefficients 聚合 proof share。它只检查 pairing 局部关系；调用方仍需保证
+/// player index、权重、threshold、APK 目录、message 和 public parameters 来自同一配置。
 pub struct BlsWUF;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicParameters {
@@ -83,14 +87,15 @@ impl WeightedVUF for BlsWUF {
         proof: &Self::ProofShare,
     ) -> anyhow::Result<()> {
         let hash = Self::hash_to_curve(msg);
-        // TODO: Use Fiat-Shamir instead of random_scalar
+        // TODO: 应改为 Fiat-Shamir challenge，避免 verifier 端随机性影响 batch verify 可复现性。
         let coeffs = get_powers_of_tau(&random_scalar(&mut thread_rng()), apk.len());
 
         let pks = apk
             .iter()
             .map(|pk| *pk.as_group_element())
             .collect::<Vec<G2Projective>>();
-        // TODO: Calling multi-exp seems to decrease performance by 100+ microseconds even when |coeffs| = 1 and the coefficient is 1. Not sure what's going on here.
+        // TODO(Perf): 即使 `|coeffs| = 1` 且 coefficient 为 1，调用 multi-exp 也会增加
+        // 100+ 微秒，后续需要定位原因。
         let agg_pk = G2Projective::multi_exp_slice(pks.as_slice(), coeffs.as_slice());
         let agg_sig = G1Projective::multi_exp_slice(proof.to_vec().as_slice(), coeffs.as_slice());
 
@@ -109,7 +114,7 @@ impl WeightedVUF for BlsWUF {
         wc: &WeightedConfigBlstrs,
         apks_and_proofs: &[(Player, Self::AugmentedPubKeyShare, Self::ProofShare)],
     ) -> Self::Proof {
-        // Collect all the evaluation points associated with each player
+        // 收集每个 player 及其权重展开后对应的 virtual player evaluation points。
         let mut sub_player_ids = Vec::with_capacity(wc.get_total_weight());
 
         for (player, _, _) in apks_and_proofs {
@@ -125,17 +130,14 @@ impl WeightedVUF for BlsWUF {
             }
         }
 
-        // Compute the Lagrange coefficients associated with those evaluation points
+        // 根据这些 evaluation points 计算 threshold interpolation 需要的 Lagrange coefficients。
         let batch_dom = wc.get_batch_evaluation_domain();
         let lagr = lagrange_coefficients(batch_dom, &sub_player_ids[..], &Scalar::ZERO);
 
-        // Interpolate the signature
+        // 按 player/share 顺序展平 proof shares，并用 Lagrange coefficients 插值出聚合 signature。
         let mut bases = Vec::with_capacity(apks_and_proofs.len());
         for (_, _, share) in apks_and_proofs {
-            // println!(
-            //     "Flattening {} share(s) for player {player}",
-            //     sub_shares.len()
-            // );
+            // 调试时可在这里观察每个 player 被展平的 share 数量。
             bases.extend_from_slice(share.as_slice())
         }
 
@@ -147,7 +149,7 @@ impl WeightedVUF for BlsWUF {
         h.mul(sk)
     }
 
-    // NOTE: This VUF has the same evaluation as its proof.
+    // NOTE: 该 VUF 的 evaluation 与 proof 使用同一个 group element。
     fn derive_eval(
         _wc: &WeightedConfigBlstrs,
         _pp: &Self::PublicParameters,
@@ -159,7 +161,7 @@ impl WeightedVUF for BlsWUF {
         Ok(*proof)
     }
 
-    /// Verifies the proof shares one by one
+    /// 逐个验证 proof shares 聚合后的 pairing relation。
     fn verify_proof(
         pp: &Self::PublicParameters,
         pk: &Self::PubKey,

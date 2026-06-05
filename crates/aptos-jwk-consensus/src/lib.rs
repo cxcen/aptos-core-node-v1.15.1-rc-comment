@@ -1,5 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
+//! JWK consensus 运行时入口。
+//!
+//! 该 crate 负责在 validator 间聚合并认证对 OIDC provider JWK 集合的观测结果，然后把
+//! quorum-certified update 写入 validator transaction pool。它只认证“这些 validator 观测并
+//! 签名了同一份更新”，不替代链上或共识外对外部身份、issuer 真实性、HTTP 可信度的判断。
 
 use crate::{
     epoch_manager::EpochManager,
@@ -51,8 +56,8 @@ pub fn start_jwk_consensus_runtime(
 
 pub mod counters;
 pub mod epoch_manager;
-pub mod jwk_manager; //TODO: rename to issuer_level_consensus
-pub mod jwk_manager_per_key; //TODO: rename to key_level_consensus
+pub mod jwk_manager; // TODO: 后续可重命名为 issuer_level_consensus。
+pub mod jwk_manager_per_key; // TODO: 后续可重命名为 key_level_consensus。
 pub mod jwk_observer;
 pub mod mode;
 pub mod network;
@@ -61,6 +66,10 @@ pub mod observation_aggregation;
 pub mod types;
 pub mod update_certifier;
 
+/// per-issuer 与 per-key manager 的共同运行接口。
+///
+/// `run` 接收 on-chain JWK 更新、peer RPC、observer 本地观测和 close 信号；具体模式决定
+/// consensus session key 是 issuer 还是 `(issuer, kid)`。
 #[async_trait::async_trait]
 trait TConsensusManager: Send + Sync {
     async fn run(

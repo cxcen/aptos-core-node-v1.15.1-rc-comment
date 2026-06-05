@@ -8,10 +8,10 @@ use once_cell::sync::Lazy;
 use std::collections::BTreeMap;
 use sysinfo::{CpuExt, DiskExt, System, SystemExt};
 
-/// System information event name
+/// system information telemetry event name。
 const APTOS_NODE_SYSTEM_INFORMATION: &str = "APTOS_NODE_SYSTEM_INFORMATION";
 
-/// System information keys
+/// system information 字段 key。
 const CPU_BRAND: &str = "cpu_brand";
 const CPU_COUNT: &str = "cpu_count";
 const CPU_CORE_COUNT: &str = "cpu_core_count";
@@ -32,47 +32,47 @@ const SYSTEM_KERNEL_VERSION: &str = "system_kernel_version";
 const SYSTEM_NAME: &str = "system_name";
 const SYSTEM_OS_VERSION: &str = "system_os_version";
 
-/// Global system singleton (to avoid recreations)
+/// 全局 System 单例，避免每次采集都重新构造 sysinfo 状态。
 pub static GLOBAL_SYSTEM: Lazy<Mutex<System>> = Lazy::new(|| Mutex::new(System::new_all()));
 
-/// Collects and sends the build information via telemetry
+/// 创建 system information telemetry event。
 pub(crate) async fn create_system_info_telemetry_event() -> TelemetryEvent {
-    // Collect the system information
+    // 收集 system information；该数据只用于观测。
     let system_information = get_system_information();
 
-    // Create and return a new telemetry event
+    // 创建并返回 telemetry event。
     TelemetryEvent {
         name: APTOS_NODE_SYSTEM_INFORMATION.into(),
         params: system_information,
     }
 }
 
-/// Used to expose system information
+/// 暴露当前系统信息快照。
 pub fn get_system_information() -> BTreeMap<String, String> {
     let mut system_information: BTreeMap<String, String> = BTreeMap::new();
     collect_system_info(&mut system_information);
     system_information
 }
 
-/// Collects the system info and appends it to the given map
+/// 收集 system info 并追加到给定 map。
 pub(crate) fn collect_system_info(system_information: &mut BTreeMap<String, String>) {
-    // Note: this might be expensive, so it shouldn't be done often
+    // refresh_system/refresh_disks 可能较贵，应按较低频率执行。
     GLOBAL_SYSTEM.lock().refresh_system();
     GLOBAL_SYSTEM.lock().refresh_disks();
 
-    // Collect relevant and available system information
+    // 收集可用且相关的系统信息。
     collect_cpu_info(system_information, &GLOBAL_SYSTEM);
     collect_disk_info(system_information, &GLOBAL_SYSTEM);
     collect_memory_info(system_information, &GLOBAL_SYSTEM);
     collect_sys_info(system_information, &GLOBAL_SYSTEM);
 }
 
-/// Collects the cpu info and appends it to the given map
+/// 收集 CPU 信息并追加到 map。
 fn collect_cpu_info(
     system_information: &mut BTreeMap<String, String>,
     system: &Lazy<Mutex<System>>,
 ) {
-    // Collect the number of CPUs and cores
+    // 收集逻辑 CPU 数和物理核心数。
     let system_lock = system.lock();
     let cpus = system_lock.cpus();
     system_information.insert(CPU_COUNT.into(), cpus.len().to_string());
@@ -84,7 +84,7 @@ fn collect_cpu_info(
             .map(|count| count.to_string()),
     );
 
-    // Collect the overall CPU info
+    // 收集整体 CPU 描述信息。
     let global_cpu = system_lock.global_cpu_info();
     system_information.insert(CPU_BRAND.into(), global_cpu.brand().into());
     system_information.insert(CPU_FREQUENCY.into(), global_cpu.frequency().to_string());
@@ -92,12 +92,12 @@ fn collect_cpu_info(
     system_information.insert(CPU_VENDOR_ID.into(), global_cpu.vendor_id().into());
 }
 
-/// Collects the disk info and appends it to the given map
+/// 收集磁盘信息并追加到 map。
 fn collect_disk_info(
     system_information: &mut BTreeMap<String, String>,
     system: &Lazy<Mutex<System>>,
 ) {
-    // Collect the number of disks
+    // 收集磁盘数量。
     let system_lock = system.lock();
     let disks = system_lock.disks();
     utils::insert_optional_value(
@@ -106,12 +106,12 @@ fn collect_disk_info(
         Some(disks.len().to_string()),
     );
 
-    // If there's no disks found, return.
+    // 未发现磁盘时无需继续读取最大磁盘信息。
     if disks.is_empty() {
         return;
     }
 
-    // Identify the index of the largest disk
+    // 找到容量最大的磁盘，用它代表节点主磁盘状态。
     let mut largest_disk_index = 0;
     let mut largest_disk_size = 0;
     for (index, disk) in disks.iter().enumerate() {
@@ -122,7 +122,7 @@ fn collect_disk_info(
         }
     }
 
-    // Collect the information for the largest disk
+    // 收集最大磁盘的信息。
     let disk = &disks[largest_disk_index];
     system_information.insert(
         DISK_AVAILABLE_SPACE.into(),
@@ -134,12 +134,12 @@ fn collect_disk_info(
     system_information.insert(DISK_TYPE.into(), format!("{:?}", disk.type_()));
 }
 
-/// Collects the memory info and appends it to the given map
+/// 收集内存信息并追加到 map。
 fn collect_memory_info(
     system_information: &mut BTreeMap<String, String>,
     system: &Lazy<Mutex<System>>,
 ) {
-    // Collect the information for the memory
+    // 收集当前内存用量快照。
     let system_lock = system.lock();
     system_information.insert(
         MEMORY_AVAILABLE.into(),
@@ -149,7 +149,7 @@ fn collect_memory_info(
     system_information.insert(MEMORY_USED.into(), system_lock.used_memory().to_string());
 }
 
-/// Collects the sys info and appends it to the given map
+/// 收集操作系统信息并追加到 map。
 fn collect_sys_info(
     system_information: &mut BTreeMap<String, String>,
     system: &Lazy<Mutex<System>>,

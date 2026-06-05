@@ -1,6 +1,12 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
+//! telemetry service 的 JWT 签发与校验工具。
+//!
+//! JWT 只承载 telemetry ingest 所需的 chain、peer、node type、epoch 和 run_uuid 信息。
+//! 校验时会重新对比当前 validator cache 中的 epoch，并检查允许访问的 NodeType；
+//! 过期或 epoch 变化都会要求客户端重新走鉴权流程。
+
 use crate::{
     context::{Context, JsonWebTokenService},
     error,
@@ -23,6 +29,7 @@ pub fn create_jwt_token(
     epoch: u64,
     uuid: Uuid,
 ) -> Result<String, Error> {
+    // 标准节点 token 以 60 分钟为上限；custom contract 客户端复用该格式，但 epoch 由调用方指定。
     let issued = Utc::now().timestamp();
     let expiration = Utc::now()
         .checked_add_signed(chrono::Duration::minutes(60))
@@ -46,6 +53,7 @@ pub async fn authorize_jwt(
     context: Context,
     allow_roles: Vec<NodeType>,
 ) -> anyhow::Result<Claims, Rejection> {
+    // 先验证签名和 exp 字段能被 jsonwebtoken 接受，再用当前服务状态做额外的角色与 epoch 校验。
     let decoded: TokenData<Claims> = context.jwt_service().decode(&token).map_err(|e| {
         error!("unable to authorize jwt token: {}", e);
         reject::custom(ServiceError::unauthorized(
@@ -79,6 +87,7 @@ pub async fn authorize_jwt(
 }
 
 pub async fn jwt_from_header(auth_header: Option<String>) -> anyhow::Result<String, Rejection> {
+    // GCP/代理链路可能拼接多个 Authorization 值；telemetry service 只解析第一个 Bearer token。
     let auth_header = match auth_header {
         Some(v) => v,
         None => {

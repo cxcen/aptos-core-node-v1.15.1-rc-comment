@@ -13,22 +13,22 @@ use std::{hint::black_box, ops::Mul};
 const BIT_SIZE: usize = 255;
 const N: usize = 5_000;
 
-/// Runs a statistical test to check that blst's scalar multiplication on G1 is constant time
-/// This function pick random bases for all scalar multiplications.
+/// 运行统计测试，检查 blst 在 G1 上的标量乘法是否有可检测的非常数时间行为。
+/// 本函数为所有标量乘法选择随机基点。
 pub fn run_bench_with_random_bases(runner: &mut CtRunner, rng: &mut BenchRng) {
     build_and_run_bench(runner, rng, true, N);
 }
 
-/// Runs a statistical test to check that blst's scalar multiplication on G1 is constant time
-/// This function keeps the multiplied base the same: the generator of G1.
+/// 运行统计测试，检查 blst 在 G1 上的标量乘法是否有可检测的非常数时间行为。
+/// 本函数固定被乘基点为 G1 generator。
 pub fn run_bench_with_fixed_bases(runner: &mut CtRunner, rng: &mut BenchRng) {
     build_and_run_bench(runner, rng, false, N);
 }
 
 fn random_scalar_with_k_bits_set<R: CryptoRng + RngCore>(rng: &mut R, k: usize) -> Scalar {
     const NUM_BYTES: usize = BIT_SIZE.div_ceil(8);
-    // Note: if k == 255 => all bits will be set to 1 => infinite loop
-    // (i.e., the sorted version of `selected` will always be [0, 1, ..., 254])
+    // 注意：如果 k == 255，则所有 bit 都会被置为 1，导致无限循环
+    // （即排序后的 `selected` 总是 [0, 1, ..., 254]）。
     assert!(
         k < BIT_SIZE,
         "k must be < the field's bit size {}",
@@ -36,18 +36,18 @@ fn random_scalar_with_k_bits_set<R: CryptoRng + RngCore>(rng: &mut R, k: usize) 
     );
 
     loop {
-        // uniformly pick k distinct bit positions
+        // 均匀选择 k 个不同的 bit 位置。
         let mut positions: Vec<u64> = (0..(BIT_SIZE as u64)).collect();
         positions.shuffle(rng);
         let selected = &positions[..k];
 
-        // build the integer with those bits set
+        // 构造只在这些位置置位的整数。
         let mut bigint = BigUint::default();
         for &bit in selected {
             bigint.set_bit(bit, true);
         }
 
-        // accept only if < modulus (i.e., a valid canonical representative)
+        // 仅当该整数 < modulus 时接受，即它是有效的 canonical representative。
         let mut bytes = bigint.to_bytes_le();
         while bytes.len() < NUM_BYTES {
             bytes.push(0u8);
@@ -56,18 +56,17 @@ fn random_scalar_with_k_bits_set<R: CryptoRng + RngCore>(rng: &mut R, k: usize) 
         if opt.is_some().unwrap_u8() == 1 {
             return opt.unwrap();
         }
-        // else: resample; this keeps the result uniform over valid k-bit elements
+        // 否则重新采样；这保持结果在有效的 k-bit 元素上均匀。
     }
 }
 
-/// WARNING: Blindly following the same "pattern" as in the dudect examples for how to "build" the
-/// testcases. This coin flipping to decided whether to pick "left" or "right" feels awkward to me,
-/// but I'd need to read their paper to understand better. It could've also been done by the
-/// framework itself. The queing up of the inputs is also odd: why not run the benchmark immediately
-/// after generating the input?
+/// WARNING: 这里沿用 dudect 示例中构造 testcase 的 "pattern"。用抛硬币决定选
+/// "left" 还是 "right" 看起来有些别扭；需要结合 dudect 论文理解其统计模型。
+/// 这些选择本来也可以由 framework 自身完成。先把输入排队、而不是生成后立即运行
+/// benchmark，也只是该框架的用法，并不构成安全证明。
 ///
-/// Note: We could technically implement this more abstractly via traits (may be painful) or macros,
-/// since this is duplicated across this file and the `zkcrypto` file.
+/// 注意：这里和 `zkcrypto` 文件有重复逻辑，技术上可以用 trait 或 macro 抽象，
+/// 但 trait 方案可能较重。
 pub fn build_and_run_bench(
     runner: &mut CtRunner,
     rng: &mut BenchRng,
@@ -98,7 +97,7 @@ pub fn build_and_run_bench(
         let choice = rng.r#gen::<bool>();
 
         if choice {
-            // WARNING: `blstrs` is faster when the scalar is exactly 0!
+            // WARNING: 当标量恰好为 0 时，`blstrs` 更快！
             let num_bits_left = rng.gen_range(min_num_bits_left..max_num_bits_left);
             inputs.push((
                 Class::Left,

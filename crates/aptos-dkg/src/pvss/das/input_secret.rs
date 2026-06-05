@@ -8,7 +8,7 @@ use crate::pvss::{
 use std::ops::Mul;
 
 //
-// InputSecret implementation
+// `InputSecret` 的转换实现。
 //
 
 impl traits::Convert<DealtSecretKey, das::PublicParameters> for InputSecret {
@@ -22,8 +22,8 @@ impl traits::Convert<DealtSecretKey, das::PublicParameters> for InputSecret {
 }
 
 impl traits::Convert<DealtPubKey, das::PublicParameters> for InputSecret {
-    /// Computes the public key associated with the given input secret.
-    /// NOTE: In the SCRAPE PVSS, a `DealtPublicKey` cannot be computed from a `DealtSecretKey` directly.
+    /// 计算给定 input secret 对应的 public key。
+    /// NOTE: 在 SCRAPE PVSS 中，`DealtPublicKey` 不能直接从 `DealtSecretKey` 计算得到。
     fn to(&self, pp: &das::PublicParameters) -> DealtPubKey {
         DealtPubKey::new(pp.get_commitment_base().mul(self.get_secret_a()))
     }

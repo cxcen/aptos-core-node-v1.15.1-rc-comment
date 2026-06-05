@@ -37,7 +37,7 @@ pub fn routes(
             .or(prometheus_push_metrics::metrics_ingest(context.clone()))
             .or(log_ingest::log_ingest(context.clone()))
             .or(remote_config::telemetry_log_env(context.clone()))
-            // custom contract auth endpoints
+            // custom contract auth 和 ingest endpoints。
             .or(custom_contract_auth::auth_challenge(context.clone()))
             .or(custom_contract_auth::auth(context.clone()))
             .or(custom_contract_ingest::metrics_ingest(context.clone()))
@@ -72,7 +72,7 @@ async fn handle_index(context: Context) -> anyhow::Result<impl Reply, Rejection>
     Ok(reply::json(&resp_payload))
 }
 
-/// Health check endpoint for liveness/readiness probes
+/// liveness/readiness probes 使用的 health check endpoint。
 /// GET /api/v1/health
 fn health() -> BoxedFilter<(impl Reply,)> {
     warp::path!("health")
@@ -86,6 +86,7 @@ fn health() -> BoxedFilter<(impl Reply,)> {
 }
 
 pub async fn handle_rejection(err: Rejection) -> std::result::Result<impl Reply, Infallible> {
+    // 统一把 warp rejection 映射成 telemetry service JSON error response，并记录错误分类指标。
     let code;
     let body;
 

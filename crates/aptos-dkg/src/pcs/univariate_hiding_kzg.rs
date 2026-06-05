@@ -11,7 +11,7 @@ use crate::{
     Scalar,
 };
 use anyhow::{anyhow, ensure, Result};
-#[allow(unused_imports)] // This is used but due to some bug it is not noticed by the compiler
+#[allow(unused_imports)] // 该 import 实际被派生/宏路径使用，但当前 compiler 可能无法识别。
 use aptos_crypto::arkworks::random::UniformRand;
 use aptos_crypto::{
     arkworks::{
@@ -40,7 +40,7 @@ use std::{borrow::Cow, fmt::Debug};
 
 pub type Commitment<E> = CodomainShape<<E as Pairing>::G1>;
 
-/// Newtype wrapper so we can implement `From<Commitment<E>>` without coherence issues.
+/// newtype wrapper，用于在不触发 coherence 冲突的情况下实现 `From<Commitment<E>>`。
 #[derive(CanonicalSerialize, CanonicalDeserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CommitmentNormalised<E: Pairing>(pub E::G1Affine);
 
@@ -75,8 +75,8 @@ pub struct OpeningProof<E: Pairing> {
 }
 
 impl<E: Pairing> OpeningProof<E> {
-    /// Generates a random looking opening proof (but not a valid one).
-    /// Useful for testing and benchmarking. TODO: might be able to derive this through macros etc
+    /// 生成外形随机但无效的 opening proof。
+    /// 仅用于测试和 benchmark；TODO: 之后可考虑通过宏派生这类 fixture helper。
     pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
         Self {
             pi_1: unsafe_random_point(rng),
@@ -92,7 +92,7 @@ pub struct VerificationKey<E: Pairing> {
     pub group_generators: GroupGenerators<E>,
 }
 
-// For Zeromorph one also need powers of tau in G_2
+// Zeromorph 等 batched opening 还需要 G2 上的 powers of tau。
 #[derive(CanonicalSerialize, CanonicalDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct VerificationKeyExtra<E: Pairing> {
     pub vk: VerificationKey<E>,
@@ -168,7 +168,7 @@ pub fn setup<E: Pairing>(
 }
 
 pub fn setup_with_trapdoor<E: Pairing>(
-    m: usize, // maximum polynomial degree, assumed to be power of 2
+    m: usize, // 最大 polynomial degree 上界，要求为 2 的幂。
     basis_type: SrsType,
     group_generators: GroupGenerators<E>,
     trapdoor: Trapdoor<E>,
@@ -214,9 +214,9 @@ pub fn setup_with_trapdoor<E: Pairing>(
     )
 }
 
-// For e.g. Zeromorph one also need powers of tau in G_2
+// 例如 Zeromorph 需要 G2 上的 powers of tau，因此这里额外返回 `VerificationKeyExtra`。
 pub fn setup_extra<E: Pairing>(
-    m: usize, // maximum polynomial degree, assumed to be power of 2
+    m: usize, // 最大 polynomial degree 上界，要求为 2 的幂。
     basis_type: SrsType,
     group_generators: GroupGenerators<E>,
     trapdoor: Trapdoor<E>,
@@ -268,21 +268,23 @@ pub fn commit_with_randomness_and_offset<E: Pairing>(
 }
 
 impl<'a, E: Pairing> CommitmentHomomorphism<'a, E> {
-    /// Open the commitment at `(x, y)`. When `offset > 0`, the quotient is committed using
-    /// basis `[τ^offset, τ^{offset+1}, ...]` (for Zeromorph batched openings).
+    /// 在 `(x, y)` 处打开 commitment。
+    /// 当 `offset > 0` 时，quotient commitment 使用 `[τ^offset, τ^{offset+1}, ...]`
+    /// 作为 basis，供 Zeromorph batched opening 使用。调用方必须保证 `f_vals` 的语义
+    /// 与 `ck.msm_basis` 匹配，且 `(x, y)`、randomness、public parameters 来自同一 PCS transcript。
     pub fn open(
         ck: &CommitmentKey<E>,
-        f_vals: Vec<E::ScalarField>, // evaluations or coefficients, depending on `ck.msm_basis`
-        rho: E::ScalarField,         // commitment randomness of f
+        f_vals: Vec<E::ScalarField>, // 根据 `ck.msm_basis`，表示 evaluations 或 coefficients。
+        rho: E::ScalarField,         // `f` 的 commitment randomness。
         x: E::ScalarField,
         y: E::ScalarField,
-        s: &CommitmentRandomness<E::ScalarField>, // commitment randomness of the quotient
+        s: &CommitmentRandomness<E::ScalarField>, // quotient 的 commitment randomness。
         offset: usize,
     ) -> OpeningProofProjective<E> {
         let q_vals = match &ck.msm_basis {
             SrsBasis::Lagrange { .. } => {
-                // Lagrange basis expects `f_vals` to be evaluations, and we return `q_vals` with evaluations
-                // The `quotient_evaluations_batch()` function divides over `(theta_i - x)` for `theta_i` an m-th root of unity, hence:
+                // Lagrange basis 要求 `f_vals` 是 evaluations，这里返回的 `q_vals` 也保持 evaluation 形式。
+                // `quotient_evaluations_batch()` 会对每个 m-th root of unity `theta_i` 计算 `(theta_i - x)` 分母。
                 if ck.roots_of_unity_in_eval_dom.contains(&x) {
                     panic!("x is not allowed to be a root of unity");
                 }
@@ -294,8 +296,8 @@ impl<'a, E: Pairing> CommitmentHomomorphism<'a, E> {
                 )
             },
             SrsBasis::PowersOfTau { .. } => {
-                // Powers-of-Tau expects `f_vals` to be coefficients, and we return `q_vals` with coefficients
-                // For some reason arkworks only implemented `divide_with_q_and_r()` for `DenseOrSparsePolynomial`
+                // Powers-of-Tau basis 要求 `f_vals` 是 coefficients，这里返回的 `q_vals` 也保持 coefficient 形式。
+                // arkworks 当前只在 `DenseOrSparsePolynomial` 上实现了 `divide_with_q_and_r()`。
                 let f_dense = DensePolynomial { coeffs: f_vals };
                 let f = DenseOrSparsePolynomial::DPolynomial(Cow::Owned(f_dense));
                 let divisor_dense = DensePolynomial {
@@ -317,7 +319,7 @@ impl<'a, E: Pairing> CommitmentHomomorphism<'a, E> {
             commit_with_randomness_and_offset(ck, &padded, s, offset)
         };
 
-        // For this small MSM, the direct approach seems to be faster than using `E::G1::msm()`
+        // 对这个很小的 MSM，直接算看起来比调用 `E::G1::msm()` 更快。
         let pi_2 = (ck.g1 * rho) - (ck.tau_1 - ck.g1 * x) * s.0;
 
         OpeningProofProjective { pi_1, pi_2 }
@@ -331,7 +333,7 @@ impl<'a, E: Pairing> CommitmentHomomorphism<'a, E> {
         y: E::ScalarField,
         pi: OpeningProof<E>,
     ) -> (Vec<E::G1Affine>, Vec<E::G2Affine>) {
-        // Why not postpone the normalization to the caller?
+        // 这里立即 normalize，便于 verifier 直接构造 multi-pairing 输入。
         let VerificationKey {
             xi_2,
             tau_2,
@@ -341,11 +343,11 @@ impl<'a, E: Pairing> CommitmentHomomorphism<'a, E> {
                     g2: one_2,
                 },
         } = vk;
-        let OpeningProof { pi_1, pi_2 } = pi; // These are probably going to be affine
+        let OpeningProof { pi_1, pi_2 } = pi; // `OpeningProof` 已经保存为 affine。
 
         (
             E::G1::normalize_batch(&[C.0 - one_1 * y, -pi_1.into_group(), -pi_2.into_group()]),
-            vec![one_2, (tau_2 - one_2 * x).into_affine(), xi_2], // So we should store -xi_2 instead? Check the math
+            vec![one_2, (tau_2 - one_2 * x).into_affine(), xi_2], // TODO: 可评估是否直接存储 `-xi_2`，以减少验证端取负处理。
         )
     }
 
@@ -358,7 +360,7 @@ impl<'a, E: Pairing> CommitmentHomomorphism<'a, E> {
         pi: OpeningProof<E>,
     ) -> anyhow::Result<()> {
         let (first_comp, second_comp) = Self::pairing_for_verify(vk, C, x, y, pi);
-        // TODO: should probably work on affine / serialization here at some point
+        // TODO: 之后可考虑在 affine/serialization 层面组织 pairing 输入，减少转换成本。
         let check = E::multi_pairing(first_comp, second_comp);
         ensure!(
             PairingOutput::<E>::ZERO == check,
@@ -369,56 +371,57 @@ impl<'a, E: Pairing> CommitmentHomomorphism<'a, E> {
     }
 }
 
-/// A fixed-base homomorphism used for computing commitments in the
-/// *Hiding KZG (HKZG)* commitment scheme.
+/// 用于计算 *Hiding KZG (HKZG)* commitment 的 fixed-base homomorphism。
 ///
-/// # Overview
+/// # 概览
 ///
-/// This struct defines a homomorphism used to map scalars
-/// (the polynomial evaluations and blinding factor) into an elliptic curve point,
-/// producing a commitment in the HKZG scheme as (presumably) described in Zeromorph [^KT23e].
+/// 该结构把 scalars（polynomial evaluations 与 blinding factor）映射到 elliptic curve point，
+/// 生成 Zeromorph [^KT23e] 风格 HKZG scheme 中使用的 commitment。
 ///
-/// The homomorphism implements the following formula:
+/// homomorphism 实现如下公式：
 ///
 /// \\[
 /// C = \rho \cdot \xi_1 + \sum_i f(\theta^i) \cdot \ell_i(\tau)_1
 /// \\]
 ///
-/// where:
-/// - `ρ` is the blinding scalar,
-/// - `ξ₁` is the fixed base obtained from a trapdoor `ξ`,
-/// - `f(ωᵢ)` are polynomial evaluations at roots of unity ωᵢ,
-/// - `ℓᵢ(τ)₁` are the Lagrange basis polynomials evaluated at trapdoor `τ`,
+/// 其中：
+/// - `ρ` 是 blinding scalar。
+/// - `ξ₁` 是由 trapdoor `ξ` 得到的 fixed base。
+/// - `f(ωᵢ)` 是 roots of unity `ωᵢ` 上的 polynomial evaluations。
+/// - `ℓᵢ(τ)₁` 是 Lagrange basis polynomials 在 trapdoor `τ` 上的 group encoding。
 ///
-/// This homomorphism can be expressed as a *multi-scalar multiplication (MSM)*
-/// over fixed bases, making it compatible with the `fixed_base_msms` framework.
-///
-///
-/// # Fields
-///
-/// - `lagr_g1`: A slice of precomputed Lagrange basis elements \\(\ell_i(\tau) \cdot g_1\\),
-///   used to commit to polynomial evaluations.
-/// - `xi_1`: The base point corresponding to the blinding term \\(\xi_1 = ξ \cdot g_1\\).
+/// 该关系可表达为 fixed bases 上的 *multi-scalar multiplication (MSM)*，
+/// 因此可复用 `fixed_base_msms` 框架和 sigma protocol helper。
 ///
 ///
-/// # Implementation Notes
+/// # 字段
 ///
-/// For consistency with `univariate_kzg.rs` and use in future sigma protocols, this implementation uses the
-/// `fixed_base_msms::Trait` to express the homomorphism as a sequence of `(base, scalar)` pairs:
-/// - The first pair encodes the hiding term `(ξ₁, ρ)`.
-/// - The remaining pairs encode the polynomial evaluation commitments `(ℓᵢ(τ)₁, f(ωᵢ))`.
+/// - `msm_basis`: 预计算 basis，通常是 \\(\ell_i(\tau) \cdot g_1\\) 或 powers of tau，
+///   用于承诺 polynomial evaluations/cofficients。
+/// - `xi_1`: blinding term 对应的 base point \\(\xi_1 = ξ \cdot g_1\\)。
 ///
-/// The MSM evaluation is then performed using `E::G1::msm()`.
 ///
-/// TODO: Since this code is quite similar to that of ordinary KZG, it may be possible to reduce it a bit
+/// # 实现说明
+///
+/// 为与 `univariate_kzg.rs` 和 sigma protocol 复用保持一致，这里通过
+/// `fixed_base_msms::Trait` 把 homomorphism 表示为一组 `(base, scalar)`：
+/// - 第一项编码 hiding term `(ξ₁, ρ)`。
+/// - 后续项编码 polynomial evaluation commitments `(ℓᵢ(τ)₁, f(ωᵢ))`。
+///
+/// MSM evaluation 最后由 `E::G1::msm()` 执行。
+///
+/// 该 helper 只验证 HKZG/KZG commitment 的局部线性关系，不会自动绑定 PCS public parameters、
+/// domain separator 或 Fiat-Shamir transcript；这些上下文仍由调用方负责。
+/// TODO: 这段代码和普通 KZG 很接近，之后可考虑合并重复逻辑。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitmentHomomorphism<'a, E: Pairing> {
     pub msm_basis: &'a [E::G1Affine],
     pub xi_1: E::G1Affine,
 }
 
-// We do a custom CanonicalSerialize here because serializing a complete powers-of-tau basis for
-// Fiat-Shamir challenges is a bit expensive and only using [1]_1 and [tau]_1 is secure
+// 自定义 `CanonicalSerialize`，因为为 Fiat-Shamir challenge 序列化完整 powers-of-tau basis
+// 成本较高；这里仅写入 `[1]_1`、`[tau]_1` 与 `xi_1` 作为该 homomorphism 的 public data。
+// 安全性仍依赖调用方确保 transcript 还绑定正确的 PCS public parameters 与协议上下文。
 impl<'a, E: Pairing> CanonicalSerialize for CommitmentHomomorphism<'a, E> {
     fn serialize_with_mode<W: Write>(
         &self,

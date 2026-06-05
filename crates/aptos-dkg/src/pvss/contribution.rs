@@ -13,9 +13,12 @@ use group::Group;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, ops::Mul};
 
-/// A PVSS contribution, which is signed as part of the PVSS transcript
-/// TODO(TechDebt): CryptoHasher does not work with lifetimes. So we cannot make this struct store
-///  references, which causes unnecessary cloning in the code.
+/// PVSS transcript 中被签名的 contribution。
+/// `player` 必须是 dealer 的 player index，`aux` 由上层协议提供，用于绑定 session/epoch
+/// 或防重放上下文。签名只覆盖这里序列化出的材料，不会自动验证网络观察是否一致。
+///
+/// TODO(TechDebt): `CryptoHasher` 当前不能处理 lifetime，因此该 struct 不能存引用，
+/// 会导致代码中出现不必要的 clone。
 #[derive(Serialize, Deserialize, CryptoHasher, BCSCryptoHash)]
 pub struct Contribution<Gr, A> {
     pub comm: Gr,
@@ -53,7 +56,7 @@ where
         );
     }
 
-    // First, the PoKs
+    // 先验证所有 PoK 的局部关系。
     let mut c = Gr::identity();
     for (_, c_i, _, _) in soks {
         c.add_assign(c_i)
@@ -72,10 +75,10 @@ where
         .map(|(_, c, _, pok)| (*c, *pok))
         .collect::<Vec<(Gr, schnorr::PoK<Gr>)>>();
 
-    // TODO(Performance): 128-bit exponents instead of powers of tau
+    // TODO(Performance): 考虑使用 128-bit exponent 替代 powers of tau。
     schnorr::pok_batch_verify::<Gr>(&poks, pk_base, &tau)?;
 
-    // Second, the signatures
+    // 再批量验证 contribution 签名。
     let msgs = soks
         .iter()
         .zip(aux)

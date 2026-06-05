@@ -60,10 +60,10 @@ impl Clone for Box<dyn WorkflowKind> {
 
 #[derive(Clone)]
 pub enum StageTracking {
-    // Stage is externally modified. This is used by executor benchmark tests
+    // stage 由外部原子变量推进，主要给 executor benchmark 测试使用。
     ExternallySet(Arc<AtomicUsize>),
-    // We move to a next stage when all accounts have finished with the current stage
-    // This is used by transaction emitter (forge and tests on mainnet, devnet, testnet)
+    // 当前 stage 的账户全部消费完后推进到下一 stage；transaction emitter 在
+    // forge、mainnet/devnet/testnet 压测中使用该模式。
     WhenDone {
         stage_counter: Arc<AtomicUsize>,
         stage_start_time: Arc<AtomicU64>,
@@ -99,27 +99,23 @@ impl StageTracking {
     }
 }
 
-/// Generator allowing for multi-stage workflows.
-/// List of generators are passed:
-/// gen_0, gen_1, ... gen_n
-/// and on list of account pools, each representing accounts in between two stages:
-/// pool_0, pool_1, ... pool_n-1
+/// 支持多阶段 workflow 的交易生成器。
 ///
-/// pool_i is filled by gen_i, and consumed by gen_i+1, and so there is one less pools than generators.
+/// 调用方提供一组 generator：`gen_0, gen_1, ... gen_n`，以及阶段之间传递账户的一组
+/// account pool：`pool_0, pool_1, ... pool_n-1`。`pool_i` 由 `gen_i` 填充，并由
+/// `gen_i+1` 消费，因此 pool 数量比 generator 少一个。
 ///
-/// We start with stage 0, which calls gen_0 stage_switch_conditions[0].len() times, which populates pool_0 with accounts.
+/// workflow 从 stage 0 开始，`gen_0` 生成足够交易来填充 `pool_0`。进入 stage 1 后，
+/// `gen_1` 从 `pool_0` 中取账户并可将账户推进到 `pool_1`。流程持续到最后一个 stage，
+/// 最后一阶段只消费前一阶段的 pool。
 ///
-/// After that, in stage 1, we call gen_1, which consumes accounts from pool_0, and moves them to pool_1.
-/// We do this until pool_0 is empty.
+/// stage 推进有两种模式：
+/// - `WhenDone`：当对应 pool 被消费完或 max transaction 条件达成后自动推进。
+/// - `ExternallySet`：等待外部信号推进，在未收到信号时停止生成交易；如果 pool
+///   已消费完，也会提前停止当前 stage 的输出。
 ///
-/// We proceed, until in the last stage - stage n - calls gen_n, which consumes accounts from pool_n-1.
-///
-/// There are two modes on when to move to the next stage:
-/// - WhenDone means as soon as pool_i is empty, we move to stage i+1
-/// - ExternallySet means we wait for external signal to move to next stage, and we stop creating transactions
-///   until we receive it (or will move early if pool hasn't been consumed yet)
-///
-/// Use WorkflowTxnGeneratorCreator::create_workload to create this generator.
+/// 使用 `WorkflowTxnGeneratorCreator::create_workload` 构造该 generator。它只协调工具层的
+/// 账户流转和交易生成，不替代链上顺序号、签名或 VM 验证。
 struct WorkflowTxnGenerator {
     stage: StageTracking,
     generators: Vec<Box<dyn TransactionGenerator>>,

@@ -38,7 +38,7 @@ enum Kind {
 impl FaucetClientError {
     pub fn is_retriable(&self) -> bool {
         match self.inner.kind {
-            // internal server errors are retriable
+            // internal server error 可重试。
             Kind::HttpStatus(status) => (500..=599).contains(&status),
             Kind::Timeout | Kind::StaleResponse | Kind::NeedSync => true,
             Kind::RpcResponse
@@ -57,7 +57,7 @@ impl FaucetClientError {
     }
 
     //
-    // Private Constructors
+    // 私有构造函数。
     //
 
     fn new<E: Into<BoxError>>(kind: Kind, source: Option<E>) -> Self {

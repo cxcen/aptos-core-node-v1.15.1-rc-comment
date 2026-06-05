@@ -22,7 +22,7 @@ use std::{
     path::Path,
 };
 
-// Structs
+// DigestKey 文件格式结构。
 
 #[derive(Serialize, Deserialize, Clone, Eq, PartialEq)]
 pub enum Header {
@@ -69,14 +69,15 @@ impl HeaderV1 {
     }
 }
 
-/// The point of this struct is that it's serialized into a bytestring of known length, so that we
-/// can seek within the DigestKey file.
+/// 单个 round 的持久化数据。
+///
+/// 该结构会被序列化成固定长度字节串，允许读取方在 `DigestKey` 文件中按 round seek。
 pub struct Round {
     pub tau_powers_g1: Vec<G1Affine>,
     pub prepared_toeplitz_input: PreparedInput<Fr, G1Projective>,
 }
 
-// Writing
+// 写入路径。
 
 impl From<(Vec<G1Affine>, PreparedInput<Fr, G1Projective>)> for Round {
     fn from(value: (Vec<G1Affine>, PreparedInput<Fr, G1Projective>)) -> Self {
@@ -147,10 +148,10 @@ pub fn write_round(file: &File, round: &Round, header: &HeaderV1) -> Result<()> 
     }
 }
 
-// Reading
+// 读取路径。
 
 impl From<(HeaderV1, Vec<Round>)> for DigestKey {
-    // Assumes correct shape
+    // 调用方已经通过读取路径检查形状，这里只做结构重组。
     fn from(value: (HeaderV1, Vec<Round>)) -> Self {
         let (tau_powers_g1, prepared_toeplitz_inputs): (
             Vec<Vec<G1Affine>>,

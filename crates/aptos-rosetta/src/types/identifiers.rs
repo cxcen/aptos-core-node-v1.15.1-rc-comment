@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Identifiers for the Rosetta spec
+//! Rosetta spec 中的 identifier 类型。
 //!
 //! [Spec](https://www.rosetta-api.org/docs/api_identifiers.html)
 
@@ -18,25 +18,26 @@ use std::{
     str::FromStr,
 };
 
-/// Account identifier, specified as a hex encoded account address (with leading 0x)
+/// Rosetta AccountIdentifier，使用带 `0x` 前缀的十六进制账户地址表示。
+/// 这是外部 API 标识，不等同于内部 storage key。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/AccountIdentifier.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AccountIdentifier {
-    /// Hex encoded AccountAddress beginning with 0x
+    /// 带 `0x` 前缀的 AccountAddress 十六进制字符串。
     pub address: String,
-    /// Sub account only used for staking
+    /// Rosetta sub-account，只用于 staking/delegation 等外部余额视图。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sub_account: Option<SubAccountIdentifier>,
 }
 
 impl AccountIdentifier {
-    /// Convert [`AccountIdentifier`] to an [`AccountAddress`]
+    /// 将 Rosetta AccountIdentifier 转为 Aptos AccountAddress。
     pub fn account_address(&self) -> ApiResult<AccountAddress> {
         str_to_account_address(self.address.as_str())
     }
 
-    /// Retrieve the pool address from an [`AccountIdentifier`], if it exists
+    /// 从 AccountIdentifier metadata 中读取 pool address（如果存在）。
     pub fn pool_address(&self) -> ApiResult<Option<AccountAddress>> {
         if let Some(sub_account) = &self.sub_account {
             if let Some(metadata) = &sub_account.metadata {
@@ -47,7 +48,7 @@ impl AccountIdentifier {
         Ok(None)
     }
 
-    /// Builds a normal account [`AccountIdentifier`] for a given address
+    /// 为给定地址构造普通账户 AccountIdentifier。
     pub fn base_account(address: AccountAddress) -> Self {
         AccountIdentifier {
             address: to_hex_lower(&address),
@@ -55,7 +56,7 @@ impl AccountIdentifier {
         }
     }
 
-    /// Builds a stake account [`AccountIdentifier`] for a given address to retrieve stake balances
+    /// 为给定地址构造 total stake sub-account，用于读取 stake 余额。
     pub fn total_stake_account(address: AccountAddress) -> Self {
         AccountIdentifier {
             address: to_hex_lower(&address),
@@ -63,7 +64,7 @@ impl AccountIdentifier {
         }
     }
 
-    /// Builds a pending active stake account [`AccountIdentifier`] for a given address to retrieve pending active stake balances
+    /// 为给定地址构造 pending active stake sub-account。
     pub fn pending_active_stake_account(address: AccountAddress) -> Self {
         AccountIdentifier {
             address: to_hex_lower(&address),
@@ -71,7 +72,7 @@ impl AccountIdentifier {
         }
     }
 
-    /// Builds a active stake account [`AccountIdentifier`] for a given address to retrieve active stake balances
+    /// 为给定地址构造 active stake sub-account。
     pub fn active_stake_account(address: AccountAddress) -> Self {
         AccountIdentifier {
             address: to_hex_lower(&address),
@@ -79,7 +80,7 @@ impl AccountIdentifier {
         }
     }
 
-    /// Builds a pending inactive stake account [`AccountIdentifier`] for a given address to retrieve pending inactive stake balances
+    /// 为给定地址构造 pending inactive stake sub-account。
     pub fn pending_inactive_stake_account(address: AccountAddress) -> Self {
         AccountIdentifier {
             address: to_hex_lower(&address),
@@ -87,7 +88,7 @@ impl AccountIdentifier {
         }
     }
 
-    /// Builds a inactive stake account [`AccountIdentifier`] for a given address to retrieve inactive stake balances
+    /// 为给定地址构造 inactive stake sub-account。
     pub fn inactive_stake_account(address: AccountAddress) -> Self {
         AccountIdentifier {
             address: to_hex_lower(&address),
@@ -95,7 +96,7 @@ impl AccountIdentifier {
         }
     }
 
-    /// Builds an operator stake account [`AccountIdentifier`] for a given address to retrieve operator stake balances
+    /// 为给定 owner/operator 构造 operator stake sub-account。
     pub fn operator_stake_account(
         address: AccountAddress,
         operator_address: AccountAddress,
@@ -106,7 +107,7 @@ impl AccountIdentifier {
         }
     }
 
-    /// Returns true if the account doesn't have a sub account
+    /// 没有 sub-account 时返回 true。
     pub fn is_base_account(&self) -> bool {
         self.sub_account.is_none()
     }
@@ -203,7 +204,7 @@ impl AccountIdentifier {
         }
     }
 
-    /// Retrieves the operator address if it has one in the sub-account
+    /// 如果 sub-account 编码了 operator 地址，则解析并返回。
     pub fn operator_address(&self) -> ApiResult<AccountAddress> {
         if let Some(ref inner) = self.sub_account {
             inner.operator_address()
@@ -215,21 +216,21 @@ impl AccountIdentifier {
     }
 }
 
-/// Converts a string to an account address with error handling
+/// 将字符串解析为 AccountAddress，并转换成 Rosetta ApiError。
 fn str_to_account_address(address: &str) -> Result<AccountAddress, ApiError> {
     AccountAddress::from_str(address)
         .map_err(|_| ApiError::InvalidInput(Some("Invalid account address".to_string())))
 }
 
-/// There are many types of SubAccountIdentifiers
-/// 1. `stake` which is the total stake
-/// 2. `stake-<operator>` which is the stake on the operator
-/// 3. And more for pool addresses and various stake types
+/// Rosetta SubAccountIdentifier 的多种约定：
+/// 1. `stake` 表示 total stake；
+/// 2. `stake-<operator>` 表示特定 operator 上的 stake；
+/// 3. metadata 中的 pool address 和不同 stake 状态表示 delegation 视图。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SubAccountIdentifier {
-    /// Hex encoded AccountAddress beginning with 0x
+    /// sub-account 地址或约定字符串，例如 `stake`。
     pub address: String,
-    /// Metadata only used for delegated staking
+    /// delegation staking 使用的附加 metadata。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<SubAccountIdentifierMetadata>,
 }
@@ -396,7 +397,7 @@ impl SubAccountIdentifier {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SubAccountIdentifierMetadata {
-    /// Hex encoded Pool beginning with 0x
+    /// 带 `0x` 前缀的 pool address 十六进制字符串。
     pub pool_address: String,
 }
 
@@ -408,15 +409,15 @@ impl SubAccountIdentifierMetadata {
     }
 }
 
-/// Identifier for a "block".  On Aptos, we use a transaction model, so the index
-/// represents multiple transactions in a "block" grouping of transactions
+/// Rosetta block identifier。Aptos 底层按 version/transaction 组织数据；
+/// 这里的 index 表示 Rosetta 视角的 block height，可包含多个交易。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/BlockIdentifier.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BlockIdentifier {
-    /// Block index, which points to a txn at the beginning of a "block"
+    /// block index，指向 Rosetta block height。
     pub index: u64,
-    /// A fake hash, that is actually `chain_id-block_height`
+    /// Rosetta block hash 表示，当前实际编码为 `chain_id-block_height`。
     pub hash: String,
 }
 
@@ -432,14 +433,14 @@ impl BlockIdentifier {
     }
 }
 
-/// Identifier for this specific network deployment
+/// 当前 Rosetta 部署对应的 network identifier。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/NetworkIdentifier.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NetworkIdentifier {
-    /// Blockchain name, should always be `aptos` and be hardcoded
+    /// blockchain 名称，固定为 `aptos`。
     pub blockchain: String,
-    /// Network name which we use ChainId for it
+    /// network 名称，这里使用 Aptos ChainId 表示。
     pub network: String,
 }
 
@@ -467,27 +468,26 @@ impl From<ChainId> for NetworkIdentifier {
     }
 }
 
-/// Identifies a specific [`crate::types::Operation`] within a `Transaction`
+/// 标识某个 Rosetta Transaction 内的一条 Operation。
 ///
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/OperationIdentifier.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OperationIdentifier {
-    /// The unique index of the operation within a transaction
+    /// operation 在交易内的唯一索引。
     ///
-    /// It must be 0 to n within the transaction.
+    /// 在同一交易内必须从 0 到 n 连续递增。
     pub index: u64,
 }
 
-/// Partial block identifier for querying by version or by hash.  Both should not be
-/// provided at the same time.
+/// 用于按 index 或 hash 查询 block 的局部 identifier；二者不应同时提供。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/PartialBlockIdentifier.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PartialBlockIdentifier {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<u64>,
-    /// Hash of the block
+    /// block hash。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
 }
@@ -515,12 +515,12 @@ impl PartialBlockIdentifier {
     }
 }
 
-/// TransactionIdentifier to represent a transaction by hash
+/// Rosetta TransactionIdentifier，使用交易哈希表示交易。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/TransactionIdentifier.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TransactionIdentifier {
-    /// The hash of the transaction so it can be looked up in mempool
+    /// 交易哈希，可用于 mempool 或链上交易查询。
     pub hash: String,
 }
 

@@ -29,44 +29,37 @@ const POSTGRES_IMAGE: &str = "postgres:14.11";
 const DATA_PATH_IN_CONTAINER: &str = "/var/lib/mydata";
 const POSTGRES_DEFAULT_PORT: u16 = 5432;
 
-/// Args related to running postgres in the localnet.
+/// localnet 中运行 Postgres 的参数。
 #[derive(Clone, Debug, Parser)]
 pub struct PostgresArgs {
-    /// This is the database to connect to, both when --use-host-postgres is set
-    /// and when it is not (when postgres is running in a container).
+    /// 要连接的数据库名；无论使用 `--use-host-postgres` 还是容器 Postgres 都适用。
     #[clap(long, default_value = "local_testnet")]
     pub postgres_database: String,
 
-    /// The user to connect as. If --use-host-postgres is set, we expect this user to
-    /// exist already.
+    /// 连接 Postgres 使用的用户。启用 `--use-host-postgres` 时，该用户必须已存在。
     #[clap(long, default_value = "postgres")]
     pub postgres_user: String,
 
-    /// This is the port to use for the postgres instance when --use-host-postgres
-    /// is not set (i.e. we are running a postgres instance in a container).
+    /// 未设置 `--use-host-postgres` 时，容器 Postgres 映射到 host 的端口。
     #[clap(long, default_value_t = 5433)]
     pub postgres_port: u16,
 
-    /// If set, connect to the postgres instance specified by the rest of the
-    /// `postgres_args` (e.g. --host-postgres-port) rather than running an instance
-    /// with Docker. This can be used to connect to an existing postgres instance
-    /// running on the host system.
+    /// 设置后连接由其它 `postgres_args` 指定的 host Postgres，而不是用 Docker 启动新实例。
+    /// 可用于复用 host 系统上已有的 Postgres。
     ///
-    /// WARNING: Any existing database it finds (based on --postgres-database) will be
-    /// dropped and recreated.
+    /// WARNING: 根据 `--postgres-database` 找到的同名数据库会被 drop 并 recreate。
     #[clap(long, requires = "with_indexer_api")]
     pub use_host_postgres: bool,
 
-    /// If --use-host-postgres is set, you can use this to change the host we try to
-    /// connect to.
+    /// 设置 `--use-host-postgres` 时，指定要连接的 Postgres host。
     #[clap(long, default_value = "127.0.0.1")]
     pub host_postgres_host: String,
 
-    /// When --use-host-postgres is set, this is the port to connect to.
+    /// 设置 `--use-host-postgres` 时，指定要连接的 Postgres port。
     #[clap(long, default_value_t = 5432)]
     pub host_postgres_port: u16,
 
-    /// When --use-host-postgres is set, this is the password to connect with.
+    /// 设置 `--use-host-postgres` 时，指定连接密码。
     #[clap(long)]
     pub host_postgres_password: Option<String>,
 }
@@ -78,17 +71,15 @@ impl PostgresArgs {
                 true => self.host_postgres_port,
                 false => self.postgres_port,
             },
-            // If connecting from inside the container network, just use the default
-            // postgres port, since we run postgres on 5432 inside the container.
+            // 容器网络内部连接时使用默认 Postgres 端口，因为容器内固定监听 5432。
             false => POSTGRES_DEFAULT_PORT,
         }
     }
 
-    /// Get the connection string for the postgres database. If `database` is specified
-    /// we will use that rather than `self.postgres_database`. If `external` is true,
-    /// it will give you the string for connecting from the host. If it is false, it
-    /// will give you the string for connecting from another container in the network
-    /// we create for all containers in the localnet.
+    /// 生成 Postgres 数据库连接串。
+    ///
+    /// `database` 指定时覆盖 `self.postgres_database`。`external` 为 true 时返回 host
+    /// 侧连接串；为 false 时返回 localnet Docker network 中其它容器使用的连接串。
     pub fn get_connection_string(&self, database: Option<&str>, external: bool) -> String {
         let password = match self.use_host_postgres {
             true => match &self.host_postgres_password {
@@ -142,20 +133,20 @@ impl PostgresManager {
         })
     }
 
-    /// Drop and recreate the database specified by `self.args.postgres_database`.
-    /// This is only necessary when --force-restart and --use-host-postgres are set.
-    /// For this we connect to the `postgres` database so we can drop the database
-    /// we'll actually use (since you can't drop a database you're connected to).
+    /// drop 并 recreate `self.args.postgres_database` 指定的数据库。
+    ///
+    /// 只有同时设置 `--force-restart` 和 `--use-host-postgres` 时才需要。为了能 drop
+    /// 目标数据库，这里先连接到 `postgres` 数据库。
     async fn recreate_host_database(&self) -> Result<()> {
         info!("Dropping database {}", self.args.postgres_database);
         let connection_string = self.args.get_connection_string(Some("postgres"), true);
 
-        // Open a connection to the DB.
+        // 连接到管理数据库。
         let mut connection = AsyncPgConnection::establish(&connection_string)
             .await
             .with_context(|| format!("Failed to connect to postgres at {}", connection_string))?;
 
-        // Drop the DB.
+        // 删除 localnet 将使用的数据库。
         diesel::sql_query(format!(
             "DROP DATABASE IF EXISTS {}",
             self.args.postgres_database
@@ -164,7 +155,7 @@ impl PostgresManager {
         .await?;
         info!("Dropped database {}", self.args.postgres_database);
 
-        // Create DB again.
+        // 重新创建 localnet 将使用的数据库。
         diesel::sql_query(format!("CREATE DATABASE {}", self.args.postgres_database))
             .execute(&mut connection)
             .await?;
@@ -183,22 +174,20 @@ impl ServiceManager for PostgresManager {
     async fn pre_run(&self) -> Result<()> {
         if self.args.use_host_postgres {
             if self.force_restart {
-                // If we're using a DB outside of Docker, drop and recreate the database.
+                // 使用 host Postgres 且 force restart 时，会 drop/recreate 目标数据库。
                 self.recreate_host_database().await?;
             }
         } else {
-            // Confirm Docker is available.
+            // 确认 Docker 可用。
             get_docker().await?;
 
-            // Kill any existing container we find.
+            // 清理旧的 Postgres 容器，避免端口或名称冲突。
             delete_container(POSTGRES_CONTAINER_NAME).await?;
 
-            // Pull the image here so it is not subject to the startup timeout for
-            // `run_service`.
+            // 提前拉取镜像，避免 `run_service` 阶段受启动超时影响。
             pull_docker_image(POSTGRES_IMAGE).await?;
 
-            // Create a network for the containers to talk to each other if a
-            // pre-existing network was not specified.
+            // 未指定已有 network 时，创建供容器互通的 Docker network。
             if !self.docker_network_already_exists {
                 create_network(&self.docker_network).await?;
             }
@@ -218,24 +207,24 @@ impl ServiceManager for PostgresManager {
     }
 
     async fn run_service(self: Box<Self>) -> Result<()> {
-        // If we're using postgres on the host just do nothing forever.
+        // 使用 host Postgres 时无需启动服务，只保持该 manager 存活。
         if self.args.use_host_postgres {
             return std::future::pending().await;
         }
 
-        // Let the user know where to go to see logs for postgres.
+        // 写入 README，告诉用户如何查看 Postgres 容器日志。
         setup_docker_logging(&self.test_dir, "postgres", POSTGRES_CONTAINER_NAME)?;
 
         let docker = get_docker().await?;
 
-        // If we're starting afresh, delete any existing volume.
+        // 从新链启动时删除旧 volume，清理已有 DB 数据。
         if self.force_restart {
             delete_volume(POSTGRES_VOLUME_NAME)
                 .await
                 .context("Failed to delete volume for postgres")?;
         }
 
-        // Create a volume for the postgres instance to use.
+        // 创建 Postgres 容器使用的 Docker volume。
         create_volume(POSTGRES_VOLUME_NAME)
             .await
             .context("Failed to create volume for postgres")?;
@@ -248,9 +237,8 @@ impl ServiceManager for PostgresManager {
         let port = self.args.get_postgres_port(true).to_string();
         let exposed_ports = Some(hashmap! {POSTGRES_DEFAULT_PORT.to_string() => hashmap!{}});
         let host_config = Some(HostConfig {
-            // Bind the container to the network we created in the pre_run. This does
-            // not prevent the binary in the container from exposing itself to the host
-            // on 127.0.0.1. See more here: https://stackoverflow.com/a/77432636/3846032.
+            // 绑定到 pre_run 阶段创建的 network；这不影响容器通过 127.0.0.1 暴露到 host。
+            // 参考：https://stackoverflow.com/a/77432636/3846032。
             network_mode: Some(self.docker_network.clone()),
             port_bindings: Some(hashmap! {
                 POSTGRES_DEFAULT_PORT.to_string() => Some(vec![PortBinding {
@@ -258,8 +246,7 @@ impl ServiceManager for PostgresManager {
                     host_port: Some(port),
                 }]),
             }),
-            // Mount the volume in to the container. We use a volume because they are
-            // more performant and easier to manage via the Docker API.
+            // 将 Docker volume 挂载进容器；volume 性能更好，也更易通过 Docker API 管理。
             binds: Some(vec![format!(
                 "{}:{}",
                 POSTGRES_VOLUME_NAME, DATA_PATH_IN_CONTAINER,
@@ -269,32 +256,26 @@ impl ServiceManager for PostgresManager {
 
         let config = Config {
             image: Some(POSTGRES_IMAGE.to_string()),
-            // We set this to false so the container keeps running after the CLI
-            // shuts down by default. We manually kill the container if applicable,
-            // for example if the user set --force-restart.
+            // 设为 false，避免 CLI 退出时容器因 tty 自动退出；需要时由 shutdown step 手动停止。
             tty: Some(false),
             exposed_ports,
             host_config,
             env: Some(vec![
-                // We run postgres without any auth + no password.
+                // localnet Postgres 使用 trust 模式，不要求密码。
                 "POSTGRES_HOST_AUTH_METHOD=trust".to_string(),
                 format!("POSTGRES_USER={}", self.args.postgres_user),
                 format!("POSTGRES_DB={}", self.args.postgres_database),
-                // This tells where postgres to store the DB data on disk. This is the
-                // directory inside the container that is mounted from the host system.
+                // 指定 Postgres 数据目录；该目录位于挂载的 Docker volume 内。
                 format!("PGDATA={}", DATA_PATH_IN_CONTAINER),
             ]),
             cmd: Some(
                 vec![
                     "postgres",
                     "-c",
-                    // The default is 100 as of Postgres 14.11. Given the localnet
-                    // can be composed of many different processors all with their own
-                    // connection pools, 100 is insufficient.
+                    // Postgres 14.11 默认值为 100；localnet 多个 processor 各有连接池，100 不够。
                     "max_connections=200",
                     "-c",
-                    // The default is 128MB as of Postgres 14.11. We 2x that value to
-                    // match the fact that we 2x'd max_connections.
+                    // Postgres 14.11 默认值为 128MB；这里随 max_connections 一起翻倍。
                     "shared_buffers=256MB",
                 ]
                 .into_iter()
@@ -321,7 +302,7 @@ impl ServiceManager for PostgresManager {
 
         info!("Started postgres container {}", id);
 
-        // Wait for the container to stop (which it shouldn't).
+        // 等待容器停止；正常情况下它不应停止。
         let wait = docker
             .wait_container(
                 &id,
@@ -342,9 +323,7 @@ impl ServiceManager for PostgresManager {
         if self.args.use_host_postgres {
             vec![]
         } else {
-            // Stop the container. Note, stopping and even deleting the container is
-            // fine because we store the data in a directory mounted in from the host
-            // system, so it will persist.
+            // shutdown 只停止容器；数据在 Docker volume 中，后续 localnet 启动仍可复用。
             vec![Box::new(StopContainerShutdownStep::new(
                 POSTGRES_CONTAINER_NAME,
             ))]

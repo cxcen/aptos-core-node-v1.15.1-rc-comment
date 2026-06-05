@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 pub const CONTAINER_NETWORK_NAME: &str = "aptos-local-testnet-network";
 
-/// Delete a container. If the container doesn't exist, that's fine, just move on.
+/// 删除容器；容器不存在时只记录并继续。
 pub async fn delete_container(container_name: &str) -> Result<()> {
     info!(
         "Removing container with name {} (if it exists)",
@@ -32,7 +32,7 @@ pub async fn delete_container(container_name: &str) -> Result<()> {
         ..Default::default()
     });
 
-    // Ignore any error, it'll be because the container doesn't exist.
+    // 删除失败通常表示容器不存在；这里不把它视为致命错误。
     let result = docker.remove_container(container_name, options).await;
 
     match result {
@@ -46,7 +46,7 @@ pub async fn delete_container(container_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Stop a container. If the container doesn't exist, that's fine, just move on.
+/// 停止容器；容器不存在时只记录并继续。
 pub async fn stop_container(container_name: &str) -> Result<()> {
     info!(
         "Stopping container with name {} (if it exists)",
@@ -56,11 +56,11 @@ pub async fn stop_container(container_name: &str) -> Result<()> {
     let docker = get_docker().await?;
 
     let options = Some(StopContainerOptions {
-        // Timeout in seconds before we kill the container.
+        // 强制 kill 前等待的秒数。
         t: 1,
     });
 
-    // Ignore any error, it'll be because the container doesn't exist.
+    // 停止失败通常表示容器不存在；这里不把它视为致命错误。
     let result = docker.stop_container(container_name, options).await;
 
     match result {
@@ -84,8 +84,7 @@ pub async fn pull_docker_image(image_name: &str) -> Result<()> {
         ..Default::default()
     });
 
-    // Check if the image is there. If it is, exit early, the user can update any
-    // images we've already pulled manually if they want.
+    // 本地已有镜像时直接返回；用户如需更新，可自行手动 pull。
     if docker.inspect_image(image_name).await.is_ok() {
         info!(
             "Image {} found locally, not attempting to pull it",
@@ -94,13 +93,13 @@ pub async fn pull_docker_image(image_name: &str) -> Result<()> {
         return Ok(());
     }
 
-    // The image is not present, let the user know we'll pull it.
+    // 本地没有镜像时提示用户即将拉取。
     eprintln!("Image {} not found, pulling it now...", image_name);
 
     // The docker pull CLI command is just sugar around this API.
     docker
         .create_image(options, None, None)
-        // Just wait for the whole stream, we don't need to do other things in parallel.
+        // 等完整 pull stream 结束；这里不需要并行做其它工作。
         .try_collect::<Vec<_>>()
         .await
         .with_context(|| format!("Failed to pull image {}", image_name))?;
@@ -110,12 +109,11 @@ pub async fn pull_docker_image(image_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Create a network. If the network already exists, that's fine, just move on.
-/// Check if a Docker network exists.
+/// 检查 Docker network 是否存在。
 pub async fn network_exists(network_name: &str) -> Result<bool> {
     let docker = get_docker().await?;
 
-    // Try to inspect the network. If it exists, this will succeed.
+    // inspect 成功表示 network 存在；404 表示不存在。
     match docker.inspect_network::<&str>(network_name, None).await {
         Ok(_) => Ok(true),
         Err(BollardError::DockerResponseServerError {
@@ -125,6 +123,7 @@ pub async fn network_exists(network_name: &str) -> Result<bool> {
     }
 }
 
+/// 创建 Docker network；已存在时视为成功。
 pub async fn create_network(network_name: &str) -> Result<()> {
     let docker = get_docker().await?;
 
@@ -180,8 +179,7 @@ pub async fn delete_volume(volume_name: &str) -> Result<()> {
 
     let config = RemoveVolumeOptions { force: true };
 
-    // Delete the volume. This returns Ok even if the volume didn't exist, unlike the
-    // other "remove_x" endpoints, so we just use ? here.
+    // 与其它 remove_x endpoint 不同，volume 不存在时该 API 也返回 Ok，因此可直接用 ?。
     docker
         .remove_volume(volume_name, Some(config))
         .await
@@ -195,16 +193,15 @@ pub async fn delete_volume(volume_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// This function creates a directory called `dir_name` under `test_dir` and writes a
-/// file called README.md that tells the user where to go to see logs. We do this since
-/// having the user use `docker logs` is the preferred approach, rather than writing
-/// logs to files (which is complex and can slow down the container).
+/// 在 `test_dir` 下创建 `dir_name` 目录，并写入 README.md 告诉用户如何查看容器日志。
+///
+/// localnet 优先让用户使用 `docker logs`，而不是把容器日志写入文件；后者更复杂且可能拖慢容器。
 pub fn setup_docker_logging(test_dir: &Path, dir_name: &str, container_name: &str) -> Result<()> {
-    // Create dir.
+    // 创建日志提示目录。
     let log_dir = test_dir.join(dir_name);
     create_dir_all(log_dir.as_path()).context(format!("Failed to create {}", log_dir.display()))?;
 
-    // Write README.
+    // 写入查看 Docker 日志的说明。
     let data = format!(
         "To see logs for {} run the following command:\n\ndocker logs {}\n",
         dir_name, container_name
@@ -214,10 +211,9 @@ pub fn setup_docker_logging(test_dir: &Path, dir_name: &str, container_name: &st
     Ok(())
 }
 
-/// This shutdown step stops a container with the given name. If no container is found
-/// we continue without error. We choose to stop the container on shutdown rather than
-/// totally delete it so the user can check the logs if it was an unexpected shutdown.
-/// When the localnet is started again, any leftover container will be deleted.
+/// shutdown 时停止指定容器；容器不存在时继续执行。
+///
+/// 这里选择 stop 而不是 delete，是为了异常退出后用户仍可查看日志；localnet 下次启动时会清理残留容器。
 #[derive(Clone, Debug)]
 pub struct StopContainerShutdownStep {
     container_name: &'static str,

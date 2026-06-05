@@ -1,18 +1,18 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Fast Fourier Transform (FFT) utilities over the BLS12-381 scalar field.
+//! BLS12-381 标量域上的 Fast Fourier Transform (FFT) 工具。
 
 use crate::blstrs::evaluation_domain::EvaluationDomain;
 use blstrs::{G1Projective, G2Projective, Scalar};
 use ff::Field;
 use std::ops::{AddAssign, MulAssign, SubAssign};
 
-/// Computes a Discrete Fourier Transform (DFT), a.k.a., an FFT, on the polynomial $f(X)$ in `poly`,
-/// returning all the $N$ evaluations at the roots of unity: $f(\omega^0), f(\omega^1), \ldots, f(\omega^{N-1})$
-/// where `dom.log_N` is $\log_2{N}$ and `dom.omega` is $\omega$.
+/// 对 `poly` 中的多项式 $f(X)$ 计算 Discrete Fourier Transform (DFT)，也就是 FFT，
+/// 返回单位根处的全部 $N$ 个 evaluation：$f(\omega^0), f(\omega^1), \ldots, f(\omega^{N-1})$，
+/// 其中 `dom.log_N` 是 $\log_2{N}$，`dom.omega` 是 $\omega$。
 pub fn fft_assign(poly: &mut Vec<Scalar>, dom: &EvaluationDomain) {
-    // Pad with zeros, if necessary
+    // 如有必要，用零填充。
     if poly.len() < dom.N {
         poly.resize(dom.N, Scalar::ZERO);
     }
@@ -20,7 +20,7 @@ pub fn fft_assign(poly: &mut Vec<Scalar>, dom: &EvaluationDomain) {
     serial_fft_assign(poly.as_mut_slice(), &dom.omega, dom.log_N as u32)
 }
 
-/// Computes the forward Fast Fourier Transform (FFT) of a polynomial.
+/// 计算多项式的正向 Fast Fourier Transform (FFT)。
 pub fn fft(poly: &[Scalar], dom: &EvaluationDomain) -> Vec<Scalar> {
     let mut evals = Vec::with_capacity(dom.N);
     evals.resize(poly.len(), Scalar::ZERO);
@@ -31,7 +31,7 @@ pub fn fft(poly: &[Scalar], dom: &EvaluationDomain) -> Vec<Scalar> {
     evals
 }
 
-/// Computes the inverse of `fft_assign`.
+/// 计算 `fft_assign` 的逆变换。
 pub fn ifft_assign(poly: &mut Vec<Scalar>, dom: &EvaluationDomain) {
     serial_fft_assign(poly.as_mut_slice(), &dom.omega_inverse, dom.log_N as u32);
 
@@ -40,7 +40,7 @@ pub fn ifft_assign(poly: &mut Vec<Scalar>, dom: &EvaluationDomain) {
     }
 }
 
-/// TODO: dedup with macro or something
+/// TODO: 用宏或其他方式去重。
 pub fn ifft_assign_g1(poly: &mut Vec<G1Projective>, dom: &EvaluationDomain) {
     serial_fft_assign_g1(poly.as_mut_slice(), &dom.omega_inverse, dom.log_N as u32);
 
@@ -49,7 +49,7 @@ pub fn ifft_assign_g1(poly: &mut Vec<G1Projective>, dom: &EvaluationDomain) {
     }
 }
 
-/// TODO: dedup with macro or something
+/// TODO: 用宏或其他方式去重。
 pub fn ifft_assign_g2(poly: &mut Vec<G2Projective>, dom: &EvaluationDomain) {
     serial_fft_assign_g2(poly.as_mut_slice(), &dom.omega_inverse, dom.log_N as u32);
 
@@ -58,7 +58,7 @@ pub fn ifft_assign_g2(poly: &mut Vec<G2Projective>, dom: &EvaluationDomain) {
     }
 }
 
-/// `bellman`'s FFT code adapted to `blstrs::Scalar`.
+/// 适配到 `blstrs::Scalar` 的 `bellman` FFT 代码。
 fn serial_fft_assign(a: &mut [Scalar], omega: &Scalar, log_n: u32) {
     fn bitreverse(mut n: u32, l: u32) -> u32 {
         let mut r = 0;
@@ -81,8 +81,8 @@ fn serial_fft_assign(a: &mut [Scalar], omega: &Scalar, log_n: u32) {
 
     let mut m = 1;
     for _ in 0..log_n {
-        // TODO(Performance): Could have these precomputed via BatchEvaluationDomain, but need to
-        //  update all upstream calls to pass in the `BatchEvaluationDomain`.
+        // TODO(Performance): 可以通过 BatchEvaluationDomain 预计算这些值，但需要更新所有上游调用，
+        // 让它们传入 `BatchEvaluationDomain`。
         let w_m = omega.pow_vartime([u64::from(n / (2 * m))]);
 
         let mut k = 0;
@@ -105,7 +105,7 @@ fn serial_fft_assign(a: &mut [Scalar], omega: &Scalar, log_n: u32) {
     }
 }
 
-/// TODO: dedup with macro or something
+/// TODO: 用宏或其他方式去重。
 pub fn serial_fft_assign_g1(a: &mut [G1Projective], omega: &Scalar, log_n: u32) {
     fn bitreverse(mut n: u32, l: u32) -> u32 {
         let mut r = 0;
@@ -128,8 +128,8 @@ pub fn serial_fft_assign_g1(a: &mut [G1Projective], omega: &Scalar, log_n: u32) 
 
     let mut m = 1;
     for _ in 0..log_n {
-        // TODO(Performance): Could have these precomputed via BatchEvaluationDomain, but need to
-        //  update all upstream calls to pass in the `BatchEvaluationDomain`.
+        // TODO(Performance): 可以通过 BatchEvaluationDomain 预计算这些值，但需要更新所有上游调用，
+        // 让它们传入 `BatchEvaluationDomain`。
         let w_m = omega.pow_vartime([u64::from(n / (2 * m))]);
 
         let mut k = 0;
@@ -152,7 +152,7 @@ pub fn serial_fft_assign_g1(a: &mut [G1Projective], omega: &Scalar, log_n: u32) 
     }
 }
 
-/// TODO: dedup with macro or something
+/// TODO: 用宏或其他方式去重。
 pub fn serial_fft_assign_g2(a: &mut [G2Projective], omega: &Scalar, log_n: u32) {
     fn bitreverse(mut n: u32, l: u32) -> u32 {
         let mut r = 0;
@@ -175,8 +175,8 @@ pub fn serial_fft_assign_g2(a: &mut [G2Projective], omega: &Scalar, log_n: u32) 
 
     let mut m = 1;
     for _ in 0..log_n {
-        // TODO(Performance): Could have these precomputed via BatchEvaluationDomain, but need to
-        //  update all upstream calls to pass in the `BatchEvaluationDomain`.
+        // TODO(Performance): 可以通过 BatchEvaluationDomain 预计算这些值，但需要更新所有上游调用，
+        // 让它们传入 `BatchEvaluationDomain`。
         let w_m = omega.pow_vartime([u64::from(n / (2 * m))]);
 
         let mut k = 0;

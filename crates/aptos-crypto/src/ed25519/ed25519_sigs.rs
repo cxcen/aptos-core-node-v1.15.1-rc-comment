@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file implements traits for Ed25519 signatures.
+//! 本文件为 Ed25519 signatures 实现相关 trait。
 
 use crate::{
     ed25519::{Ed25519PrivateKey, Ed25519PublicKey, ED25519_SIGNATURE_LENGTH, L},
@@ -14,7 +14,7 @@ use core::convert::TryFrom;
 use serde::Serialize;
 use std::{cmp::Ordering, fmt};
 
-/// An Ed25519 signature
+/// Ed25519 signature。
 #[derive(DeserializeKey, Clone, SerializeKey)]
 pub struct Ed25519Signature(pub(crate) ed25519_dalek::Signature);
 
@@ -28,16 +28,15 @@ impl<'a> arbitrary::Arbitrary<'a> for Ed25519Signature {
 }
 
 impl Ed25519Signature {
-    /// The length of the Ed25519Signature
+    /// Ed25519Signature 的长度。
     pub const LENGTH: usize = ED25519_SIGNATURE_LENGTH;
 
-    /// Serialize an Ed25519Signature.
+    /// 序列化 Ed25519Signature。
     pub fn to_bytes(&self) -> [u8; ED25519_SIGNATURE_LENGTH] {
         self.0.to_bytes()
     }
 
-    /// Deserialize an Ed25519Signature without any validation checks (malleability)
-    /// apart from expected signature size.
+    /// 反序列化 Ed25519Signature。除预期 signature size 外，不执行 malleability 验证检查。
     pub(crate) fn from_bytes_unchecked(
         bytes: &[u8],
     ) -> std::result::Result<Ed25519Signature, CryptoMaterialError> {
@@ -47,29 +46,26 @@ impl Ed25519Signature {
         }
     }
 
-    /// return an all-zero signature (for test only)
+    /// 返回全零 signature（仅用于测试）。
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn dummy_signature() -> Self {
         Self::from_bytes_unchecked(&[0u8; Self::LENGTH]).unwrap()
     }
 
-    /// Check for correct size and third-party based signature malleability issues.
-    /// This method is required to ensure that given a valid signature for some message under some
-    /// key, an attacker cannot produce another valid signature for the same message and key.
+    /// 检查大小是否正确，并检查第三方造成的 signature malleability 问题。
+    /// 该方法用于确保：给定某个 key 下某条消息的有效 signature，攻击者不能为同一消息和 key
+    /// 产生另一个同样有效的 signature。
     ///
-    /// According to [RFC8032](https://tools.ietf.org/html/rfc8032), signatures comprise elements
-    /// {R, S} and we should enforce that S is of canonical form (smaller than L, where L is the
-    /// order of edwards25519 curve group) to prevent signature malleability. Without this check,
-    /// one could add a multiple of L into S and still pass signature verification, resulting in
-    /// a distinct yet valid signature.
+    /// 根据 [RFC8032](https://tools.ietf.org/html/rfc8032)，signature 由元素 {R, S} 组成。
+    /// 为防止 signature malleability，必须强制 S 为 canonical form（小于 L，其中 L 是
+    /// edwards25519 curve group 的阶）。如果没有该检查，攻击者可以向 S 加上 L 的倍数，
+    /// 仍然通过 signature verification，从而得到不同但有效的 signature。
     ///
-    /// This method does not check the R component of the signature, because R is hashed during
-    /// signing and verification to compute h = H(ENC(R) || ENC(A) || M), which means that a
-    /// third-party cannot modify R without being detected.
+    /// 该方法不检查 signature 的 R 分量，因为签名和验证过程中会 hash R 来计算
+    /// h = H(ENC(R) || ENC(A) || M)，这意味着第三方无法在不被检测到的情况下修改 R。
     ///
-    /// Note: It's true that malicious signers can already produce varying signatures by
-    /// choosing a different nonce, so this method protects against malleability attacks performed
-    /// by a non-signer.
+    /// 注意：恶意签名者确实可以通过选择不同 nonce 产生不同 signature。因此该方法防御的是
+    /// 非签名者实施的 malleability attack。
     pub fn check_s_malleability(bytes: &[u8]) -> std::result::Result<(), CryptoMaterialError> {
         if bytes.len() != ED25519_SIGNATURE_LENGTH {
             return Err(CryptoMaterialError::WrongLengthError);
@@ -80,7 +76,7 @@ impl Ed25519Signature {
         Ok(())
     }
 
-    /// Check if S < L to capture invalid signatures.
+    /// 检查 S < L，以捕获无效 signature。
     fn check_s_lt_l(s: &[u8]) -> bool {
         for i in (0..32).rev() {
             match s[i].cmp(&L[i]) {
@@ -89,7 +85,7 @@ impl Ed25519Signature {
                 _ => {},
             }
         }
-        // As this stage S == L which implies a non canonical S.
+        // 到达这里时 S == L，意味着 S 不是 canonical。
         false
     }
 }
@@ -102,14 +98,16 @@ impl Signature for Ed25519Signature {
     type SigningKeyMaterial = Ed25519PrivateKey;
     type VerifyingKeyMaterial = Ed25519PublicKey;
 
-    /// Verifies that the provided signature is valid for the provided message, going beyond the
-    /// [RFC8032](https://tools.ietf.org/html/rfc8032) specification, checking both scalar
-    /// malleability and point malleability (see documentation [here](https://docs.rs/ed25519-dalek/latest/ed25519_dalek/struct.PublicKey.html#on-the-multiple-sources-of-malleability-in-ed25519-signatures)).
+    /// 验证给定 signature 对给定 message 有效，并在
+    /// [RFC8032](https://tools.ietf.org/html/rfc8032) 规范之外额外检查 scalar
+    /// malleability 与 point malleability（见
+    /// [文档](https://docs.rs/ed25519-dalek/latest/ed25519_dalek/struct.PublicKey.html#on-the-multiple-sources-of-malleability-in-ed25519-signatures)）。
     ///
-    /// This _strict_ verification performs steps 1,2 and 3 from Section 5.1.7 in RFC8032, and an
-    /// additional scalar malleability check (via [Ed25519Signature::check_s_malleability][Ed25519Signature::check_s_malleability]).
+    /// 此 _strict_ verification 执行 RFC8032 第 5.1.7 节的步骤 1、2、3，并通过
+    /// [Ed25519Signature::check_s_malleability][Ed25519Signature::check_s_malleability]
+    /// 额外执行 scalar malleability check。
     ///
-    /// This function will ensure both the signature and the `public_key` are not in a small subgroup.
+    /// 此函数会确保 signature 和 `public_key` 都不在 small subgroup 中。
     fn verify<T: CryptoHash + Serialize>(
         &self,
         message: &T,
@@ -118,20 +116,18 @@ impl Signature for Ed25519Signature {
         Self::verify_arbitrary_msg(self, &signing_message(message)?, public_key)
     }
 
-    /// Checks that `self` is valid for an arbitrary &[u8] `message` using `public_key`.
-    /// Outside of this crate, this particular function should only be used for native signature
-    /// verification in Move.
+    /// 使用 `public_key` 检查 `self` 对任意 &[u8] `message` 是否有效。
+    /// 在本 crate 外部，该函数只应用于 Move 中的 native signature verification。
     ///
-    /// This function will check both the signature and `public_key` for small subgroup attacks.
+    /// 此函数会同时检查 signature 与 `public_key` 是否存在 small subgroup attack 风险。
     fn verify_arbitrary_msg(&self, message: &[u8], public_key: &Ed25519PublicKey) -> Result<()> {
-        // NOTE: ed25519::PublicKey::verify_strict already checks that the s-component of the signature
-        // is not mauled, but does so via an optimistic path which fails into a slower path. By doing
-        // our own (much faster) checking here, we can ensure dalek's optimistic path always succeeds
-        // and the slow path is never triggered.
+        // NOTE: ed25519::PublicKey::verify_strict 已经检查 signature 的 s-component
+        // 未被篡改，但它会先走 optimistic path，失败后进入较慢路径。这里先执行自己的
+        // 更快检查，可确保 dalek 的 optimistic path 始终成功，避免触发慢路径。
         Ed25519Signature::check_s_malleability(&self.to_bytes())?;
 
-        // NOTE: ed25519::PublicKey::verify_strict checks that the signature's R-component and
-        // the public key are *not* in a small subgroup.
+        // NOTE: ed25519::PublicKey::verify_strict 会检查 signature 的 R-component
+        // 和 public key 均不在 small subgroup 中。
         public_key
             .0
             .verify_strict(message, &self.0)
@@ -169,15 +165,15 @@ impl TryFrom<&[u8]> for Ed25519Signature {
     type Error = CryptoMaterialError;
 
     fn try_from(bytes: &[u8]) -> std::result::Result<Ed25519Signature, CryptoMaterialError> {
-        // We leave this check here to detect mauled signatures earlier, since it does not hurt
-        // performance much. (This check is performed again in Ed25519Signature::verify_arbitrary_msg
-        // and in ed25519-dalek's verify_strict API.)
+        // 保留此处检查，以便更早发现被篡改的 signature，且性能影响很小。
+        // 该检查也会在 Ed25519Signature::verify_arbitrary_msg 和 ed25519-dalek 的
+        // verify_strict API 中再次执行。
         Ed25519Signature::check_s_malleability(bytes)?;
         Ed25519Signature::from_bytes_unchecked(bytes)
     }
 }
 
-// Those are required by the implementation of hash above
+// 上面的 hash 实现需要这些实现。
 impl PartialEq for Ed25519Signature {
     fn eq(&self, other: &Ed25519Signature) -> bool {
         self.to_bytes()[..] == other.to_bytes()[..]

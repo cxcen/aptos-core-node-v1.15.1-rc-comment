@@ -44,17 +44,16 @@ impl FromStr for ListQuery {
     }
 }
 
-/// List resources, modules, or balance owned by an address
+/// 列出某个地址拥有的 resources、modules 或 balance。
 ///
-/// This allows you to list the current resources at the time of query.  This can change due to
-/// any transactions that have occurred after the request.
+/// 该命令通过 REST 读取查询时刻的链上状态；请求返回后发生的交易可能立即改变这些结果。
 #[derive(Debug, Parser)]
 pub struct ListAccount {
-    /// Address of the account you want to list resources/modules/balance for
+    /// 要列出 resources/modules/balance 的账号地址。
     #[clap(long, value_parser = crate::common::types::load_account_arg)]
     pub(crate) account: Option<AccountAddress>,
 
-    /// Type of items to list: [balance, resources, modules]
+    /// 要列出的项目类型：[balance, resources, modules]。
     #[clap(long, value_enum, ignore_case = true, default_value_t = ListQuery::Resources)]
     pub(crate) query: ListQuery,
 

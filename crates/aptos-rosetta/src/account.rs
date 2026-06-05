@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Rosetta Account API
+//! Rosetta Account API。
 //!
 //! See: [Account API Spec](https://docs.cloud.coinbase.com/rosetta/docs/models#accountbalanceresponse)
 //!
@@ -31,7 +31,7 @@ use serde::de::DeserializeOwned;
 use std::{collections::HashSet, str::FromStr};
 use warp::Filter;
 
-/// Account routes e.g. balance
+/// Account 相关路由，例如 `/account/balance`。
 pub fn routes(
     server_context: RosettaContext,
 ) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
@@ -43,7 +43,7 @@ pub fn routes(
     )
 }
 
-/// Account balance command
+/// `/account/balance` 命令，返回 Rosetta 账户余额表示。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/AccountApi.html#accountbalance)
 async fn account_balance(
@@ -62,19 +62,19 @@ async fn account_balance(
 
     check_network(network_identifier, &server_context)?;
 
-    // Retrieve the block index to read
+    // 根据请求解析要读取的 block height。
     let block_height =
         get_block_index_from_request(&server_context, request.block_identifier.clone()).await?;
 
-    // Version to grab is the last entry in the block (balance is at end of block)
-    // NOTE: In Rosetta, we always do balances by block here rather than ledger version.
+    // 余额读取使用该 block 的最后一个 version，因为余额语义是 block 结束时的状态。
+    // 注意：这里按 Rosetta block 读取余额，而不是直接按 ledger version 入参。
     let block_info = server_context
         .block_cache()?
         .get_block_info_by_height(block_height, server_context.chain_id)
         .await?;
     let balance_version = block_info.last_version;
 
-    // Retrieve all metadata we want to provide as an on-demand lookup
+    // 读取余额和账户 metadata，作为 Rosetta 响应的外部表示。
     let (sequence_number, operators, balances, lockup_expiration) = get_balances(
         &server_context,
         request.account_identifier,
@@ -94,7 +94,8 @@ async fn account_balance(
     })
 }
 
-/// Retrieve the balances for an account
+/// 按 Rosetta AccountIdentifier 读取账户余额；sub-account 用于 stake/delegation
+/// 余额视图，不等同于 Aptos 基础账户地址。
 #[allow(clippy::manual_retain)]
 async fn get_balances(
     server_context: &RosettaContext,
@@ -110,25 +111,24 @@ async fn get_balances(
     let mut lockup_expiration: u64 = 0;
     let mut maybe_operators = None;
 
-    // Handle the things that must always happen
+    // 先处理所有账户类型都需要读取的信息。
 
-    // Retrieve the sequence number
+    // 读取账户 sequence number。
     let sequence_number = get_sequence_number(&rest_client, owner_address, version).await?;
 
-    // Filter currencies to lookup
+    // 计算需要查询的 currency 集合。
     let currencies_to_lookup = if let Some(currencies) = maybe_filter_currencies {
         currencies.into_iter().collect()
     } else {
         server_context.currencies.clone()
     };
 
-    // Regular account, FA and Coin
+    // 普通账户路径：读取 coin 与 FA 余额。
     if account.is_base_account() {
         balances =
             get_base_balances(&rest_client, owner_address, version, currencies_to_lookup).await?;
     } else if pool_address.is_some() {
-        // Lookup the delegation pool, if it's provided in the account information
-        // Filter appropriately, must have native coin
+        // AccountIdentifier 带 pool 地址时读取 delegation pool；该路径只支持 native coin。
         if currencies_to_lookup.contains(&native_coin()) {
             (balances, lockup_expiration) = get_delegation_info(
                 &rest_client,
@@ -140,11 +140,8 @@ async fn get_balances(
             .await?;
         }
     } else {
-        // Retrieve staking information (if it applies)
-        // Only non-pool addresses, and non base accounts
-        //
-        // These are special cases around querying the stake amounts
-        // Filter appropriately, must have native coin
+        // 非基础账户且没有 pool 地址时，尝试读取 staking 相关子账户余额；
+        // 这些都是 Rosetta sub_account 视图，只在 native coin 过滤下有意义。
         if currencies_to_lookup.contains(&native_coin()) {
             (balances, lockup_expiration, maybe_operators) =
                 get_staking_info(&rest_client, &account, owner_address, version).await?;
@@ -164,7 +161,7 @@ async fn get_sequence_number(
     owner_address: AccountAddress,
     version: u64,
 ) -> ApiResult<u64> {
-    // Retrieve sequence number
+    // 读取 sequence number。
     let sequence_number = match rest_client
         .get_account_resource_at_version_bcs(owner_address, "0x1::account::Account", version)
         .await
@@ -189,11 +186,11 @@ async fn get_sequence_number(
                 },
             ..
         })) => {
-            // If the account or resource doesn't exist, set the sequence number to 0
+            // 账户或资源不存在时，Rosetta 响应中 sequence number 视为 0。
             0
         },
         _ => {
-            // Any other error we can't retrieve the sequence number
+            // 其他错误表示无法可靠读取 sequence number。
             return Err(ApiError::InternalError(Some(
                 "Failed to retrieve account sequence number".to_string(),
             )));
@@ -222,7 +219,7 @@ async fn get_staking_info(
         let store: Store = response.into_inner();
         maybe_operators = Some(vec![]);
         for (operator, contract) in store.staking_contracts {
-            // Keep track of operators
+            // 记录该 owner 关联的 operator 列表，作为响应 metadata。
             maybe_operators.as_mut().unwrap().push(operator);
             match get_stake_balances(rest_client, account, contract.pool_address, version).await {
                 Ok(Some(balance_result)) => {
@@ -230,7 +227,7 @@ async fn get_staking_info(
                         has_staking = true;
                         total_balance += u64::from_str(&balance.value).unwrap_or_default();
                     }
-                    // TODO: This seems like it only works if there's only one staking contract (hopefully it stays that way)
+                    // TODO: 这里看起来只适用于单个 staking contract 的情况。
                     lockup_expiration = balance_result.lockup_expiration;
                 },
                 result => {

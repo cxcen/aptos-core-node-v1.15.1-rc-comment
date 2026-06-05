@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Polynomial utilities and threshold secret sharing for BLSTRS-based cryptography.
+//! 基于 BLSTRS 的密码学所用多项式工具和 threshold secret sharing。
 
 use crate::{
     blstrs::{
@@ -18,13 +18,13 @@ use ff::Field as FieldOld;
 use more_asserts::debug_assert_le;
 use std::ops::{AddAssign, Mul, MulAssign, SubAssign};
 
-/// Checks whether a given `usize` is a power of two.
+/// 检查给定 `usize` 是否为 2 的幂。
 #[inline]
 pub fn is_power_of_two(n: usize) -> bool {
     n != 0 && (n & (n - 1) == 0)
 }
 
-/// Computes the derivative of a polynomial given its coefficients.
+/// 根据系数计算多项式的导数。
 pub fn differentiate<F: Field>(coeffs: &[F]) -> Vec<F> {
     let degree = coeffs.len().saturating_sub(1);
     let mut result = Vec::with_capacity(degree);
@@ -36,7 +36,7 @@ pub fn differentiate<F: Field>(coeffs: &[F]) -> Vec<F> {
     result
 }
 
-/// Computes the derivative of a polynomial in-place, modifying the input vector.
+/// 原地计算多项式导数，并修改输入向量。
 pub fn differentiate_in_place<F: Field>(coeffs: &mut Vec<F>) {
     let degree = coeffs.len() - 1;
     for i in 0..degree {
@@ -46,32 +46,32 @@ pub fn differentiate_in_place<F: Field>(coeffs: &mut Vec<F>) {
     coeffs.truncate(degree);
 }
 
-/// Computes a batch of quotient evaluations of the form `(f_i - y) / (x_i - x)`
-/// for slices of field elements `f_vals` and `x_vals`.
+/// 对 field element 切片 `f_vals` 和 `x_vals` 批量计算 `(f_i - y) / (x_i - x)`
+/// 形式的 quotient evaluation。
 ///
-/// Useful to compute the scalars needed to interpolate a KZG proof (i.e., a quotient commitment) for $f(\gamma) = y$ as
+/// 这有助于计算为 $f(\gamma) = y$ 插值 KZG proof（即 quotient commitment）所需的标量：
 ///    $\pi = sum_i ( f(\omega^i) - f(\gamma) ) / (\omega^i - \gamma) ) * L_i$
-/// Here, $y_i = f(\omega^i), x_i$ = \omega^i, y=f(\gamma) and $x=\gamma$.
+/// 这里 $y_i = f(\omega^i), x_i$ = \omega^i, y=f(\gamma)，且 $x=\gamma$。
 ///
-/// # Arguments
-/// * `f_vals` - Slice of field elements representing `f_i`.
-/// * `x_vals` - Slice of field elements representing `x_i`. Must have the same length as `f_vals`.
-/// * `x` - The field element `x` appearing in each denominator `(x_i - x)`.
-/// * `y` - The field element `y` subtracted from each `f_i` in the numerator.
+/// # 参数
+/// * `f_vals` - 表示 `f_i` 的 field element 切片。
+/// * `x_vals` - 表示 `x_i` 的 field element 切片。长度必须与 `f_vals` 相同。
+/// * `x` - 出现在每个分母 `(x_i - x)` 中的 field element `x`。
+/// * `y` - 在每个分子中从 `f_i` 减去的 field element `y`。
 ///
-/// # Returns
-/// A `Vec<F>` containing the evaluations of `(f_i - y) / (x_i - x)` for each index `i`.
-/// Or will panic if one of the `x_i` equals `x`.
+/// # 返回
+/// 包含每个索引 `i` 对应 `(f_i - y) / (x_i - x)` evaluation 的 `Vec<F>`。
+/// 如果某个 `x_i` 等于 `x`，则会 panic。
 pub fn quotient_evaluations_batch<F: Field>(f_vals: &[F], x_vals: &[F], x: F, y: F) -> Vec<F> {
     assert_eq!(f_vals.len(), x_vals.len());
 
-    // Step 1: compute denominators x_i - x
+    // Step 1: 计算分母 x_i - x。
     let mut denoms: Vec<F> = x_vals.iter().map(|&xi| xi - x).collect();
 
-    // Step 2: batch inversion in place
+    // Step 2: 原地批量求逆。
     ark_ff::batch_inversion(&mut denoms);
 
-    // Step 3: multiply numerators by inverses
+    // Step 3: 将分子乘以逆元。
     f_vals
         .iter()
         .zip(denoms.iter())
@@ -79,19 +79,19 @@ pub fn quotient_evaluations_batch<F: Field>(f_vals: &[F], x_vals: &[F], x: F, y:
         .collect()
 }
 
-/// Evaluate a polynomial given in Lagrange basis (i.e., given by its values at roots of unity)
-/// using the barycentric formula in a field `F`.
+/// 使用 field `F` 中的 barycentric formula，对以 Lagrange basis 给出的多项式求值
+///（即多项式由其在单位根处的值给出）。
 ///
 /// `evals[j] = f(roots_of_unity_in_eval_dom[j])`
 ///
-/// # Arguments
-/// * `evals` - evaluations of the polynomial at the roots of unity
-/// * `roots_of_unity_in_eval_dom` - the roots of unity
-/// * `x` - the point at which to evaluate the polynomial
-/// * `n_inv` - precomputed inverse of n, where n is the number roots of unity
+/// # 参数
+/// * `evals` - 多项式在单位根处的 evaluation。
+/// * `roots_of_unity_in_eval_dom` - 单位根。
+/// * `x` - 多项式求值点。
+/// * `n_inv` - 预计算的 n 的逆元，其中 n 是单位根数量。
 ///
-/// # Returns
-/// * `f(x)` in `F`
+/// # 返回
+/// * `F` 中的 `f(x)`。
 pub fn barycentric_eval<F: Field>(
     evals: &[F],
     roots_of_unity_in_eval_dom: &[F],
@@ -107,21 +107,21 @@ pub fn barycentric_eval<F: Field>(
     for (&omega_j, &val) in roots_of_unity_in_eval_dom.iter().zip(evals.iter()) {
         let denom = x - omega_j;
         if denom.is_zero() {
-            // x exactly matches a root, so we can return early
+            // x 正好等于某个根，因此可以提前返回。
             return val;
         }
         denoms.push(denom);
     }
 
-    // Compute prefactor: (x^n - 1) / n
+    // 计算 prefactor: (x^n - 1) / n。
     let mut z_pow_n = x.pow([n as u64]);
     z_pow_n -= F::one();
     let prefactor = z_pow_n * n_inv;
 
-    // Efficient batch inversion
-    ark_ff::batch_inversion(&mut denoms); // Using `batch_inversion_and_mul()` here instead shouldn't speed things up
+    // 高效批量求逆。
+    ark_ff::batch_inversion(&mut denoms); // 这里改用 `batch_inversion_and_mul()` 不应该带来提速。
 
-    // Compute sum_j (omega^j * f(omega^j) * (prefactor / (x - omega^j)))
+    // 计算 sum_j (omega^j * f(omega^j) * (prefactor / (x - omega^j)))。
     let mut sum = F::zero();
     for ((omega_j, &f_j), &inv_pref_denom_j) in roots_of_unity_in_eval_dom
         .iter()
@@ -134,7 +134,7 @@ pub fn barycentric_eval<F: Field>(
     sum
 }
 
-/// Returns $\[1, \tau, \tau^2, \tau^3, \ldots, \tau^{n-1}\]$.
+/// 返回 $\[1, \tau, \tau^2, \tau^3, \ldots, \tau^{n-1}\]$。
 pub fn get_powers_of_tau(tau: &Scalar, n: usize) -> Vec<Scalar> {
     if n == 0 {
         return vec![];
@@ -152,7 +152,7 @@ pub fn get_powers_of_tau(tau: &Scalar, n: usize) -> Vec<Scalar> {
     taus
 }
 
-/// Returns $\[\tau, \tau^2, \tau^3, \ldots, \tau^n\]$.
+/// 返回 $\[\tau, \tau^2, \tau^3, \ldots, \tau^n\]$。
 pub fn get_nonzero_powers_of_tau(tau: &Scalar, n: usize) -> Vec<Scalar> {
     let mut taus = Vec::with_capacity(n);
 
@@ -166,25 +166,25 @@ pub fn get_nonzero_powers_of_tau(tau: &Scalar, n: usize) -> Vec<Scalar> {
     taus
 }
 
-/// Returns the size of the evaluation domain needed to multiply these two polynomials via FFT.
+/// 返回通过 FFT 乘这两个多项式所需的 evaluation domain 大小。
 pub fn get_evaluation_dom_size_for_multiplication(f: &[Scalar], g: &[Scalar]) -> usize {
     //println!("get_eval_dom: |f| = {}, |g| = {}", f.len(), g.len());
     let f_deg = f.len() - 1;
     let g_deg = g.len() - 1;
 
-    // The degree $d$ of $f \cdot g$ will be $\deg{f} + \deg{g}$.
+    // $f \cdot g$ 的次数 $d$ 为 $\deg{f} + \deg{g}$。
     let fg_deg = f_deg + g_deg;
-    // But we need $d+1$ evaluations to interpolate a degree $d$ polynomial.
+    // 但插值一个次数为 $d$ 的多项式需要 $d+1$ 个 evaluation。
     fg_deg + 1
 }
 
-/// Returns an evaluation domain for an FFT of size the number of coefficients in the polynomial $f(X) \cdot g(X)$.
+/// 返回一个 evaluation domain，其 FFT 大小等于多项式 $f(X) \cdot g(X)$ 的系数数量。
 pub fn get_evaluation_dom_for_multiplication(f: &[Scalar], g: &[Scalar]) -> EvaluationDomain {
     let num_evals = get_evaluation_dom_size_for_multiplication(f, g);
     EvaluationDomain::new(num_evals).unwrap()
 }
 
-/// Returns $f(x)$ for a polynomial $f$ and a point $x$.
+/// 对多项式 $f$ 和点 $x$ 返回 $f(x)$。
 pub fn poly_eval(f: &Vec<Scalar>, x: &Scalar) -> Scalar {
     assert!(!f.is_empty());
 
@@ -200,7 +200,7 @@ pub fn poly_eval(f: &Vec<Scalar>, x: &Scalar) -> Scalar {
     eval
 }
 
-/// Lets $f(X) = f(X) + g(X)$. Stores the result in `f` so assumes $\deg(f) \ge \deg(g)$.
+/// 令 $f(X) = f(X) + g(X)$。结果保存在 `f` 中，因此假设 $\deg(f) \ge \deg(g)$。
 pub fn poly_add_assign(f: &mut Vec<Scalar>, g: &[Scalar]) {
     if g.len() > f.len() {
         f.resize(g.len(), Scalar::ZERO);
@@ -211,7 +211,7 @@ pub fn poly_add_assign(f: &mut Vec<Scalar>, g: &[Scalar]) {
     }
 }
 
-/// Lets $f(X) = f(X) - g(X)$. Stores the result in `f` so assumes $\deg(f) \ge \deg(g)$.
+/// 令 $f(X) = f(X) - g(X)$。结果保存在 `f` 中，因此假设 $\deg(f) \ge \deg(g)$。
 pub fn poly_sub_assign(f: &mut Vec<Scalar>, g: &[Scalar]) {
     if g.len() > f.len() {
         f.resize(g.len(), Scalar::ZERO);
@@ -221,7 +221,7 @@ pub fn poly_sub_assign(f: &mut Vec<Scalar>, g: &[Scalar]) {
     }
 }
 
-/// Returns $g(X) = a f(X)$.
+/// 返回 $g(X) = a f(X)$。
 pub fn poly_mul_scalar(f: &[Scalar], a: Scalar) -> Vec<Scalar> {
     let mut g = f.to_owned();
     for c in g.iter_mut() {
@@ -230,7 +230,7 @@ pub fn poly_mul_scalar(f: &[Scalar], a: Scalar) -> Vec<Scalar> {
     g
 }
 
-/// Divide `f(x)` by `x^n+c`. Polys are in coef repr, least significant coef first.
+/// 用 `x^n+c` 除 `f(x)`。多项式使用系数表示，最低次系数在前。
 pub fn poly_div_xnc(mut coefs: Vec<Scalar>, n: usize, c: Scalar) -> (Vec<Scalar>, Vec<Scalar>) {
     let max_degree = coefs.len() - 1 - n;
     let mut quotient = vec![Scalar::ZERO; max_degree + 1];
@@ -242,11 +242,11 @@ pub fn poly_div_xnc(mut coefs: Vec<Scalar>, n: usize, c: Scalar) -> (Vec<Scalar>
     (quotient, coefs)
 }
 
-/// Computes the product of $f$ and $g$, letting $f = f \cdot g$ and $g = FFT(g)$.
-/// Let $d = \deg(f) + \deg(g)$. Takes $O(d\log{d})$ time via three FFT.
+/// 计算 $f$ 和 $g$ 的乘积，令 $f = f \cdot g$ 且 $g = FFT(g)$。
+/// 令 $d = \deg(f) + \deg(g)$。通过三次 FFT 耗时 $O(d\log{d})$。
 ///
-/// Note: If you already have an `EvaluationDomain` for $n = \deg(f) + \deg(g) + 1$, use the faster
-/// `poly_mul_assign_fft_with_dom` which avoids recomputing the roots of unity and the other inverses.
+/// 注意：如果已有 $n = \deg(f) + \deg(g) + 1$ 对应的 `EvaluationDomain`，请使用更快的
+/// `poly_mul_assign_fft_with_dom`，以避免重新计算单位根和其他逆元。
 pub fn poly_mul_assign_fft(f: &mut Vec<Scalar>, g: &mut Vec<Scalar>) {
     debug_assert!(!f.is_empty());
     debug_assert!(!g.is_empty());
@@ -254,7 +254,7 @@ pub fn poly_mul_assign_fft(f: &mut Vec<Scalar>, g: &mut Vec<Scalar>) {
     poly_mul_assign_fft_with_dom(f, g, &get_evaluation_dom_for_multiplication(f, g))
 }
 
-/// Like `poly_mul_assign` but returns the result, instead of modifying the arguments.
+/// 类似 `poly_mul_assign`，但返回结果而不是修改参数。
 pub fn poly_mul_fft(f: &[Scalar], g: &[Scalar]) -> Vec<Scalar> {
     debug_assert!(!f.is_empty());
     debug_assert!(!g.is_empty());
@@ -271,8 +271,8 @@ pub fn poly_mul_fft(f: &[Scalar], g: &[Scalar]) -> Vec<Scalar> {
     f_copy
 }
 
-/// If the caller already has an `EvaluationDomain` for $n = \deg(f) + \deg(g) + 1$, this function
-/// will avoid some redundant field operations and be slightly faster than `poly_mul_assign_fft`.
+/// 如果调用方已有 $n = \deg(f) + \deg(g) + 1$ 对应的 `EvaluationDomain`，该函数会避免一些
+/// 冗余 field 运算，因此略快于 `poly_mul_assign_fft`。
 pub fn poly_mul_assign_fft_with_dom(
     f: &mut Vec<Scalar>,
     g: &mut Vec<Scalar>,
@@ -292,9 +292,9 @@ pub fn poly_mul_assign_fft_with_dom(
     f.truncate(dom.n);
 }
 
-/// Like `poly_mul_assign_fft` but slower in time $\deg(f) \cdot \deg(g)$ and returns the product in
-/// `out`, leaving `f` and `g` untouched.
-/// TODO(Performance): Can we do this in-place over `f` or `g` without a separate `out`.
+/// 类似 `poly_mul_assign_fft`，但更慢，耗时 $\deg(f) \cdot \deg(g)$，并将乘积返回到 `out`，
+/// 不修改 `f` 和 `g`。
+/// TODO(Performance): 是否能在 `f` 或 `g` 上原地完成，而不需要单独的 `out`。
 pub fn poly_mul_assign_slow(f: &[Scalar], g: &[Scalar], out: &mut Vec<Scalar>) {
     assert!(!f.is_empty());
     assert!(!g.is_empty());
@@ -302,8 +302,8 @@ pub fn poly_mul_assign_slow(f: &[Scalar], g: &[Scalar], out: &mut Vec<Scalar>) {
     let f_len = f.len();
     let g_len = g.len();
 
-    // Set `out` to all zeros.
-    out.truncate(0); // Rust docs say "Note that this method has no effect on the allocated capacity of the vector."
+    // 将 `out` 设为全零。
+    out.truncate(0); // Rust 文档说：“该方法不会影响 vector 已分配的容量。”
     out.resize(f_len + g_len - 1, Scalar::ZERO);
     for (i1, a) in f.iter().enumerate() {
         for (i2, b) in g.iter().enumerate() {
@@ -314,10 +314,10 @@ pub fn poly_mul_assign_slow(f: &[Scalar], g: &[Scalar], out: &mut Vec<Scalar>) {
     }
 }
 
-/// Like `poly_mul_fft` but slower: runs in time $\deg(f) \cdot \deg(g)$.
-/// Returns the product, leaving `f` and `g` untouched.
+/// 类似 `poly_mul_fft`，但更慢：耗时 $\deg(f) \cdot \deg(g)$。
+/// 返回乘积，不修改 `f` 和 `g`。
 ///
-/// Performance notes: Beats FFT for $t \ge 32$.
+/// 性能备注：当 $t \ge 32$ 时优于 FFT。
 pub fn poly_mul_slow(f: &[Scalar], g: &[Scalar]) -> Vec<Scalar> {
     let mut out = Vec::with_capacity(get_evaluation_dom_size_for_multiplication(f, g));
     // println!(
@@ -330,12 +330,12 @@ pub fn poly_mul_slow(f: &[Scalar], g: &[Scalar]) -> Vec<Scalar> {
     out
 }
 
-/// Like `poly_mul_assign_fft` but runs in time $O(n)^{1.58})$.
-/// Assumes that $\deg{f} - 1 = \deg{g} - 1 = 2^k$ for some $k$.
-/// Returns the product in `out`, leaving `f` and `g` untouched.
+/// 类似 `poly_mul_assign_fft`，但耗时 $O(n)^{1.58})$。
+/// 假设对某个 $k$，有 $\deg{f} - 1 = \deg{g} - 1 = 2^k$。
+/// 将乘积返回到 `out`，不修改 `f` 和 `g`。
 ///
-/// Performance notes: Starts beating `poly_mul_slow` after $t \ge 512$. Never beats FFT, so useless
-/// because FFT beats naive after $t > 64$.
+/// 性能备注：当 $t \ge 512$ 后开始优于 `poly_mul_slow`。但它从未优于 FFT，
+/// 因为 $t > 64$ 后 FFT 优于 naive 方法，所以该函数实际用途有限。
 pub fn poly_mul_assign_less_slow(f: &Vec<Scalar>, g: &Vec<Scalar>, out: &mut Vec<Scalar>) {
     let mut result = poly_mul_less_slow(f.as_slice(), g.as_slice());
 
@@ -343,13 +343,13 @@ pub fn poly_mul_assign_less_slow(f: &Vec<Scalar>, g: &Vec<Scalar>, out: &mut Vec
     out.append(&mut result);
 }
 
-/// Multiplies two polynomials over the scalar field using a divide-and-conquer approach.
+/// 使用分治方法在标量域上乘两个多项式。
 pub fn poly_mul_less_slow(f: &[Scalar], g: &[Scalar]) -> Vec<Scalar> {
     let n = f.len();
     assert!(is_power_of_two(n));
 
-    // TODO(Performance): Let the base case be the naive n^2 multiplication for any f_len < threshold?
-    // handle base case
+    // TODO(Performance): 是否应对任意 f_len < threshold 的情况都用 naive n^2 乘法作为 base case？
+    // 处理 base case。
     if n == 1 {
         return vec![f[0].mul(g[0])];
     }
@@ -358,12 +358,12 @@ pub fn poly_mul_less_slow(f: &[Scalar], g: &[Scalar]) -> Vec<Scalar> {
     let half_n = n / 2;
     assert_eq!(n, g_len);
 
-    // split f into halves
+    // 将 f 拆成两半。
     let f_0 = &f[0..half_n];
     let f_1 = &f[half_n..n];
     debug_assert_eq!(f_0.len() + f_1.len(), n);
 
-    // split g into halves
+    // 将 g 拆成两半。
     let g_0 = &g[0..half_n];
     let g_1 = &g[half_n..n];
     debug_assert_eq!(g_0.len() + g_1.len(), n);
@@ -389,25 +389,25 @@ pub fn poly_mul_less_slow(f: &[Scalar], g: &[Scalar]) -> Vec<Scalar> {
     // $u = f_1 \cdot g_0$
     let mut u = poly_mul_less_slow(f_0, g_0);
 
-    // first, compute (y - u - z)
+    // 第一步，计算 (y - u - z)。
     poly_sub_assign(&mut y, &u);
     poly_sub_assign(&mut y, &z);
 
-    // second, compute (y - u - z) * X^{n/2}
+    // 第二步，计算 (y - u - z) * X^{n/2}。
     poly_xnmul_assign(&mut y, half_n);
 
-    // third, compute z * X^n
+    // 第三步，计算 z * X^n。
     poly_xnmul_assign(&mut z, n);
 
-    // fourth, add everything up with $u(X)$
+    // 第四步，把所有项与 $u(X)$ 相加。
     poly_add_assign(&mut u, &y);
     poly_add_assign(&mut u, &z);
 
     u
 }
 
-/// Sets $f(X) = f(X) \cdot X^n$, by simply shifting the coefficients.
-/// As always we assume $\deg{f}$ is `f.len() - 1`.
+/// 通过简单移动系数，设置 $f(X) = f(X) \cdot X^n$。
+/// 与往常一样，假设 $\deg{f}$ 为 `f.len() - 1`。
 pub fn poly_xnmul_assign(f: &mut Vec<Scalar>, n: usize) {
     if n == 0 {
         return;
@@ -415,17 +415,17 @@ pub fn poly_xnmul_assign(f: &mut Vec<Scalar>, n: usize) {
 
     let old_len = f.len();
 
-    // extend with zero coefficients for X^n, X^{n-1}, \dots, X
+    // 为 X^n, X^{n-1}, \dots, X 扩展零系数。
     f.resize(old_len + n, Scalar::ZERO);
 
-    // Shift coefficients by `n` positions
+    // 将系数移动 `n` 个位置。
     f.copy_within(0..old_len, n);
 
-    // Set the last n coefficients $f_{n-1}, \cdots, f_0$ to 0.
+    // 将最后 n 个系数 $f_{n-1}, \cdots, f_0$ 设为 0。
     f[..n].fill(Scalar::ZERO);
 }
 
-/// Like `poly_mul_by_xn_assign` but returns the result.
+/// 类似 `poly_mul_by_xn_assign`，但返回结果。
 pub fn poly_xnmul(f: &[Scalar], n: usize) -> Vec<Scalar> {
     if n == 0 {
         return f.to_owned();
@@ -433,7 +433,7 @@ pub fn poly_xnmul(f: &[Scalar], n: usize) -> Vec<Scalar> {
 
     let len = n + f.len();
 
-    // let result = f
+    // 令 result = f。
     let mut result = Vec::with_capacity(len);
     result.resize(f.len(), Scalar::ZERO);
     result.copy_from_slice(f);
@@ -443,7 +443,7 @@ pub fn poly_xnmul(f: &[Scalar], n: usize) -> Vec<Scalar> {
     result
 }
 
-/// Calculates the derivative of $f(X)$.
+/// 计算 $f(X)$ 的导数。
 pub fn poly_differentiate(f: &mut Vec<Scalar>) {
     let f_deg = f.len() - 1;
 
@@ -454,7 +454,7 @@ pub fn poly_differentiate(f: &mut Vec<Scalar>) {
     f.truncate(f_deg);
 }
 
-/// Given a set $S$ of scalars, returns the *accumulator* polynomial $Z(X) = \prod_{a \in S} (X - a)$.
+/// 给定标量集合 $S$，返回 *accumulator* 多项式 $Z(X) = \prod_{a \in S} (X - a)$。
 #[allow(non_snake_case)]
 pub fn accumulator_poly_slow(S: &[Scalar]) -> Vec<Scalar> {
     let set_size = S.len();
@@ -489,11 +489,11 @@ pub fn accumulator_poly_slow(S: &[Scalar]) -> Vec<Scalar> {
     left_poly
 }
 
-/// Like `accumulator_poly_slow` but:
-///  - Avoids recomputing too many different roots of unity (EvaluationDomain::new takes 3.5 microsecs
-///    and `accumulator_poly_slow` makes around 2000 calls to it). Saves 10 milliseconds out of total of 70.
-///  - Avoids FFTs when multiplying polynomials with $\deg{f} + \deg{g} - 1 \le fft_thresh$.
-///    Saves 35 milliseconds.
+/// 类似 `accumulator_poly_slow`，但：
+///  - 避免重复计算过多不同的单位根（EvaluationDomain::new 需要 3.5 微秒，
+///    `accumulator_poly_slow` 大约会调用它 2000 次）。在总共 70 毫秒中节省 10 毫秒。
+///  - 当相乘多项式满足 $\deg{f} + \deg{g} - 1 \le fft_thresh$ 时避免 FFT。
+///    可节省 35 毫秒。
 #[allow(non_snake_case)]
 pub fn accumulator_poly(
     S: &[Scalar],
@@ -552,14 +552,12 @@ pub fn accumulator_poly(
     }
 }
 
-/// More wisely schedules the sizes of the polynomials that are multiplied via FFT. Specifically,
-/// always ensures we are multiplying degree (2^k - 1) by degree 2^k, to get a degree (2^{k+1} - 1)
-/// polynomial. This ensures optimal usage of the 3 FFTs: the first two FFTs on the degree 2^k - 1
-/// and degree 2^k have 50% usage, while the last inverse FFT that outputs 2^{k+1} coefficients has
-/// 100% usage.
+/// 更合理地调度通过 FFT 相乘的多项式大小。具体来说，始终确保将次数为 (2^k - 1) 的多项式
+/// 与次数为 2^k 的多项式相乘，以得到次数为 (2^{k+1} - 1) 的多项式。这样可最优利用 3 次 FFT：
+/// 前两次针对次数 2^k - 1 和 2^k 的 FFT 有 50% 利用率，而最后一次输出 2^{k+1} 个系数的
+/// inverse FFT 有 100% 利用率。
 ///
-/// Expected this to be much faster than `accumulator_poly` but seems to beat by at most 1 millisecond
-/// for the following parameters:
+/// 原本预期它会比 `accumulator_poly` 快很多，但在以下参数下最多只快 1 毫秒：
 ///
 ///   128 FFT thresh, 256 naive -thresh > 15.4 ms
 ///   256 FFT thresh, 512 naive thresh -> 14.8 ms
@@ -643,11 +641,11 @@ fn accumulator_poly_scheduled_inner(
     b1
 }
 
-/// Deals a secret `s` in a `t`-out-of-`n` fashion (as per `sc`) returning (1) the degree `t-1`
-/// polynomial encoding the secret and (2) its evaluations at all the `n` $N$th roots-of-unity where
-/// $N$ is the smallest power of two $\ge n$.
+/// 按照 `sc` 以 `t`-out-of-`n` 方式 deal secret `s`，返回 (1) 编码该 secret 的次数为 `t-1`
+/// 的多项式，以及 (2) 它在全部 `n` 个 $N$ 次单位根处的 evaluation，其中 $N$ 是满足
+/// $N \ge n$ 的最小 2 的幂。
 ///
-/// Any `t` evaluations are sufficient to reconstruct the secret `s`.
+/// 任意 `t` 个 evaluation 都足以重构 secret `s`。
 pub fn shamir_secret_share<
     R: rand_core::RngCore + rand::Rng + rand_core::CryptoRng + rand::CryptoRng,
 >(
@@ -655,11 +653,11 @@ pub fn shamir_secret_share<
     s: &InputSecret,
     rng: &mut R,
 ) -> (Vec<Scalar>, Vec<Scalar>) {
-    // A random, degree t-1 polynomial $f(X) = [a_0, \dots, a_{t-1}]$, with $a_0$ set to `s.a`
+    // 随机的次数 t-1 多项式 $f(X) = [a_0, \dots, a_{t-1}]，其中 $a_0$ 设为 `s.a`。
     let mut f = random_scalars(sc.t, rng);
     f[0] = *s.get_secret_a();
 
-    // Evaluate $f$ at all the $N$th roots of unity.
+    // 在所有 $N$ 次单位根处对 $f$ 求值。
     let mut f_evals = fft::fft(&f, sc.get_evaluation_domain());
     f_evals.truncate(sc.n);
     (f, f_evals)

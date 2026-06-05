@@ -38,8 +38,8 @@ impl BatchThresholdEncryption for FPTX {
     type Id = Id;
     type MasterSecretKeyShare = BIBEMasterSecretKeyShare;
     type PreparedCiphertext = PreparedCiphertext;
-    // This is essentially a placeholder, since there is no PVSS scheme right now that works
-    // with the unweighted `SmairThresholdConfig`
+    // 这里本质上是占位类型；当前没有能直接配合 unweighted `ShamirThresholdConfig` 的 PVSS
+    // scheme。
     type SubTranscript = aptos_dkg::pvss::chunky::WeightedSubtranscript<Pairing>;
     type ThresholdConfig = aptos_crypto::arkworks::shamir::ShamirThresholdConfig<Fr>;
     type VerificationKey = BIBEVerificationKey;
@@ -56,7 +56,7 @@ impl BatchThresholdEncryption for FPTX {
         Vec<Self::VerificationKey>,
         Self::MasterSecretKeyShare,
     )> {
-        // B/c unweighted chunky is being removed
+        // unweighted chunky 正在移除，标准 FPTX 的生产 setup 不走该路径。
         unimplemented!()
     }
 
@@ -64,7 +64,7 @@ impl BatchThresholdEncryption for FPTX {
         _digest_key: &Self::DigestKey,
         _subtranscript: &Self::SubTranscript,
     ) -> Result<Self::EncryptionKey> {
-        // B/c unweighted chunky is being removed
+        // unweighted chunky 正在移除，标准 FPTX 的生产 encryption key 抽取不走该路径。
         unimplemented!()
     }
 

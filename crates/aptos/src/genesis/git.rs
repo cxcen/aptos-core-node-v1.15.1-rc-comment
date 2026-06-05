@@ -29,17 +29,16 @@ pub const FRAMEWORK_NAME: &str = "framework.mrb";
 pub const BALANCES_FILE: &str = "balances.yaml";
 pub const EMPLOYEE_VESTING_ACCOUNTS_FILE: &str = "employee_vesting_accounts.yaml";
 
-/// Setup a shared Git repository for Genesis
+/// 为 Genesis 设置共享 Git repository
 ///
-/// This will setup a folder or an online Github repository to be used
-/// for Genesis.  If it's the local, it will create the folders but not
-/// set up a Git repository.
+/// 这会设置一个本地目录或在线 Github repository 供 Genesis 使用。
+/// 如果使用本地模式，它只会创建目录，不会初始化 Git repository。
 #[derive(Parser)]
 pub struct SetupGit {
     #[clap(flatten)]
     pub(crate) git_options: GitOptions,
 
-    /// Path to the `Layout` file which defines where all the files are
+    /// `Layout` 文件路径，用于定义所有文件的位置
     #[clap(long, value_parser)]
     pub(crate) layout_file: PathBuf,
 }
@@ -53,7 +52,7 @@ impl CliCommand<()> for SetupGit {
     async fn execute(self) -> CliTypedResult<()> {
         let layout = Layout::from_disk(&self.layout_file)?;
 
-        // Upload layout file to ensure we can read later
+        // 上传 layout 文件，确保之后可以读取
         let client = self.git_options.get_client()?;
         client.put(Path::new(LAYOUT_FILE), &layout)?;
 
@@ -85,23 +84,23 @@ impl FromStr for GithubRepo {
 
 #[derive(Clone, Default, Parser)]
 pub struct GitOptions {
-    /// Github repository e.g. 'aptos-labs/aptos-core'
+    /// 该 Github 仓库，例如 'aptos-labs/aptos-core'
     ///
-    /// Mutually exclusive with `--local-repository-dir`
+    /// 与 `--local-repository-dir` 互斥
     #[clap(long)]
     pub(crate) github_repository: Option<GithubRepo>,
 
-    /// Github repository branch e.g. main
+    /// 该 Github 仓库分支，例如 main
     #[clap(long, default_value = "main")]
     pub(crate) github_branch: String,
 
-    /// Path to Github API token.  Token must have repo:* permissions
+    /// 该 Github API token 的路径。该 token 必须拥有 repo:* 权限
     #[clap(long, value_parser)]
     pub(crate) github_token_file: Option<PathBuf>,
 
-    /// Path to local git repository
+    /// 本地 git repository 的路径
     ///
-    /// Mutually exclusive with `--github-repository`
+    /// 与 `--github-repository` 互斥
     #[clap(long, value_parser)]
     pub(crate) local_repository_dir: Option<PathBuf>,
 }
@@ -122,9 +121,9 @@ impl GitOptions {
     }
 }
 
-/// A client for abstracting away local vs Github storage
+/// 抽象本地存储与 Github 存储差异的 client
 ///
-/// Note: Writes do not commit locally
+/// 注意：写入本地时不会自动 commit
 pub enum Client {
     Local(PathBuf),
     Github(GithubClient),
@@ -149,7 +148,7 @@ impl Client {
         )))
     }
 
-    /// Retrieves an object as a YAML encoded file from the appropriate storage
+    /// 从相应存储读取 YAML 编码文件并反序列化为对象
     pub fn get<T: DeserializeOwned + Debug>(&self, path: &Path) -> CliTypedResult<T> {
         match self {
             Client::Local(local_repository_path) => {
@@ -177,13 +176,13 @@ impl Client {
         }
     }
 
-    /// Puts an object as a YAML encoded file to the appropriate storage
+    /// 将对象序列化为 YAML 编码文件并写入相应存储
     pub fn put<T: Serialize + ?Sized>(&self, name: &Path, input: &T) -> CliTypedResult<()> {
         match self {
             Client::Local(local_repository_path) => {
                 let path = local_repository_path.join(name);
 
-                // Create repository path and any sub-directories
+                // 创建 repository 路径及所有子目录
                 if let Some(dir) = path.parent() {
                     self.create_dir(dir)?;
                 } else {
@@ -213,14 +212,14 @@ impl Client {
                 create_dir_if_not_exist(path.as_path())?;
             },
             Client::Github(_) => {
-                // There's no such thing as an empty directory in Git, so do nothing
+                // 在 Git 中没有空目录，因此这里无需操作
             },
         }
 
         Ok(())
     }
 
-    /// Retrieve framework release bundle.
+    /// 读取 framework release bundle。
     pub fn get_framework(&self) -> CliTypedResult<ReleaseBundle> {
         match self {
             Client::Local(local_repository_path) => {

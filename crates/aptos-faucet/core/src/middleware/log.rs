@@ -13,12 +13,9 @@ use poem::{
 use poem_openapi::OperationId;
 use std::{net::IpAddr, time::Duration};
 
-/// Logs information about the request and response. We log at different log
-/// levels depending on the response status code / the operation ID. We do both
-/// structured logging as well as pushing counters / gauges / etc.
-///
-/// You'll notice that most of the meat of this logging happens in DropLogger,
-/// see the comment there for an explanation of why.
+/// 记录 HTTP 请求和响应，并按状态码与 operation ID 选择日志级别。该中间件
+/// 同时更新请求延迟和状态码 metrics。核心逻辑放在 DropLogger 中，以覆盖
+/// 客户端中途断开导致 future 被丢弃的场景。
 pub async fn middleware_log<E: Endpoint>(next: E, request: Request) -> Result<Response> {
     let start = std::time::Instant::now();
 
@@ -65,9 +62,8 @@ pub async fn middleware_log<E: Endpoint>(next: E, request: Request) -> Result<Re
     Ok(response)
 }
 
-// TODO: Figure out how to have certain fields be borrowed, like in the
-// original implementation.
-/// HTTP request log, keeping track of the requests
+// TODO: 研究如何像旧实现一样让部分字段使用借用，减少分配。
+/// HTTP 请求日志结构，保存请求入口侧可观察到的信息。
 #[derive(Schema)]
 pub struct HttpRequestLog {
     #[schema(display)]
@@ -92,11 +88,9 @@ pub struct ProcessInfo {
     pod_name: Option<String>,
 }
 
-/// In Poem, if the client hangs up mid request, the future stops getting polled
-/// and instead gets dropped. So if we want this middleware logging to happen
-/// even if this happens, we have to implement the logging in a Drop impl. If
-/// we reach this drop impl and there is no response log attached, we have hit
-/// this case and log accordingly.
+/// Poem 中客户端在请求中途断开时，handler future 会停止轮询并被 drop。为了
+/// 仍然记录这类请求，日志输出放在 Drop 实现中；如果 drop 时还没有响应日志，
+/// 就说明命中了客户端 hangup。
 pub struct DropLogger<'a> {
     request_log: HttpRequestLog,
     response_log: Option<HttpResponseLog<'a>>,
@@ -117,19 +111,19 @@ impl<'a> DropLogger<'a> {
 
 impl Drop for DropLogger<'_> {
     fn drop(&mut self) {
-        // Get some process info, e.g. the POD_NAME in case we're in a k8s context.
+        // 读取进程上下文信息，例如 k8s 环境下的 POD_NAME。
         let process_info = ProcessInfo {
             pod_name: std::env::var("POD_NAME").ok(),
         };
 
         match &self.response_log {
             Some(response_log) => {
-                // Log response statuses generally.
+                // 按状态码聚合请求延迟。
                 RESPONSE_STATUS
                     .with_label_values(&[response_log.response_status.to_string().as_str()])
                     .observe(response_log.elapsed.as_secs_f64());
 
-                // Log response status per-endpoint + method.
+                // 按 method、operation_id 和状态码聚合请求延迟。
                 HISTOGRAM
                     .with_label_values(&[
                         self.request_log.method.as_str(),
@@ -138,7 +132,7 @@ impl Drop for DropLogger<'_> {
                     ])
                     .observe(response_log.elapsed.as_secs_f64());
 
-                // For now log all requests, no sampling, unless it is for `/`.
+                // 除 `/` 健康检查外暂不采样，完整记录请求；5xx 使用 error 级别。
                 if response_log.operation_id == "root" {
                     sample!(
                         SampleRate::Duration(Duration::from_secs(60)),
@@ -151,8 +145,7 @@ impl Drop for DropLogger<'_> {
                 }
             },
             None => {
-                // If we don't have a response log, it means the client
-                // hung up mid-request.
+                // 没有响应日志表示客户端在请求中途断开。
                 warn!(self.request_log, process_info, destiny = "hangup");
             },
         }

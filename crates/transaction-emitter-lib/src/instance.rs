@@ -5,7 +5,7 @@ use aptos_rest_client::{aptos_api_types, AptosBaseUrl, Client as RestClient};
 use reqwest::Url;
 use std::fmt;
 
-// Custom header value to identify the client
+// 标识 transaction-emitter REST client 的自定义 header 值。
 const X_APTOS_CLIENT_VALUE: &str = "aptos-transaction-emitter";
 
 #[derive(Clone)]
@@ -48,7 +48,7 @@ impl Instance {
             .header(aptos_api_types::X_APTOS_CLIENT, X_APTOS_CLIENT_VALUE)
             .expect("Failed to initialize REST Client instance");
 
-        // add the API key if it is provided
+        // 如果配置了 API key，则为 REST client 添加认证信息。
         let client = if let Some(api_key) = &self.api_key {
             client.api_key(api_key)
         } else {

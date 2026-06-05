@@ -26,7 +26,7 @@ pub(crate) struct LoadAvgCollector {
     load_fifteen: Desc,
 }
 
-/// A Collector for exposing host load averages
+/// 暴露主机 load average 观测指标的 Collector。
 impl LoadAvgCollector {
     fn new() -> Self {
         let system = System::new_with_specifics(RefreshKind::new());

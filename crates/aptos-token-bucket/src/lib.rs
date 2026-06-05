@@ -11,48 +11,54 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Type alias for a thread-safe shared token bucket
+/// 线程安全共享 token bucket 的类型别名。
 pub type SharedTokenBucket = Arc<Mutex<TokenBucket>>;
 
-/// A token bucket rate limiter implementing the token bucket algorithm:
-/// - The bucket has a maximum capacity of tokens.
-/// - Tokens are added to the bucket at a fixed rate (i.e., refill_rate in tokens/second).
-/// - Operations consume tokens from the bucket.
-/// - When tokens are exhausted, operations are throttled until enough tokens refill.
+/// 实现 token bucket 算法的 rate limiter。
+///
+/// - bucket 有最大 token 容量。
+/// - token 按固定速率补充，即 `refill_rate` 个 token/秒。
+/// - 操作会消耗 token。
+/// - token 不足时，调用方需要等到足够 token 补充后再重试。
+///
+/// 本类型只计算 token 状态和下一次可用时间，不主动 sleep。测试可通过 [`TimeService`] 的
+/// mock time 精确控制 refill 发生的时间点。
 #[derive(Debug)]
 pub struct TokenBucket {
-    /// Current number of available tokens
+    /// 当前可用 token 数。
     tokens: u64,
-    /// Maximum capacity of the bucket
+    /// bucket 最大容量。
     capacity: u64,
-    /// Refill rate in tokens per second
+    /// 每秒补充的 token 数。
     refill_rate: u64,
-    /// Last time the bucket was refilled
+    /// 上次按整秒 refill 的时间。
     last_refill_time: Instant,
-    /// Time service for getting the current time
+    /// 用于读取当前时间的 time service。
     time_service: TimeService,
 }
 
 impl TokenBucket {
-    /// Creates a new token bucket with the initial tokens set to full capacity
+    /// 创建新的 token bucket，初始 token 数为满容量。
     pub fn new(capacity: u64, refill_rate: u64, time_service: TimeService) -> Self {
         Self::new_with_initial_tokens(capacity, refill_rate, capacity, time_service)
     }
 
-    /// Creates a new token bucket with the given initial token count
+    /// 使用指定初始 token 数创建新的 token bucket。
+    ///
+    /// `initial_tokens` 不能超过 `capacity`，否则会 panic。
     pub fn new_with_initial_tokens(
         capacity: u64,
         refill_rate: u64,
         initial_tokens: u64,
         time_service: TimeService,
     ) -> Self {
-        // Verify the initial tokens
+        // 校验初始 token 数，避免创建超过容量的不合法 bucket。
         assert!(
             initial_tokens <= capacity,
             "Initial tokens must be <= capacity!"
         );
 
-        // Create the token bucket
+        // 创建 token bucket，并以当前 time service 时间作为 refill 基准。
         Self {
             tokens: initial_tokens,
             capacity,
@@ -62,84 +68,84 @@ impl TokenBucket {
         }
     }
 
-    /// Refills tokens based on the elapsed time since the last refill
+    /// 基于距离上次 refill 的整秒数补充 token。
+    ///
+    /// 小于 1 秒的时间片不会补充 token；`last_refill_time` 只按完整 refill interval 前移，
+    /// 避免多次小步推进时间时产生 drift。
     fn refill(&mut self) {
-        // Determine how many refill intervals have passed
+        // 计算已经经过多少个完整的 refill interval。
         let num_refill_intervals = self
             .time_service
             .now()
             .saturating_duration_since(self.last_refill_time)
             .as_secs();
 
-        // Refill the token bucket
+        // 只有经过至少一个完整 interval 时才 refill。
         if num_refill_intervals > 0 {
-            // Add tokens based on elapsed time
+            // 根据经过时间补充 token，内部会按 capacity 截断。
             let num_tokens_to_add = num_refill_intervals.saturating_mul(self.refill_rate);
             self.add_tokens(num_tokens_to_add);
 
-            // Update last refill time (avoid drift by adding intervals to original time)
+            // 基于原始 refill 时间加整秒 interval，避免累计误差。
             self.last_refill_time += Duration::from_secs(num_refill_intervals);
         }
     }
 
-    /// Attempts to acquire all the requested tokens (all-or-nothing).
+    /// 尝试一次性获取所有请求的 token，语义是 all-or-nothing。
     ///
-    /// Returns successfully if all tokens were acquired, or the time when they
-    /// will be ready if not enough tokens are available now. If the request
-    /// exceeds the bucket capacity, `Err(None)` is returned to indicate the
-    /// request can never succeed.
+    /// 如果当前 token 足够，则扣减并返回成功；如果暂时不足，则返回 token 将可用的
+    /// [`Instant`]。如果请求量超过 bucket 容量，或 refill rate 为 0 且当前 token 不足，
+    /// 返回 `Err(None)` 表示该请求永远无法满足。
     pub fn try_acquire_all(&mut self, requested: u64) -> Result<(), Option<Instant>> {
         if requested == 0 {
-            return Ok(()); // Return early if no tokens are requested
+            return Ok(()); // 请求 0 个 token 时直接成功，且不触发 refill。
         }
 
-        // Refill tokens based on elapsed time
+        // 先根据经过时间 refill token。
         self.refill();
 
-        // Attempt to acquire all tokens
+        // all-or-nothing 获取 token。
         if self.tokens >= requested {
-            // Deduct the tokens
+            // token 足够时才扣减。
             self.deduct_tokens(requested);
 
             Ok(())
         } else {
-            // Not enough tokens available, return when they will be ready
+            // token 不足时返回下一次可满足请求的时间。
             Err(self.time_of_tokens_needed(requested))
         }
     }
 
-    /// Adds tokens to the bucket (capped at capacity)
+    /// 向 bucket 添加 token，并按容量上限截断。
     fn add_tokens(&mut self, count: u64) {
         let new_token_count = self.tokens.saturating_add(count);
         self.tokens = min(self.capacity, new_token_count);
     }
 
-    /// Deducts up to `requested` tokens from the bucket.
+    /// 最多从 bucket 中扣减 `requested` 个 token。
     ///
-    /// Returns the actual number of tokens deducted (which may be
-    /// less than requested if not enough tokens are available).
+    /// 返回实际扣减数量；如果可用 token 不足，实际扣减数量会小于请求值。
     fn deduct_tokens(&mut self, requested: u64) -> u64 {
         let tokens_allowed = min(self.tokens, requested);
         self.tokens = self.tokens.saturating_sub(tokens_allowed);
         tokens_allowed
     }
 
-    /// Returns unused tokens to the bucket (e.g., if the operation used fewer tokens than expected)
+    /// 将未使用的 token 返还给 bucket，例如实际操作消耗少于预估时。
     pub fn return_tokens(&mut self, count: u64) {
         self.add_tokens(count);
     }
 
-    /// Returns when the requested number of tokens will be available (assuming
-    /// that the number of currently available tokens are insufficient).
+    /// 在当前 token 不足的前提下，计算请求数量何时可用。
     ///
-    /// Returns `Some(instant)` when the tokens will be ready, or `None`
-    /// if the request can never succeed (e.g., it exceeds bucket capacity).
+    /// 返回 `Some(instant)` 表示未来可满足；返回 `None` 表示请求永远无法满足，例如超过
+    /// bucket 容量或 refill rate 为 0。
     fn time_of_tokens_needed(&self, requested: u64) -> Option<Instant> {
         if self.capacity < requested {
-            // Request exceeds bucket capacity, can never succeed
+            // 请求超过 bucket 容量，永远无法满足。
             None
         } else if self.refill_rate == 0 {
-            // Zero refill rate (the request will never succeed if tokens are not already available)
+            // refill rate 为 0，且调用方只会在当前 token 不足时进入这里，因此永远无法满足。
             None
         } else {
             let tokens_needed = requested.saturating_sub(self.tokens);
@@ -157,16 +163,16 @@ mod tests {
 
     #[test]
     fn test_add_tokens_overflow() {
-        // Create a bucket with very high capacity
+        // 创建一个容量较大的 bucket。
         let capacity = 100;
         let refill_rate = 10;
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Use most tokens
+        // 消耗一部分 token。
         assert!(bucket.try_acquire_all(50).is_ok());
         assert_eq!(bucket.tokens, 50);
 
-        // Return a huge number of tokens (should saturate at capacity)
+        // 返还极大数量的 token，应按 capacity 截断。
         bucket.return_tokens(u64::MAX);
         assert_eq!(bucket.tokens, capacity);
     }
@@ -177,22 +183,22 @@ mod tests {
         let refill_rate = 2;
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Deduct fewer tokens than available: exact amount is deducted
+        // 扣减少于可用数量的 token：应精确扣减请求数量。
         let deducted = bucket.deduct_tokens(3);
         assert_eq!(deducted, 3);
         assert_eq!(bucket.tokens, 7);
 
-        // Deduct more tokens than available: only available tokens are deducted
+        // 扣减多于可用数量的 token：只应扣减当前可用数量。
         let deducted = bucket.deduct_tokens(10);
         assert_eq!(deducted, 7);
         assert_eq!(bucket.tokens, 0);
 
-        // Deduct from empty bucket: nothing is deducted
+        // 从空 bucket 扣减：不应扣减任何 token。
         let deducted = bucket.deduct_tokens(5);
         assert_eq!(deducted, 0);
         assert_eq!(bucket.tokens, 0);
 
-        // Deduct exactly the available amount
+        // 扣减正好等于可用数量的 token。
         bucket.return_tokens(4);
         let deducted = bucket.deduct_tokens(4);
         assert_eq!(deducted, 4);
@@ -201,16 +207,16 @@ mod tests {
 
     #[test]
     fn test_deduct_tokens_underflow() {
-        // Create a bucket
+        // 创建一个 bucket。
         let capacity = 10;
         let refill_rate = 2;
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Acquire all tokens
+        // 获取全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // The deduct operation should handle underflow gracefully
+        // 扣减路径应避免下溢，并把 token 保持为 0。
         let result = bucket.try_acquire_all(1);
         assert!(result.is_err());
         assert_eq!(bucket.tokens, 0);
@@ -218,82 +224,82 @@ mod tests {
 
     #[test]
     fn test_exact_wait_time_after_time_advance() {
-        // Create a new token bucket with mock time
+        // 使用 mock time 创建新的 token bucket。
         let capacity = 10;
         let refill_rate = 5;
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service.clone());
         let bucket_creation_time = time_service.now();
 
-        // Drain all tokens
+        // 耗尽全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
 
-        // Advance 2 seconds (last_refill_time becomes creation_time + 2s)
+        // 推进 2 秒，`last_refill_time` 应变为 creation_time + 2s。
         let mock_time = time_service.into_mock();
         mock_time.advance_secs(2);
         assert!(bucket.try_acquire_all(10).is_ok()); // consume the 10 refilled tokens
         assert_eq!(bucket.tokens, 0);
 
-        // Request 7 tokens (2 more seconds required)
+        // 请求 7 个 token，需要再等待 2 秒。
         let wait_until = bucket.try_acquire_all(7).unwrap_err().unwrap();
         assert_eq!(wait_until, bucket_creation_time + Duration::from_secs(4));
     }
 
     #[test]
     fn test_exact_wait_time_empty_bucket() {
-        // Create a new token bucket with mock time
+        // 使用 mock time 创建新的 token bucket。
         let capacity = 10;
         let refill_rate = 5;
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service.clone());
         let creation_time = time_service.now();
 
-        // Drain all tokens
+        // 耗尽全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
 
-        // Request 5 tokens (1 second required)
+        // 请求 5 个 token，需要等待 1 秒。
         let wait = bucket.try_acquire_all(5).unwrap_err().unwrap();
         assert_eq!(wait, creation_time + Duration::from_secs(1));
 
-        // Request 6 tokens (2 seconds required)
+        // 请求 6 个 token，需要等待 2 秒。
         let wait = bucket.try_acquire_all(6).unwrap_err().unwrap();
         assert_eq!(wait, creation_time + Duration::from_secs(2));
 
-        // Request 10 tokens  (2 seconds required)
+        // 请求 10 个 token，需要等待 2 秒。
         let wait = bucket.try_acquire_all(10).unwrap_err().unwrap();
         assert_eq!(wait, creation_time + Duration::from_secs(2));
     }
 
     #[test]
     fn test_exact_wait_time_partial_tokens() {
-        // Create a new token bucket with mock time
+        // 使用 mock time 创建新的 token bucket。
         let capacity = 10;
         let refill_rate = 5;
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service.clone());
         let creation_time = time_service.now();
 
-        // Use 7 tokens, leaving 3
+        // 消耗 7 个 token，留下 3 个。
         assert!(bucket.try_acquire_all(7).is_ok());
         assert_eq!(bucket.tokens, 3);
 
-        // Request 8 tokens (1 second required)
+        // 请求 8 个 token，需要等待 1 秒。
         let wait = bucket.try_acquire_all(8).unwrap_err().unwrap();
         assert_eq!(wait, creation_time + Duration::from_secs(1));
 
-        // Request 4 tokens (1 second required)
+        // 请求 4 个 token，需要等待 1 秒。
         let wait = bucket.try_acquire_all(4).unwrap_err().unwrap();
         assert_eq!(wait, creation_time + Duration::from_secs(1));
     }
 
     #[test]
     fn test_new_constructor_fields() {
-        // Create a new token bucket
+        // 创建新的 token bucket。
         let capacity = 42;
         let refill_rate = 7;
         let bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Verify that the fields are initialized correctly
+        // 验证字段初始化正确。
         assert_eq!(bucket.tokens, capacity);
         assert_eq!(bucket.capacity, capacity);
         assert_eq!(bucket.refill_rate, refill_rate);
@@ -302,19 +308,19 @@ mod tests {
     #[test]
     #[should_panic(expected = "Initial tokens must be <= capacity!")]
     fn test_new_with_initial_exceeds_capacity() {
-        // Verify creating a bucket with initial_tokens > capacity fails
+        // 验证 `initial_tokens > capacity` 时创建 bucket 会失败。
         TokenBucket::new_with_initial_tokens(100, 10, 101, TimeService::mock());
     }
 
     #[test]
     fn test_new_with_initial_tokens_zero() {
-        // Create a new token bucket with 0 initial tokens
+        // 创建初始 token 数为 0 的新 token bucket。
         let capacity = 10;
         let refill_rate = 5;
         let bucket =
             TokenBucket::new_with_initial_tokens(capacity, refill_rate, 0, TimeService::mock());
 
-        // Verify that the bucket is created with 0 tokens and correct capacity and refill rate
+        // 验证 bucket 使用 0 个 token、正确容量和正确 refill rate 创建。
         assert_eq!(bucket.tokens, 0);
         assert_eq!(bucket.capacity, capacity);
         assert_eq!(bucket.refill_rate, refill_rate);
@@ -322,32 +328,32 @@ mod tests {
 
     #[test]
     fn test_refill_after_time_elapsed() {
-        // Create a new token bucket with mock time
+        // 使用 mock time 创建新的 token bucket。
         let capacity = 100;
         let refill_rate = 10; // 10 tokens per second
         let mock_time = MockTimeService::new();
         let time_service = TimeService::from_mock(mock_time.clone());
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service);
 
-        // Use all tokens
+        // 消耗全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // No tokens should be available immediately
+        // 立即再次请求时不应有 token 可用。
         assert!(bucket.try_acquire_all(1).is_err());
         assert_eq!(bucket.tokens, 0);
 
-        // Advance time by 1 second (should refill 10 tokens)
+        // 推进 1 秒，应补充 10 个 token。
         mock_time.advance_secs(1);
         assert!(bucket.try_acquire_all(10).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // Advance time by 5 seconds (should refill 50 tokens)
+        // 推进 5 秒，应补充 50 个 token。
         mock_time.advance_secs(5);
         assert!(bucket.try_acquire_all(50).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // Advance time by 10 seconds (should refill to full capacity, 100 tokens)
+        // 推进 10 秒，应补满到 capacity，即 100 个 token。
         mock_time.advance_secs(10);
         assert!(bucket.try_acquire_all(capacity).is_ok());
         assert_eq!(bucket.tokens, 0);
@@ -355,67 +361,67 @@ mod tests {
 
     #[test]
     fn test_refill_called_directly() {
-        // Create a new token bucket with mock time
+        // 使用 mock time 创建新的 token bucket。
         let capacity = 50;
         let refill_rate = 10;
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service.clone());
 
-        // Drain all tokens
+        // 耗尽全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // Advance 3 seconds and call refill() directly
+        // 推进 3 秒后直接调用 refill()。
         let mock_time = time_service.into_mock();
         mock_time.advance_secs(3);
         bucket.refill();
         assert_eq!(bucket.tokens, 30); // 3 intervals * 10 tokens/s
 
-        // Calling refill() again without advancing time adds nothing
+        // 不推进时间再次调用 refill() 不应增加 token。
         bucket.refill();
         assert_eq!(bucket.tokens, 30);
     }
 
     #[test]
     fn test_refill_does_not_exceed_capacity() {
-        // Create a new token bucket with mock time
+        // 使用 mock time 创建新的 token bucket。
         let capacity = 20;
         let refill_rate = 5; // 5 tokens per second
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service.clone());
 
-        // Use some tokens
+        // 消耗一部分 token。
         assert!(bucket.try_acquire_all(10).is_ok());
         assert_eq!(bucket.tokens, 10);
 
-        // Advance time by 100 seconds (way more than needed to fill)
+        // 推进 100 秒，远超过补满所需时间。
         let mock_time = time_service.into_mock();
         mock_time.advance_secs(100);
 
-        // Verify that tokens are capped at capacity
+        // 验证 token 数按 capacity 截断。
         assert!(bucket.try_acquire_all(1).is_ok());
         assert_eq!(bucket.tokens, capacity - 1);
     }
 
     #[test]
     fn test_refill_drift_prevention() {
-        // Create a new token bucket with mock time
+        // 使用 mock time 创建新的 token bucket。
         let capacity = 100;
         let refill_rate = 10;
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service.clone());
 
-        // Drain all tokens
+        // 耗尽全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
 
-        // Advance 2.7 seconds (2 whole intervals)
+        // 推进 2.7 秒，即 2 个完整 refill interval。
         let mock_time = time_service.into_mock();
         mock_time.advance_secs(2);
         mock_time.advance_ms(700);
         assert!(bucket.try_acquire_all(20).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // Advance 0.3 more seconds (1 whole interval)
+        // 再推进 0.3 秒，此时累计形成 1 个新的完整 interval。
         mock_time.advance_ms(300);
         assert!(bucket.try_acquire_all(10).is_ok());
         assert_eq!(bucket.tokens, 0);
@@ -423,17 +429,17 @@ mod tests {
 
     #[test]
     fn test_refill_multiple_small_intervals() {
-        // Create a new token bucket with mock time
+        // 使用 mock time 创建新的 token bucket。
         let capacity = 50;
         let refill_rate = 5; // 5 tokens per second
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service.clone());
 
-        // Use all tokens
+        // 消耗全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // Advance in small increments and verify refill
+        // 逐小步推进时间并验证 refill。
         let mock_time = time_service.into_mock();
         for _ in 0..10 {
             mock_time.advance_secs(1);
@@ -444,55 +450,55 @@ mod tests {
 
     #[test]
     fn test_refill_partial_second() {
-        // Create a new token bucket with mock time
+        // 使用 mock time 创建新的 token bucket。
         let capacity = 100;
         let refill_rate = 10; // 10 tokens per second
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service.clone());
 
-        // Use all tokens
+        // 消耗全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // Advance time by 500ms (less than 1 second)
+        // 推进 500ms，小于 1 秒。
         let mock_time = time_service.into_mock();
         mock_time.advance_ms(500);
 
-        // No refill should occur (refill only happens at 1 second intervals)
+        // 不应发生 refill，因为 refill 只按 1 秒 interval 触发。
         assert!(bucket.try_acquire_all(1).is_err());
         assert_eq!(bucket.tokens, 0);
 
-        // Advance time by another 500ms (total 1 second)
+        // 再推进 500ms，累计达到 1 秒。
         mock_time.advance_ms(500);
 
-        // Now 10 tokens should be available
+        // 现在应有 10 个 token 可用。
         assert!(bucket.try_acquire_all(10).is_ok());
         assert_eq!(bucket.tokens, 0);
     }
 
     #[test]
     fn test_refill_with_return_tokens() {
-        // Create a new token bucket with mock time
+        // 使用 mock time 创建新的 token bucket。
         let capacity = 50;
         let refill_rate = 10; // 10 tokens per second
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service.clone());
 
-        // Use most tokens
+        // 消耗大部分 token。
         assert!(bucket.try_acquire_all(40).is_ok());
         assert_eq!(bucket.tokens, 10);
 
-        // Advance time by 2 seconds (should add 20 tokens, but capped at capacity)
+        // 推进 2 秒，应增加 20 个 token，但仍受 capacity 截断。
         let mock_time = time_service.into_mock();
         mock_time.advance_secs(2);
         assert!(bucket.try_acquire_all(1).is_ok());
         assert_eq!(bucket.tokens, 29);
 
-        // Return some tokens
+        // 返还一部分 token。
         bucket.return_tokens(21);
         assert_eq!(bucket.tokens, capacity); // Should be capped at capacity
 
-        // Advance time (should not overflow capacity)
+        // 继续推进时间，不应超过 capacity。
         mock_time.advance_secs(5);
         assert!(bucket.try_acquire_all(capacity).is_ok());
         assert_eq!(bucket.tokens, 0);
@@ -500,40 +506,40 @@ mod tests {
 
     #[test]
     fn test_return_tokens_zero() {
-        // Create a new token bucket
+        // 创建新的 token bucket。
         let capacity = 11;
         let refill_rate = 4;
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Use some tokens
+        // 消耗一部分 token。
         assert!(bucket.try_acquire_all(5).is_ok());
         assert_eq!(bucket.tokens, 6);
 
-        // Return zero tokens
+        // 返还 0 个 token。
         bucket.return_tokens(0);
         assert_eq!(bucket.tokens, 6);
     }
 
     #[test]
     fn test_saturating_add_when_returning_tokens() {
-        // Create a bucket with some tokens already used
+        // 创建一个已有部分 token 被使用的 bucket。
         let capacity = 50;
         let refill_rate = 5;
         let mut bucket =
             TokenBucket::new_with_initial_tokens(capacity, refill_rate, 30, TimeService::mock());
 
-        // Return enough tokens to match capacity
+        // 返还足够 token，使数量达到 capacity。
         bucket.return_tokens(20);
         assert_eq!(bucket.tokens, capacity);
 
-        // Return more tokens (should cap at capacity)
+        // 继续返还更多 token，应按 capacity 截断。
         bucket.return_tokens(10);
         assert_eq!(bucket.tokens, capacity);
     }
 
     #[test]
     fn test_shared_token_bucket() {
-        // Create a new shared token bucket
+        // 创建新的共享 token bucket。
         let capacity = 10;
         let refill_rate = 2;
         let bucket: SharedTokenBucket = Arc::new(Mutex::new(TokenBucket::new(
@@ -542,32 +548,32 @@ mod tests {
             TimeService::mock(),
         )));
 
-        // Test through the shared bucket interface
+        // 通过共享 bucket 接口进行测试。
         assert!(bucket.lock().try_acquire_all(5).is_ok());
         assert!(bucket.lock().try_acquire_all(5).is_ok());
         assert!(bucket.lock().try_acquire_all(1).is_err());
 
-        // Return tokens
+        // 返还 token。
         bucket.lock().return_tokens(3);
         assert!(bucket.lock().try_acquire_all(3).is_ok());
     }
 
     #[test]
     fn test_time_calculation_edge_cases() {
-        // Create a bucket with specific parameters
+        // 创建具有特定参数的 bucket。
         let capacity = 100;
         let refill_rate = 7; // Not a divisor of capacity
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Use all tokens
+        // 消耗全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
 
-        // Request 50 tokens (needs ceil(50/7) = 8 intervals)
+        // 请求 50 个 token，需要 ceil(50/7) = 8 个 interval。
         let result = bucket.try_acquire_all(50);
         assert!(result.is_err());
         assert!(result.unwrap_err().is_some());
 
-        // Request exactly capacity (needs ceil(100/7) = 15 intervals)
+        // 请求正好等于 capacity 的 token，需要 ceil(100/7) = 15 个 interval。
         let result = bucket.try_acquire_all(capacity);
         assert!(result.is_err());
         assert!(result.unwrap_err().is_some());
@@ -575,66 +581,66 @@ mod tests {
 
     #[test]
     fn test_time_of_tokens_needed_multiple_intervals() {
-        // Create a bucket and use all tokens
+        // 创建 bucket 并消耗全部 token。
         let capacity = 100;
         let refill_rate = 10;
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service.clone());
 
-        // Use all tokens
+        // 消耗全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
 
-        // Request tokens that require multiple refill intervals
+        // 请求需要多个 refill interval 才能满足的 token。
         let result = bucket.try_acquire_all(50);
         assert!(result.is_err());
 
-        // Should have a wait time (not None, since 50 <= capacity)
+        // 应返回等待时间；由于 50 <= capacity，因此不应为 None。
         let wait_time = result.unwrap_err();
         assert!(wait_time.is_some());
 
-        // The wait time should be in the future
+        // 等待时间应位于当前时间之后。
         let instant = wait_time.unwrap();
         assert!(instant > time_service.now());
     }
 
     #[test]
     fn test_token_bucket_basic() {
-        // Create a new token bucket
+        // 创建新的 token bucket。
         let capacity = 10;
         let refill_rate = 2;
         let time_service = TimeService::mock();
         let mut bucket = TokenBucket::new(capacity, refill_rate, time_service);
 
-        // We should be able to acquire all initial tokens
+        // 应能获取全部初始 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // Ensure the bucket is empty
+        // 确认 bucket 已为空。
         assert!(bucket.try_acquire_all(1).is_err());
 
-        // Return some tokens
+        // 返还一部分 token。
         bucket.return_tokens(5);
         assert_eq!(bucket.tokens, 5);
 
-        // Verify we can acquire them again
+        // 验证返还的 token 可再次获取。
         assert!(bucket.try_acquire_all(5).is_ok());
         assert_eq!(bucket.tokens, 0);
     }
 
     #[test]
     fn test_token_bucket_capacity_limit() {
-        // Create a new token bucket
+        // 创建新的 token bucket。
         let capacity = 10;
         let refill_rate = 2;
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Use all tokens
+        // 消耗全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
 
-        // Return more than capacity
+        // 返还超过 capacity 的 token。
         bucket.return_tokens(capacity + 5);
 
-        // Verify we only have capacity tokens
+        // 验证最终只保留 capacity 个 token。
         assert_eq!(bucket.tokens, capacity);
         assert!(bucket.try_acquire_all(capacity).is_ok());
         assert!(bucket.try_acquire_all(1).is_err());
@@ -642,96 +648,95 @@ mod tests {
 
     #[test]
     fn test_try_acquire_all_exceeds_capacity() {
-        // Create a new token bucket
+        // 创建新的 token bucket。
         let capacity = 100;
         let refill_rate = 25;
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Verify requesting more than capacity fails
+        // 验证请求超过 capacity 时失败。
         let result = bucket.try_acquire_all(capacity + 1);
         assert!(result.is_err());
         assert!(result.unwrap_err().is_none());
 
-        // The tokens should remain unchanged
+        // token 数应保持不变。
         assert_eq!(bucket.tokens, capacity);
     }
 
     #[test]
     fn test_try_acquire_all_failure() {
-        // Create a new token bucket
+        // 创建新的 token bucket。
         let capacity = 10;
         let refill_rate = 3;
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Acquire most tokens
+        // 获取大部分 token。
         assert!(bucket.try_acquire_all(8).is_ok());
         assert_eq!(bucket.tokens, 2);
 
-        // Request more tokens than available
+        // 请求多于当前可用数量的 token。
         let result = bucket.try_acquire_all(5);
         assert!(result.is_err());
-        assert!(result.unwrap_err().is_some()); // Should have wait time
+        assert!(result.unwrap_err().is_some()); // 应返回等待时间。
 
-        // The tokens should remain unchanged
+        // token 数应保持不变。
         assert_eq!(bucket.tokens, 2);
     }
 
     #[test]
     fn test_try_acquire_all_success() {
-        // Create a new token bucket
+        // 创建新的 token bucket。
         let capacity = 10;
         let refill_rate = 2;
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Acquire some tokens
+        // 获取一部分 token。
         assert!(bucket.try_acquire_all(5).is_ok());
         assert_eq!(bucket.tokens, 5);
 
-        // Acquire the remaining tokens
+        // 获取剩余 token。
         assert!(bucket.try_acquire_all(5).is_ok());
         assert_eq!(bucket.tokens, 0);
     }
 
     #[test]
     fn test_try_acquire_all_zero() {
-        // Create a new token bucket
+        // 创建新的 token bucket。
         let capacity = 8;
         let refill_rate = 1;
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Acquire zero tokens (should succeed)
+        // 获取 0 个 token，应成功。
         assert!(bucket.try_acquire_all(0).is_ok());
         assert_eq!(bucket.tokens, capacity);
     }
 
     #[test]
     fn test_try_acquire_all_zero_on_empty_bucket() {
-        // try_acquire_all(0) must succeed even when the bucket is drained,
-        // because the early return fires before refill() is called.
+        // 即使 bucket 已耗尽，try_acquire_all(0) 也必须成功，因为它会在调用 refill() 前提前返回。
         let capacity = 10;
         let refill_rate = 5;
         let mut bucket = TokenBucket::new(capacity, refill_rate, TimeService::mock());
 
-        // Drain all tokens
+        // 耗尽全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // Zero-token request must still succeed
+        // 0 token 请求仍必须成功。
         assert!(bucket.try_acquire_all(0).is_ok());
         assert_eq!(bucket.tokens, 0);
     }
 
     #[test]
     fn test_zero_capacity_zero_refill_rate() {
-        // Create a bucket with zero capacity and zero refill rate
+        // 创建 capacity 和 refill rate 都为 0 的 bucket。
         let mut bucket = TokenBucket::new(0, 0, TimeService::mock());
 
-        // Request zero tokens multiple times (should succeed even with zero capacity)
+        // 多次请求 0 个 token；即使 capacity 为 0 也应成功。
         for _ in 0..10 {
             assert!(bucket.try_acquire_all(0).is_ok());
         }
 
-        // Now any non-zero request should fail since the refill rate is zero
+        // 由于 refill rate 为 0，现在任何非零请求都应失败。
         let result = bucket.try_acquire_all(1);
         assert!(result.is_err());
         assert!(result.unwrap_err().is_none());
@@ -739,22 +744,22 @@ mod tests {
 
     #[test]
     fn test_nonzero_capacity_zero_refill_rate_tokens_available() {
-        // Create a bucket with some tokens and zero refill rate
+        // 创建一个带有 token 但 refill rate 为 0 的 bucket。
         let capacity = 5;
         let mut bucket = TokenBucket::new(capacity, 0, TimeService::mock());
 
-        // Request some tokens
+        // 请求一部分 token。
         assert!(bucket.try_acquire_all(3).is_ok());
         assert_eq!(bucket.tokens, 2);
 
-        // Request the remaining tokens
+        // 请求剩余 token。
         assert!(bucket.try_acquire_all(2).is_ok());
         assert_eq!(bucket.tokens, 0);
 
-        // Request zero tokens (should succeed even when empty)
+        // 请求 0 个 token，即使为空也应成功。
         assert!(bucket.try_acquire_all(0).is_ok());
 
-        // Now any non-zero request should fail since the refill rate is zero
+        // 由于 refill rate 为 0，现在任何非零请求都应失败。
         let result = bucket.try_acquire_all(1);
         assert!(result.is_err());
         assert!(result.unwrap_err().is_none());
@@ -762,14 +767,14 @@ mod tests {
 
     #[test]
     fn test_nonzero_capacity_zero_refill_rate_tokens_exhausted() {
-        // Create a bucket with some tokens and zero refill rate
+        // 创建一个带有 token 但 refill rate 为 0 的 bucket。
         let capacity = 5;
         let mut bucket = TokenBucket::new(capacity, 0, TimeService::mock());
 
-        // Acquire all tokens
+        // 获取全部 token。
         assert!(bucket.try_acquire_all(capacity).is_ok());
 
-        // Now any request should fail since the refill rate is zero
+        // 由于 refill rate 为 0，现在任何非零请求都应失败。
         let result = bucket.try_acquire_all(1);
         assert!(result.is_err());
         assert!(result.unwrap_err().is_none());
@@ -777,7 +782,7 @@ mod tests {
 
     #[test]
     fn test_with_initial() {
-        // Create a new token bucket with initial tokens
+        // 使用指定初始 token 创建新的 token bucket。
         let capacity = 100;
         let refill_rate = 10;
         let initial = 50;
@@ -788,7 +793,7 @@ mod tests {
             TimeService::mock(),
         );
 
-        // Verify initial state
+        // 验证初始状态。
         assert_eq!(bucket.tokens, 50);
         assert_eq!(bucket.capacity, 100);
         assert_eq!(bucket.refill_rate, 10);

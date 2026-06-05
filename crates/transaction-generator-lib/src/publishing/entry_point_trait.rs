@@ -69,8 +69,10 @@ pub enum MultiSigConfig {
     FeePayerPublisher,
 }
 
-/// Automatic arguments function expects (i.e. signer, or multiple signers, etc)
-/// That execution can add before the call.
+/// entry function 期望执行层自动补入的参数类型。
+///
+/// 例如 signer、多个 signer、fee payer 或 multisig wrapper 等参数不由 workload
+/// payload 直接编码，而是在构造最终交易时按该配置补齐。
 #[derive(Debug, Copy, Clone)]
 pub enum AutomaticArgs {
     None,

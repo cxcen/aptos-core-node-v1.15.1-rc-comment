@@ -1,25 +1,23 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This crate is designed to help with tracking events and state that might be speculative in
-//! nature due to speculative execution of transactions (e.g. by BlockSTM parallel executor, but
-//! also in any other context). The idea is that a transaction may be speculative executed, but
-//! then the speculative execution might be invalidated and discarded, possibly triggering
-//! another re-execution. In this case, it is convenient to buffer certain state and events and
-//! also discard them, while having a way to flush in case the execution is actually finalized.
-//! All components here can (and are intended to) be used in a concurrent fashion.
+//! 用于跟踪可能来自 speculative transaction execution 的 event 和状态。
 //!
-//! An important feature is that flush for events happens asynchronously (and in parallel via
-//! rayon global pool), and a number of optimizations ensures that the operations on the critical
-//! path do not introduce too much overhead (e.g. clearing, initialization).
+//! 典型场景是 BlockSTM parallel executor，也可用于其他 speculative execution 上下文：某笔
+//! transaction 可能先被 speculative 执行，随后执行结果被 invalidated 并丢弃，然后再次执行。
+//! 因此，event 或状态需要先被 buffer，在执行被丢弃时清理，在执行真正 finalized 时 flush。
+//! 本 crate 中的组件都可以并发使用，也预期被并发使用。
 //!
-//! As far as the state is concerned, the crate currently just implements a SpeculativeCounter.
-//! In the future, we could easily implement a structure similar to SpeculativeEvents to
-//! keep track of any speculative state, where a trait could allow updating it (running state).
+//! event flush 会异步执行，并通过 rayon global pool 并行 dispatch；critical path 上的记录、
+//! 清理和初始化路径尽量保持轻量。flush 只兑现已经 finalized 的 speculative event，不改变
+//! executor 对 transaction 是否有效的判断。
 //!
-//! An example of using the crate for speculative logging can be founds in tests/logging.rs
+//! 状态方面，目前只实现了 [`SpeculativeCounter`]。未来可以实现类似 [`SpeculativeEvents`] 的
+//! 通用 speculative state 容器，并通过 trait 约束状态更新方式。
+//!
+//! speculative logging 的使用示例可参考 tests/logging.rs。
 
-// Suppress incorrect warning, as without mut the take_counts method stops compiling.
+// 抑制不准确 warning；去掉 mut 后 take_counts 方法会停止编译。
 #![allow(unused_mut)]
 
 use aptos_infallible::Mutex;
@@ -32,26 +30,28 @@ mod tests;
 
 const EVENT_DISPATCH_BATCH_SIZE: usize = 25;
 
-/// A trait for a speculative event, only requiring a dispatch() method that destroys the
-/// event and manifests the desired behavior as a side effect (returning nothing). This occurs
-/// if and when a speculative event actually gets finalized.
+/// speculative event trait。
+///
+/// 事件只需要提供 `dispatch()`：它会消费事件本身，并通过副作用体现最终行为。只有当
+/// speculative event 被 finalized 时才应 dispatch。
 pub trait SpeculativeEvent {
     fn dispatch(self);
 }
 
-// A type alias for an event storage container.
+// event 存储容器的类型别名。
 type EventStore<T> = Vec<CachePadded<Mutex<Vec<T>>>>;
 
-/// A struct that stores speculative events for transactions, indexed by an usize. Allows
-/// clearing the speculative events for a specific transaction or all transactions, and flushing
-/// the (non-cleared) events when the executions are finalized. The underlying storage must be
-/// sized to fit the indices of transactions, set by the new(num_txns) call for initialization.
+/// 按 transaction index 存储 speculative event 的容器。
+///
+/// 调用方可以清理某个 transaction 或全部 transaction 的 event；当执行 finalized 后，可以
+/// flush 尚未清理的 event。底层 storage 必须能容纳所有 transaction index，并由
+/// `new(num_txns)` 初始化尺寸。
 pub struct SpeculativeEvents<E: Send> {
     events: EventStore<E>,
 }
 
 impl<E: Send + SpeculativeEvent + 'static> SpeculativeEvents<E> {
-    // Returns a ref to the current storage of all events if its length is sufficiently large.
+    // 如果当前 event storage 长度足够，则返回引用；否则返回尺寸错误。
     fn events_with_checked_length(&self, min_length: usize) -> anyhow::Result<&EventStore<E>> {
         let len = self.events.len();
         if len < min_length {
@@ -64,7 +64,7 @@ impl<E: Send + SpeculativeEvent + 'static> SpeculativeEvents<E> {
         Ok(&self.events)
     }
 
-    /// Create a new storage for recording speculative events by transactions indexed 0..num_txns.
+    /// 创建用于记录 transaction index `0..num_txns` speculative event 的 storage。
     pub fn new(num_txns: usize) -> Self {
         Self {
             events: (0..num_txns)
@@ -73,33 +73,36 @@ impl<E: Send + SpeculativeEvent + 'static> SpeculativeEvents<E> {
         }
     }
 
-    /// Error means that the underlying speculative event storage was not properly sized to store
-    /// an event for the provided transaction index.
+    /// 记录某个 transaction 的 speculative event。
+    ///
+    /// 返回错误表示底层 speculative event storage 尺寸不足，无法容纳给定 transaction index。
     pub fn record(&self, txn_idx: usize, event: E) -> anyhow::Result<()> {
         let events = self.events_with_checked_length(txn_idx + 1)?;
 
-        // TODO: check the common size and the number of elements, as it may be worthwhile
-        // to override the capacity defaults of a Vec.
+        // TODO: 检查常见大小和元素数量；如果默认 Vec capacity 不合适，可以考虑显式覆盖。
         events[txn_idx].lock().push(event);
         Ok(())
     }
 
-    /// Clears events recorded so far for a given transaction.
+    /// 清理指定 transaction 当前已记录的 speculative event。
     pub fn clear_txn_events(&self, txn_idx: usize) -> anyhow::Result<()> {
         let events = self.events_with_checked_length(txn_idx + 1)?;
         events[txn_idx].lock().clear();
         Ok(())
     }
 
-    /// Clears all events.
+    /// 清理所有 transaction 当前已记录的 speculative event。
     pub fn clear_all_events(&self) {
-        // TODO: Parallelize if needed.
+        // TODO: 如有需要可改为并行清理。
         for event in &self.events {
             event.lock().clear();
         }
     }
 
-    /// Flush the first num_to_flush stored events asynchronously by spawning global rayon threads.
+    /// 异步 flush 前 `num_to_flush` 个 transaction 的 event。
+    ///
+    /// flush 会在 rayon global pool 中并行执行，并消费 self；超过 `num_txns` 的
+    /// `num_to_flush` 会被截断到实际 event storage 长度。
     pub fn flush(mut self, num_to_flush: usize) {
         let num_to_flush = num_to_flush.min(self.events.len());
         let to_flush = self.events.drain(..num_to_flush).collect::<Vec<_>>();
@@ -116,7 +119,7 @@ impl<E: Send + SpeculativeEvent + 'static> SpeculativeEvents<E> {
     }
 }
 
-// A type alias for event storage container. Note: can generalize to other Atomics via traits.
+// counter 存储容器。后续可通过 trait 泛化到其他 Atomic 类型。
 #[derive(Debug)]
 struct CounterStore {
     counts: Vec<CachePadded<AtomicUsize>>,
@@ -141,20 +144,20 @@ impl CounterStore {
     }
 }
 
-/// A struct that stores speculative counts per transaction, allowing to clear the current count
-/// for a transaction (e.g. if the transaction aborted). Clearing counts for all transactions
-/// is not supported as a new SpeculativeCounter can instead be created. The take_total and
-/// take_counts methods consume the SpeculativeCounter as they are intended to be called after
-/// speculative executions in the quiescent period. The implementation is optimized for tracking
-/// the total value without having to sum up individual counts, adding some overhead for when
-/// it is needed to track the counts per individual transactions.
+/// 按 transaction 存储 speculative count 的容器。
+///
+/// 调用方可以把某个 transaction 的当前 count 清零，例如该 transaction abort 时。清理全部
+/// transaction count 不单独支持，调用方应创建新的 [`SpeculativeCounter`]。`take_total` 和
+/// `take_counts` 会消费 self，设计上应在 speculative execution 结束后的 quiescent period
+/// 调用。实现针对总量读取做了优化，不需要每次汇总单个 transaction count；需要跟踪单个
+/// transaction count 时会付出少量额外开销。
 #[derive(Debug)]
 pub struct SpeculativeCounter {
     count_store: CounterStore,
 }
 
 impl SpeculativeCounter {
-    // Returns a ref to the current storage of all counters if its length is sufficiently large.
+    // 如果当前 counter storage 长度足够，则返回引用；否则返回尺寸错误。
     fn store_with_checked_length(&self, min_length: usize) -> anyhow::Result<&CounterStore> {
         let len = self.count_store.counts.len();
         if len < min_length {
@@ -167,27 +170,28 @@ impl SpeculativeCounter {
         Ok(&self.count_store)
     }
 
-    /// Create a new storage for speculative counting by transactions indexed 0..num_txns.
+    /// 创建用于 transaction index `0..num_txns` speculative counting 的 storage。
     pub fn new(num_txns: usize) -> Self {
         Self {
             count_store: CounterStore::new(num_txns),
         }
     }
 
-    /// Error means that the underlying speculative storage was not properly sized to count
-    /// for the provided transaction index. The returned usize value in Ok() is the current
-    /// speculative count (ignoring all the previously cleared counts).
+    /// 为指定 transaction 的 speculative counter 增加 `delta`。
+    ///
+    /// 返回错误表示底层 speculative storage 尺寸不足，无法容纳给定 transaction index。
+    /// `Ok(usize)` 返回的是该 transaction 此次增加前的当前 speculative count，不包含之前已
+    /// 被清零的 count。
     pub fn fetch_add(&self, txn_idx: usize, delta: usize) -> anyhow::Result<usize> {
         let store = self.store_with_checked_length(txn_idx + 1)?;
 
-        // We are handling the total counter non-atomically, but it is fine because it
-        // can only be consumed by take.
+        // total counter 通过原子值维护，但只会在 take 路径消费；这里使用 Relaxed 更新即可。
         store.total.fetch_add(delta, Ordering::Relaxed);
 
         Ok(store.counts[txn_idx].fetch_add(delta, Ordering::SeqCst))
     }
 
-    /// Sets the counter for a given transaction to zero (clearing the speculative count).
+    /// 将指定 transaction 的 counter 设为 0，用于清理其 speculative count。
     pub fn set_counter_to_zero(&self, txn_idx: usize) -> anyhow::Result<()> {
         let store = self.store_with_checked_length(txn_idx + 1)?;
 
@@ -201,12 +205,12 @@ impl SpeculativeCounter {
         Ok(())
     }
 
-    /// Consume self and return the total counter (sum across per-txn counters) value.
+    /// 消费 self，并返回总 counter 值，即所有 per-txn counter 的和。
     pub fn take_total(self) -> usize {
         self.count_store.total.load(Ordering::SeqCst)
     }
 
-    /// Consume self and return the final values of all counters.
+    /// 消费 self，并返回所有 counter 的最终值。
     pub fn take_counts(mut self) -> Vec<usize> {
         self.count_store.take_counts()
     }

@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides some helper functions for arkworks.
+//! 本模块提供 arkworks 相关 helper 函数。
 
 pub mod differentiate;
 pub mod hashing;
@@ -20,12 +20,12 @@ use ark_ff::{BigInteger, FftField, Field, PrimeField};
 use ark_poly::EvaluationDomain;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 
-/// A pair of canonical group generators for a pairing-friendly elliptic curve.
+/// pairing-friendly elliptic curve 的一对 canonical group generators。
 #[derive(CanonicalSerialize, CanonicalDeserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupGenerators<E: Pairing> {
-    /// The generator of the G₁ group (affine coordinates).
+    /// G₁ group 的 generator（affine coordinates）。
     pub g1: E::G1Affine,
-    /// The generator of the G₂ group (affine coordinates).
+    /// G₂ group 的 generator（affine coordinates）。
     pub g2: E::G2Affine,
 }
 
@@ -38,17 +38,17 @@ impl<E: Pairing> Default for GroupGenerators<E> {
     }
 }
 
-/// Returns the first `ell` powers of two as scalar field elements, so
+/// 返回前 `ell` 个 2 的幂，并表示为 scalar field elements，即
 /// [1, 2, 4, 8, 16, ..., 2^{ell - 1}]
-/// TODO: Ought to be slightly faster than using `powers()` from `utils`, but haven't tested this
+/// TODO: 理论上应略快于 `utils` 中的 `powers()`，但尚未测试。
 pub fn powers_of_two<F: Field>(ell: usize) -> Vec<F> {
     (0..ell).map(|j| F::from(1u64 << j)).collect()
 }
 
-/// Commit to scalars by multiplying a base group element (in affine representation)
-/// with each scalar.
+/// 通过将一个 base group element（affine representation）分别乘以每个 scalar，
+/// 来对 scalars 做 commitment 风格的转换。
 ///
-/// Equivalent to `[base * s for s in scalars]`.
+/// 等价于 `[base * s for s in scalars]`。
 pub fn batch_mul<C: CurveGroup + ark_ec::ScalarMul>(
     table: &BatchMulPreprocessing<C>,
     scalars: &[C::ScalarField],
@@ -56,8 +56,8 @@ pub fn batch_mul<C: CurveGroup + ark_ec::ScalarMul>(
     scalars.iter().map(|e| windowed_mul(table, e)).collect()
 }
 
-// We're copy-pasting some `arkworks` code here because its version of `batch_mul()` insists
-// on doing a batch normalisation, which we want to postpone until more elements are computed
+// 这里复制了一部分 `arkworks` 代码，因为它的 `batch_mul()` 会强制做 batch normalisation；
+// 我们希望等更多元素计算完成后再归一化。
 fn windowed_mul<T: CurveGroup + ark_ec::ScalarMul>(
     table: &BatchMulPreprocessing<T>,
     scalar: &T::ScalarField,
@@ -79,9 +79,9 @@ fn windowed_mul<T: CurveGroup + ark_ec::ScalarMul>(
     res
 }
 
-// TODO: There's probably a better way to do this?
-/// Converts a prime field scalar into a `u32`, if possible. Using
-/// `PrimeField` because `into_bigint()` needs it for some reason.
+// TODO: 这里可能有更好的实现方式。
+/// 如果可行，将 prime field scalar 转成 `u32`。使用 `PrimeField` 是因为
+/// `into_bigint()` 需要该约束。
 pub fn scalar_to_u32<F: PrimeField>(scalar: &F) -> Option<u32> {
     let mut bytes = scalar.into_bigint().to_bytes_le();
 
@@ -90,18 +90,19 @@ pub fn scalar_to_u32<F: PrimeField>(scalar: &F) -> Option<u32> {
     }
 
     if bytes.len() > 4 {
-        // More than 4 bytes → cannot fit in u32
+        // 超过 4 字节则无法放入 u32。
         return None;
     }
 
-    // Pad bytes to 4 bytes for u32 conversion
+    // 补齐到 4 字节以便转换为 u32。
     let mut padded = [0u8; 4];
     padded[..bytes.len()].copy_from_slice(&bytes);
 
     Some(u32::from_le_bytes(padded))
 }
 
-/// Computes all `num_omegas`-th roots of unity in the scalar field, where `num_omegas` must be a power of two.
+/// 计算 scalar field 中所有 `num_omegas`-th roots of unity，其中 `num_omegas`
+/// 必须是 2 的幂。
 pub fn compute_roots_of_unity<F: FftField>(num_omegas: usize) -> Vec<F> {
     let eval_dom = ark_poly::Radix2EvaluationDomain::<F>::new(num_omegas)
         .expect("Could not reconstruct evaluation domain");

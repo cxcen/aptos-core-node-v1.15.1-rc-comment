@@ -7,6 +7,12 @@ use futures::{
     Future, FutureExt, Stream, StreamExt,
 };
 
+/// 把输入 [`Stream`] 中的元素映射为 future，并通过 [`BoundedExecutor`] 限制这些 future
+/// 的实际执行并发度。
+///
+/// 外层 `flat_map_unordered` 可以持续从输入 stream 取元素，但每个元素在提交到底层 tokio
+/// runtime 前都必须等待 executor permit；因此容量满时，等待 permit 的 future 会自然向上游
+/// 传播 backpressure。返回的 stream 按任务完成顺序产出结果，不保证输入顺序。
 pub fn concurrent_map<St, Fut, F>(
     stream: St,
     executor: BoundedExecutor,
@@ -36,6 +42,10 @@ where
 
 #[rustversion::since(1.75)]
 #[allow(dead_code)]
+/// 为 [`Stream`] 提供 [`concurrent_map`] 的扩展方法。
+///
+/// 该 trait 仅在支持 `impl Trait in trait` 的 Rust 版本上启用，行为与自由函数
+/// [`concurrent_map`] 完全一致。
 pub trait ConcurrentStream: Stream {
     fn concurrent_map<Fut, F>(
         self,
@@ -82,7 +92,7 @@ mod test {
                 let prev_workers = WORKERS.fetch_add(1, Ordering::SeqCst);
                 assert!(prev_workers < MAX_WORKERS);
 
-                // yield back to the tokio scheduler
+                // 主动让出给 tokio scheduler，增加并发交错。
                 tokio::time::sleep(Duration::from_millis(1))
                     .map(|_| ())
                     .await;
@@ -96,7 +106,7 @@ mod test {
             .await
         });
 
-        // spin until completed
+        // 自旋等待所有任务完成。
         loop {
             let completed = COMPLETED_TASKS.load(Ordering::Relaxed);
             if completed == NUM_TASKS {
@@ -130,7 +140,7 @@ mod test {
                     let prev_workers = WORKERS.fetch_add(1, Ordering::SeqCst);
                     assert!(prev_workers < MAX_WORKERS);
 
-                    // yield back to the tokio scheduler
+                    // 主动让出给 tokio scheduler，增加并发交错。
                     tokio::time::sleep(Duration::from_millis(1))
                         .map(|_| ())
                         .await;
@@ -144,7 +154,7 @@ mod test {
                 .await
         });
 
-        // spin until completed
+        // 自旋等待所有任务完成。
         loop {
             let completed = COMPLETED_TASKS.load(Ordering::Relaxed);
             if completed == NUM_TASKS {

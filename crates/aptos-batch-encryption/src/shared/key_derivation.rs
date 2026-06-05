@@ -74,6 +74,8 @@ pub fn gen_msk_shares<R: RngCore + CryptoRng>(
     Vec<BIBEVerificationKey>,
     Vec<BIBEMasterSecretKeyShare>,
 ) {
+    // msk 是 shifted BLS/BIBE 的 master secret；Shamir share 和对应 verification key 必须
+    // 使用同一个 threshold_config。
     let mpk: G2Affine = (G2Affine::generator() * msk).into();
 
     let mut coeffs = vec![msk];
@@ -103,6 +105,7 @@ pub fn gen_msk_shares<R: RngCore + CryptoRng>(
 }
 
 impl BIBEMasterSecretKeyShare {
+    /// 对指定 `Digest` 派生当前 player 的 decryption key share。
     pub fn derive_decryption_key_share(&self, digest: &Digest) -> Result<BIBEDecryptionKeyShare> {
         let hashed_encryption_key: G1Affine = symmetric::hash_g2_element(self.mpk_g2)?;
 
@@ -114,7 +117,10 @@ impl BIBEMasterSecretKeyShare {
     }
 }
 
-/// Verify a signature under the shifted BLS variant used in our schemes.
+/// 验证本方案使用的 shifted BLS 变体签名。
+///
+/// `offset` 通常是 master public key；该验证只说明 signature 与 `Digest` 和 verification
+/// key 代数关系一致，不判断该 `Digest` 是否来自正确 batch。
 pub fn verify_shifted_bls(
     verification_key_g2: G2Affine,
     digest: &Digest,
@@ -168,7 +174,7 @@ impl Reconstructable<ShamirThresholdConfig<Fr>> for BIBEDecryptionKey {
                 .collect::<Vec<ShamirGroupShare<G1Affine>>>(),
         )?;
 
-        // sanity check
+        // 重构完成后由调用方通过 `EncryptionKey::verify_decryption_key` 做整体一致性校验。
         Ok(Self { signature_g1 })
     }
 }

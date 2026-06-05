@@ -15,18 +15,20 @@ use ark_std::io::Write;
 use rand_core::{CryptoRng, RngCore};
 use std::fmt::Debug;
 
-/// `TupleHomomorphism` combines two homomorphisms with the same domain
-/// into a single homomorphism that outputs a tuple of codomains.
+/// `TupleHomomorphism` 将两个具有相同 domain 的 homomorphism 组合成一个输出 codomain tuple
+/// 的 homomorphism。
 ///
-/// Formally, given:
+/// 形式化地，给定：
 /// - `h1: Domain -> Codomain1`
 /// - `h2: Domain -> Codomain2`
 ///
-/// we obtain a new homomorphism `h: Domain -> (Codomain1, Codomain2)` defined by
+/// 可得到新的 homomorphism `h: Domain -> (Codomain1, Codomain2)`，定义为
 /// `h(x) = (h1(x), h2(x))`.
 ///
-/// In category-theoretic terms, this is the composition of the diagonal map
-/// `Δ: Domain -> Domain × Domain` with the product map `h1 × h2`.
+/// 从 category-theoretic 角度看，这是 diagonal map
+/// `Δ: Domain -> Domain × Domain` 与 product map `h1 × h2` 的 composition。
+/// 该结构只组合局部 sigma protocol 关系；调用方仍需确保同一个 Fiat-Shamir transcript、
+/// domain separator、public parameters、player index/weight/threshold 上下文被外层绑定。
 #[derive(CanonicalSerialize, Debug, Clone, PartialEq, Eq)]
 pub struct TupleHomomorphism<H1, H2>
 where
@@ -37,9 +39,8 @@ where
     pub hom2: H2,
 }
 
-// When we know that the two homomorphisms are both going to be `FixedBaseMsms` with the same curve group,
-// we can perform certain optimizations in the verifier of the sigma protocol by exploiting the group; hence
-// we set up a separate struct for this case.
+// 当两个 homomorphism 都是同一 curve group 上的 `FixedBaseMsms` 时，sigma protocol verifier
+// 可利用相同 group 做优化，因此为该场景单独保留一个结构体。
 #[derive(CanonicalSerialize, Debug, Clone, PartialEq, Eq)]
 pub struct CurveGroupTupleHomomorphism<C, H1, H2>
 where
@@ -52,7 +53,7 @@ where
     pub _group: std::marker::PhantomData<C>,
 }
 
-/// Shared logic for the two tuple homomorphism structs: apply both components and normalize.
+/// 两类 tuple homomorphism 共用的逻辑：分别 apply 两个 component，然后组合结果。
 fn tuple_apply<H1, H2>(
     hom1: &H1,
     hom2: &H2,
@@ -77,12 +78,11 @@ where
     TupleCodomainShape(H1::normalize(hom1, value.0), H2::normalize(hom2, value.1))
 }
 
-/// Implements `Homomorphism` for `TupleHomomorphism` by applying both
-/// component homomorphisms to the same input and returning their results
-/// as a tuple.
+/// 为 `TupleHomomorphism` 实现 `Homomorphism`：对同一个输入分别应用两个 component
+/// homomorphism，并以 tuple 返回结果。
 ///
-/// In other words, for input `x: Domain`, this produces `(hom1(x), hom2(x))`.
-/// For technical reasons, we then put the output inside a wrapper.
+/// 换言之，输入 `x: Domain` 时，输出 `(hom1(x), hom2(x))`。
+/// 由于 trait 约束需要额外 wrapper，因此返回 `TupleCodomainShape`。
 impl<H1, H2> homomorphism::Trait for TupleHomomorphism<H1, H2>
 where
     H1: homomorphism::Trait,
@@ -124,10 +124,10 @@ where
     }
 }
 
-/// A wrapper to combine the codomain shapes of two homomorphisms into a single type.
+/// 将两个 homomorphism 的 codomain shape 合成单一类型的 wrapper。
 ///
-/// This is necessary because Rust tuples do **not** inherit traits like `IntoIterator`,
-/// but `fixed_base_msms::CodomainShape<T>` requires them.
+/// 这是必要的，因为 Rust tuple 不会自动继承 `IntoIterator` 等 trait，
+/// 而 `fixed_base_msms::CodomainShape<T>` 需要这些能力。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TupleCodomainShape<A, B>(pub A, pub B);
 
@@ -212,13 +212,12 @@ where
     }
 }
 
-/// Implementation of `FixedBaseMsms` for a tuple of two homomorphisms over the same group.
+/// 为同一 group 上两个 homomorphism 的 tuple 实现 `FixedBaseMsms`。
 ///
-/// This allows combining two homomorphisms that share the same `Domain`.
-/// Because they share the same group we **implicitly** assume that the two msm_eval methods
-/// are identical. // TODO: maybe derive it automatically?
+/// 这允许组合共享同一 `Domain` 的两个 homomorphism。由于它们共享同一个 group，
+/// 这里 **隐含假设** 两个 `msm_eval` 方法等价。TODO: 之后可考虑自动推导或显式校验。
 ///
-/// The codomain shapes of the two homomorphisms are combined using `TupleCodomainShape`.
+/// 两个 homomorphism 的 codomain shape 通过 `TupleCodomainShape` 组合。
 impl<C, H1, H2> fixed_base_msms::Trait for CurveGroupTupleHomomorphism<C, H1, H2>
 where
     C: CurveGroup,
@@ -238,7 +237,7 @@ where
     type MsmOutput = C;
     type Scalar = C::ScalarField;
 
-    /// Returns the MSM terms for each homomorphism, combined into a tuple.
+    /// 返回两个 homomorphism 各自的 MSM terms，并组合成 tuple。
     fn msm_terms(
         &self,
         input: &Self::Domain,
@@ -266,8 +265,7 @@ where
 {
     type Group = C;
 
-    /// Concatenate the DSTs of the two homomorphisms, plus some
-    /// additional metadata to ensure uniqueness.
+    /// 拼接两个 homomorphism 的 DST，并加入额外 metadata 以保持组合 DST 唯一。
     fn dst(&self) -> Vec<u8> {
         homomorphism::domain_separate_dsts(
             b"TupleHomomorphism(",

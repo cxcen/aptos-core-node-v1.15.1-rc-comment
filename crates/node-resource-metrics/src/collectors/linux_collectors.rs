@@ -19,8 +19,8 @@ const LINUX_CPU_STATE_LABEL: &str = "state";
 
 const LINUX_DISK_SUBSYSTEM: &str = "linux_disk";
 const NAME_LABEL: &str = "name";
-/// The following are the fields as reported by `/proc/diskstats` in Linux.
-/// More details on each of these fields are here: https://www.kernel.org/doc/Documentation/iostats.txt
+/// 以下字段来自 Linux `/proc/diskstats` 报告。
+/// 各字段的更多细节见：https://www.kernel.org/doc/Documentation/iostats.txt
 const LINUX_NUM_READS: &str = "num_reads";
 const LINUX_NUM_MERGED_READS: &str = "num_merged_reads";
 const LINUX_NUM_SECTORS_READ: &str = "num_sectors_read";
@@ -40,7 +40,7 @@ const LINUX_RLIMIT_NOFILE_SOFT: &str = "rlimit_nofile_soft";
 
 const LINUX_RLIMIT_NOFILE_HARD: &str = "rlimit_nofile_hard";
 
-/// A Collector for exposing Linux CPU metrics
+/// 暴露 Linux CPU 观测指标的 Collector。
 pub(crate) struct LinuxCpuMetricsCollector {
     cpu: Desc,
 }
@@ -119,7 +119,7 @@ impl Collector for LinuxCpuMetricsCollector {
     }
 }
 
-/// A Collector for exposing Linux Disk stats as metrics
+/// 将 Linux 磁盘统计暴露为观测指标的 Collector。
 pub(crate) struct LinuxDiskMetricsCollector {
     num_reads: Desc,
     num_merged_reads: Desc,
@@ -132,29 +132,28 @@ pub(crate) struct LinuxDiskMetricsCollector {
     io_in_progress: Desc,
     total_io_time_ms: Desc,
     disk_info: Desc,
-    /// Cached disk info: device name -> (model, raid_level)
+    /// 缓存的磁盘信息：设备名 -> (model, raid_level)。
     disk_info_cache: HashMap<String, (String, String)>,
     rlimit_nofile_soft: ConstMetric,
     rlimit_nofile_hard: ConstMetric,
 }
 
-/// Resolve the drive model for a block device by walking sysfs.
+/// 通过遍历 sysfs 解析块设备的磁盘型号。
 ///
-/// For a partition (e.g. `sda1`, `nvme0n1p1`), `/sys/block/<part>/device/model`
-/// does not exist — only whole-disk entries have it. We use
-/// `/sys/class/block/<device>` (a symlink into the device tree) and walk up to
-/// the nearest ancestor that has a `device/model` file. This handles both
-/// SCSI (`sda1` → `sda`) and NVMe (`nvme0n1p1` → `nvme0n1`) naming correctly
-/// without string manipulation.
+/// 对于分区（例如 `sda1`、`nvme0n1p1`），`/sys/block/<part>/device/model`
+/// 不存在，只有整盘条目具备该文件。这里使用 `/sys/class/block/<device>`
+/// （指向设备树的 symlink）向上遍历到最近的、包含 `device/model` 文件的祖先节点。
+/// 该方式不依赖字符串拆分即可正确处理 SCSI（`sda1` -> `sda`）
+/// 和 NVMe（`nvme0n1p1` -> `nvme0n1`）命名。
 ///
-/// For md/RAID devices, the same resolution is applied to the first slave.
+/// 对于 md/RAID 设备，对第一个 slave 应用相同解析逻辑。
 fn read_disk_model(device: &str) -> String {
-    // Walk up from /sys/class/block/<device> to find the nearest device/model.
+    // 从 /sys/class/block/<device> 向上遍历，查找最近的 device/model。
     if let Some(model) = resolve_model_via_sysfs(device) {
         return model;
     }
-    // For md/RAID devices, try slaves sorted alphabetically for determinism
-    // (read_dir order is filesystem-dependent and can vary across restarts).
+    // 对于 md/RAID 设备，按字母顺序尝试 slaves，以保证确定性。
+    // 由于 read_dir 顺序依赖文件系统，重启后可能变化。
     if let Ok(entries) = std::fs::read_dir(format!("/sys/block/{}/slaves", device)) {
         let mut slaves: Vec<String> = entries
             .flatten()
@@ -170,8 +169,8 @@ fn read_disk_model(device: &str) -> String {
     "unknown".to_string()
 }
 
-/// Walk from `/sys/class/block/<device>` up the directory tree looking for
-/// `device/model`. Returns `None` if no ancestor has it.
+/// 从 `/sys/class/block/<device>` 沿目录树向上查找 `device/model`。
+/// 如果没有任何祖先节点具备该文件，则返回 `None`。
 fn resolve_model_via_sysfs(device: &str) -> Option<String> {
     let resolved = std::fs::canonicalize(format!("/sys/class/block/{}", device)).ok()?;
     let mut path = resolved.as_path();
@@ -181,7 +180,7 @@ fn resolve_model_via_sysfs(device: &str) -> Option<String> {
             return Some(model.trim().to_string());
         }
         path = path.parent()?;
-        // Stop before walking above /sys
+        // 走到 /sys 以上之前停止。
         if path.as_os_str() == "/sys" || path.as_os_str() == "/" {
             return None;
         }
@@ -194,7 +193,7 @@ fn read_raid_level(device: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Build a cache of (model, raid_level) for all non-loop block devices.
+/// 为所有非 loop 块设备构建 (model, raid_level) 缓存。
 fn build_disk_info_cache() -> HashMap<String, (String, String)> {
     let mut cache = HashMap::new();
     if let Ok(disk_stats) = procfs::diskstats() {
@@ -386,7 +385,7 @@ impl Collector for LinuxDiskMetricsCollector {
                 disk_stats_guage!(mfs, io_in_progress, disk_stat.in_progress, labels);
                 disk_stats_counter!(mfs, total_io_time_ms, disk_stat.time_in_progress, labels);
 
-                // Emit disk_info only once per device to avoid duplicates from bind mounts
+                // 每个设备只输出一次 disk_info，避免 bind mount 产生重复指标。
                 if seen_devices.insert(disk_stat.name.clone()) {
                     if let Some((model, raid_level)) = self.disk_info_cache.get(&disk_stat.name) {
                         let info_labels: Vec<String> =

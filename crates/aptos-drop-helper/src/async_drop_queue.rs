@@ -8,6 +8,11 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use threadpool::ThreadPool;
 
 #[derive(Debug)]
+/// 单线程异步 drop 队列。
+///
+/// 初始化时会放入 `max_pending_drops` 个 token；每次 `enqueue_drop` 先取走一个 token，再把
+/// 值移动到单线程池中 drop，drop 完成后归还 token。因此 pending drop 达到上限时，调用方会
+/// 阻塞在 token 获取上，形成 backpressure。
 pub struct AsyncDropQueue {
     name: &'static str,
     token_tx: Sender<()>,
@@ -23,7 +28,7 @@ impl AsyncDropQueue {
                 .send(())
                 .expect("AsyncDropQueue: Failed to buffer initial tokens.");
         }
-        // single threaded threadpool
+        // 使用单线程线程池，保证 enqueue 顺序对应 drop 执行顺序。
         let thread = ThreadPool::new(1);
         Self {
             name,

@@ -8,7 +8,9 @@ use aptos_types::jwks::{Issuer, ProviderJWKs, QuorumCertifiedUpdate};
 pub struct PerIssuerMode {}
 
 impl TConsensusMode for PerIssuerMode {
+    /// per-issuer session key 直接使用 issuer。
     type ConsensusSessionKey = Issuer;
+    /// reliable broadcast 请求询问 peer 对某 issuer 的最新观测。
     type ReliableBroadcastRequest = ObservedUpdateRequest;
 
     fn log_certify_start(epoch: u64, payload: &ProviderJWKs) {

@@ -3,15 +3,14 @@
 
 #![forbid(unsafe_code)]
 
-//! Provides an mpsc (multi-producer single-consumer) channel wrapped in an
-//! [`IntGauge`] that counts the number of currently
-//! queued items. While there is only one [`Receiver`], there can be
-//! many [`Sender`]s, which are also cheap to clone.
+//! 提供带 [`IntGauge`] 的 mpsc（multi-producer single-consumer）channel。
 //!
-//! This channel differs from our other channel implementation, [`aptos_channel`],
-//! in that it is just a single queue (vs. different queues for different keys)
-//! with backpressure (senders will block if the queue is full instead of evicting
-//! another item in the queue) that only implements FIFO (vs. LIFO or KLAST).
+//! 该 gauge 记录当前 pending 的 queued item 数量。系统中只有一个 [`Receiver`]，但可以有
+//! 多个 [`Sender`]，并且 sender clone 成本很低。
+//!
+//! 本 channel 与 keyed [`aptos_channel`] 不同：这里仅有一个 FIFO 队列，并继承
+//! `futures::channel::mpsc` 的 backpressure 语义。队列满时 sender 会在 `poll_ready` /
+//! `start_send` 路径上等待或失败，而不是按 `LIFO` / `KLAST` 等策略淘汰已有消息。
 
 use aptos_metrics_core::IntGauge;
 use futures::{
@@ -33,15 +32,13 @@ pub mod message_queues;
 #[cfg(test)]
 mod message_queues_test;
 
-/// An [`mpsc::Sender`] with an [`IntGauge`]
-/// counting the number of currently queued items.
+/// 携带 [`IntGauge`] 的 [`mpsc::Sender`]，用于在成功发送时增加 pending item 计数。
 pub struct Sender<T> {
     inner: mpsc::Sender<T>,
     gauge: IntGauge,
 }
 
-/// An [`mpsc::Receiver`] with an [`IntGauge`]
-/// counting the number of currently queued items.
+/// 携带 [`IntGauge`] 的 [`mpsc::Receiver`]，用于在成功取出消息时减少 pending item 计数。
 pub struct Receiver<T> {
     inner: mpsc::Receiver<T>,
     gauge: IntGauge,
@@ -56,8 +53,11 @@ impl<T> Clone for Sender<T> {
     }
 }
 
-/// `Sender` implements `Sink` in the same way as `mpsc::Sender`, but it increments the
-/// associated `IntGauge` when it sends a message successfully.
+/// `Sender` 的 [`Sink`] 语义与 [`mpsc::Sender`] 相同，但成功 `start_send` 后会递增关联的
+/// [`IntGauge`]。
+///
+/// `poll_ready`、`poll_flush` 和 `poll_close` 的 wake / backpressure 行为完全委托给底层
+/// mpsc sender。
 impl<T> Sink<T> for Sender<T> {
     type Error = mpsc::SendError;
 
@@ -96,8 +96,8 @@ where
     }
 }
 
-/// `Receiver` implements `Stream` in the same way as `mpsc::Stream`, but it decrements the
-/// associated `IntGauge` when it gets polled successfully.
+/// `Receiver` 的 [`Stream`] 语义与底层 mpsc receiver 相同，但每次成功 poll 出一条消息时会
+/// 递减关联的 [`IntGauge`]。
 impl<T> Stream for Receiver<T> {
     type Item = T;
 
@@ -115,7 +115,7 @@ pub fn new_test<T>(size: usize) -> (Sender<T>, Receiver<T>) {
     new(size, &gauge)
 }
 
-/// Similar to `mpsc::channel`, `new` creates a pair of `Sender` and `Receiver`
+/// 类似 `mpsc::channel`，创建一对带 pending gauge 的 [`Sender`] 和 [`Receiver`]。
 pub fn new<T>(size: usize, gauge: &IntGauge) -> (Sender<T>, Receiver<T>) {
     gauge.set(0);
     let (sender, receiver) = mpsc::channel(size);
@@ -156,8 +156,7 @@ pub struct UnboundedSender<T> {
     gauge: IntGauge,
 }
 
-/// An [`mpsc::UnboundedReceiver`] with an [`IntGauge`]
-/// counting the number of currently queued items.
+/// 携带 [`IntGauge`] 的 [`mpsc::UnboundedReceiver`]，用于统计当前 pending item 数量。
 pub struct UnboundedReceiver<T> {
     inner: mpsc::UnboundedReceiver<T>,
     gauge: IntGauge,
@@ -172,8 +171,8 @@ impl<T> Clone for UnboundedSender<T> {
     }
 }
 
-/// `UnboundedSender` implements `Sink` in the same way as `mpsc::Sender`, but it increments the
-/// associated `IntGauge` when it sends a message successfully.
+/// `UnboundedSender` 的 [`Sink`] 语义与 unbounded mpsc sender 相同，但成功发送后会递增
+/// 关联的 [`IntGauge`]。
 impl<T> Sink<T> for UnboundedSender<T> {
     type Error = mpsc::SendError;
 
@@ -203,8 +202,8 @@ where
     }
 }
 
-/// `UnboundedReceiver` implements `Stream` in the same way as `mpsc::Stream`, but it decrements the
-/// associated `IntGauge` when it gets polled successfully.
+/// `UnboundedReceiver` 的 [`Stream`] 语义与底层 unbounded receiver 相同，但每次成功 poll
+/// 出一条消息时会递减关联的 [`IntGauge`]。
 impl<T> Stream for UnboundedReceiver<T> {
     type Item = T;
 

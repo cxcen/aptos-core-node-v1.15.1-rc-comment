@@ -29,6 +29,11 @@ use ark_std::{
 use serde::{Deserialize, Serialize};
 use std::hash::Hash;
 
+/// FPTX succinct 变体的 BIBE ciphertext。
+///
+/// 该形态依赖 `AugmentedEncryptionKey` 中的 `tau_mpk_g2`，让 ciphertext 少一个 G2 分量；
+/// 调用方必须保证 augmented key 与 `DigestKey` 的 `tau_g2` 和 master public key 来自同一
+/// PVSS/DKG 设置。
 #[derive(Clone, Serialize, Deserialize, Debug, Hash, Eq, PartialEq)]
 pub struct BIBESuccinctCiphertext {
     pub id: Id,

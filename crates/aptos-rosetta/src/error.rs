@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Formatter;
 use warp::{http::StatusCode, reply::Reply};
 
-/// Result for Rosetta API errors
+/// Rosetta API 使用的 Result 类型别名。
 pub type ApiResult<T> = Result<T, ApiError>;
 
-/// All Rosetta API errors.  Note that all details must be `Option<T>` to make it easier to list all
-/// error messages in the `ApiError::all()` call required by the Rosetta spec.
+/// Rosetta API 的内部错误枚举。所有可变细节都用 `Option<T>` 包裹，便于
+/// `ApiError::all()` 构造 Rosetta spec 要求的完整错误列表。
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum ApiError {
     TransactionIsPending,
@@ -35,7 +35,7 @@ pub enum ApiError {
     InternalError(Option<String>),
     CoinTypeFailedToBeFetched(Option<String>),
 
-    // Below here are codes directly from the REST API
+    // 以下错误码直接映射自 Aptos REST API。
     AccountNotFound(Option<String>),
     ResourceNotFound(Option<String>),
     ModuleNotFound(Option<String>),
@@ -65,7 +65,7 @@ impl std::fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 
 impl ApiError {
-    /// Returns every single API errors so the messages can be returned
+    /// 返回所有 API 错误，用于 `/network/options` 对外声明可返回错误集合。
     pub fn all() -> Vec<ApiError> {
         use ApiError::*;
         vec![
@@ -108,7 +108,7 @@ impl ApiError {
         ]
     }
 
-    /// All errors are required to have a code.  These are just in order that they were added, and no specific grouping.
+    /// Rosetta 要求每个错误都有 code。这里按加入顺序分配，不表达额外分组语义。
     pub fn code(&self) -> u32 {
         use ApiError::*;
         match self {
@@ -151,8 +151,8 @@ impl ApiError {
         }
     }
 
-    /// Retriable errors will allow for Rosetta upstreams to retry.  These are only for temporary
-    /// state blockers.  Note, there is a possibility that some of these could be retriable forever (e.g. an account is never created).
+    /// retriable 表示 Rosetta 上游可以重试。这里主要标记临时状态阻塞；某些
+    /// 情况理论上可能永远可重试，例如账户一直未创建。
     pub fn retriable(&self) -> bool {
         use ApiError::*;
         matches!(
@@ -166,12 +166,12 @@ impl ApiError {
         )
     }
 
-    /// All Rosetta errors must be 500s (and retriable tells you if it's actually retriable)
+    /// Rosetta 错误响应统一使用 500；是否值得重试由 `retriable` 字段表达。
     pub fn status_code(&self) -> StatusCode {
         StatusCode::INTERNAL_SERVER_ERROR
     }
 
-    /// This value must be fixed, so it's all static strings
+    /// message 必须稳定，因此使用静态字符串。
     pub fn message(&self) -> &'static str {
         match self {
             ApiError::TransactionIsPending => "Transaction is pending",
@@ -213,7 +213,7 @@ impl ApiError {
         }
     }
 
-    /// Details are optional, but give more details for each error message
+    /// details 是可选实例细节，用于补充固定 message。
     pub fn details(self) -> Option<ErrorDetails> {
         match self {
             ApiError::DeserializationFailed(inner) => inner,

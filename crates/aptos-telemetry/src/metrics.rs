@@ -6,7 +6,7 @@ use aptos_metrics_core::{
 };
 use once_cell::sync::Lazy;
 
-/// Counter for successful telemetry events sent from Telemetry Sender to Telemetry Service
+/// TelemetrySender 成功发送到 Telemetry Service 的 telemetry event 计数器。
 pub(crate) static APTOS_TELEMETRY_SERVICE_SUCCESS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_telemetry_service_success",
@@ -16,7 +16,7 @@ pub(crate) static APTOS_TELEMETRY_SERVICE_SUCCESS: Lazy<IntCounterVec> = Lazy::n
     .unwrap()
 });
 
-/// Counter for failed telemetry events sent from Telemetry Sender to Telemetry Service
+/// TelemetrySender 发送到 Telemetry Service 失败的 telemetry event 计数器。
 pub(crate) static APTOS_TELEMETRY_SERVICE_FAILURE: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_telemetry_service_failure",
@@ -26,8 +26,8 @@ pub(crate) static APTOS_TELEMETRY_SERVICE_FAILURE: Lazy<IntCounterVec> = Lazy::n
     .unwrap()
 });
 
-/// Counter for successful telemetry events sent to GA
-/// /// TODO: Clean up when cleaning up telemetry exporter to GA
+/// 成功发送到 GA 兼容路径的 telemetry event 计数器。
+/// TODO: 清理 GA telemetry exporter 时同步清理该指标。
 pub(crate) static APTOS_TELEMETRY_SUCCESS: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_telemetry_success",
@@ -37,8 +37,8 @@ pub(crate) static APTOS_TELEMETRY_SUCCESS: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for failed telemetry events sent to GA
-/// TODO: Clean up when cleaning up telemetry exporter to GA
+/// 发送到 GA 兼容路径失败的 telemetry event 计数器。
+/// TODO: 清理 GA telemetry exporter 时同步清理该指标。
 pub(crate) static APTOS_TELEMETRY_FAILURE: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         "aptos_telemetry_failure",
@@ -48,35 +48,35 @@ pub(crate) static APTOS_TELEMETRY_FAILURE: Lazy<IntCounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Increments the number of successful telemetry events sent to GA
+/// 增加发送到 GA 兼容路径成功的 telemetry event 数。
 pub(crate) fn increment_telemetry_successes(event_name: &str) {
     APTOS_TELEMETRY_SUCCESS
         .with_label_values(&[event_name])
         .inc();
 }
 
-/// Increments the number of failed telemetry events sent to GA
+/// 增加发送到 GA 兼容路径失败的 telemetry event 数。
 pub(crate) fn increment_telemetry_failures(event_name: &str) {
     APTOS_TELEMETRY_FAILURE
         .with_label_values(&[event_name])
         .inc();
 }
 
-/// Increments the number of successful telemetry events sent to Telemetry service
+/// 增加发送到 Telemetry Service 成功的 telemetry event 数。
 pub(crate) fn increment_telemetry_service_successes(event_name: &str) {
     APTOS_TELEMETRY_SERVICE_SUCCESS
         .with_label_values(&[event_name])
         .inc();
 }
 
-/// Increments the number of failed telemetry events sent to Telemetry service
+/// 增加发送到 Telemetry Service 失败的 telemetry event 数。
 pub(crate) fn increment_telemetry_service_failures(event_name: &str) {
     APTOS_TELEMETRY_SERVICE_FAILURE
         .with_label_values(&[event_name])
         .inc();
 }
 
-/// Counter for successful log ingest events sent to Telemetry Service
+/// 成功发送到 Telemetry Service 的 log ingest event 计数器。
 pub(crate) static APTOS_LOG_INGEST_SUCCESS: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_log_ingest_success",
@@ -85,7 +85,7 @@ pub(crate) static APTOS_LOG_INGEST_SUCCESS: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for successful log ingest events sent to Telemetry Service
+/// 因单条日志过大而被忽略的 log ingest event 计数器。
 pub(crate) static APTOS_LOG_INGEST_TOO_LARGE: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_log_ingest_too_large",
@@ -94,7 +94,7 @@ pub(crate) static APTOS_LOG_INGEST_TOO_LARGE: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Counter for failed log ingest events sent to Telemetry Service
+/// 发送到 Telemetry Service 失败的 log ingest event 计数器。
 pub(crate) static APTOS_LOG_INGEST_FAILURE: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(
         "aptos_log_ingest_failure",
@@ -103,17 +103,17 @@ pub(crate) static APTOS_LOG_INGEST_FAILURE: Lazy<IntCounter> = Lazy::new(|| {
     .unwrap()
 });
 
-/// Increments the number of successful log ingest events sent to Telemetry Service
+/// 增加成功发送到 Telemetry Service 的 log ingest event 数。
 pub(crate) fn increment_log_ingest_successes_by(v: u64) {
     APTOS_LOG_INGEST_SUCCESS.inc_by(v);
 }
 
-/// Increments the number of ignored log ingest events because too large
+/// 增加因单条日志过大而被忽略的 log ingest event 数。
 pub(crate) fn increment_log_ingest_too_large_by(v: u64) {
     APTOS_LOG_INGEST_TOO_LARGE.inc_by(v);
 }
 
-/// Increments the number of failed log ingest events
+/// 增加发送失败的 log ingest event 数。
 pub(crate) fn increment_log_ingest_failures_by(v: u64) {
     APTOS_LOG_INGEST_FAILURE.inc_by(v);
 }

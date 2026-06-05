@@ -11,20 +11,24 @@ use bytes::Bytes;
 use move_core_types::account_address::AccountAddress as PeerId;
 use std::{collections::HashMap, time::Duration};
 
-/// Supported protocols in preferred order (from highest priority to lowest).
+/// direct-send 支持的协议，按偏好从高到低排序。
 pub const DIRECT_SEND: &[ProtocolId] = &[
     ProtocolId::JWKConsensusDirectSendCompressed,
     ProtocolId::JWKConsensusDirectSendBcs,
     ProtocolId::JWKConsensusDirectSendJson,
 ];
 
-/// Supported protocols in preferred order (from highest priority to lowest).
+/// RPC 支持的协议，按偏好从高到低排序。
 pub const RPC: &[ProtocolId] = &[
     ProtocolId::JWKConsensusRpcCompressed,
     ProtocolId::JWKConsensusRpcBcs,
     ProtocolId::JWKConsensusRpcJson,
 ];
 
+/// JWK consensus 对 Aptos network client 的轻量封装。
+///
+/// 该封装把 consensus 内部使用的 validator `PeerId` 映射到 `PeerNetworkId`，并复用底层网络
+/// 的协议选择、序列化和 latency 排序能力。
 #[derive(Clone)]
 pub struct JWKConsensusNetworkClient<NetworkClient> {
     network_client: NetworkClient,
@@ -78,7 +82,7 @@ impl<NetworkClient: NetworkClientInterface<JWKConsensusMsg>>
             .collect())
     }
 
-    // TODO: we shouldn't need to expose this. Migrate the code to handle peer and network ids.
+    // TODO: 理想情况下不需要暴露这个转换；后续应让调用方直接处理 peer/network id。
     fn get_peer_network_id_for_peer(&self, peer: PeerId) -> PeerNetworkId {
         PeerNetworkId::new(NetworkId::Validator, peer)
     }

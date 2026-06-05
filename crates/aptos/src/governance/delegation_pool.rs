@@ -7,10 +7,9 @@ use crate::{
 };
 use clap::Subcommand;
 
-/// Tool for on-chain governance from delegation pools
+/// 用于 delegation pool 链上治理的工具
 ///
-/// This tool allows voters that have stake in a delegation pool to submit proposals or vote on
-/// a proposal.
+/// 此工具允许在 delegation pool 中拥有质押的投票者提交提案或对提案投票。
 #[derive(Subcommand)]
 pub enum DelegationPoolTool {
     Propose(SubmitProposal),
@@ -27,15 +26,15 @@ impl DelegationPoolTool {
     }
 }
 
-/// Submit a governance proposal
+/// 提交治理提案
 ///
-/// You can only submit a proposal when the remaining lockup period of this delegation pool is
-/// longer than a proposal duration and you have enough voting power to meet the minimum proposing
-/// threshold. If you are voting with a delegation pool which hasn't enabled partial governance
-/// voting yet, this command will enable it for you.
+/// 只有当该 delegation pool 的剩余锁定期长于提案持续时间，
+/// 且你拥有足够 voting power 达到最低提案门槛时，才能提交提案。
+/// 如果使用尚未启用 partial governance voting 的 delegation pool 投票，
+/// 此命令会为你启用它。
 #[derive(Parser)]
 pub struct SubmitProposal {
-    /// The address of the delegation pool to propose.
+    /// 用于提交提案的 delegation pool 地址。
     #[clap(long)]
     delegation_pool_address: AccountAddress,
     #[clap(flatten)]
@@ -64,7 +63,7 @@ impl CliCommand<ProposalSubmissionSummary> for SubmitProposal {
         {
             summaries.push(txn_summary);
         };
-        // Validate the proposal metadata
+        // 验证提案 metadata
         let (script_hash, metadata_hash) = self.args.compile_proposals().await?;
         prompt_yes_with_override(
             "Do you want to submit this proposal?",
@@ -91,14 +90,14 @@ impl CliCommand<ProposalSubmissionSummary> for SubmitProposal {
     }
 }
 
-/// Submit a vote on a proposal
+/// 对提案提交投票
 ///
-/// Votes can only be given on proposals that are currently open for voting. You can vote
-/// with `--yes` for a yes vote, and `--no` for a no vote. If you are voting with a delegation pool
-/// which hasn't enabled partial governance voting yet, this command will enable it for you.
+/// 只有当前开放投票的提案才能投票。可用 `--yes` 投赞成票，
+/// 用 `--no` 投反对票。如果使用尚未启用 partial governance voting 的
+/// 使用 delegation pool 投票时，此命令会为你启用它。
 #[derive(Parser)]
 pub struct SubmitVote {
-    /// The address of the delegation pool to vote.
+    /// 用于投票的 delegation pool 地址。
     #[clap(long)]
     delegation_pool_address: AccountAddress,
 
@@ -113,7 +112,7 @@ impl CliCommand<Vec<TransactionSummary>> for SubmitVote {
     }
 
     async fn execute(mut self) -> CliTypedResult<Vec<TransactionSummary>> {
-        // The vote option is a group, so only one of yes and no must be true.
+        // 该 vote 选项是一个组，因此 yes 和 no 中只能有一个为 true。
         let vote = self.args.yes;
         let mut summaries: Vec<TransactionSummary> = vec![];
         if let Some(txn_summary) = delegation_pool_governance_precheck(
@@ -172,9 +171,9 @@ impl CliCommand<Vec<TransactionSummary>> for SubmitVote {
     }
 }
 
-/// Precheck before any delegation pool governance operations. Check if feature flags are enabled.
-/// Also check if partial governance voting is enabled for delegation pool. If not, send a
-/// transaction to enable it.
+/// 在任何 delegation pool 治理操作前预检查 feature flag 是否启用。
+/// 同时检查该 delegation pool 是否已启用 partial governance voting；
+/// 若未启用，则发送交易启用它。
 async fn delegation_pool_governance_precheck(
     txn_options: &TransactionOptions,
     pool_address: AccountAddress,

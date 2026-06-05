@@ -31,8 +31,7 @@ use move_binary_format::{
 use move_core_types::language_storage::pseudo_script_module_id;
 use rand::{rngs::StdRng, Rng};
 
-// Information used to track a publisher and what allows to identify and
-// version the package published.
+// 跟踪单个 publisher 的信息，用于区分该 publisher 已发布 package 的版本和随机化函数数量。
 #[derive(Clone, Debug)]
 struct PublisherInfo {
     publisher: AccountAddress,
@@ -41,7 +40,7 @@ struct PublisherInfo {
     fn_count: usize,
 }
 
-// Given a Package, track all publishers.
+// 针对一个 package 跟踪所有 publisher，用于决定后续是升级已有 package 还是创建新后缀。
 #[derive(Clone, Debug)]
 struct PackageTracker {
     publishers: Vec<PublisherInfo>,
@@ -57,7 +56,7 @@ impl PackageTracker {
     }
 }
 
-// Holds all the packages known and return a proper Package to be used.
+// 保存当前 workload 可用的 package，并按 publisher 选择应发布的具体 package 实例。
 #[derive(Clone, Debug)]
 pub struct PackageHandler {
     packages: Vec<PackageTracker>,
@@ -77,9 +76,8 @@ impl PackageHandler {
         }
     }
 
-    // Return a `Package` to be published. Packages are tracked by publisher so if
-    // the same `LocalAccount` is used, the package will be an upgrade of the existing one
-    // otherwise a "new" package will be generated (new suffix)
+    // 返回下一次要发布的 `Package`。package 按 publisher 跟踪：同一 `LocalAccount`
+    // 再次发布会视为升级已有 package；新的 publisher 会生成带新 suffix 的 package。
     pub fn pick_package(&mut self, rng: &mut StdRng, publisher_address: AccountAddress) -> Package {
         let idx = rng.gen_range(0usize, self.packages.len());
         let tracker = self
@@ -114,11 +112,11 @@ impl PackageHandler {
     }
 }
 
-// Enum to define all packages known to the publisher code.
+// publisher 代码认识的 package 枚举；当前压测路径只需要 Simple。
 #[derive(Clone, Debug)]
 pub enum Package {
     Simple {
-        /// (module_name, compiled_module, binary_format_version)
+        /// `(module_name, compiled_module, binary_format_version)`。
         modules: Vec<(String, CompiledModule, u32)>,
         metadata: PackageMetadata,
         script: Option<CompiledScript>,
@@ -147,8 +145,8 @@ impl Package {
                     .expect("Script not defined for wanted package");
                 assert_ne!(publisher, *pseudo_script_module_id().address());
 
-                // Make sure dependencies link to published modules. Compiler V2 adds `pseudo_script_module_id()` so we need to
-                // skip it.
+                // 确保 script 依赖指向本次发布的 module。Compiler V2 会加入
+                // `pseudo_script_module_id()`，该地址不应被替换。
                 assert_eq!(script.address_identifiers.len(), 2);
                 for address in &mut script.address_identifiers {
                     if address != pseudo_script_module_id().address() {
@@ -163,7 +161,7 @@ impl Package {
         }
     }
 
-    // Given an "original" package, updates all modules with the given publisher.
+    // 基于原始 package 生成面向指定 publisher 的副本，并替换模块地址/metadata 依赖。
     pub fn update(&self, publisher: AccountAddress) -> Self {
         match self {
             Self::Simple {
@@ -201,7 +199,7 @@ impl Package {
         }
     }
 
-    // Return a transaction payload to publish the current package
+    // 返回发布当前 package 所需的 transaction payload；过大时使用 chunked publish。
     pub fn publish_transaction_payload(&self, chain_id: &ChainId) -> Vec<TransactionPayload> {
         let (metadata_serialized, code) = self.get_publish_args();
 
@@ -334,12 +332,11 @@ fn get_module_address(module: &CompiledModule) -> AccountAddress {
 }
 
 //
-// Functions to load and update the original package
+// 加载并扰动原始 package 的 helper。
 //
 
 fn update_simple_move_version(module: &mut CompiledModule) {
-    // change `const COUNTER_STEP` in Simple.move
-    // That is the only u64 in the constant pool
+    // 修改 Simple.move 中的 `const COUNTER_STEP`；常量池里唯一的 u64 就是该值。
     for constant in &mut module.constant_pool {
         if constant.type_ == SignatureToken::U64 {
             let mut v: u64 = bcs::from_bytes(&constant.data).expect("U64 must deserialize");
@@ -351,14 +348,13 @@ fn update_simple_move_version(module: &mut CompiledModule) {
 }
 
 fn scramble_simple_move(module: &mut CompiledModule, fn_count: usize, rng: &mut StdRng) {
-    // change `const RANDOM` in Simple.move
-    // That is the only vector<u64> in the constant pool
+    // 修改 Simple.move 中的 `const RANDOM`；常量池里唯一的 vector<u64> 就是该值。
     let const_len = rng.gen_range(0usize, 5000usize);
     let mut v = Vec::<u64>::with_capacity(const_len);
     for i in 0..const_len {
         v.push(i as u64);
     }
-    // module.constant_pool
+    // 遍历 module.constant_pool 并替换随机数组常量。
     for constant in &mut module.constant_pool {
         if constant.type_ == SignatureToken::Vector(Box::new(SignatureToken::U64)) {
             constant.data = bcs::to_bytes(&v).expect("U64 vector must serialize");
@@ -366,7 +362,7 @@ fn scramble_simple_move(module: &mut CompiledModule, fn_count: usize, rng: &mut 
         }
     }
 
-    // find the copy_pasta* function in Simple.move
+    // 找到 Simple.move 中的 copy_pasta* 函数，并按 fn_count 复制出多个变体。
     let mut def = None;
     let mut handle = None;
     let mut func_name = String::new();

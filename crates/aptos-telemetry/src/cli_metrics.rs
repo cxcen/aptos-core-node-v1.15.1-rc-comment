@@ -6,16 +6,19 @@ use aptos_logger::debug;
 use aptos_telemetry_service::types::telemetry::TelemetryEvent;
 use std::{collections::BTreeMap, time::Duration};
 
-/// CLI metrics event name
+/// CLI metrics event name。
 const APTOS_CLI_METRICS: &str = "APTOS_CLI_METRICS";
 
-/// Core metric keys
+/// CLI metrics 使用的核心字段 key。
 const COMMAND: &str = "command";
 const LATENCY: &str = "latency";
 const SUCCESS: &str = "success";
 const ERROR: &str = "error";
 
-/// Collects and sends the build information via telemetry
+/// 收集并发送 CLI telemetry event。
+///
+/// CLI 没有节点侧 TelemetrySender，因此仍使用 GA 兼容路径；函数会等待发送任务结束，
+/// 避免 CLI 进程退出前丢弃该事件。
 pub async fn send_cli_telemetry_event(
     mut build_information: BTreeMap<String, String>,
     command: String,
@@ -23,20 +26,19 @@ pub async fn send_cli_telemetry_event(
     success: bool,
     error: Option<&str>,
 ) {
-    // Collection information about the cli command
+    // 收集 CLI command 的执行信息。
     collect_cli_info(command, latency, success, error, &mut build_information);
 
-    // Create a new telemetry event
+    // 创建 telemetry event。
     let telemetry_event = TelemetryEvent {
         name: APTOS_CLI_METRICS.into(),
         params: build_information,
     };
 
-    // TODO(joshlind): can we find a better way of identifying each CLI user?
+    // TODO(joshlind): 评估是否有更稳定且隐私边界清晰的 CLI user 识别方式。
     let user_id = uuid::Uuid::new_v4().to_string();
 
-    // Send the event (we block on the join handle to ensure the
-    // event is processed before terminating the cli command).
+    // 发送事件，并等待 JoinHandle，确保 CLI 命令结束前已处理该发送任务。
     let join_handle = service::prepare_and_send_telemetry_event(
         user_id,
         "NO_CHAIN".into(),
@@ -52,7 +54,7 @@ pub async fn send_cli_telemetry_event(
     }
 }
 
-/// Collects the cli info and appends it to the given map
+/// 将 CLI 执行信息追加到给定 map。
 pub(crate) fn collect_cli_info(
     command: String,
     latency: Duration,

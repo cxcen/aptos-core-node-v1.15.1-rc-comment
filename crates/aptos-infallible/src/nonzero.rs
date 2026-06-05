@@ -1,7 +1,10 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-/// A wrapper around `std::num::NonZeroUsize` to no longer worry about `unwrap()`
+/// 围绕 `std::num::NonZeroUsize::new` 的宏封装。
+///
+/// 该宏用于表达“值必须非零”的程序不变量；传入 0 时会 panic，而不是返回一个可忽略的
+/// `Option`。
 #[macro_export]
 macro_rules! NonZeroUsize {
     ($num:expr) => {

@@ -13,7 +13,7 @@ use warp::{http::StatusCode, reject::Reject};
 pub struct Error {
     pub code: u16,
     pub message: String,
-    /// Aptos blockchain latest onchain ledger version.
+    /// 最新的 Aptos blockchain onchain ledger version。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aptos_ledger_version: Option<U64>,
 }

@@ -3,20 +3,22 @@
 
 #![forbid(unsafe_code)]
 
-//! # Derive macros for crypto operations
-//! This crate contains four types of derive macros:
+//! # 密码学相关 derive 宏
 //!
-//! - the `SilentDebug` and SilentDisplay macros are meant to be used on private key types, and
-//!   elide their input for confidentiality.
-//! - the `Deref` macro helps derive the canonical instances on new types.
-//! - the derive macros for `aptos_crypto::traits`, namely `ValidCryptoMaterial`, `PublicKey`, `PrivateKey`,
-//!   `VerifyingKey`, `SigningKey` and `Signature` are meant to be derived on simple unions of types
-//!   implementing these traits.
-//! - the derive macro for `aptos_crypto::hash::CryptoHasher`, which defines
-//!   the domain-separation hasher structures described in `aptos_crypto::hash`
-//!   (look there for details). This derive macro has for sole difference that it
-//!   automatically picks a unique salt for you, using the Serde name. For a container `Foo`,
-//!   this is usually equivalent to:
+//! 该 crate 只在编译期运行，用来为 Aptos 的密钥、签名、哈希和 sigma protocol
+//! witness 类型生成重复的 trait impl。宏不会检查运行期协议上下文，也不会改变底层密钥、
+//! 签名或序列化类型的安全语义；调用方仍需保证输入类型本身满足 `aptos_crypto`
+//! trait 的不变量。
+//!
+//! 这里提供四类 derive 宏：
+//!
+//! - `SilentDebug` 和 `SilentDisplay` 用在私钥等秘密材料类型上，生成的格式化实现会省略
+//!   实际内容，避免调试输出泄露秘密。
+//! - `Deref` 用在单字段 newtype 上，生成标准 `Deref` impl。
+//! - `ValidCryptoMaterial`、`PublicKey`、`PrivateKey`、`VerifyingKey`、`SigningKey`
+//!   和 `Signature` 用在由多个已实现 trait 的具体类型组成的简单 enum union 上。
+//! - `CryptoHasher` 生成 `aptos_crypto::hash` 中的 domain-separation hasher 结构。
+//!   该宏依据 Serde 名称派生 salt；对容器 `Foo` 来说通常等价于：
 //!   ```ignore
 //!   define_hasher! {
 //!    (
@@ -27,25 +29,22 @@
 //!   }
 //!   ```
 //!
-//! # Unions of Signing Traits, in detail
+//! # 签名 trait union 的约束
 //!
-//! Those types typically come into play when you need to accept several
-//! alternatives at runtime for several signature and verification schemes
-//! (ex: BLS or EdDSA, see below). In this case, it is possible to declare
-//! a triplet of enum types that each describe a 'sum type' (coproduct) of these
-//! alternatives. This happens to be a signing scheme itself (it has
-//! canonical signature, signing & verifying key types, and verifies all
-//! expected properties by trivial dispatch).
+//! 当调用方需要在运行期接受多种签名或验证方案，例如 BLS 或 EdDSA 时，可以声明一组三个
+//! enum 类型，分别表示公钥、私钥和签名的 sum type。派生宏只为这些 enum 生成按 variant
+//! 分发的 trait impl；具体签名验证、密钥解析和 canonical encoding 仍由每个 variant
+//! 内部类型负责。
 //!
-//! The macros below let you define this type of union trivially under two conditions:
-//! - that the variant tags for the enum have the same name, i.e. if the BLS variant for the
-//!   `SignatureUnion` is `SignatureUnion::BLS(BLS12381Signature)`, then the variant of the
-//!   `PublicKeyUnion` for BLS must also be `PublicKeyUnion::BLS`,
-//! - that you specify the associated types `PrivateKeyType`, `SignatureType` and `PublicKeyType`
-//!   for each of the three unions. `PrivateKeyType` provides the value for the
-//!   `VerifyingKeyMaterial` and `PublicKeyMaterial` associated types, `PublicKeyType` provides the
-//!   valid for the `SigningKeyMaterial` and `PrivateKeyMaterial` associated types and
-//!   `SignatureType` provides the value for the `SignatureMaterial` associated type.
+//! 这些宏要求：
+//!
+//! - 三个 enum 的 variant tag 名称一致。如果 `SignatureUnion` 的 BLS variant 是
+//!   `SignatureUnion::BLS(BLS12381Signature)`，那么 `PublicKeyUnion` 中对应 variant
+//!   也必须叫 `PublicKeyUnion::BLS`。
+//! - 为三个 union 明确指定 `PrivateKeyType`、`SignatureType` 和 `PublicKeyType`。
+//!   `PrivateKeyType` 用于 `VerifyingKeyMaterial` 和 `PublicKeyMaterial`，
+//!   `PublicKeyType` 用于 `SigningKeyMaterial` 和 `PrivateKeyMaterial`，
+//!   `SignatureType` 用于 `SignatureMaterial`。
 //!
 //! ## Example
 //!
@@ -60,37 +59,37 @@
 //!     SilentDebug, PrivateKey, PublicKey, Signature, SigningKey, ValidCryptoMaterial, VerifyingKey,
 //! };
 //!
-//! /// Generic public key enum
+//! /// 通用公钥 enum。
 //! #[derive(
 //!     Debug, Clone, PartialEq, Eq, Hash, ValidCryptoMaterial, PublicKey, VerifyingKey,
 //! )]
 //! #[PrivateKeyType = "GenericPrivateKey"]
 //! #[SignatureType = "GenericSignature"]
 //! pub enum GenericPublicKey {
-//!     /// Ed25519 public key
+//!     /// Ed25519 公钥。
 //!     Ed(Ed25519PublicKey),
-//!     /// BLS12-381 public key
+//!     /// BLS12-381 公钥。
 //!     BLS(BLS12381PublicKey),
 //! }
-//! /// Generic private key enum
+//! /// 通用私钥 enum。
 //! #[derive(SilentDebug, ValidCryptoMaterial, PrivateKey, SigningKey)]
 //! #[PublicKeyType = "GenericPublicKey"]
 //! #[SignatureType = "GenericSignature"]
 //! pub enum GenericPrivateKey {
-//!     /// Ed25519 private key
+//!     /// Ed25519 私钥。
 //!     Ed(Ed25519PrivateKey),
-//!     /// BLS12-381 private key
+//!     /// BLS12-381 私钥。
 //!     BLS(BLS12381PrivateKey),
 //! }
-//! /// Generic signature enum
+//! /// 通用签名 enum。
 //! #[allow(clippy::large_enum_variant)]
 //! #[derive(Clone, Debug, PartialEq, Eq, Hash, Signature)]
 //! #[PrivateKeyType = "GenericPrivateKey"]
 //! #[PublicKeyType = "GenericPublicKey"]
 //! pub enum GenericSignature {
-//!     /// Ed25519 signature
+//!     /// Ed25519 签名。
 //!     Ed(Ed25519Signature),
-//!     /// BLS12-381 signature
+//!     /// BLS12-381 签名。
 //!     BLS(BLS12381Signature),
 //! }
 //! ```
@@ -115,7 +114,7 @@ pub fn silent_display(source: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
 
     quote! {
-        // In order to ensure that secrets are never leaked, Display is elided
+        // 为避免秘密材料进入日志或错误输出，Display 固定输出占位文本。
         impl #impl_generics ::std::fmt::Display for #name #ty_generics #where_clause {
             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 write!(f, "<elided secret for {}>", stringify!(#name))
@@ -132,7 +131,7 @@ pub fn silent_debug(source: TokenStream) -> TokenStream {
     let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
 
     quote! {
-        // In order to ensure that secrets are never leaked, Debug is elided
+        // 为避免秘密材料进入调试输出，Debug 固定输出占位文本。
         impl #impl_generics ::std::fmt::Debug for #name #ty_generics #where_clause {
             fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 write!(f, "<elided secret for {}>", stringify!(#name))
@@ -147,7 +146,9 @@ pub fn key_name(_attr: TokenStream, item: TokenStream) -> TokenStream {
     item
 }
 
-/// Deserialize from a human readable format where applicable
+/// 在 serializer 标记为 human readable 时从文本编码反序列化密钥。
+///
+/// 二进制 Serde 路径保持 newtype struct 形状，便于分析工具和旧格式继续按原类型名识别。
 #[proc_macro_derive(DeserializeKey)]
 pub fn deserialize_key(source: TokenStream) -> TokenStream {
     let ast: DeriveInput = syn::parse(source).expect("Incorrect macro input");
@@ -164,9 +165,7 @@ pub fn deserialize_key(source: TokenStream) -> TokenStream {
                     ValidCryptoMaterialStringExt::from_encoded_string(encoded_key.as_str())
                         .map_err(<D::Error as ::serde::de::Error>::custom)
                 } else {
-                    // In order to preserve the Serde data model and help analysis tools,
-                    // make sure to wrap our value in a container with the same name
-                    // as the original type.
+                    // 为保持 Serde 数据模型并方便分析工具识别，二进制形式仍包在与原类型同名的容器中。
                     #[derive(::serde::Deserialize, Debug)]
                     #[serde(rename = #name_string)]
                     struct Value<'a>(&'a [u8]);
@@ -181,7 +180,9 @@ pub fn deserialize_key(source: TokenStream) -> TokenStream {
     }.into()
 }
 
-/// Serialize into a human readable format where applicable
+/// 在 serializer 标记为 human readable 时把密钥序列化为文本编码。
+///
+/// 二进制 Serde 路径仍写出原始密钥字节，并保留与 `DeserializeKey` 对称的 newtype struct 名称。
 #[proc_macro_derive(SerializeKey)]
 pub fn serialize_key(source: TokenStream) -> TokenStream {
     let ast: DeriveInput = syn::parse(source).expect("Incorrect macro input");
@@ -198,7 +199,7 @@ pub fn serialize_key(source: TokenStream) -> TokenStream {
                         .map_err(<S::Error as ::serde::ser::Error>::custom)
                         .and_then(|str| serializer.serialize_str(&str[..]))
                 } else {
-                    // See comment in deserialize_key.
+                    // 与 deserialize_key 中的二进制路径保持相同的 newtype struct 外壳。
                     serializer.serialize_newtype_struct(
                         #name_string,
                         serde_bytes::Bytes::new(&ValidCryptoMaterial::to_bytes(self).as_slice()),
@@ -345,9 +346,7 @@ pub fn derive_enum_signature(input: TokenStream) -> TokenStream {
     }
 }
 
-// There is a unit test for this logic in the crypto crate, at
-// aptos_crypto::unit_tests::cryptohasher — you may have to modify it if you
-// edit the below.
+// 这段生成逻辑在 aptos_crypto::unit_tests::cryptohasher 中有对应测试；改动生成形状时需要同步更新测试期望。
 #[proc_macro_derive(CryptoHasher)]
 pub fn hasher_dispatch(input: TokenStream) -> TokenStream {
     let item = parse_macro_input!(input as DeriveInput);
@@ -377,7 +376,7 @@ pub fn hasher_dispatch(input: TokenStream) -> TokenStream {
     };
 
     let out = quote!(
-        /// Cryptographic hasher for an BCS-serializable #item
+        /// 为 BCS 可序列化类型生成的 domain-separated cryptographic hasher。
         #[derive(Clone)]
         pub struct #hasher_name(aptos_crypto::hash::DefaultHasher);
 
@@ -464,9 +463,10 @@ pub fn bcs_crypto_hash_dispatch(input: TokenStream) -> TokenStream {
     out.into()
 }
 
-/// Derive macro for structs acting as witnesses in Sigma protocols.
+/// 为 sigma protocol witness 结构生成逐字段线性组合和随机化逻辑。
 ///
-/// Applies to structs with named fields only.
+/// 只支持具名字段 struct。宏假设每个字段已经实现 `sigma_protocol::Witness` 所需操作；
+/// 它只拼接字段级运算，不验证协议 transcript、challenge 或 statement 是否匹配。
 #[proc_macro_derive(SigmaProtocolWitness)]
 pub fn derive_sigma_protocol_witness(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

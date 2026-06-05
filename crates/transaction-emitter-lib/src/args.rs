@@ -20,14 +20,14 @@ const DEFAULT_API_PORT: u16 = 8080;
 
 #[derive(Clone, Debug, Default, Deserialize, Parser, Serialize)]
 pub struct CoinSourceArgs {
-    /// Ed25519PrivateKey for minting coins
+    /// 用于 mint coin 的 `Ed25519PrivateKey`，兼容旧的 mint 参数名。
     #[clap(long, value_parser = ConfigKey::<Ed25519PrivateKey>::from_encoded_string)]
     pub mint_key: Option<ConfigKey<Ed25519PrivateKey>>,
 
     #[clap(long, conflicts_with = "mint_key")]
     pub mint_file: Option<String>,
 
-    /// Ed25519PrivateKey for minting coins
+    /// 用于提供压测资金来源的 `Ed25519PrivateKey`，不一定是 root account。
     #[clap(long, value_parser = ConfigKey::<Ed25519PrivateKey>::from_encoded_string, conflicts_with_all = &["mint_key", "mint_file"])]
     pub coin_source_key: Option<ConfigKey<Ed25519PrivateKey>>,
 
@@ -62,23 +62,25 @@ impl CoinSourceArgs {
 
 #[derive(Clone, Debug, Default, Deserialize, Parser, Serialize)]
 pub struct ClusterArgs {
-    /// Nodes the cluster should connect to, e.g. `http://node.mysite.com:8080`
-    /// If the port is not provided, it is assumed to be 8080.
+    /// cluster 要连接的节点 URL，例如 `http://node.mysite.com:8080`。
+    ///
+    /// URL 未显式指定端口时默认使用 8080。
     #[clap(short, long, required = true, num_args = 1.., value_parser = parse_target)]
     pub targets: Option<Vec<Url>>,
 
     #[clap(long, conflicts_with = "targets")]
     pub targets_file: Option<String>,
 
-    // If the chain_id is not provided, it is derived from the targets.
+    // 未提供 chain_id 时，会从目标 endpoint 的 ledger info 中推导。
     #[clap(long)]
     pub chain_id: Option<ChainId>,
 
     #[clap(flatten)]
     pub coin_source_args: CoinSourceArgs,
 
-    /// Key to use for ratelimiting purposes with the node API. This value will be used
-    /// as `Authorization: Bearer <key>`.
+    /// 访问 node API 时使用的 key。
+    ///
+    /// 该值会被设置为 `Authorization: Bearer <key>`，通常用于经过限流或鉴权的 endpoint。
     #[clap(long, env)]
     pub node_api_key: Option<String>,
 }
@@ -112,20 +114,20 @@ impl ClusterArgs {
 ))]
 pub struct EmitArgs {
     #[clap(long)]
-    /// Number of transactions outstanding in mempool - this is needed to ensure that the emitter
-    /// is producing enough load to get the highest TPS in the system. Typically this should be
-    /// configured to be ~4x of the max achievable TPS.
-    /// 0 if target_tps used.
+    /// 目标 mempool backlog 中未完成交易数量。
+    ///
+    /// 该模式用于确保 emitter 提供足够压力来逼近系统最高 TPS，通常配置为可达峰值 TPS 的约 4 倍。
+    /// 使用 `target_tps` 模式时该值为 0/None。
     pub mempool_backlog: Option<usize>,
 
-    /// Target constant TPS, 0 if mempool_backlog used
+    /// 目标恒定 TPS；使用 `mempool_backlog` 模式时该值为 0/None。
     #[clap(long)]
     pub target_tps: Option<usize>,
 
     #[clap(long, default_value_t = 30)]
     pub txn_expiration_time_secs: u64,
 
-    /// Time to run --emit-tx for in seconds.
+    /// `--emit-tx` 运行时长，单位为秒。
     #[clap(long, default_value_t = 60)]
     pub duration: u64,
 
@@ -160,23 +162,19 @@ pub struct EmitArgs {
     pub num_accounts: Option<usize>,
 
     #[clap(long, default_value = "false")]
-    /// Skip minting account during initialization
+    /// 初始化阶段跳过账户充值。
     pub skip_funding_accounts: bool,
 
     #[clap(long)]
     pub latency_polling_interval_s: Option<f32>,
 
-    // In cases you want to run txn emitter from multiple machines,
-    // and want to make sure that initialization succeeds
-    // (account minting and txn-specific initialization), before the
-    // loadtest puts significant load, you can add a delay here.
+    // 多台机器同时运行 txn emitter 时，可用该延迟保证账户 mint 和 workload 初始化先完成，
+    // 再开始施加主要负载。
     //
-    // This also enables few other changes needed to run txn emitter
-    // from multiple machines simultaneously:
-    // - retrying minting phase before this delay expires
-    // - having a single transaction on root/source account
-    //   (to reduce contention and issues with sequence numbers across multiple txn emitters).
-    //   basically creating a new source account (to then create seed accounts from).
+    // 启用后还会调整多实例并发所需的几个边界：
+    // - 在延迟结束前重试 minting 阶段。
+    // - root/source account 只发一笔交易，降低多个 emitter 之间的 sequence number 竞争。
+    // - 实际会先创建新的 source account，再由它创建 seed account。
     #[clap(long)]
     pub coordination_delay_between_instances: Option<u64>,
 
@@ -213,16 +211,17 @@ pub struct AccountTypeArgs {
 
 #[derive(Clone, Debug, Default, Deserialize, Parser, Serialize)]
 pub struct CreateAccountsArgs {
-    /// Number of accounts to create
+    /// 要创建的账户数量。
     #[clap(long)]
     pub count: usize,
 
-    /// The amount of gas needed to create an account
+    /// 创建账户交易允许消耗的最大 gas。
     #[clap(long)]
     pub max_gas_per_txn: u64,
 
-    /// Optional seed, which is compatible with emit-tx. If no seed is provided, a random seed is
-    /// used and printed.
+    /// 可选 seed，与 `emit-tx` 模式兼容。
+    ///
+    /// 未提供时会生成随机 seed 并打印，便于后续复现同一批账户。
     #[clap(long)]
     pub account_minter_seed: Option<String>,
 

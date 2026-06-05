@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file implements traits for SLH-DSA SHA2-128s signatures.
+//! 本文件为 SLH-DSA SHA2-128s signatures 实现相关 trait。
 
 use super::SIGNATURE_LENGTH;
 use crate::{
@@ -16,39 +16,39 @@ use serde::Serialize;
 use slh_dsa::{Sha2_128s, Signature as SlhDsaSignature};
 use std::fmt;
 
-/// A SLH-DSA SHA2-128s signature.
-/// NOTE: The max size on this struct is enforced in its `TryFrom<u8>` trait implementation.
+/// SLH-DSA SHA2-128s signature。
+/// NOTE: 该结构的最大大小由其 `TryFrom<u8>` trait 实现强制执行。
 #[derive(DeserializeKey, Clone, SerializeKey, PartialEq, Eq)]
 #[key_name("SlhDsa_Sha2_128s_Signature")]
 pub struct Signature(pub(crate) SlhDsaSignature<Sha2_128s>);
 
 impl Signature {
-    /// The length of the Signature
+    /// Signature 的长度。
     pub const LENGTH: usize = SIGNATURE_LENGTH;
 
-    /// Serialize a Signature
+    /// 序列化 Signature。
     pub fn to_bytes(&self) -> Vec<u8> {
         self.0.to_bytes().to_vec()
     }
 
-    /// Deserialize a Signature, without validation
+    /// 反序列化 Signature，不执行除长度和底层格式解析外的额外上下文验证。
     pub fn from_bytes_unchecked(
         bytes: &[u8],
     ) -> std::result::Result<Signature, CryptoMaterialError> {
         if bytes.len() != SIGNATURE_LENGTH {
             return Err(CryptoMaterialError::WrongLengthError);
         }
-        // Signature uses TryFrom<&[u8]> for deserialization
+        // Signature 使用 TryFrom<&[u8]> 进行反序列化。
         match SlhDsaSignature::<Sha2_128s>::try_from(bytes) {
             Ok(signature) => Ok(Signature(signature)),
             Err(_) => Err(CryptoMaterialError::DeserializationError),
         }
     }
 
-    /// return an all-zero signature (for test only)
+    /// 返回 dummy signature（仅用于测试）。
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn dummy_signature() -> Self {
-        // Create a dummy signature with ones - this is only for testing
+        // 创建由 1 填充的 dummy signature，仅用于测试。
         let bytes = vec![1u8; SIGNATURE_LENGTH];
         Self::from_bytes_unchecked(&bytes).unwrap()
     }
@@ -62,14 +62,13 @@ impl SignatureTrait for Signature {
     type SigningKeyMaterial = PrivateKey;
     type VerifyingKeyMaterial = PublicKey;
 
-    /// Verifies that the provided signature is valid for the provided message.
+    /// 验证给定 signature 对给定 message 有效。
     fn verify<T: CryptoHash + Serialize>(&self, message: &T, public_key: &PublicKey) -> Result<()> {
         Self::verify_arbitrary_msg(self, &signing_message(message)?, public_key)
     }
 
-    /// Checks that `self` is valid for an arbitrary &[u8] `message` using `public_key`.
-    /// Outside of this crate, this particular function should only be used for native signature
-    /// verification in Move.
+    /// 使用 `public_key` 检查 `self` 对任意 &[u8] `message` 是否有效。
+    /// 在本 crate 外部，该函数只应用于 Move 中的 native signature verification。
     fn verify_arbitrary_msg(&self, message: &[u8], public_key: &PublicKey) -> Result<()> {
         use slh_dsa::signature::Verifier;
         Verifier::<SlhDsaSignature<Sha2_128s>>::verify(&public_key.0, message, &self.0)
@@ -128,8 +127,8 @@ mod tests {
 
     #[test]
     fn test_dummy_signature_deserializes() {
-        // Create a dummy signature by deserializing some dummy bytes.
-        // This test simply ensures this doesn't panic.
+        // 通过反序列化 dummy bytes 创建 dummy signature。
+        // 此测试仅确保该路径不会 panic。
         let _ = Signature::dummy_signature();
     }
 }

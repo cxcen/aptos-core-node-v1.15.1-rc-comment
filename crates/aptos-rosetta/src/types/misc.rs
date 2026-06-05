@@ -19,38 +19,38 @@ use std::{
     str::FromStr,
 };
 
-// TODO: Move these to `move_types.rs`
+// TODO: 移到 `move_types.rs`。
 static DELEGATION_POOL_GET_STAKE_FUNCTION: Lazy<EntryFunctionId> =
     Lazy::new(|| "0x1::delegation_pool::get_stake".parse().unwrap());
 static STAKE_GET_LOCKUP_SECS_FUNCTION: Lazy<EntryFunctionId> =
     Lazy::new(|| "0x1::stake::get_lockup_secs".parse().unwrap());
 
-/// Errors that can be returned by the API
+/// Rosetta API 对外返回的错误对象。
 ///
-/// Internally [`ApiError`] is used, but it is converted to this for on wire representation
+/// 内部使用 ApiError，返回给客户端前转换成该 wire representation。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/Error.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Error {
-    /// Error code
+    /// 错误码。
     pub code: u32,
-    /// Message that always matches the error code
+    /// 与错误码稳定匹配的消息。
     pub message: String,
-    /// Whether a call can retry on the error
+    /// 调用方是否可重试。
     pub retriable: bool,
-    /// Specific details of the error e.g. stack trace
+    /// 本次错误的附加细节，例如下游错误文本。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<ErrorDetails>,
 }
 
-/// Error details that are specific to the instance
+/// 单次错误实例的附加细节。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ErrorDetails {
-    /// Related error details
+    /// 相关错误细节文本。
     pub details: String,
 }
 
-/// Status of an operation
+/// Rosetta operation 状态。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/OperationStatus.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -59,7 +59,7 @@ pub struct OperationStatus {
     pub successful: bool,
 }
 
-/// UNUSED Represents a Peer, used for discovery
+/// 未使用：表示用于发现的 peer。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/Peer.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -67,7 +67,7 @@ pub struct Peer {
     peer_id: String,
 }
 
-/// UNUSED Represents the current status of the node vs expected state
+/// 未使用：表示节点当前同步状态与目标状态。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/SyncStatus.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -81,37 +81,36 @@ pub struct SyncStatus {
     synced: bool,
 }
 
-/// Version information for the current deployment to handle software version matching
+/// 当前部署的版本信息，用于 Rosetta 客户端做兼容性判断。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/models/Version.html)
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Version {
-    /// Rosetta version, this should be hardcoded
+    /// Rosetta spec 版本，固定配置。
     pub rosetta_version: String,
-    /// Node version, this should come from the node
+    /// 节点版本，理想情况下应来自 fullnode。
     pub node_version: String,
-    /// Middleware version, this should be the version of this software
+    /// middleware 版本，即本 Rosetta proxy 软件版本。
     pub middleware_version: String,
 }
 
-/// Represents the result of the balance retrieval
+/// 余额查询的内部结果，随后会转换成 Rosetta 响应。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BalanceResult {
     pub balance: Option<Amount>,
-    /// Time at which the lockup expires and pending_inactive balance becomes inactive
+    /// lockup 过期时间；到期后 pending_inactive 余额变为 inactive。
     pub lockup_expiration: u64,
 }
 
-/// An internal enum to support Operation typing
+/// Rosetta Operation type 的内部枚举。
 ///
-/// NOTE: Order is important here for sorting later, this order must not change, and if there are new
-/// types added, they should be added before Fee.  We sort the sub operations so that they have a
-/// stable order for things like transfers.
+/// 注意：枚举顺序会用于后续排序，不能随意变更。新增类型应放在 Fee 之前，
+/// 以保持 transfer 等复合 operation 的稳定顺序。
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum OperationType {
-    // Create must always be first for ordering
+    // Create 必须排在最前，保证后续 operation 能引用已创建账户。
     CreateAccount,
-    // Withdraw must come before deposit
+    // Withdraw 必须排在 Deposit 之前。
     Withdraw,
     Deposit,
     StakingReward,
@@ -125,7 +124,7 @@ pub enum OperationType {
     DistributeStakingRewards,
     AddDelegatedStake,
     UnlockDelegatedStake,
-    // Fee must always be last for ordering
+    // Fee 必须排在最后。
     Fee,
 }
 
@@ -146,7 +145,7 @@ impl OperationType {
     const WITHDRAW: &'static str = "withdraw";
     const WITHDRAW_UNDELEGATED_FUNDS: &'static str = "withdraw_undelegated_funds";
 
-    /// Returns all operations types, order doesn't matter.
+    /// 返回所有 operation type；该列表用于 `/network/options` 声明能力。
     pub fn all() -> Vec<OperationType> {
         use OperationType::*;
         vec![
@@ -172,7 +171,7 @@ impl FromStr for OperationType {
     type Err = ApiError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Handles string to operation Rust typing
+        // 将 wire string 解析成 Rust OperationType。
         match s.to_lowercase().trim() {
             Self::CREATE_ACCOUNT => Ok(OperationType::CreateAccount),
             Self::DEPOSIT => Ok(OperationType::Deposit),
@@ -220,12 +219,12 @@ impl Display for OperationType {
     }
 }
 
-/// An internal type to support typing of Operation statuses
+/// Rosetta Operation status 的内部枚举。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum OperationStatusType {
-    /// Operation was part of a successfully committed transaction
+    /// operation 属于成功提交的交易。
     Success,
-    /// Operation was not part of a successfully committed transaction
+    /// operation 属于未成功提交的交易。
     Failure,
 }
 
@@ -284,7 +283,7 @@ impl Display for OperationStatusType {
     }
 }
 
-/// Retrieves stake balances for an owner with the associated pool
+/// 按 owner 与关联 pool 读取 stake 余额，并返回 Rosetta 余额视图。
 pub async fn get_stake_balances(
     rest_client: &aptos_rest_client::Client,
     owner_account: &AccountIdentifier,
@@ -293,21 +292,21 @@ pub async fn get_stake_balances(
 ) -> ApiResult<Option<BalanceResult>> {
     const STAKE_POOL: &str = "0x1::stake::StakePool";
 
-    // Retreive the pool resource
+    // 读取 stake pool resource。
     if let Ok(response) = rest_client
         .get_account_resource_at_version_bcs::<StakePool>(pool_address, STAKE_POOL, version)
         .await
     {
         let stake_pool = response.into_inner();
 
-        // Stake isn't allowed for base accounts
+        // 基础账户视图不支持 stake pool 余额。
         if owner_account.is_base_account() {
             return Err(ApiError::InvalidInput(Some(
                 "Stake pool not supported for base account".to_string(),
             )));
         }
 
-        // If the operator address is different, skip
+        // operator 不匹配时跳过该 stake pool。
         if owner_account.is_operator_stake()
             && owner_account.operator_address()? != stake_pool.operator_address
         {
@@ -316,7 +315,7 @@ pub async fn get_stake_balances(
             )));
         }
 
-        // Any stake pools that match, retrieve that.
+        // 对匹配的 stake pool 计算请求的 sub-account 余额。
         let mut requested_balance: Option<String> = None;
         let lockup_expiration = stake_pool.locked_until_secs;
         let owner_address = owner_account.account_address()?;
@@ -339,20 +338,19 @@ pub async fn get_stake_balances(
         let accumulated_rewards = staking_contract_amounts_response[1];
         let commission_amount = staking_contract_amounts_response[2];
 
-        // TODO: I think all of these are off, probably need to recalculate all of them
-        // see the get_staking_contract_amounts_internal function in staking_contract.move for more
-        // information on why commission is only subtracted from active and total stake
+        // TODO: 这些余额可能需要重新校准；commission 只从 active 和 total stake
+        // 扣减的原因见 staking_contract.move 中的 get_staking_contract_amounts_internal。
         if owner_account.is_active_stake() {
-            // active stake is principal and rewards (including commission) so subtract the commission
+            // active stake 包含本金和奖励（含 commission），因此扣除 commission。
             requested_balance = Some((total_active_stake - commission_amount).to_string());
         } else if owner_account.is_pending_active_stake() {
-            // pending_active cannot have commission because it is new principal
+            // pending_active 是新本金，不包含 commission。
             requested_balance = Some(stake_pool.pending_active.to_string());
         } else if owner_account.is_inactive_stake() {
-            // inactive will not have commission because commission has already been extracted
+            // inactive 中 commission 已被提取，因此不包含 commission。
             requested_balance = Some(stake_pool.inactive.to_string());
         } else if owner_account.is_pending_inactive_stake() {
-            // BCS view endpoint wraps all return values in a vector (ULEB128 length + concatenated BCS).
+            // BCS view endpoint 会把所有返回值包成 vector（ULEB128 长度 + 拼接的 BCS）。
             let pending_distribution = view::<Vec<u64>>(
                 rest_client,
                 version,
@@ -367,10 +365,10 @@ pub async fn get_stake_balances(
                 ],
             )
             .await?;
-            // pending_inactive will not have commission because commission has already been extracted
+            // pending_inactive 中 commission 已被提取，因此不包含 commission。
             requested_balance = Some(pending_distribution[0].to_string());
         } else if owner_account.is_total_stake() {
-            // total stake includes commission since it includes active stake, which includes commission
+            // total stake 包含 active stake，因此也包含 commission，需要扣除。
             requested_balance =
                 Some((stake_pool.get_total_staked_amount() - commission_amount).to_string());
         } else if owner_account.is_commission() {
@@ -395,7 +393,7 @@ pub async fn get_stake_balances(
     }
 }
 
-/// Retrieve delegation stake balances for a given owner, pool, and version
+/// 按 owner、pool 和 version 读取 delegation stake 余额。
 pub async fn get_delegation_stake_balances(
     rest_client: &aptos_rest_client::Client,
     account_identifier: &AccountIdentifier,
@@ -403,7 +401,7 @@ pub async fn get_delegation_stake_balances(
     pool_address: AccountAddress,
     version: u64,
 ) -> ApiResult<Option<BalanceResult>> {
-    // get requested_balance
+    // 读取请求的 delegation balance。
     let balances_response = rest_client
         .view(
             &ViewRequest {
@@ -421,7 +419,7 @@ pub async fn get_delegation_stake_balances(
     let requested_balance =
         parse_requested_balance(account_identifier, balances_response.into_inner());
 
-    // get lockup_secs
+    // 读取 lockup_secs。
     let lockup_secs_response = rest_client
         .view(
             &ViewRequest {
@@ -503,7 +501,7 @@ mod test {
             serde_json::Value::String("100".to_string()),
         ];
 
-        // Total stake balance is sum of all 3
+        // total stake 余额是三类 delegation stake 的总和。
         assert_eq!(
             Some("600".to_string()),
             parse_requested_balance(

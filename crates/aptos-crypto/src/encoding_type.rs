@@ -1,8 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This module provides utility for reading and writing crypto keys
-//! in different formats used by the blockchain.
+//! 本模块提供工具函数，用于按区块链使用的不同格式读写 crypto keys。
 
 use crate::{traits::ValidCryptoMaterialStringExt, ValidCryptoMaterial};
 use core::{
@@ -12,19 +11,19 @@ use core::{
 use std::{fmt::Debug, path::Path};
 use thiserror::Error;
 
-/// Encoding error
+/// 编码错误。
 #[derive(Debug, Error)]
 pub enum EncodingError {
-    /// Error encoding or decoding BCS
+    /// 编码或解码 BCS 时出错。
     #[error("Error (de)serializing '{0}': {1}")]
     BCS(&'static str, bcs::Error),
-    /// Error for unable to parse
+    /// 无法解析时的错误。
     #[error("Unable to parse '{0}': error: {1}")]
     UnableToParse(&'static str, String),
-    /// Error for unable to read a given file
+    /// 无法读取给定文件时的错误。
     #[error("Unable to read file '{0}', error: {1}")]
     UnableToReadFile(String, String),
-    /// UTF8 error
+    /// UTF8 错误。
     #[error("Unexpected error: {0}")]
     UTF8(String),
 }
@@ -35,20 +34,20 @@ impl std::convert::From<std::string::FromUtf8Error> for EncodingError {
     }
 }
 
-/// Types of encodings used by the blockchain
+/// 区块链使用的编码类型。
 #[derive(Clone, Copy, Debug, Default)]
 pub enum EncodingType {
-    /// Binary Canonical Serialization
+    /// Binary Canonical Serialization。
     BCS,
-    /// Hex encoded e.g. 0xABCDE12345
+    /// Hex 编码，例如 0xABCDE12345。
     #[default]
     Hex,
-    /// Base 64 encoded
+    /// Base64 编码。
     Base64,
 }
 
 impl EncodingType {
-    /// Encodes `Key` into one of the `EncodingType`s
+    /// 将 `Key` 编码为某个 `EncodingType`。
     pub fn encode_key<Key: ValidCryptoMaterial>(
         &self,
         name: &'static str,
@@ -61,7 +60,7 @@ impl EncodingType {
         })
     }
 
-    /// Loads a key from a file
+    /// 从文件加载 key。
     pub fn load_key<Key: ValidCryptoMaterial>(
         &self,
         name: &'static str,
@@ -70,7 +69,7 @@ impl EncodingType {
         self.decode_key(name, read_from_file(path)?)
     }
 
-    /// Decodes an encoded key given the known encoding
+    /// 在已知编码类型的情况下解码 key。
     pub fn decode_key<Key: ValidCryptoMaterial>(
         &self,
         name: &'static str,
@@ -97,9 +96,9 @@ impl EncodingType {
     }
 }
 
-/// Reads bytes from files
+/// 从文件读取字节。
 ///
-/// TODO: verify that this isn't duplicated
+/// TODO: 确认这里是否存在重复实现。
 pub fn read_from_file(path: &Path) -> Result<Vec<u8>, EncodingError> {
     std::fs::read(path)
         .map_err(|e| EncodingError::UnableToReadFile(format!("{}", path.display()), e.to_string()))

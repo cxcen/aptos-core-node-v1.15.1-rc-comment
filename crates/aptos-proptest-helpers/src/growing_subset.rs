@@ -4,13 +4,14 @@
 use proptest::sample::Index;
 use std::iter::FromIterator;
 
-/// A set of elements, each with an associated key, that grows over time.
+/// 随索引单调增长的测试用子集视图。
 ///
-/// This is called `GrowingSubset` because the universal set the subset grows from is provided
-/// upfront. At any time, the items included form the *current subset*.
+/// 创建时调用方一次性提供全集，每个元素带一个排序 key。`advance_to` 会把所有 key 小于目标值的
+/// 元素纳入当前子集；子集只能增长，不能回退或删除。该结构用于构造 proptest 场景中的阶段性可选项，
+/// 不代表生产数据结构中的权限或状态过滤。
 ///
-/// `GrowingSubset` integrates with `proptest` through the [`pick_item`][GrowingSubset::pick_item]
-/// and [`pick_value`][GrowingSubset::pick_value] methods.
+/// `GrowingSubset` 通过 [`pick_item`][GrowingSubset::pick_item] 和
+/// [`pick_value`][GrowingSubset::pick_value] 使用 proptest 的 `Index` 从当前子集中选取元素。
 ///
 /// # Examples
 ///
@@ -37,15 +38,14 @@ use std::iter::FromIterator;
 /// ```
 #[derive(Clone, Debug)]
 pub struct GrowingSubset<Ix, T> {
-    // `items` needs to be in ascending order by index -- constructors of `GrowingSubset` should
-    // sort the list of items.
+    // items 必须按 index 升序排列；构造函数负责排序，advance_to 依赖该不变量线性推进。
     items: Vec<(Ix, T)>,
     current_pos: usize,
 }
 
-/// Constructs a `GrowingSubset` from an iterator of (index, value) pairs.
+/// 从 `(index, value)` 迭代器构造 `GrowingSubset`。
 ///
-/// The input does not need to be pre-sorted.
+/// 输入不需要预排序；构造过程会按 index 升序排列，重复 index 保留原有相对顺序不作去重。
 impl<Ix, T> FromIterator<(Ix, T)> for GrowingSubset<Ix, T>
 where
     Ix: Ord,
@@ -55,7 +55,7 @@ where
         I: IntoIterator<Item = (Ix, T)>,
     {
         let mut items: Vec<_> = iter.into_iter().collect();
-        // Sorting is required to construct a subset correctly.
+        // 排序是 current_pos 能用单个游标表示当前子集边界的前提。
         items.sort_by(|x, y| x.0.cmp(&y.0));
         Self {
             items,
@@ -68,49 +68,45 @@ impl<Ix, T> GrowingSubset<Ix, T>
 where
     Ix: Ord,
 {
-    /// Returns the number of elements in the *current subset*.
+    /// 返回当前子集中的元素数量。
     ///
-    /// See [`total_len`](GrowingSubset::total_len) for the length of the universal set.
+    /// 全集大小见 [`total_len`](GrowingSubset::total_len)。
     pub fn len(&self) -> usize {
         self.current_pos
     }
 
-    /// Returns `true` if the *current subset* contains no elements.
+    /// 当前子集没有元素时返回 true。
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Returns the total number of elements in the universal set.
+    /// 返回全集中的元素数量。
     ///
-    /// This remains fixed once the `GrowingSubset` has been created.
+    /// 该值在 `GrowingSubset` 创建后保持不变。
     pub fn total_len(&self) -> usize {
         self.items.len()
     }
 
-    /// Returns a slice containing the items in the *current subset*.
+    /// 返回当前子集的切片视图。
     pub fn current(&self) -> &[(Ix, T)] {
         &self.items[0..self.current_pos]
     }
 
-    /// Chooses an (index, value) pair from the *current subset* using the provided
-    /// [`Index`](proptest::sample::Index) instance as the source of randomness.
+    /// 使用给定 [`Index`](proptest::sample::Index) 从当前子集中选取一个 `(index, value)`。
     pub fn pick_item(&self, index: &Index) -> &(Ix, T) {
         index.get(self.current())
     }
 
-    /// Chooses a value from the *current subset* using the provided
-    /// [`Index`](proptest::sample::Index) instance as the source of randomness.
+    /// 使用给定 [`Index`](proptest::sample::Index) 从当前子集中选取一个 value。
     pub fn pick_value(&self, index: &Index) -> &T {
         &self.pick_item(index).1
     }
 
-    /// Advances the valid subset to the provided index. After the end of this, the *current subset*
-    /// will contain all elements where the index is *less than* `to_idx`.
+    /// 将当前子集推进到给定 index。
     ///
-    /// If duplicate indexes exist, `advance_to` will cause all of the corresponding items to be
-    /// included.
+    /// 调用结束后，当前子集包含所有 index 小于 `to_idx` 的元素。重复 index 会一起纳入。
     ///
-    /// It is expected that `advance_to` will be called with larger indexes over time.
+    /// 该方法预期随时间使用更大的 index 调用；如果传入更小的 index，已经纳入的元素不会被移除。
     pub fn advance_to(&mut self, to_idx: &Ix) {
         let len = self.items.len();
         while self.current_pos < len {

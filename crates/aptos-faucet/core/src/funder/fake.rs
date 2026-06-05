@@ -14,6 +14,7 @@ pub struct FakeFunder;
 
 #[async_trait]
 impl FunderTrait for FakeFunder {
+    /// 测试/占位注资路径：不读取链上状态、不构造交易、不提交到节点 API。
     async fn fund(
         &self,
         _amount: Option<u64>,

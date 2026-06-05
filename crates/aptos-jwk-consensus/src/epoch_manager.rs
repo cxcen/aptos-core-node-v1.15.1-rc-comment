@@ -40,28 +40,28 @@ use std::{sync::Arc, time::Duration};
 use tokio_retry::strategy::ExponentialBackoff;
 
 pub struct EpochManager<P: OnChainConfigProvider> {
-    // some useful metadata
+    // 当前 validator 与 epoch 元数据。
     my_addr: AccountAddress,
     epoch_state: Option<Arc<EpochState>>,
 
-    // credential
+    // consensus signing key 的持久化存储入口。
     key_storage: PersistentSafetyStorage,
 
-    // events we subscribe
+    // 订阅的 reconfig 与 on-chain JWK updated 事件。
     reconfig_events: ReconfigNotificationListener<P>,
     jwk_updated_events: EventNotificationListener,
 
-    // message channels to JWK manager
+    // 发送给当前 JWK manager 的事件/RPC/关闭通道；跨 epoch 会被重建。
     jwk_updated_event_txs: Option<aptos_channel::Sender<(), ObservedJWKsUpdated>>,
     jwk_rpc_msg_tx:
         Option<aptos_channel::Sender<AccountAddress, (AccountAddress, IncomingRpcRequest)>>,
     jwk_manager_close_tx: Option<oneshot::Sender<oneshot::Sender<()>>>,
 
-    // network utils
+    // validator network 与 self-RPC 工具。
     self_sender: aptos_channels::Sender<Event<JWKConsensusMsg>>,
     network_sender: JWKConsensusNetworkClient<NetworkClient<JWKConsensusMsg>>,
 
-    // vtxn pool handle
+    // 认证更新写入 validator transaction pool 的句柄。
     vtxn_pool: VTxnPoolState,
 }
 
@@ -90,7 +90,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         }
     }
 
-    /// On a new RPC request, forward to JWK consensus manager, if it is alive.
+    /// 收到新的 RPC request 时，如果 epoch 匹配且 manager 存活，就转发给 JWK consensus manager。
     fn process_rpc_request(
         &mut self,
         peer_id: Author,
@@ -104,7 +104,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
         Ok(())
     }
 
-    /// On a on-chain JWK updated events, forward to JWK consensus manager if it is alive.
+    /// 收到 on-chain JWK updated event 时，如果 manager 存活，就转发给它重置本地状态。
     fn process_onchain_event(&mut self, notification: EventNotification) -> Result<()> {
         let EventNotification {
             subscribed_events, ..
@@ -186,7 +186,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                 (should_run, Some(SupportedOIDCProviders { providers }))
             },
             Err(_) => {
-                //TODO: remove this case once the framework change of this commit is published.
+                // TODO: 对应 framework 变更发布后，可移除这个兼容旧 on-chain config 的分支。
                 let should_run = features.is_enabled(FeatureFlag::JWK_CONSENSUS)
                     && onchain_consensus_config.is_vtxn_enabled();
                 let providers = payload.get::<SupportedOIDCProviders>().ok();
@@ -235,7 +235,7 @@ impl<P: OnChainConfigProvider> EpochManager<P> {
                         self.vtxn_pool.clone(),
                     ))
                 } else {
-                    //TODO: move this into IssuerLevelConsensusManager construction?
+                    // TODO: 可把 update_certifier 构造移动到 IssuerLevelConsensusManager 内部。
                     let update_certifier = UpdateCertifier::new(rb);
                     Box::new(IssuerLevelConsensusManager::new(
                         Arc::new(my_sk),

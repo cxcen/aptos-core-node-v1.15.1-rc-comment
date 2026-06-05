@@ -155,7 +155,7 @@ pub struct CounterState {
     pub submit_failures: Vec<AtomicUsize>,
     pub wait_failures: Vec<AtomicUsize>,
     pub successes: AtomicUsize,
-    // (success, submit_fail, wait_fail)
+    // 每个 client 记录 (success, submit_fail, wait_fail)，用于区分提交失败和等待确认失败。
     pub by_client: HashMap<String, (AtomicUsize, AtomicUsize, AtomicUsize)>,
 }
 
@@ -305,12 +305,11 @@ pub async fn create_txn_generator_creator(
         let mut txn_generator_creator_mix: Vec<(Box<dyn TransactionGeneratorCreator>, usize)> =
             Vec::new();
         for (transaction_type, weight) in transaction_mix {
-            // Unwrap the Encrypted wrapper and select the right factory:
-            // - Encrypted workloads get the shared factory (has encryption key Arc)
-            // - Non-encrypted workloads get without_encryption() when per-workload
-            //   encryption is active (detached, empty key)
-            // - When no Encrypted variants exist, all get the shared factory
-            //   (preserves backward compat with global encrypt_transactions flag)
+            // 先拆开 Encrypted wrapper，再为 workload 选择实际的 TransactionFactory：
+            // - Encrypted workload 使用共享 factory，里面持有可更新的 encryption key Arc。
+            // - 当存在按 workload 加密时，未加密 workload 使用 without_encryption()，避免误用共享 key。
+            // - 如果没有 Encrypted variant，则所有 workload 继续共享 factory，保留全局
+            //   encrypt_transactions flag 的旧行为。
             let (transaction_type, effective_factory) = match transaction_type {
                 TransactionType::Encrypted { inner } => (*inner, txn_factory.clone()),
                 other => {
@@ -465,12 +464,11 @@ pub async fn create_txn_generator_creator(
     )
 }
 
-/// Simple object pool structure, that you can add and remove from multiple threads.
-/// Taking is done at random positions, but sequentially.
-/// Overflow replaces at random positions as well.
+/// 简单的多线程对象池，用于在交易生成器之间共享账户或地址工作集。
 ///
-/// It's efficient to lock the objects for short time - and replace
-/// in place, but its not a concurrent datastructure.
+/// 取出对象时会先从尾部 drain，再与随机位置交换，溢出时也随机替换旧对象。内部通过
+/// `RwLock<Vec<T>>` 做短临界区保护，适合压测工具的账户复用场景，但并不是无锁或公平的
+/// 通用并发数据结构。
 pub struct ObjectPool<T> {
     pool: RwLock<Vec<T>>,
 }
@@ -521,7 +519,7 @@ impl<T> ObjectPool<T> {
                 info!("Pool working set increased to {}", current.len())
             );
         } else {
-            // no underflow as: addition.len() <= max_size < current.len()
+            // 不会下溢：前面已经保证 addition.len() <= max_size < current.len()。
             let start = rng.gen_range(0, current.len() - addition.len());
             current[start..start + addition.len()].swap_with_slice(&mut addition);
 

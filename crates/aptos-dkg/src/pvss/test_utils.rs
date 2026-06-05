@@ -26,12 +26,14 @@ use rand_core::{CryptoRng, RngCore};
 use serde::Serialize;
 use std::ops::AddAssign;
 
-/// Type used to indicate that dealears are not including any auxiliary data in their PVSS transcript
-/// signatures.
+/// 表示 dealer 在 PVSS transcript 签名中不携带任何 auxiliary data 的标记类型。
 #[derive(Clone, Serialize)]
 pub struct NoAux;
 
-/// Useful for gathering all the necessary args to deal inside tests & benchmarks.
+/// 测试和 benchmark 中执行 deal 所需参数的集合。
+///
+/// 该结构把 public parameters、签名密钥、加密/解密密钥、输入 secret 以及聚合后的 dealt key
+/// 放在一起，便于同一测试场景复用；它不表示线上 DKG 持久状态。
 pub struct DealingArgs<T: Transcript> {
     pub pp: T::PublicParameters,
     pub ssks: Vec<T::SigningSecretKey>,
@@ -44,15 +46,12 @@ pub struct DealingArgs<T: Transcript> {
     pub dpk: T::DealtPubKey,
 }
 
-/// Helper functions that, given a sharing configuration for `n` players, returns a tuple of:
-///  - public parameters
-///  - a vector of `n` signing SKs
-///  - a vector of `n` signing PKs
-///  - a vector of `n` decryption SKs
-///  - a vector of `n` encryption PKs
-///  - a vector of `n` input secrets, denoted by `iss`
-///  - the aggregated dealt secret key from `\sum_i iss[i]`
-/// Useful in tests and benchmarks when wanting to quickly deal & verify a transcript.
+/// 根据 `n` 个 players 的 sharing configuration 生成测试 deal 所需材料。
+///
+/// 返回的 `DealingArgs` 包括 public parameters、`n` 个 signing SK/PK、`n` 个 decryption
+/// SK、`n` 个 encryption PK、`n` 个 input secrets（`iss`），以及由 `sum_i iss[i]`
+/// 得到的聚合 dealt secret/public key。该 helper 只服务测试和 benchmark 中快速生成并验证
+/// transcript；生产协议中的密钥分发和 transcript 聚合由调用方负责。
 pub fn setup_dealing<T: Transcript, R: RngCore + CryptoRng>(
     sc: &T::SecretSharingConfig,
     ell: Option<usize>,
@@ -91,7 +90,7 @@ pub fn setup_dealing<T: Transcript, R: RngCore + CryptoRng>(
     }
 }
 
-// TODO: Not dead code yet but I think this can be merged/deleted
+// TODO: 目前还不是 dead code，但后续可以考虑合并或删除。
 pub fn setup_dealing_weighted<
     F: FftField,
     T: Transcript<SecretSharingConfig = WeightedConfigArkworks<F>>,
@@ -124,9 +123,10 @@ pub fn setup_dealing_weighted<
     }
 }
 
-/// Setup dealing for both unsigned chunky transcript variants (v1 and v2).
-/// Public parameters (incl. table and dekart) are created once and reused; keys and secrets
-/// are generated separately for each variant (key types are not cloneable).
+/// 为两个 unsigned chunky transcript variant（v1 和 v2）同时准备 dealing 参数。
+///
+/// public parameters（包括 table 和 dekart 参数）只创建一次并复用；keys 和 secrets 因具体 key
+/// 类型不可 clone，需要分别为两个 variant 生成。
 pub fn setup_dealing_chunky_both<const N: usize, P, E, R>(
     sc: &WeightedConfigArkworks<E::ScalarField>,
     ell: Option<usize>,
@@ -182,8 +182,10 @@ where
     (d1, d2)
 }
 
-/// Setup dealing for all four chunky weighted transcript variants (unsigned v1/v2, signed v1/v2)
-/// using **pre-built** public parameters (e.g. to reuse one dlog table across multiple configs).
+/// 使用预先构造的 public parameters，为四种 chunky weighted transcript variant 准备 dealing 参数。
+///
+/// 覆盖 unsigned v1/v2 和 signed v1/v2。预构造参数适合在多个配置间复用同一个 dlog table，
+/// 减少测试和 benchmark 的 setup 成本。
 pub fn setup_dealing_chunky_all_four_with_pp<const N: usize, P, E, R>(
     sc: &WeightedConfigArkworks<E::ScalarField>,
     pp: &PublicParameters<E>,
@@ -301,7 +303,7 @@ pub fn generate_keys_and_secrets<T: Transcript, R: rand_core::RngCore + rand_cor
     (ssks, spks, dks, eks, iss, aggregated_secret, dsk, dpk)
 }
 
-/// Useful for printing types of variables without too much hassle.
+/// 打印变量的 Rust 类型名，方便调试泛型测试。
 pub fn print_type_of<T>(_: &T) {
     println!("{}", std::any::type_name::<T>())
 }
@@ -338,7 +340,7 @@ pub fn get_threshold_configs_for_testing<T: traits::ThresholdConfig>() -> Vec<T>
     tcs
 }
 
-// When setup is slow, we reduce the number of test cases to keep the tests fast
+// setup 较慢时使用更小的参数集合，保持测试运行时间可控。
 pub fn get_threshold_configs_for_testing_smaller<T: traits::ThresholdConfig>() -> Vec<T> {
     let mut tcs = vec![];
 
@@ -355,41 +357,41 @@ pub fn get_threshold_configs_for_testing_smaller<T: traits::ThresholdConfig>() -
 pub fn get_weighted_configs_for_testing<T: traits::ThresholdConfig>() -> Vec<WeightedConfig<T>> {
     let mut wcs = vec![];
 
-    // 1-out-of-1 weighted
+    // 1-out-of-1 weighted。
     wcs.push(WeightedConfig::<T>::new(1, vec![1]).unwrap());
 
-    // 1-out-of-2, weights 2 0
+    // 1-out-of-2，weights 2 0。
     wcs.push(WeightedConfig::<T>::new(1, vec![2]).unwrap());
-    // 1-out-of-2, weights 1 1
+    // 1-out-of-2，weights 1 1。
     wcs.push(WeightedConfig::<T>::new(1, vec![1, 1]).unwrap());
-    // 2-out-of-2, weights 1 1
+    // 2-out-of-2，weights 1 1。
     wcs.push(WeightedConfig::<T>::new(2, vec![1, 1]).unwrap());
-    // 2-out-of-3, weights 2 1
+    // 2-out-of-3，weights 2 1。
     wcs.push(WeightedConfig::<T>::new(2, vec![2, 1]).unwrap());
 
-    // 1-out-of-3, weights 1 1 1
+    // 1-out-of-3，weights 1 1 1。
     wcs.push(WeightedConfig::<T>::new(1, vec![1, 1, 1]).unwrap());
-    // 2-out-of-3, weights 1 1 1
+    // 2-out-of-3，weights 1 1 1。
     wcs.push(WeightedConfig::<T>::new(2, vec![1, 1, 1]).unwrap());
-    // 3-out-of-3, weights 1 1 1
+    // 3-out-of-3，weights 1 1 1。
     wcs.push(WeightedConfig::<T>::new(3, vec![1, 1, 1]).unwrap());
 
-    // 3-out-of-5, weights 2 1 2
+    // 3-out-of-5，weights 2 1 2。
     wcs.push(WeightedConfig::<T>::new(3, vec![2, 1, 2]).unwrap());
 
-    // 3-out-of-7, weights 2 3 2
+    // 3-out-of-7，weights 2 3 2。
     wcs.push(WeightedConfig::<T>::new(3, vec![2, 3, 2]).unwrap());
 
-    // from Rex: 5-out-of-8, weights 1 2 5
+    // Rex 提供的样例：5-out-of-8，weights 1 2 5。
     wcs.push(WeightedConfig::<T>::new(5, vec![1, 2, 5]).unwrap());
 
-    // 7-out-of-15, weights [0, 0, 0, 2, 2, 2, 0, 0, 0, 3, 3, 3, 0, 0, 0]
+    // 7-out-of-15，weights [0, 0, 0, 2, 2, 2, 0, 0, 0, 3, 3, 3, 0, 0, 0]。
     wcs.push(
         WeightedConfig::<T>::new(7, vec![0, 0, 0, 2, 2, 2, 0, 0, 0, 3, 3, 3, 0, 0, 0]).unwrap(),
     );
 
-    // 50-out-of-100, weights [11, 13, 9, 10, 12, 8, 7, 14, 10, 6]
-    // Disabling for now b/c the test is taking too long
+    // 50-out-of-100，weights [11, 13, 9, 10, 12, 8, 7, 14, 10, 6]。
+    // 当前禁用，因为该测试耗时过长。
     // wcs.push(WeightedConfig::<T>::new(50, vec![11, 13, 9, 10, 12, 8, 7, 14, 10, 6]).unwrap());
 
     wcs
@@ -397,7 +399,7 @@ pub fn get_weighted_configs_for_testing<T: traits::ThresholdConfig>() -> Vec<Wei
 
 pub const BENCHMARK_CONFIGS: &[(usize, usize)] = &[
     // (t, n)
-    (129, 219), // See the mid-Nov 2025 weighted config below
+    (129, 219), // 见下方 2025 年 11 月中旬的 weighted config。
     (143, 254),
     (184, 254),
     (548, 821),
@@ -421,10 +423,10 @@ pub fn get_weighted_configs_for_benchmarking<T: traits::ThresholdConfig>() -> Ve
     // let weights = vec![
     //     1, 1, 1
     // ];
-    // let threshold = 1; // slow path
+    // let threshold = 1; // slow path。
     // wcs.push(WeightedConfig::<T>::new(threshold, weights.clone()).unwrap());
 
-    // This one was produced mid-Nov 2025
+    // 这个配置生成于 2025 年 11 月中旬。
     let weights = vec![
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -432,10 +434,9 @@ pub fn get_weighted_configs_for_benchmarking<T: traits::ThresholdConfig>() -> Ve
         2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
         3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 6, 7,
     ];
-    let threshold = 129; // slow path
+    let threshold = 129; // slow path。
     wcs.push(WeightedConfig::<T>::new(threshold, weights.clone()).unwrap());
-    // let threshold = 166; // fast path; not including this at the moment because
-    //                         threshold size barely influences benchmarks
+    // let threshold = 166; // fast path；当前不纳入，因为 threshold 大小对 benchmark 影响很小。
     // wcs.push(WeightedConfig::<T>::new(threshold, weights).unwrap());
 
     let weights = vec![
@@ -484,7 +485,7 @@ pub fn reconstruct_dealt_secret_key_randomly<R, T: TranscriptCore>(
 where
     R: rand_core::RngCore,
 {
-    // Test reconstruction from t random shares
+    // 从随机选取的 t 个 shares 测试重建。
     let players_and_shares = sc
         .get_random_eligible_subset_of_players(rng)
         .into_iter()

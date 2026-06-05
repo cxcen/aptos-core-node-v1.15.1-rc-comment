@@ -8,26 +8,30 @@ use std::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-/// A generic [`IdGenerator`] trait, it's intentionally generic to allow for different
-/// orders and types of `Id`
+/// 通用 [`IdGenerator`] trait。
+///
+/// 这里有意对 `Id` 类型和生成顺序保持泛型，以便不同调用方选择不同宽度或排序语义。
 pub trait IdGenerator<Id: Copy + Debug> {
-    /// Retrieves a new `Id`
+    /// 取出一个新的 `Id`。
     fn next(&self) -> Id;
 }
 
-/// A generic in order [`IdGenerator`] using an [`AtomicU32`] to guarantee uniqueness
+/// 基于 [`AtomicU32`] 的递增 [`IdGenerator`]。
+///
+/// `fetch_add` 使用 `Relaxed` ordering，因为这里只要求单个原子计数器返回互不相同的值；
+/// 达到 `u32::MAX` 后会按 Rust 原子整数语义回绕到 0。
 #[derive(Debug)]
 pub struct U32IdGenerator {
     inner: AtomicU32,
 }
 
 impl U32IdGenerator {
-    /// Creates a new [`U32IdGenerator`] initialized to `0`
+    /// 创建从 0 开始的 [`U32IdGenerator`]。
     pub const fn new() -> Self {
         Self::new_with_value(0)
     }
 
-    /// Creates a new [`U32IdGenerator`] with an `initial_value`
+    /// 创建从 `initial_value` 开始的 [`U32IdGenerator`]。
     pub const fn new_with_value(initial_value: u32) -> Self {
         Self {
             inner: AtomicU32::new(initial_value),
@@ -36,7 +40,7 @@ impl U32IdGenerator {
 }
 
 impl IdGenerator<u32> for U32IdGenerator {
-    /// Retrieves the next ID, wrapping on overflow
+    /// 取出下一个 ID；溢出时按 `u32` 回绕。
     #[inline]
     fn next(&self) -> u32 {
         self.inner.fetch_add(1, Ordering::Relaxed)
@@ -49,19 +53,22 @@ impl Default for U32IdGenerator {
     }
 }
 
-/// A generic in order [`IdGenerator`] using an [`AtomicU64`] to guarantee uniqueness
+/// 基于 [`AtomicU64`] 的递增 [`IdGenerator`]。
+///
+/// 与 [`U32IdGenerator`] 相同，该生成器只保证单个计数器上的原子唯一取值；达到
+/// `u64::MAX` 后会回绕到 0。
 #[derive(Debug, Default)]
 pub struct U64IdGenerator {
     inner: AtomicU64,
 }
 
 impl U64IdGenerator {
-    /// Creates a new [`U64IdGenerator`] initialized to `0`
+    /// 创建从 0 开始的 [`U64IdGenerator`]。
     pub const fn new() -> Self {
         Self::new_with_value(0)
     }
 
-    /// Creates a new [`U64IdGenerator`] with an `initial_value`
+    /// 创建从 `initial_value` 开始的 [`U64IdGenerator`]。
     pub const fn new_with_value(initial_value: u64) -> Self {
         Self {
             inner: AtomicU64::new(initial_value),
@@ -69,7 +76,7 @@ impl U64IdGenerator {
     }
 }
 impl IdGenerator<u64> for U64IdGenerator {
-    /// Retrieves the next ID, wrapping on overflow
+    /// 取出下一个 ID；溢出时按 `u64` 回绕。
     #[inline]
     fn next(&self) -> u64 {
         self.inner.fetch_add(1, Ordering::Relaxed)

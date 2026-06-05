@@ -9,11 +9,11 @@ use aptos_rosetta::{
 use aptos_types::account_address::AccountAddress;
 use clap::{Parser, Subcommand};
 
-/// Account APIs
+/// Account API 命令。
 ///
-/// Used for pulling state of an account at a point in time
+/// 用于通过 Rosetta API 拉取某个时间点的账户状态。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/AccountApi.html)
+/// [API 规范](https://www.rosetta-api.org/docs/AccountApi.html)
 #[derive(Debug, Subcommand)]
 pub enum AccountCommand {
     Balance(AccountBalanceCommand),
@@ -27,9 +27,9 @@ impl AccountCommand {
     }
 }
 
-/// Retrieve the balance for an account
+/// 查询账户余额。
 ///
-/// [API Spec](https://www.rosetta-api.org/docs/AccountApi.html#accountbalance)
+/// [API 规范](https://www.rosetta-api.org/docs/AccountApi.html#accountbalance)
 #[derive(Debug, Parser)]
 pub struct AccountBalanceCommand {
     #[clap(flatten)]
@@ -38,13 +38,13 @@ pub struct AccountBalanceCommand {
     url_args: UrlArgs,
     #[clap(flatten)]
     block_args: BlockArgs,
-    /// Whether to filter the currency to the native coin
+    /// 是否只保留 native coin 的 currency。
     #[clap(long)]
     filter_currency: bool,
-    /// Account to list the balance
+    /// 要查询余额的账户。
     #[clap(long, value_parser = aptos::common::types::load_account_arg)]
     account: AccountAddress,
-    /// Whether to show the amount of stake instead of the normal balance
+    /// 是否显示 stake amount，而不是普通余额。
     #[clap(long)]
     stake_amount: bool,
 }

@@ -31,11 +31,18 @@ use std::sync::Arc;
 use std::{collections::HashMap, time::Duration};
 
 pub struct IncomingRpcRequest {
+    /// 已解码的 JWK consensus 消息。
     pub msg: JWKConsensusMsg,
+    /// 发送方 validator 地址。
     pub sender: AccountAddress,
+    /// 用于把处理结果编码回 RPC response 的 sender。
     pub response_sender: Box<dyn RpcResponseSender>,
 }
 
+/// reliable broadcast 使用的网络发送器。
+///
+/// 对远端 peer 走 validator network RPC；对自己则通过 `self_sender` 注入同一条事件流，
+/// 保证 self-RPC 和外部 RPC 使用一致的处理逻辑。
 pub struct NetworkSender {
     author: AccountAddress,
     jwk_network_client: JWKConsensusNetworkClient<NetworkClient<JWKConsensusMsg>>,
@@ -114,6 +121,7 @@ pub trait RpcResponseSender: Send + Sync {
     fn send(&mut self, response: anyhow::Result<JWKConsensusMsg>);
 }
 
+/// 真实网络 RPC response 的编码发送器。
 pub struct RealRpcResponseSender {
     pub inner: Option<oneshot::Sender<Result<Bytes, RpcError>>>,
     pub protocol: ProtocolId,
@@ -151,17 +159,21 @@ impl RpcResponseSender for DummyRpcResponseSender {
     }
 }
 
+/// JWK consensus 网络任务返回给 epoch manager 的接收端集合。
 pub struct NetworkReceivers {
     pub rpc_rx: aptos_channel::Receiver<AccountAddress, (AccountAddress, IncomingRpcRequest)>,
 }
 
+/// 把 validator network events 和 self-RPC events 合并为 JWK consensus 内部 RPC stream。
 pub struct NetworkTask {
     all_events: Box<dyn Stream<Item = Event<JWKConsensusMsg>> + Send + Unpin>,
     rpc_tx: aptos_channel::Sender<AccountAddress, (AccountAddress, IncomingRpcRequest)>,
 }
 
 impl NetworkTask {
-    /// Establishes the initial connections with the peers and returns the receivers.
+    /// 建立初始网络事件流并返回 task 与接收端。
+    ///
+    /// 当前 JWK consensus 只期望 validator network；如果网络配置不满足该前置条件会 panic。
     pub fn new(
         network_service_events: NetworkServiceEvents<JWKConsensusMsg>,
         self_receiver: aptos_channels::Receiver<Event<JWKConsensusMsg>>,
@@ -175,7 +187,7 @@ impl NetworkTask {
             panic!("The network has not been setup correctly for JWK consensus!");
         }
 
-        // Collect all the network events into a single stream
+        // 将 validator network events 与 self-RPC events 合并成单一 stream。
         let network_events: Vec<_> = network_and_events.into_values().collect();
         let network_events = select_all(network_events).fuse();
         let all_events = Box::new(select(network_events, self_receiver));
@@ -203,7 +215,7 @@ impl NetworkTask {
                     };
                 },
                 _ => {
-                    // Ignore
+                    // JWK consensus 只处理 RPC request，其他 network event 在这里忽略。
                 },
             }
         }

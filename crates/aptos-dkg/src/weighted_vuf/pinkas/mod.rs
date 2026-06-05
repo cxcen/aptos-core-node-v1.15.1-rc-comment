@@ -26,19 +26,18 @@ use std::ops::{Mul, Neg, Range};
 
 pub const PINKAS_WVUF_DST: &[u8; 21] = b"APTOS_PINKAS_WVUF_DST";
 
-// For the worst-case (higher number of players, with fewer shares each), setting to 1 or 4 is not good, so using 2.
+// 最坏情况（player 数更多、每个 player 的 share 更少）下，1 或 4 表现不好，因此使用 2。
 pub const MIN_MULTIEXP_NUM_JOBS: usize = 2;
 
-// TODO: Getting this choice to be right might be tricky.
-//  Anything between 2 and 5 seems to give 2.5 ms for size-50 batch.
+// TODO: 该阈值需要继续调优；size-50 batch 下 2 到 5 之间大约都是 2.5 ms。
 pub const MIN_MULTIPAIR_NUM_JOBS: usize = 4;
 
 pub struct PinkasWUF;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RandomizedPKs {
-    pi: G1Projective,       // \hat{g}^{r}
-    rks: Vec<G1Projective>, // g^{r \sk_i}, for all shares i
+    pi: G1Projective,       // `\hat{g}^{r}`。
+    rks: Vec<G1Projective>, // 所有 shares `i` 的 `g^{r \sk_i}`。
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,18 +58,20 @@ impl From<&pvss::das::PublicParameters> for PublicParameters {
     }
 }
 
-/// Implements the Pinkas weighted VUF scheme, compatible with *any* PVSS scheme with the right kind
-/// of secret key and public key.
+/// Pinkas weighted VUF scheme 的实现，兼容具备相应 secret key/public key 形状的 PVSS scheme。
+/// 该实现使用 randomized public keys、weighted player 展开和 Lagrange interpolation 导出
+/// evaluation；verify helper 只检查 pairing 局部关系，不会自动保证 APK 集合、player index、
+/// 权重、threshold、message 或 public parameters 来自同一配置。
 impl WeightedVUF for PinkasWUF {
     type AugmentedPubKeyShare = (RandomizedPKs, Self::PubKeyShare);
     type AugmentedSecretKeyShare = (Scalar, Self::SecretKeyShare);
-    // /// Note: Our BLS PKs are currently in G_1.
+    // /// 注意：当前 BLS PK 位于 G1。
     // type BlsPubKey = bls12381::PublicKey;
     // type BlsSecretKey = bls12381::PrivateKey;
 
     type Delta = RandomizedPKs;
     type Evaluation = Gt;
-    /// Naive aggregation by concatenation. It is an open problem to get constant-sized aggregation.
+    /// 通过拼接做朴素聚合；如何得到 constant-sized aggregation 仍是开放问题。
     type Proof = Vec<(Player, Self::ProofShare)>;
     type ProofShare = G2Projective;
     type PubKey = pvss::dealt_pub_key::g2::DealtPubKey;
@@ -83,7 +84,7 @@ impl WeightedVUF for PinkasWUF {
         pp: &Self::PublicParameters,
         sk: Self::SecretKeyShare,
         pk: Self::PubKeyShare,
-        // lsk: &Self::BlsSecretKey,
+        // `lsk` 可用于未来绑定长期 signing key。
         rng: &mut R,
     ) -> (Self::AugmentedSecretKeyShare, Self::AugmentedPubKeyShare) {
         let r = random_nonzero_scalar(rng);
@@ -108,7 +109,7 @@ impl WeightedVUF for PinkasWUF {
     fn augment_pubkey(
         pp: &Self::PublicParameters,
         pk: Self::PubKeyShare,
-        // lpk: &Self::BlsPubKey,
+        // `lpk` 可用于未来绑定长期 public key。
         delta: Self::Delta,
     ) -> anyhow::Result<Self::AugmentedPubKeyShare> {
         if delta.rks.len() != pk.len() {
@@ -119,7 +120,7 @@ impl WeightedVUF for PinkasWUF {
             );
         }
 
-        // TODO: Fiat-Shamir transform instead of RNG
+        // TODO: 应改为 Fiat-Shamir transform，而不是 verifier 端临时 RNG。
         let tau = random_scalar(&mut thread_rng());
 
         let pks = pk
@@ -188,7 +189,7 @@ impl WeightedVUF for PinkasWUF {
         pairing(&sk.as_group_element().to_affine(), &h)
     }
 
-    // NOTE: This VUF has the same evaluation as its proof.
+    // NOTE: 该 VUF 的 evaluation 可由 proof 直接导出。
     fn derive_eval(
         wc: &WeightedConfigBlstrs,
         _pp: &Self::PublicParameters,
@@ -200,14 +201,14 @@ impl WeightedVUF for PinkasWUF {
         let (rhs, rks, lagr, ranges) =
             Self::collect_lagrange_coeffs_shares_and_rks(wc, apks, proof)?;
 
-        // Compute the RK multiexps in parallel
+        // 并行计算 RK multiexps。
         let lhs = Self::rk_multiexps(proof, rks, &lagr, &ranges, thread_pool);
 
-        // Interpolate the WVUF evaluation in parallel
+        // 并行执行 pairing，插值出 WVUF evaluation。
         Ok(Self::multi_pairing(lhs, rhs, thread_pool))
     }
 
-    /// Verifies the proof shares (using batch verification)
+    /// 使用 batch verification 验证聚合 proof 中的 proof shares。
     fn verify_proof(
         pp: &Self::PublicParameters,
         _pk: &Self::PubKey,
@@ -220,11 +221,11 @@ impl WeightedVUF for PinkasWUF {
             bail!("Number of proof shares ({}) exceeds number of APKs ({}) when verifying aggregated WVUF proof", proof.len(), apks.len());
         }
 
-        // TODO: Fiat-Shamir transform instead of RNG
+        // TODO: 应改为 Fiat-Shamir transform，而不是 verifier 端临时 RNG。
         let tau = random_scalar(&mut thread_rng());
         let taus = get_powers_of_tau(&tau, proof.len());
 
-        // [share_i^{\tau^i}]_{i \in [0, n)} -- parallelize the G2 scalar multiplications
+        // `[share_i^{tau^i}]_{i in [0, n)}`，并行化 G2 scalar multiplications。
         let shares: Vec<G2Projective> = thread_pool.install(|| {
             proof
                 .par_iter()
@@ -285,13 +286,13 @@ impl PinkasWUF {
         Vec<Scalar>,
         Vec<Range<usize>>,
     )> {
-        // Collect all the evaluation points associated with each player's augmented pubkey sub shares.
+        // 收集每个 player 的 augmented pubkey sub shares 对应的 evaluation points。
         let mut sub_player_ids = Vec::with_capacity(wc.get_total_weight());
-        // The G2 shares
+        // G2 proof shares。
         let mut shares = Vec::with_capacity(proof.len());
-        // The RKs of each player
+        // 每个 player 的 randomized keys。
         let mut rks = Vec::with_capacity(proof.len());
-        // The starting & ending index of each player in the `lagr` coefficients vector
+        // 每个 player 在 `lagr` coefficients vector 中的起止区间。
         let mut ranges = Vec::with_capacity(proof.len());
 
         let mut k = 0;
@@ -316,7 +317,7 @@ impl PinkasWUF {
             k += w;
         }
 
-        // Compute the Lagrange coefficients associated with those evaluation points
+        // 根据这些 evaluation points 计算 weighted threshold interpolation 的 Lagrange coefficients。
         let batch_dom = wc.get_batch_evaluation_domain();
         let lagr = lagrange_coefficients(batch_dom, &sub_player_ids[..], &Scalar::ZERO);
         Ok((shares, rks, lagr, ranges))

@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-// Re-export counter types from prometheus crate
+// 从 prometheus crate 重新导出指标类型，方便调用方在同一入口注册并推送指标。
 use aptos_logger::{error, info, warn};
 pub use aptos_metrics_core::{
     exponential_buckets, register_histogram, register_histogram_vec, register_int_counter,
@@ -24,8 +24,8 @@ use url::Url;
 const DEFAULT_PUSH_FREQUENCY_SECS: u64 = 15;
 const DEFAULT_DASHBOARD_BASE_URL: &str = "https://aptoslabs.grafana.net/d/execution/execution";
 
-/// MetricsPusher provides a function to push a list of Metrics to a configurable
-/// pushgateway endpoint.
+/// `MetricsPusher` 周期性把当前进程收集到的指标推送到可配置的 pushgateway endpoint。
+/// 它只负责观测数据上报，不改变指标注册表或节点行为。
 #[must_use = "Assign the contructed pusher to a variable, \
               otherwise the worker thread is joined immediately."]
 pub struct MetricsPusher {
@@ -73,14 +73,14 @@ impl MetricsPusher {
             .recv_timeout(Duration::from_secs(push_metrics_frequency_secs))
             .is_err()
         {
-            // Timeout, no quit signal received.
+            // 超时表示未收到退出信号，继续执行一次指标推送。
             Self::push(
                 &push_metrics_endpoint,
                 push_metrics_api_token.as_deref(),
                 &push_metrics_extra_labels,
             );
         }
-        // final push
+        // 退出前做最后一次推送，尽量带上收尾阶段的观测值。
         Self::push(
             &push_metrics_endpoint,
             push_metrics_api_token.as_deref(),
@@ -92,7 +92,7 @@ impl MetricsPusher {
         quit_receiver: mpsc::Receiver<()>,
         push_metrics_extra_labels: Vec<String>,
     ) -> Option<JoinHandle<()>> {
-        // eg value for PUSH_METRICS_ENDPOINT: "http://pushgateway.server.com:9091/metrics/job/safety_rules"
+        // `PUSH_METRICS_ENDPOINT` 示例值："http://pushgateway.server.com:9091/metrics/job/safety_rules"
         let push_metrics_endpoint = match env::var("PUSH_METRICS_ENDPOINT") {
             Ok(s) => s,
             Err(_) => {
@@ -169,7 +169,7 @@ impl MetricsPusher {
         ]
     }
 
-    /// start starts a new thread and periodically pushes the metrics to a pushgateway endpoint
+    /// 启动新线程，周期性把指标推送到 pushgateway endpoint。
     pub fn start(push_metrics_labels: Vec<String>) -> Self {
         let (tx, rx) = mpsc::channel();
         let worker_thread = Self::start_worker_thread(rx, push_metrics_labels);

@@ -54,19 +54,18 @@ use std::{
 };
 use tokio::{runtime::Handle, task::JoinHandle, time};
 
-// Max is 100k TPS for 3 hours
+// 上限约等于 100k TPS 持续 3 小时。
 const MAX_TXNS: u64 = 1_000_000_000;
 
-// TODO Transfer cost increases during Coin => FA migration, we can reduce back later.
+// TODO: Coin 到 FA 迁移期间 transfer 成本升高，迁移结束后可再下调。
 pub const EXPECTED_GAS_PER_TRANSFER: u64 = 500;
 pub const EXPECTED_GAS_PER_ACCOUNT_CREATE: u64 = 11000 + 200;
 
 const MAX_RETRIES: usize = 12;
 
-// This retry policy is used for querying sequence numbers and account balances in the initialization step.
-// If these fail, the whole test fails. Backoff is large, as generally only other side
-// throttling our requests is the cause for failures.
-// We do not use this for submitting transactions, as we have a way to handle when that fails.
+// 初始化阶段查询 sequence number 和账户余额时使用的重试策略。
+// 这些查询失败会导致整个测试失败；较大的 backoff 主要用于应对对端限流。
+// 主交易提交不使用该策略，因为提交失败会由 submission worker 的统计和等待确认逻辑处理。
 static FETCH_ACCOUNT_RETRY_POLICY: Lazy<RetryPolicy> = Lazy::new(|| {
     RetryPolicy::exponential(Duration::from_secs(1))
         .with_max_retries(MAX_RETRIES)
@@ -79,7 +78,7 @@ pub struct EmitModeParams {
 
     pub endpoints: usize,
     pub num_accounts: usize,
-    /// Max transactions per account in mempool
+    /// 单账户允许同时 outstanding 在 mempool 中的最大交易数。
     pub transactions_per_account: usize,
     pub max_submit_batch_size: usize,
     pub worker_offset_mode: WorkerOffsetMode,
@@ -106,11 +105,11 @@ pub enum EmitJobMode {
     },
     WaveTps {
         average_tps: usize,
-        // amount of traffic that is oscilating:
-        // 1.0 means it oscilates between [0, 2 * average_tps]
-        // 0.3 means it oscilates between [0.7 * average_tps, 1.3 * average_tps]
+        // 流量振荡幅度：
+        // 1.0 表示在 [0, 2 * average_tps] 之间振荡。
+        // 0.3 表示在 [0.7 * average_tps, 1.3 * average_tps] 之间振荡。
         wave_ratio: f32,
-        // number of waves within the wait_millis interval (which is txn_expiration_time + 180s)
+        // `wait_millis` 窗口内的波峰数量；该窗口通常覆盖 txn_expiration_time 外加缓冲。
         num_waves: usize,
     },
 }
@@ -153,8 +152,10 @@ impl NumAccountsMode {
     }
 }
 
-/// total coins consumed are less than 2 * max_txns * expected_gas_per_txn * gas_price,
-/// which is by default 100000000000 * 100000, but can be overriden.
+/// emitter 运行请求及资金估算配置。
+///
+/// 默认会假设总消耗低于 `2 * max_txns * expected_gas_per_txn * gas_price`，调用方可通过参数覆盖。
+/// 该估算只用于压测账户充值和安全确认，不改变链上 gas 计费。
 #[derive(Clone, Debug)]
 pub struct EmitJobRequest {
     rest_clients: Vec<RestClient>,
@@ -189,14 +190,14 @@ pub struct EmitJobRequest {
     coordination_delay_between_instances: Duration,
 
     latency_polling_interval: Duration,
-    // Default additional wait is (txn_expiration_time_secs + 5). Override to wait for different length.
+    // 默认额外等待时间为 txn_expiration_time_secs + 5；需要不同等待窗口时可覆盖。
     tps_wait_after_expiration_secs: Option<u64>,
 
     account_minter_seed: Option<[u8; 32]>,
 
     account_type: AccountType,
 
-    // Arguments for Keyless Load Testing
+    // Keyless load testing 参数。
     keyless_ephem_secret_key: Option<[u8; 32]>,
 
     proof_file_path: Option<String>,
@@ -437,9 +438,8 @@ impl EmitJobRequest {
 
         match self.mode {
             EmitJobMode::MaxLoad { mempool_backlog } => {
-                // The target mempool backlog is set to be 3x of the target TPS because of the on an average,
-                // we can ~3 blocks in consensus queue. As long as we have 3x the target TPS as backlog,
-                // it should be enough to produce the target TPS.
+                // 目标 mempool backlog 设为目标 TPS 的约 3 倍，因为平均可有约 3 个 block
+                // 在 consensus queue 中排队；只要 backlog 达到该量级，通常足以维持目标 TPS。
                 let (transactions_per_account, num_accounts) = match self.num_accounts_mode {
                     NumAccountsMode::NumAccounts(num_accounts) => {
                         assert_eq!(
@@ -492,20 +492,17 @@ impl EmitJobRequest {
             | EmitJobMode::WaveTps {
                 average_tps: tps, ..
             } => {
-                // We are going to create ConstTps (open-loop) txn-emitter, by:
-                // - having a single worker handle a single account, with:
-                //   - issuing a batch request (which generally either suceeeds or fails)
-                //   - waits for transaction expiration
-                //   - issues a single call to get updated sequence_number, to know how many
-                //     transactions succeeded
-                //   - wait until our time.
-                // If we always finish first 3 steps before our time, we have a constant TPS of:
-                // clients_count * num_workers_per_endpoint * transactions_per_account / (wait_millis / 1000)
-                // Also, with transactions_per_account = 100, only 1% of the load should be coming from fetching
-                // sequence number from the account, so that it doesn't affect the TPS meaningfully.
-                //
-                // That's why we set wait_seconds conservativelly, to make sure all processing and
-                // client calls finish within that time.
+                // ConstTps 是开环 txn-emitter：
+                // - 每个 worker 处理一个账户。
+                // - 每轮发出一个 batch request，通常整体成功或失败。
+                // - 等待交易过期窗口。
+                // - 只查询一次最新 sequence_number，用于判断成功交易数。
+                // - 等到该 worker 的下一次计划启动时间。
+                // 如果前三步总能在计划时间前完成，恒定 TPS 为：
+                // clients_count * num_workers_per_endpoint * transactions_per_account / (wait_millis / 1000)。
+                // 当 transactions_per_account = 100 时，sequence number 查询负载约为交易负载的 1%，
+                // 通常不会显著影响 TPS 含义。因此 wait_seconds 设置得较保守，确保处理和 client
+                // 调用都能落在该周期内。
 
                 let wait_seconds =
                     if let Some(wait_after_expiration) = self.tps_wait_after_expiration_secs {
@@ -513,9 +510,8 @@ impl EmitJobRequest {
                     } else {
                         self.txn_expiration_time_secs * 2 + 5
                     };
-                // In case we set a very low TPS, we need to still be able to spread out
-                // transactions, at least to the seconds granularity, so we reduce transactions_per_account
-                // if needed.
+                // TPS 很低时仍需要把交易在时间上摊开，至少达到秒级粒度；
+                // 因此必要时降低 transactions_per_account。
                 let transactions_per_account = match self.num_accounts_mode {
                     NumAccountsMode::TransactionsPerAccount(transactions_per_account) => {
                         transactions_per_account
@@ -549,7 +545,7 @@ impl EmitJobRequest {
                     transactions_per_account, wait_seconds
                 );
 
-                // sample latency on 2% of requests, or at least once every 5s.
+                // 延迟样本约覆盖 2% 请求，或至少每 5 秒采一次。
                 let sample_latency_fraction =
                     1.0_f32.min(0.02_f32.max(wait_seconds as f32 / num_accounts as f32 / 5.0_f32));
 
@@ -611,8 +607,9 @@ impl EmitModeParams {
                 wave_ratio,
                 num_waves,
             } => {
+                // 对波形速率积分以得到 worker 启动时间分布：
                 // integral (1 - wave_ratio cos((2PI num_waves x)/wait_millis)) dx =
-                // (x - (wave_ratio wait_millis sin( (num_waves 2PI x)/wait_millis ))  /  (num_waves 2PI))
+                // 积分结果为 (x - (wave_ratio wait_millis sin((num_waves 2PI x)/wait_millis)) / (num_waves 2PI))。
 
                 let time_scale = 2.0 * std::f64::consts::PI * num_waves;
 
@@ -710,7 +707,7 @@ impl EmitJob {
                     .unwrap_or(&default_stats);
             prev_stats = Some(stats);
 
-            // Update Prometheus TPS gauges
+            // 更新 Prometheus TPS gauge。
             let rate = delta.rate();
             update_tps_gauges(rate.committed, rate.submitted);
 
@@ -769,8 +766,8 @@ impl TxnEmitter {
             num_accounts, num_accounts
         );
 
-        // Build init factory with its own independent (empty) encryption key
-        // so it never encrypts, regardless of what happens to the traffic factory.
+        // 初始化交易使用独立的 factory 和空 encryption key，因此不受压测流量 factory
+        // 后续 key 更新影响，也不会被加密。
         let init_expiration_time =
             (mode_params.txn_expiration_time_secs as f64 * req.init_expiration_multiplier) as u64;
         let init_txn_factory = self
@@ -781,7 +778,7 @@ impl TxnEmitter {
             .with_gas_unit_price(req.get_init_gas_price())
             .with_transaction_expiration_time(init_expiration_time);
 
-        // Build traffic factory (may encrypt)
+        // 压测流量使用的 factory，可能根据配置启用交易加密。
         let txn_factory = self
             .txn_factory
             .clone()
@@ -789,8 +786,8 @@ impl TxnEmitter {
             .with_gas_unit_price(req.gas_price)
             .with_max_gas_amount(req.max_gas_per_txn);
 
-        // Set the encryption key on the traffic factory upfront.
-        // init_txn_factory has its own independent Arc so it won't be affected.
+        // 预先在流量 factory 上设置 encryption key；init_txn_factory 拥有独立 Arc，
+        // 不会被这里的 key 状态影响。
         let has_per_workload_encryption = req.transaction_mix_per_phase.iter().any(|phase| {
             phase
                 .iter()
@@ -899,12 +896,10 @@ impl TxnEmitter {
 
         let all_start_sleep_durations = mode_params.get_all_start_sleep_durations(self.from_rng());
 
-        // Creating workers is slow with many workers (TODO check why)
-        // so we create them all first, before starting them - so they start at the right time for
-        // traffic pattern to be correct.
-        // Spawn a background task that polls for the encryption key periodically.
-        // This is faster than waiting for submit response headers, which can take
-        // a full worker loop cycle (~txn_expiration_time_secs) to propagate.
+        // worker 数量很多时创建过程较慢（TODO: 调查原因），因此先全部创建再统一启动，
+        // 保证流量模式的起始时间分布正确。
+        // 如果需要加密，后台任务会定期轮询 encryption key；相比等待 submit 响应头，
+        // 这种方式传播更快，后者可能要等完整 worker loop 周期。
         if needs_encryption {
             let poll_client = self.rest_cli.clone();
             let encryption_key_handle = txn_factory.encryption_key_handle();
@@ -935,8 +930,8 @@ impl TxnEmitter {
                                     guard.key = None;
                                 },
                                 Some(Err(_)) => {
-                                    // Key bytes present but deserialization failed;
-                                    // don't advance epoch so we retry next tick.
+                                    // ledger info 中有 key bytes 但反序列化失败；
+                                    // 不推进 epoch，下一 tick 继续重试。
                                 },
                             }
                         }
@@ -1180,13 +1175,10 @@ async fn wait_for_orderless_txns(
     (pending_account_txns, sum_of_completion_timestamps_millis)
 }
 
-/// This function waits for the submitted transactions to be committed, up to
-/// a wait_timeout (counted from the start_time passed in, not from the function call).
-/// It returns number of transactions that expired without being committed,
-/// and sum of completion timestamps for those that have.
+/// 等待已提交交易被观测到 commit，直到达到过期时间窗口。
 ///
-/// This function updates sequence_number for the account to match what
-/// we were able to fetch last.
+/// 等待窗口从传入的 `start_time` 起算，而不是从函数调用时起算。返回值包含最新拉取到的
+/// sequence number，以及已 commit 交易完成时间戳的总和，用于后续平均延迟统计。
 async fn wait_for_accounts_sequence(
     start_time: Instant,
     client: &RestClient,
@@ -1213,8 +1205,8 @@ async fn wait_for_accounts_sequence(
                     let prev_sequence_number = latest_fetched_counts
                         .insert(address, sequence_number)
                         .unwrap_or(*start_seq_num);
-                    // fetched sequence number that is older than one we already fetched.
-                    // client connection probably moved to a different server.
+                    // 如果本次 fetch 到的 sequence number 比已知值更旧，通常表示 client
+                    // 连接到了落后的 server；保留较新的观测值。
                     if prev_sequence_number <= sequence_number {
                         sum_of_completion_timestamps_millis +=
                             millis_elapsed * (sequence_number - prev_sequence_number) as u128;
@@ -1278,7 +1270,7 @@ pub async fn query_sequence_number(client: &RestClient, address: AccountAddress)
     Ok(query_sequence_numbers(client, [address].iter()).await?.0[0].1)
 }
 
-// Return a pair of (list of sequence numbers, ledger timestamp)
+// 返回 sequence number 列表及对应 ledger timestamp。
 pub async fn query_sequence_numbers<'a, I>(
     client: &RestClient,
     addresses: I,
@@ -1296,8 +1288,7 @@ where
         .into_iter()
         .unzip();
 
-    // return min for the timestamp, to make sure
-    // all sequence numbers were <= to return values at that timestamp
+    // 返回最小 timestamp，确保所有 sequence number 都不晚于该时间点。
     Ok((seq_nums, timestamps.into_iter().min().unwrap()))
 }
 
@@ -1321,7 +1312,7 @@ pub async fn get_account_seq_num(
             Duration::from_micros(resp.state().timestamp_usecs).as_secs(),
         )),
         Err(e) => {
-            // if account is not present, that is equivalent to sequence_number = 0
+            // 账户不存在等价于 sequence_number = 0，便于初始化新账户。
             if let RestError::Api(api_error) = e {
                 if let AptosErrorCode::AccountNotFound = api_error.error.error_code {
                     return Ok((
@@ -1371,13 +1362,13 @@ pub fn gen_transfer_txn_request(
 }
 
 pub fn parse_seed(seed_string: &str) -> [u8; 32] {
-    // Remove the brackets and spaces
+    // 去掉方括号和空格。
     let cleaned_string = seed_string
         .trim_start_matches('[')
         .trim_end_matches(']')
         .replace(' ', "");
 
-    // Parse the cleaned string into a vector
+    // 将清理后的逗号分隔字符串解析为字节数组。
     let parsed_vector: Result<Vec<u8>, _> = cleaned_string.split(',').map(u8::from_str).collect();
 
     <[u8; 32]>::try_from(parsed_vector.expect("failed to parse seed"))
@@ -1392,7 +1383,7 @@ pub fn get_needed_balance_per_account(
     gas_price: u64,
     max_gas_per_txn: u64,
 ) -> u64 {
-    // round up:
+    // 向上取整，保证每个账户都覆盖预期交易数。
     let txnx_per_account = num_workload_transactions.div_ceil(num_accounts as u64);
     let coins_per_account = txnx_per_account
         .checked_mul(octas_per_workload_transaction + gas_per_workload_transaction * gas_price)

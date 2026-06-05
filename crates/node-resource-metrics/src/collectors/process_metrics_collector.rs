@@ -23,7 +23,7 @@ const CPU_USAGE: &str = "cpu_usage";
 const TOTAL_READ_BYTES: &str = "disk_total_read_bytes";
 const TOTAL_WRITTEN_BYTES: &str = "disk_total_written_bytes";
 
-/// A Collector for exposing process metrics
+/// 暴露当前进程观测指标的 Collector。
 pub(crate) struct ProcessMetricsCollector {
     system: Arc<Mutex<System>>,
 

@@ -1,7 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file implements the range proof described here: <https://alinush.github.io/dekart>
+//! 本文件实现 <https://alinush.github.io/dekart> 描述的 univariate DeKART range proof。
+//! 该 proof 证明 committed scalars 被 bit decomposition 限制在 `ell` 指定的 range，
+//! 并通过 HKZG/PCS opening 与 Fiat-Shamir transcript 绑定局部关系。它不维护线上状态；
+//! 调用方仍需保证 player index、权重、threshold、public parameters、domain separator
+//! 和外层 PVSS/weighted transcript 一致。
 
 use super::scalars_to_bits;
 use crate::{
@@ -35,8 +39,8 @@ use ark_serialize::{
 use num_integer::Roots;
 use rand_core::{CryptoRng, RngCore};
 use sigma_protocol::homomorphism::TrivialShape as HkzgCommitment;
-// With feature `range_proof_timing_univariate_v2`, timing is printed for setup/prove/verify/commit.
-// To see it: run the integration test with stdout shown, e.g.
+// 启用 `range_proof_timing_univariate_v2` feature 时，会打印 setup/prove/verify/commit 计时。
+// 可通过带 stdout 的集成测试查看，例如：
 //   cargo test -p aptos-dkg --features range_proof_timing_univariate_v2 --test range_proof -- --nocapture
 #[cfg(feature = "range_proof_timing_univariate_v2")]
 use std::time::{Duration, Instant};
@@ -47,25 +51,25 @@ use std::{fmt::Debug, io::Write};
 pub struct Proof<E: Pairing> {
     hat_C: E::G1Affine,
     pi_PoK: sigma_protocol::Proof<E::ScalarField, two_term_msm::Homomorphism<E::G1>>,
-    Cs: Vec<E::G1Affine>, // has length ell
+    Cs: Vec<E::G1Affine>, // 长度为 `ell`。
     D: E::G1Affine,
     a: E::ScalarField,
     a_h: E::ScalarField,
-    a_js: Vec<E::ScalarField>, // has length ell
+    a_js: Vec<E::ScalarField>, // 长度为 `ell`。
     pi_gamma: univariate_hiding_kzg::OpeningProof<E>,
 }
 
-// Because of Fiat-Shamir usage, everything is already affine here, except the final opening proof
+// 由于 Fiat-Shamir transcript 会序列化这些项，除最终 opening proof 外这里都已保存 affine 形式。
 #[allow(non_snake_case)]
 #[derive(CanonicalSerialize, CanonicalDeserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ProofProjective<E: Pairing> {
     hat_C: E::G1Affine,
     pi_PoK: sigma_protocol::Proof<E::ScalarField, two_term_msm::Homomorphism<E::G1>>,
-    Cs: Vec<E::G1Affine>, // has length ell
+    Cs: Vec<E::G1Affine>, // 长度为 `ell`。
     D: E::G1Affine,
     a: E::ScalarField,
     a_h: E::ScalarField,
-    a_js: Vec<E::ScalarField>, // has length ell
+    a_js: Vec<E::ScalarField>, // 长度为 `ell`。
     pi_gamma: univariate_hiding_kzg::OpeningProofProjective<E>,
 }
 
@@ -85,8 +89,8 @@ impl<E: Pairing> From<ProofProjective<E>> for Proof<E> {
 }
 
 impl<E: Pairing> Proof<E> {
-    /// Generates a random looking proof (but not a valid one).
-    /// Useful for testing and benchmarking. TODO: might be able to derive this through derive macros etc
+    /// 生成外形随机但无效的 proof。
+    /// 仅用于测试和 benchmark；TODO: 之后可考虑通过 derive macro 生成这类 fixture helper。
     pub fn generate<R: rand::Rng + rand::CryptoRng>(ell: usize, rng: &mut R) -> Self {
         Self {
             hat_C: unsafe_random_point(rng),
@@ -123,7 +127,7 @@ impl<E: Pairing> SerializeForFiatShamirTranscript for VerificationKey<E> {
         &self,
         w: &mut W,
     ) -> Result<(), SerializationError> {
-        // We skip serializing `verifier_precomputed` here
+        // `verifier_precomputed` 可由公开长度重建，因此 Fiat-Shamir transcript 中跳过它。
         self.xi_1.serialize_with_mode(&mut *w, Compress::Yes)?;
         self.lagr_0.serialize_with_mode(&mut *w, Compress::Yes)?;
         serialize_canonical_for_transcript(&self.vk_hkzg, w)
@@ -136,7 +140,7 @@ pub struct ProverPrecomputed<E: Pairing> {
     h_denom_eval: Vec<E::ScalarField>,
 }
 
-// Custom `CanonicalSerialize/CanonicalDeserialize` for `VerifierPrecomputed` because most of it can be recomputed
+// 为 `ProverPrecomputed` 自定义 `CanonicalSerialize/CanonicalDeserialize`，因为大部分内容可重算。
 impl<E: Pairing> CanonicalSerialize for ProverPrecomputed<E> {
     fn serialize_with_mode<W: Write>(
         &self,
@@ -160,7 +164,7 @@ impl<E: Pairing> CanonicalSerialize for ProverPrecomputed<E> {
 
     fn serialized_size(&self, compress: Compress) -> usize {
         let mut size = 0;
-        size += 2 * self.powers_of_two.len().serialized_size(compress); // `num_omegas` is also a usize
+        size += 2 * self.powers_of_two.len().serialized_size(compress); // `num_omegas` 也是 `usize`。
         size
     }
 }
@@ -186,8 +190,8 @@ impl<E: Pairing> CanonicalDeserialize for ProverPrecomputed<E> {
     }
 }
 
-// Required by `CanonicalDeserialize`
-// TODO: should we add maximum allowed lengths, to prevent DoS attacks when deserializing from untrusted input?
+// `CanonicalDeserialize` 需要 `Valid`。
+// TODO: 反序列化不可信输入时应考虑最大长度限制，避免 DoS 型大分配。
 impl<E: Pairing> Valid for ProverPrecomputed<E> {
     #[inline]
     fn check(&self) -> Result<(), SerializationError> {
@@ -201,8 +205,8 @@ pub struct VerifierPrecomputed<E: Pairing> {
     roots_of_unity: Vec<E::ScalarField>,
 }
 
-// Custom `CanonicalSerialize/CanonicalDeserialize` for `VerifierPrecomputed` because most of it can be recomputed
-// TODO: similarly, not resistant to DoS attacks etc
+// 为 `VerifierPrecomputed` 自定义 `CanonicalSerialize/CanonicalDeserialize`，因为大部分内容可重算。
+// TODO: 同样需要考虑反序列化不可信输入时的 DoS 防护。
 impl<E: Pairing> CanonicalSerialize for VerifierPrecomputed<E> {
     fn serialize_with_mode<W: Write>(
         &self,
@@ -237,7 +241,7 @@ impl<E: Pairing> CanonicalDeserialize for VerifierPrecomputed<E> {
         let roots_of_unity = arkworks::compute_roots_of_unity::<E::ScalarField>(num_omegas);
         let powers_of_two = arkworks::powers_of_two::<E::ScalarField>(max_ell);
 
-        // Reconstruct the VerificationKey
+        // 根据序列化的长度信息重建 verifier 预计算数据。
         Ok(Self {
             roots_of_unity,
             powers_of_two,
@@ -245,7 +249,7 @@ impl<E: Pairing> CanonicalDeserialize for VerifierPrecomputed<E> {
     }
 }
 
-// Required by CanonicalDeserialize
+// `CanonicalDeserialize` 需要 `Valid`。
 impl<E: Pairing> Valid for VerifierPrecomputed<E> {
     #[inline]
     fn check(&self) -> Result<(), SerializationError> {
@@ -263,14 +267,14 @@ fn compute_h_denom_eval<E: Pairing>(
     );
     let mut h_denom_eval = Vec::with_capacity(num_omegas);
 
-    // First element: inverse of (max_n * (max_n + 1) / 2)
+    // 第一项是 `(max_n * (max_n + 1) / 2)` 的 inverse。
     h_denom_eval.push(
         E::ScalarField::from(((num_omegas - 1) * num_omegas / 2) as u64)
             .inverse()
             .expect("Value should be invertible"),
     );
 
-    // Remaining elements: h_denom_eval[i] is the inverse of (max_n + 1) / (ω^i (ω^i - 1) )
+    // 其余项中，`h_denom_eval[i]` 是 `(max_n + 1) / (ω^i (ω^i - 1))` 的 inverse。
     h_denom_eval.extend(roots_of_unity_in_eval_dom.iter().skip(1).map(|&root| {
         (root * (root - E::ScalarField::ONE)) / E::ScalarField::from(num_omegas as u64)
     }));
@@ -289,8 +293,8 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
     type PublicStatement = PublicStatement<E>;
     type VerificationKey = VerificationKey<E>;
 
-    /// Domain-separation tag (DST) used to ensure that all cryptographic hashes and
-    /// transcript operations within the protocol are uniquely namespaced
+    /// 协议内部所有 cryptographic hash 与 transcript 操作使用的 domain-separation tag (DST)，
+    /// 用于把 DeKARTv2 range proof 与其他 proof system 分离。
     const DST: &[u8] = b"APTOS_UNIVARIATE_DEKART_V2_RANGE_PROOF_DST";
 
     fn commitment_key_from_prover_key(pk: &Self::ProverKey) -> Self::CommitmentKey {
@@ -365,7 +369,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Generate trapdoor elements
+        // 生成测试用 trapdoor 元素；该路径仅供测试 setup，不应作为生产 public parameters 来源。
         let trapdoor = univariate_hiding_kzg::Trapdoor::<E>::rand(rng);
         let xi_1_proj: E::G1 = group_generators.g1 * trapdoor.xi;
         #[cfg(feature = "range_proof_timing_univariate_v2")]
@@ -431,9 +435,9 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
         (prk, vk)
     }
 
-    // By the way, this blinding approach seems a bit convoluted. Simpler to already generate the beta mask
-    // here in the commit_with_randomness() function, and then add it into the main sigma protocol of chunky,
-    // rather than doing this blinding / re-randomising stuff inside DeKART during prove() and verify().
+    // 当前 blinding 做法较绕：也许可以在 `commit_with_randomness()` 中直接生成 beta mask，
+    // 再把它纳入 chunky 的主 sigma protocol，而不是在 DeKART prove()/verify() 内部做
+    // blinding/re-randomising。
     #[allow(non_snake_case)]
     fn commit_with_randomness(
         ck_S: &Self::CommitmentKey,
@@ -442,8 +446,8 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
     ) -> Self::Commitment {
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        let mut values_shifted = vec![E::ScalarField::ZERO]; // start with 0,
-        values_shifted.extend(values); // then append all values from the original vector
+        let mut values_shifted = vec![E::ScalarField::ZERO]; // 先放置第 0 项 blinding 占位。
+        values_shifted.extend(values); // 再追加原始 vector 的所有 values。
 
         let comm = univariate_hiding_kzg::commit_with_randomness(ck_S, &values_shifted, rho);
         #[cfg(feature = "range_proof_timing_univariate_v2")]
@@ -479,13 +483,13 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
             );
         };
 
-        // It was decided that the range proof should use an internal FS transcript,
-        // to make security proofs easier
+        // range proof 使用内部 Fiat-Shamir transcript，便于安全证明；外层协议仍需把该 proof
+        // 与正确的 player index、权重、threshold 和 session context 绑定。
         let mut fs_t = merlin::Transcript::new(Self::DST);
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 1a: parse the prover key
+        // Step 1a: 解析 prover key。
         let ProverKey {
             vk,
             ck_S,
@@ -502,7 +506,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
             n,
             max_n
         );
-        // TODO: Use an appropriate subdomain to make the FFTs smaller, when n is much smaller than max_n
+        // TODO: 当 `n` 远小于 `max_n` 时，可使用合适 subdomain 缩小 FFT 规模。
         assert!(
             ell <= max_ell,
             "ell (got {}) must be ≤ max_ell (which is {})",
@@ -532,31 +536,31 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
             E::ScalarField::from(num_omegas as u64).inverse().unwrap()
         );
 
-        // Step 1b
+        // Step 1b: 把 public statement 与 verification key 写入 Fiat-Shamir transcript。
         fiat_shamir::append_initial_data(&mut fs_t, Self::DST, vk, PublicStatement {
             n,
             ell,
-            comm: TrivialShape(comm_g1), // TODO: it's already normalised...
+            comm: TrivialShape(comm_g1), // TODO: 这里输入已经 normalized，可减少一次转换。
         });
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         print_cumulative("unpack pk + append_initial_data", start.elapsed());
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 2a
+        // Step 2a: 重新随机化 commitment，得到 `hat_C`。
         let r = sample_field_element(rng);
         let delta_rho = sample_field_element(rng);
         let hatC_proj: E::G1 = *xi_1 * delta_rho + lagr_g1[0] * r + comm_g1;
         let hat_C = hatC_proj.into_affine();
 
-        // Step 2b
+        // Step 2b: 将 `hat_C` 写入 transcript。
         fiat_shamir::append_hat_f_commitment::<E>(&mut fs_t, &hat_C);
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         print_cumulative("hatC (r, delta_rho, hatC) + append_hat_f", start.elapsed());
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 3a
+        // Step 3a: 证明 prover 知道 `hat_C - comm` 中的两项 randomness。
         let pi_PoK = two_term_msm::Homomorphism {
             base_1: lagr_g1[0],
             base_2: *xi_1,
@@ -566,14 +570,14 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
                 poly_randomness: Scalar(r),
                 hiding_kzg_randomness: Scalar(delta_rho),
             },
-            two_term_msm::CodomainShape(hatC_proj - comm_g1), // This one is going to be projective
+            two_term_msm::CodomainShape(hatC_proj - comm_g1), // 这里仍是 projective。
             &Self::DST,
             rng,
         )
         .expect("sigma prove")
-        .0; // We're throwing away the normalised statement here; I don't think storing it in the proof would ultimately decrease verification time
+        .0; // 丢弃 normalized statement；把它存进 proof 未必能降低最终验证时间。
 
-        // Step 3b
+        // Step 3b: 将 sigma proof 写入 range proof transcript。
         fiat_shamir::append_sigma_proof::<E>(&mut fs_t, &pi_PoK);
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         print_cumulative(
@@ -583,7 +587,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 4a (match multivariate: precompute bits, then f_j evals from them)
+        // Step 4a: 与 multivariate 版本一致，先预计算 bits，再由它们构造 `f_j` evaluations。
         let bits = scalars_to_bits::scalars_to_bits_le(values, ell);
         let f_j_evals_without_r = scalars_to_bits::transpose_bit_matrix(&bits);
 
@@ -606,7 +610,9 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
             msm_basis: lagr_g1,
             xi_1: *xi_1,
         };
-        // f_j_evals[0] is blinding rs[j]; f_j_evals[1..(1+n)] are 0/1 from f_j_evals_without_r[j]. Compute commitment as xi_1*rho + lagr_g1[0]*f_j_evals[0] + msm_bool(lagr_g1[1..(1+n)], bits).
+        // `f_j_evals[0]` 是 blinding `rs[j]`；`f_j_evals[1..(1+n)]` 来自
+        // `f_j_evals_without_r[j]` 的 0/1 bit。commitment 计算为
+        // `xi_1*rho + lagr_g1[0]*f_j_evals[0] + msm_bool(lagr_g1[1..(1+n)], bits)`。
         let Cs_proj: Vec<E::G1> = f_js_evals
             .iter()
             .zip(rhos.iter())
@@ -614,11 +620,11 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
             .map(|(j, (f_j_evals, &rho))| {
                 let bits = &f_j_evals_without_r[j];
                 let sum = lagr_g1[0] * f_j_evals[0] + msm_bool(&lagr_g1[1..(1 + n)], bits);
-                *xi_1 * rho + sum // TODO: could turn this into a 3-term MSM, should be faster
+                *xi_1 * rho + sum // TODO: 可改成 3-term MSM，理论上更快。
             })
             .collect();
 
-        // Step 4b
+        // Step 4b: normalize `Cs` 并写入 transcript。
         let Cs = E::G1::normalize_batch(&Cs_proj);
         fiat_shamir::append_f_j_commitments::<E>(&mut fs_t, &Cs);
         #[cfg(feature = "range_proof_timing_univariate_v2")]
@@ -629,7 +635,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 6
+        // Step 6: 从 transcript 派生 beta challenges。
         let (beta, betas) = fiat_shamir::get_beta_challenges::<E>(&mut fs_t, ell);
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         print_cumulative("get_beta_challenges", start.elapsed());
@@ -682,9 +688,9 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
         let diff_f_js_evals: Vec<Vec<E::ScalarField>> = f_js_evals
             .iter()
             .map(|f_j_eval| {
-                let mut result = eval_dom.ifft(f_j_eval); // Convert to coefficients
-                polynomials::differentiate_in_place(&mut result); // Differentiate
-                eval_dom.fft_in_place(&mut result); // Convert back to evaluations
+                let mut result = eval_dom.ifft(f_j_eval); // 转为 coefficients。
+                polynomials::differentiate_in_place(&mut result); // 求导。
+                eval_dom.fft_in_place(&mut result); // 转回 evaluations。
                 result
             })
             .collect();
@@ -755,7 +761,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
             })
             .expect("KZG apply")
             .0;
-        // Step 7b
+        // Step 7b: 将 `h` polynomial 的 HKZG commitment 写入 transcript。
         let D = D_proj.into_affine();
         fiat_shamir::append_h_commitment::<E>(&mut fs_t, &D);
         #[cfg(feature = "range_proof_timing_univariate_v2")]
@@ -763,7 +769,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 8
+        // Step 8: 派生不在 roots-of-unity domain 内的 `gamma` challenge。
         let gamma =
             fiat_shamir::get_gamma_challenge::<E>(&mut fs_t, &ck_S.roots_of_unity_in_eval_dom);
         #[cfg(feature = "range_proof_timing_univariate_v2")]
@@ -771,13 +777,13 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 9a
+        // Step 9a: 计算 `gamma` 点上的 claimed evaluations。
         let a: E::ScalarField = {
             let poly = ark_poly::univariate::DensePolynomial {
                 coeffs: hat_f_coeffs,
             };
             poly.evaluate(&gamma)
-        }; // This algorithm should be Horner's, hence a bit faster than barycentric interpolation
+        }; // 该算法应使用 Horner 形式，因此比 barycentric interpolation 略快。
 
         let a_h = polynomials::barycentric_eval(
             &h_evals,
@@ -792,13 +798,13 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
                     coeffs: f_j_coeffs[i].clone(),
                 };
                 poly.evaluate(&gamma)
-            }) // Again, using Horner's here
+            }) // 同样使用 Horner 形式。
             .collect();
 
-        // Step 9b
+        // Step 9b: 将 `gamma` 处的 evaluations 写入 transcript。
         fiat_shamir::append_evaluations_at_gamma::<E>(&mut fs_t, a, a_h, &a_js);
 
-        // Step 9c:
+        // Step 9c: 派生 linear-combination challenges。
         let (mu, mu_h, mus) = fiat_shamir::get_mu_challenges::<E>(&mut fs_t, ell);
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         print_cumulative(
@@ -808,7 +814,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 10
+        // Step 10: 组合所有 committed polynomials 的 evaluations。
         let u_values: Vec<_> = (0..num_omegas)
             .map(|i| {
                 mu * hat_f_evals[i]
@@ -825,7 +831,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 10 (continued)
+        // Step 10（续）：打开组合后的 HKZG commitment。
         let s = sample_field_element(rng);
 
         let rho_u = mu * (rho.0 + delta_rho)
@@ -849,7 +855,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
             gamma,
             u_val,
             &Scalar(s),
-            0, // the `offset`
+            0, // `offset`。
         );
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         print_cumulative("rho_u + u_val + pi_gamma (hkzg open)", start.elapsed());
@@ -900,7 +906,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 1
+        // Step 1: 解析 verifier key 并检查 `n`/`ell` 边界。
         let VerificationKey {
             xi_1,
             lagr_0,
@@ -947,14 +953,14 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
             ell
         );
 
-        // Step 2a
+        // Step 2a: 重新写入初始 public data，重建 Fiat-Shamir transcript。
         fiat_shamir::append_initial_data(&mut fs_t, Self::DST, vk, PublicStatement {
             n,
             ell,
-            comm: TrivialShape(comm.0.into_group()), // TODO!!! change this
+            comm: TrivialShape(comm.0.into_group()), // TODO: 可避免这里的 projective 转换。
         });
 
-        // Step 2b
+        // Step 2b: 写入 prover 提供的 `hat_C`。
         fiat_shamir::append_hat_f_commitment::<E>(&mut fs_t, &hat_C);
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         print_cumulative(
@@ -964,7 +970,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 3
+        // Step 3: 验证两项 MSM sigma proof，检查 `hat_C - comm` 的局部关系。
         let hom = two_term_msm::Homomorphism::<E::G1> {
             base_1: *lagr_0,
             base_2: *xi_1,
@@ -981,33 +987,33 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 4a
+        // Step 4a: 写入 sigma proof。
         fiat_shamir::append_sigma_proof::<E>(&mut fs_t, &pi_PoK);
 
-        // Step 4b
+        // Step 4b: 写入 bit polynomial commitments。
         fiat_shamir::append_f_j_commitments::<E>(&mut fs_t, &Cs);
 
-        // Step 5
+        // Step 5: 派生 beta challenges。
         let (beta, beta_js) = fiat_shamir::get_beta_challenges::<E>(&mut fs_t, ell);
 
-        // Step 6
+        // Step 6: 写入 `h` commitment。
         fiat_shamir::append_h_commitment::<E>(&mut fs_t, &D);
 
-        // Step 7
+        // Step 7: 派生 `gamma` challenge。
         let gamma =
             fiat_shamir::get_gamma_challenge::<E>(&mut fs_t, &verifier_precomputed.roots_of_unity);
 
-        // Step 8:
+        // Step 8: 写入 claimed evaluations。
         fiat_shamir::append_evaluations_at_gamma::<E>(&mut fs_t, *a, *a_h, &a_js);
 
-        // Step 9:
+        // Step 9: 派生 linear-combination challenges。
         let (mu, mu_h, mu_js) = fiat_shamir::get_mu_challenges::<E>(&mut fs_t, ell);
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         print_cumulative("Step 4a–9: append_sigma + append_f_j + get_beta + append_h + gamma + append_evaluations_at_gamma + get_mu_challenges", start.elapsed());
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 10
+        // Step 10: 构造组合 commitment `U`。
         let U_bases: Vec<E::G1Affine> = {
             let mut v = Vec::with_capacity(2 + Cs.len());
             v.push(*hat_C);
@@ -1036,7 +1042,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
 
-        // Step 10 (continued)
+        // Step 10（续）：组合 claimed evaluations，得到 `a_u`。
         let a_u = *a * mu
             + *a_h * mu_h
             + a_js
@@ -1050,11 +1056,11 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
 
         #[cfg(feature = "range_proof_timing_univariate_v2")]
         let start = Instant::now();
-        // Step 11
+        // Step 11: 检查 DeKART quotient relation 的 scalar 等式。
         let num_omegas = verifier_precomputed.roots_of_unity.len();
 
         let LHS = {
-            // First compute V_SS^*(gamma), where V_SS^*(X) is the polynomial (X^{max_n + 1} - 1) / (X - 1)
+            // 先计算 `V_SS^*(gamma)`，其中 `V_SS^*(X) = (X^{max_n + 1} - 1) / (X - 1)`。
             let denom = (gamma - E::ScalarField::ONE).inverse().ok_or_else(|| {
                 anyhow!("gamma must not be 1 (division by zero in V_SS^* evaluation)")
             })?;
@@ -1067,7 +1073,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
         };
 
         let RHS = {
-            // Compute sum_j 2^j a_j
+            // 计算 `sum_j 2^j a_j`。
             let sum1: E::ScalarField = verifier_precomputed
                 .powers_of_two
                 .iter()
@@ -1075,11 +1081,11 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
                 .map(|(&power_of_two, aj)| power_of_two * aj)
                 .sum();
 
-            // Compute sum_j beta_j a_j (a_j - 1)
+            // 计算 `sum_j beta_j a_j (a_j - 1)`。
             let sum2: E::ScalarField = beta_js
                 .iter()
                 .zip(a_js.iter())
-                .map(|(beta, &a)| a * (a - E::ScalarField::ONE) * beta) // TODO: submit PR to change arkworks so beta can be on the left...
+                .map(|(beta, &a)| a * (a - E::ScalarField::ONE) * beta) // TODO: 可向 arkworks 提 PR，让 `beta` 可放在左侧。
                 .sum();
 
             beta * (*a - sum1) + sum2
@@ -1096,7 +1102,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
         let start = Instant::now();
         let result = univariate_hiding_kzg::CommitmentHomomorphism::pairing_for_verify(
             *vk_hkzg,
-            HkzgCommitment(U), // TODO: Ugh univariate_hiding_kzg::Commitment(U) does not work because it's a tuple struct, see https://github.com/rust-lang/rust/issues/17422; So make it a struct with one named field?
+            HkzgCommitment(U), // TODO: `univariate_hiding_kzg::Commitment(U)` 因 tuple struct alias 限制不可用；可改成具名字段结构。
             gamma,
             a_u,
             pi_gamma.clone(),
@@ -1116,7 +1122,7 @@ impl<E: Pairing> traits::BatchedRangeProof<E> for Proof<E> {
     }
 }
 
-// TODO: Move some of this to the range proof trait in the fiat_shamir file? Or not?
+// TODO: 可评估是否把部分逻辑移到 `fiat_shamir` 文件中的 range proof trait。
 mod fiat_shamir {
     use super::*;
     use crate::fiat_shamir::{PolynomialCommitmentScheme, RangeProof};
@@ -1217,15 +1223,14 @@ mod fiat_shamir {
     }
 }
 
-/// This module defines a homomorphism that takes two scalar inputs and
-/// maps them to a single group element output using two fixed base points.
-/// Conceptually, this behaves similarly to a Pedersen commitment:
+/// 该模块定义一个 homomorphism：接收两个 scalar 输入，并用两个 fixed base points
+/// 映射到单个 group element。概念上它类似 Pedersen commitment：
 ///
 /// `output = base_1 * scalar_1 + base_2 * scalar_2`
 ///
-/// The resulting sigma protocol is also known as Okamoto's protocol (see 19.5.1 in the book of Boneh-Shoup)
+/// 对应 sigma protocol 也称 Okamoto's protocol（见 Boneh-Shoup 第 19.5.1 节）。
 pub mod two_term_msm {
-    // TODO: maybe fixed_base_msms should become a folder and put its code inside mod.rs? Then put this mod inside of that folder?
+    // TODO: 可考虑把 `fixed_base_msms` 改为目录，并把该模块放入其中。
     use super::*;
     use crate::sigma_protocol::{homomorphism::fixed_base_msms, FirstProofItem};
     use aptos_crypto::arkworks::random::UniformRand;
@@ -1238,8 +1243,8 @@ pub mod two_term_msm {
     >;
 
     impl<C: CurveGroup> Proof<C> {
-        /// Generates a random looking proof (but not a valid one).
-        /// Useful for testing and benchmarking. TODO: might be able to derive this through macros etc
+        /// 生成外形随机但无效的 proof。
+        /// 仅用于测试和 benchmark；TODO: 之后可考虑通过宏派生这类 helper。
         pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
             Self {
                 first_proof_item: FirstProofItem::Commitment(CodomainShape(unsafe_random_point(
@@ -1253,9 +1258,9 @@ pub mod two_term_msm {
         }
     }
 
-    /// Represents a homomorphism with two base points over an elliptic curve group.
+    /// 表示 elliptic curve group 上使用两个 base point 的 homomorphism。
     ///
-    /// This structure defines a map from two scalars to one group element:
+    /// 该结构定义从两个 scalars 到一个 group element 的映射：
     /// `f(x1, x2) = base_1 * x1 + base_2 * x2`.
     #[derive(CanonicalSerialize, Clone, Debug, PartialEq, Eq)]
     pub struct Homomorphism<C: CurveGroup> {
@@ -1277,9 +1282,9 @@ pub mod two_term_msm {
         type Domain = Witness<C::ScalarField>;
 
         fn apply(&self, input: &Self::Domain) -> Result<Self::Codomain> {
-            // Not doing `self.apply_msm(self.msm_terms(input))` because E::G1::msm is slower!
-            // `msm_terms()` is still useful for verification though: there the code will use it to produce an MSM
-            //  of size 2+2 (the latter two are for the first prover message A and the statement P)
+            // 不通过 `self.apply_msm(self.msm_terms(input))`，因为小规模下 `E::G1::msm` 更慢。
+            // `msm_terms()` 仍用于 verification：那里会生成 size 2+2 的 MSM，后两项对应
+            // prover first message `A` 和 statement `P`。
             Ok(CodomainShape(
                 self.base_1 * input.poly_randomness.0 + self.base_2 * input.hiding_kzg_randomness.0,
             ))
@@ -1333,13 +1338,12 @@ pub mod two_term_msm {
     }
 }
 
-/// The `n`th triangular number is the sum of the `n` natural numbers from 1 to `n`.
-/// Here we compute the maximum `n` such that `1 + 2 + ... + n <= a`, using integer
-/// arithmetic and the num_integer crate.
+/// 第 `n` 个 triangular number 是从 1 到 `n` 的自然数求和。
+/// 这里用 integer arithmetic 和 `num_integer` 计算满足 `1 + 2 + ... + n <= a` 的最大 `n`。
 fn floored_triangular_root(a: usize) -> usize {
-    // Solve `n*(n+1)/2 <= a`, or equivalently `n^2 + n - 2a <= 0`
+    // 求解 `n*(n+1)/2 <= a`，等价于 `n^2 + n - 2a <= 0`。
     let discriminant = 1 + 8 * a;
-    let sqrt_disc = discriminant.sqrt(); // integer sqrt
+    let sqrt_disc = discriminant.sqrt(); // integer sqrt。
     (sqrt_disc - 1) / 2
 }
 

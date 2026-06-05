@@ -1,27 +1,27 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Construction APIs
+//! Construction APIs。
 //!
-//! The construction APIs break down transactions into composable parts that are
-//! used to be generic across blockchains.  A flow of operations can be found
-//! in the [specifications](https://www.rosetta-api.org/docs/construction_api_introduction.html)
+//! Rosetta construction API 把交易拆成跨链通用的多个步骤。它面向外部
+//! Rosetta 客户端，不是 Aptos VM 的内部交易执行接口。完整流程见
+//! [specifications](https://www.rosetta-api.org/docs/construction_api_introduction.html)。
 //!
-//! This is broken down in the following flow:
+//! 本实现遵循以下流程：
 //!
-//! * Preprocess (based on operations) gets information to fetch from metadata (on-chain)
-//! * Metadata fetches on-chain information e.g. sequence number
-//! * Payloads generates an unsigned transaction
-//! * Application outside signs the payload from the transaction
-//! * Combine puts the signed transaction payload with the unsigned transaction
-//! * Submit submits the signed transaction to the blockchain
+//! * Preprocess 基于 operations 生成 metadata 查询需求。
+//! * Metadata 读取链上信息，例如 sequence number 和 gas 估算。
+//! * Payloads 生成未签名交易和待签名 payload。
+//! * 外部应用使用自己的私钥签名 payload。
+//! * Combine 把签名和未签名交易组合成 signed transaction。
+//! * Submit 把 signed transaction 提交到 Aptos REST API。
 //!
-//! There are also 2 other sometimes used APIs
-//! * Derive (get an account from the private key)
-//! * Hash (get a hash of the transaction to lookup in mempool)
+//! 另外还有两个辅助 API：
+//! * Derive：从 public key 推导账户地址。
+//! * Hash：计算交易哈希，用于 mempool 或提交结果查询。
 //!
-//! Note: there is an "online" mode and an "offline" mode.  The offline APIs can run without
-//! a connection to a full node.  The online ones need a connection to a full node.
+//! 注意：offline API 不需要 fullnode 连接；metadata 和 submit 等 online API
+//! 需要连接 fullnode。
 //!
 
 use crate::{
@@ -134,11 +134,11 @@ pub fn submit_route(
         .and_then(handle_request(construction_submit))
 }
 
-/// Construction combine command (OFFLINE)
+/// `/construction/combine` 命令（OFFLINE）。
 ///
-/// This combines signatures, and a raw transaction
+/// 把签名与 raw transaction 组合成 signed transaction。
 ///
-/// This currently only supports the original Ed25519 with single signer.
+/// 当前仅支持原始 Ed25519 单签名账户。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/ConstructionApi.html#constructioncombine)
 async fn construction_combine(
@@ -148,12 +148,12 @@ async fn construction_combine(
     debug!("/construction/combine {:?}", request);
     check_network(request.network_identifier, &server_context)?;
 
-    // Decode the unsigned transaction from BCS in the input
+    // 从请求中的 BCS 十六进制字符串解码未签名交易。
     let unsigned_txn: RawTransaction =
         decode_bcs(&request.unsigned_transaction, "UnsignedTransaction")?;
 
-    // Single signer only supported for now
-    // TODO: Support multi-agent / multi-signer?
+    // 当前只支持单签名者。
+    // TODO: 支持 multi-agent / multi-signer。
     if request.signatures.len() != 1 {
         return Err(ApiError::UnsupportedSignatureCount(Some(
             request.signatures.len(),
@@ -162,19 +162,19 @@ async fn construction_combine(
 
     let signature = &request.signatures[0];
 
-    // Only support Ed25519
+    // 当前只接受 Ed25519 签名与 Edwards25519 public key。
     if signature.signature_type != SignatureType::Ed25519
         || signature.public_key.curve_type != CurveType::Edwards25519
     {
         return Err(ApiError::InvalidSignatureType);
     }
 
-    // Decode the key and signature accordingly
+    // 解码 public key 和签名字节。
     let public_key: Ed25519PublicKey =
         decode_key(&signature.public_key.hex_bytes, "Ed25519PublicKey")?;
     let signature: Ed25519Signature = decode_key(&signature.hex_bytes, "Ed25519Signature")?;
 
-    // Combine them into a signed transaction, and encode it as BCS to return
+    // 组合成 SignedTransaction，并以 BCS 十六进制字符串返回。
     let signed_txn = SignedTransaction::new(unsigned_txn, public_key, signature);
 
     Ok(ConstructionCombineResponse {
@@ -182,14 +182,13 @@ async fn construction_combine(
     })
 }
 
-/// Construction derive command (OFFLINE)
+/// `/construction/derive` 命令（OFFLINE）。
 ///
-/// Derive account address from Public key
-/// Note: This only works for new accounts.  After the account is created, all APIs should provide
-/// both account and key.
+/// 从 public key 推导账户地址。注意该推导只适合新账户；账户创建后，如果链上
+/// 已发生 key rotation，调用方应同时提供账户地址和 key。
 ///
-/// Note: if the accounts are handled ONLY by Rosetta, then this will always work.  It only stops working
-/// if it is one of many other types of keys / a rotated account.
+/// 如果账户完全由 Rosetta 管理，该推导通常有效；若账户使用其他 key 类型或
+/// 已轮换 key，则可能与链上实际认证 key 不一致。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/ConstructionApi.html#constructionderive)
 async fn construction_derive(
@@ -199,8 +198,7 @@ async fn construction_derive(
     debug!("/construction/derive {:?}", request);
     check_network(request.network_identifier, &server_context)?;
 
-    // The input must be an Ed25519 Public key and will only derive the Address for the original
-    // Aptos Ed25519 authentication scheme
+    // 输入必须是 Ed25519 public key，只按 Aptos 原始 Ed25519 认证方案推导地址。
     let public_key: Ed25519PublicKey =
         decode_key(&request.public_key.hex_bytes, "Ed25519PublicKey")?;
     let address = AuthenticationKey::ed25519(&public_key).account_address();
@@ -210,9 +208,9 @@ async fn construction_derive(
     })
 }
 
-/// Construction hash command (OFFLINE)
+/// `/construction/hash` 命令（OFFLINE）。
 ///
-/// Hash a transaction to get it's identifier for lookup in mempool
+/// 对 signed transaction 取哈希，得到 Rosetta TransactionIdentifier。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/ConstructionApi.html#constructionhash)
 async fn construction_hash(
@@ -222,8 +220,8 @@ async fn construction_hash(
     debug!("/construction/hash {:?}", request);
     check_network(request.network_identifier, &server_context)?;
 
-    // Decode the SignedTransaction and hash it accordingly.  This in theory works for any transaction
-    // but it is expected to only be UserTransactions
+    // 解码 SignedTransaction 并计算 committed hash；理论上可处理任意交易，
+    // 但 Rosetta construction 期望的是 UserTransaction。
     let signed_transaction: SignedTransaction =
         decode_bcs(&request.signed_transaction, "SignedTransaction")?;
 
@@ -232,16 +230,17 @@ async fn construction_hash(
     })
 }
 
-/// Fills in the operator for actions that require it but don't have one on an [InternalOperation]
-/// TODO: move this onto [InternalOperation] and not in this file
+/// 对需要 operator 但请求未提供的 InternalOperation，从链上 staking store 中
+/// 补齐 operator。
+/// TODO: 移到 InternalOperation 上，不放在本文件。
 async fn fill_in_operator(
     rest_client: &aptos_rest_client::Client,
     mut internal_operation: InternalOperation,
 ) -> ApiResult<InternalOperation> {
-    // TODO: Refactor so there's not duplicate code below
+    // TODO: 重构下面重复的 staking store 查询逻辑。
     match &mut internal_operation {
         InternalOperation::SetOperator(op) => {
-            // If there was no old operator set, and there is only one, we should use that
+            // 未指定 old operator 且链上只有一个 staking contract 时，可自动使用它。
             if op.old_operator.is_none() {
                 let store = rest_client
                     .get_account_resource_bcs::<Store>(op.owner, "0x1::staking_contract::Store")
@@ -258,7 +257,7 @@ async fn fill_in_operator(
                         operators
                     ))));
                 } else {
-                    // Take the only staking contract
+                    // 取唯一 staking contract 的 operator。
                     op.old_operator = Some(
                         staking_contracts
                             .first()
@@ -269,7 +268,7 @@ async fn fill_in_operator(
             }
         },
         InternalOperation::SetVoter(op) => {
-            // If there was no operator set, and there is only one, we should use that
+            // 未指定 operator 且链上只有一个 staking contract 时，可自动使用它。
             if op.operator.is_none() {
                 let store = rest_client
                     .get_account_resource_bcs::<Store>(op.owner, "0x1::staking_contract::Store")
@@ -286,7 +285,7 @@ async fn fill_in_operator(
                         operators
                     ))));
                 } else {
-                    // Take the only staking contract
+                    // 取唯一 staking contract 的 operator。
                     op.operator = Some(
                         staking_contracts
                             .first()
@@ -302,13 +301,13 @@ async fn fill_in_operator(
     Ok(internal_operation)
 }
 
-/// Simulates a transaction for gas estimation purposes
+/// 为 gas 估算模拟交易。
 ///
-/// Only the original Ed25519 accounts on Aptos are supported
+/// 仅支持 Aptos 原始 Ed25519 账户。
 ///
-/// Will only simulate if it does not have max gas amount
+/// 未提供 max gas amount 时才需要模拟。
 ///
-/// Will only estimate gas price
+/// gas price 可由节点估算，也可由请求显式指定。
 async fn simulate_transaction(
     rest_client: &aptos_rest_client::Client,
     chain_id: ChainId,
@@ -316,17 +315,17 @@ async fn simulate_transaction(
     internal_operation: &InternalOperation,
     sequence_number: u64,
 ) -> ApiResult<(Amount, u64, u64)> {
-    // If we have any missing fields, let's simulate!
+    // 有缺失字段时通过模拟补全 metadata。
     let mut transaction_factory = TransactionFactory::new(chain_id);
 
-    // If we have a gas unit price, let's not estimate
-    // TODO: Split into separate function
+    // 已提供 gas unit price 时不再估算。
+    // TODO: 拆成独立函数。
     if let Some(gas_unit_price) = options.gas_price_per_unit.as_ref() {
         transaction_factory = transaction_factory.with_gas_unit_price(gas_unit_price.0);
     } else {
         let gas_estimation = rest_client.estimate_gas_price().await?.into_inner();
 
-        // Get the priorities, for backwards compatibility, if the API doesn't have the prioritized ones, use the normal one
+        // 根据优先级选择 gas 估算；旧节点没有 prioritized 字段时回退到普通估算。
         let mut gas_price = match options.gas_price_priority.unwrap_or_default() {
             GasPricePriority::Low => gas_estimation
                 .deprioritized_gas_estimate
@@ -337,7 +336,7 @@ async fn simulate_transaction(
                 .unwrap_or(gas_estimation.gas_estimate),
         };
 
-        // We can also provide the multiplier at this point, we mulitply times it, and divide by 100
+        // 可在估算价格上应用百分比 multiplier。
         if let Some(gas_multiplier) = options.gas_price_multiplier {
             let gas_multiplier = gas_multiplier as u64;
             if let Some(multiplied_price) = gas_price.checked_mul(gas_multiplier) {
@@ -353,7 +352,7 @@ async fn simulate_transaction(
         transaction_factory = transaction_factory.with_gas_unit_price(gas_price);
     }
 
-    // Build up the transaction
+    // 构造用于模拟的 raw transaction。
     let (txn_payload, sender) = internal_operation.payload()?;
     let unsigned_transaction = transaction_factory
         .payload(txn_payload)
@@ -361,7 +360,7 @@ async fn simulate_transaction(
         .sequence_number(sequence_number)
         .build();
 
-    // Read and fill in public key as necessary, this is required for simulation!
+    // 模拟需要 public key；请求必须在 metadata options 中提供。
     let public_key =
         if let Some(public_key) = options.public_keys.as_ref().and_then(|inner| inner.first()) {
             Ed25519PublicKey::from_encoded_string(&public_key.hex_bytes).map_err(|err| {
@@ -376,25 +375,23 @@ async fn simulate_transaction(
             )));
         };
 
-    // Sign the transaction with a dummy signature of all zeros as required by the API
+    // 使用全 0 dummy signature 签名，满足模拟 API 对 signed transaction 的要求。
     let signed_transaction = SignedTransaction::new(
         unsigned_transaction,
         public_key,
         Ed25519Signature::try_from([0u8; 64].as_ref()).expect("Zero signature should always work"),
     );
 
-    // Simulate, filling in the fields that aren't being currently handled
-    // This API will always succeed unless 2 conditions
-    // 1. The API was going to fail anyways due to a bad transaction e.g. wrong signer, insufficient balance, etc.
-    // 2. The used gas price (provided or estimated) * the maximum possible gas is can't be paid e.g. there is no
-    //    way for this user to ever pay for this transaction (at that gas price)
+    // 通过模拟补齐当前缺失的字段。模拟通常会成功，除非：
+    // 1. 交易本身无效，例如 signer 错误、余额不足等；
+    // 2. 使用的 gas price（显式或估算）乘以最大 gas 后，账户无论如何都付不起。
     let response = rest_client
         .simulate_bcs_with_gas_estimation(&signed_transaction, true, false)
         .await?;
 
     let simulated_txn = response.inner();
 
-    // Check that we didn't go over the max gas provided by the API
+    // 确认模拟消耗没有超过 API 返回的 max gas。
     if let Some(max_gas_amount) = options.max_gas_amount.as_ref() {
         if max_gas_amount.0 < simulated_txn.info.gas_used() {
             return Err(ApiError::MaxGasFeeTooLow(Some(format!(
@@ -405,11 +402,11 @@ async fn simulate_transaction(
         }
     }
 
-    // Handle any other messages, including out of gas, which means the user has not enough
-    // funds to complete the transaction (e.g. the gas price is too high)
+    // 处理其他模拟失败消息，包括 out of gas；这通常意味着账户余额不足以按该
+    // gas price 完成交易。
     let simulation_status = simulated_txn.info.status();
     if !simulation_status.is_success() {
-        // TODO: Fix case for not enough gas to be a better message
+        // TODO: 为 gas 不足场景提供更精确的错误消息。
         return Err(ApiError::InvalidInput(Some(format!(
             "Transaction failed to simulate with status: {:?}",
             simulation_status
@@ -417,23 +414,23 @@ async fn simulate_transaction(
     }
 
     if let Some(user_txn) = simulated_txn.transaction.try_as_signed_user_txn() {
-        // This gas price came from the simulation (would be the one from the input if provided)
+        // gas price 来自模拟；如果请求已提供，则模拟使用的就是该输入值。
         let simulated_gas_unit_price = user_txn.gas_unit_price();
 
-        // These two will either be estimated or the original value, so we can just use them exactly
+        // 这两个值要么来自估算，要么来自原始输入，可以直接用于 metadata。
         let max_gas_amount = if let Some(max_gas_amount) = options.max_gas_amount.as_ref() {
             max_gas_amount.0
         } else {
-            // If estimating, we want to give headroom to ensure the transaction succeeds
+            // 估算 max gas 时增加 headroom，提高真实提交成功率。
             adjust_gas_headroom(simulated_txn.info.gas_used(), user_txn.max_gas_amount())
         };
 
-        // Multiply the gas price times the max gas amount to use
+        // 用 gas price 乘以 max gas amount 得到建议费用。
         let suggested_fee = Amount::suggested_gas_fee(simulated_gas_unit_price, max_gas_amount);
 
         Ok((suggested_fee, simulated_gas_unit_price, max_gas_amount))
     } else {
-        // This should never happen, because the underlying API can't run a non-user transaction
+        // 底层 API 不会模拟非 user transaction，因此正常不会发生。
         Err(ApiError::InternalError(Some(format!(
             "Transaction returned by API was not a user transaction: {:?}",
             simulated_txn.transaction
@@ -441,9 +438,10 @@ async fn simulate_transaction(
     }
 }
 
-/// Construction metadata command
+/// `/construction/metadata` 命令。
 ///
-/// Retrieves sequence number, gas price, max gas, gas estimate for the transaction
+/// 读取构造交易所需的链上 metadata，例如 sequence number、gas price、max gas
+/// 和建议费用。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/ConstructionApi.html#constructionmetadata)
 async fn construction_metadata(
@@ -457,26 +455,26 @@ async fn construction_metadata(
     let address = request.options.internal_operation.sender();
     let response = get_account(&rest_client, address).await?;
 
-    // Ensure this network really is the one we expect it to be
+    // 确认请求 network 与当前 Rosetta 实例匹配。
     if server_context.chain_id.id() != response.state().chain_id {
         return Err(ApiError::ChainIdMismatch);
     }
 
-    // Retrieve the sequence number from the rest server if one wasn't provided
+    // 请求未提供 sequence number 时，从 fullnode REST 读取。
     let sequence_number = if let Some(sequence_number) = request.options.sequence_number {
         sequence_number.0
     } else {
         response.inner().sequence_number
     };
 
-    // We have to cheat the set operator and set voter operations right here
+    // set operator / set voter 缺少 operator 时，需要在 metadata 阶段读取链上状态补齐。
     let internal_operation = fill_in_operator(
         rest_client.as_ref(),
         request.options.internal_operation.clone(),
     )
     .await?;
 
-    // If both are present, we skip simulation
+    // max gas 和 gas price 都已提供时跳过模拟。
     let (suggested_fee, gas_unit_price, max_gas_amount) = simulate_transaction(
         rest_client.as_ref(),
         server_context.chain_id,
@@ -498,9 +496,10 @@ async fn construction_metadata(
     })
 }
 
-/// Construction parse command (OFFLINE)
+/// `/construction/parse` 命令（OFFLINE）。
 ///
-/// Parses operations from a transaction, used for verifying transaction construction
+/// 从 signed 或 unsigned transaction 中解析 Rosetta operations，用于校验
+/// construction 流程是否按预期构造交易。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/ConstructionApi.html#constructionparse)
 async fn construction_parse(
@@ -510,7 +509,7 @@ async fn construction_parse(
     debug!("/construction/parse {:?}", request);
     check_network(request.network_identifier, &server_context)?;
 
-    // For signed transactions, we can pull the signers and the raw transaction
+    // signed transaction 可同时提取 signer 和 raw transaction。
     let metadata;
     let (account_identifier_signers, unsigned_txn) = if request.signed {
         let signed_txn: SignedTransaction = decode_bcs(&request.transaction, "SignedTransaction")?;
@@ -530,7 +529,7 @@ async fn construction_parse(
             signed_txn.into_raw_transaction(),
         )
     } else {
-        // For unsigned transactions,w e can only pull the transaction
+        // unsigned transaction 只能提取 raw transaction。
         let unsigned_txn: RawTransaction = decode_bcs(&request.transaction, "UnsignedTransaction")?;
         metadata = Some(ConstructionParseMetadata {
             unsigned_transaction: Some(unsigned_txn.clone()),
@@ -539,11 +538,11 @@ async fn construction_parse(
         (None, unsigned_txn)
     };
 
-    // The sender however should always be present, even if not signed
+    // sender 应始终存在，即使交易尚未签名。
     let sender = unsigned_txn.sender();
 
-    // This is messy, but all we can do is to manually go through and check the entry functions associated to convert to Rosetta operations
-    // TODO: We should centralize all this operation -> entry function / entry function -> operation code
+    // 这里需要手工匹配 entry function 并转换成 Rosetta operations。
+    // TODO: 集中管理 operation -> entry function 与 entry function -> operation 的双向转换。
     let operations = match unsigned_txn.into_payload() {
         TransactionPayload::EntryFunction(inner) => {
             let (module, function_name, type_args, args) = inner.into_inner();
@@ -635,13 +634,13 @@ async fn construction_parse(
     })
 }
 
-/// Parses 0x1::aptos_account::create(auth_key: address)
+/// 解析 `0x1::aptos_account::create(auth_key: address)`。
 fn parse_create_account_operation(
     sender: AccountAddress,
     type_args: &[TypeTag],
     args: &[Vec<u8>],
 ) -> ApiResult<Vec<Operation>> {
-    // There are no typeargs for create account
+    // create account 没有 type args。
     if !type_args.is_empty() {
         return Err(ApiError::TransactionParseError(Some(format!(
             "Create account should not have type arguments: {:?}",
@@ -649,7 +648,7 @@ fn parse_create_account_operation(
         ))));
     }
 
-    // Create account
+    // 构造 create_account operation。
     if let Some(encoded_address) = args.first() {
         let new_address: AccountAddress = bcs::from_bytes(encoded_address)?;
 
@@ -666,7 +665,7 @@ fn parse_create_account_operation(
     }
 }
 
-/// Parses 0x1::coin::transfer<CoinType>(receiver: address, amount: u64)
+/// 解析 `0x1::coin::transfer<CoinType>(receiver: address, amount: u64)`。
 fn parse_transfer_operation(
     server_context: &RosettaContext,
     sender: AccountAddress,
@@ -675,7 +674,7 @@ fn parse_transfer_operation(
 ) -> ApiResult<Vec<Operation>> {
     let mut operations = Vec::new();
 
-    // Check coin is the native coin
+    // 确认 coin type 是 native coin。
     let currency = match type_args.first() {
         Some(TypeTag::Struct(struct_tag)) => parse_coin_currency(server_context, struct_tag)?,
         _ => {
@@ -685,7 +684,7 @@ fn parse_transfer_operation(
         },
     };
 
-    // Retrieve the args for the operations
+    // 读取生成 Rosetta operations 所需的参数。
     let receiver: AccountAddress = if let Some(receiver) = args.first() {
         bcs::from_bytes(receiver)?
     } else {
@@ -718,13 +717,13 @@ fn parse_transfer_operation(
     Ok(operations)
 }
 
-/// Parses 0x1::aptos_account::transfer(receiver: address, amount: u64)
+/// 解析 `0x1::aptos_account::transfer(receiver: address, amount: u64)`。
 fn parse_account_transfer_operation(
     sender: AccountAddress,
     type_args: &[TypeTag],
     args: &[Vec<u8>],
 ) -> ApiResult<Vec<Operation>> {
-    // There are no typeargs for account transfer
+    // account transfer 没有 type args。
     if !type_args.is_empty() {
         return Err(ApiError::TransactionParseError(Some(format!(
             "Account transfer should not have type arguments: {:?}",
@@ -733,8 +732,8 @@ fn parse_account_transfer_operation(
     }
     let mut operations = Vec::new();
 
-    // Retrieve the args for the operations
-    // TODO: This is the same as coin::transfer, we should combine them
+    // 读取生成 Rosetta operations 所需的参数。
+    // TODO: 与 coin::transfer 逻辑相同，应合并。
     let receiver: AccountAddress = if let Some(receiver) = args.first() {
         bcs::from_bytes(receiver)?
     } else {
@@ -767,15 +766,15 @@ fn parse_account_transfer_operation(
     Ok(operations)
 }
 
-/// Parses 0x1::primary_fungible_store::transfer(metadata: address, receiver: address, amount: u64)
-/// or 0x1::aptos_account::transfer_fungible_assets(metadata: address, receiver: address, amount: u64)
+/// 解析 `0x1::primary_fungible_store::transfer(metadata: address, receiver: address, amount: u64)`，
+/// 或 `0x1::aptos_account::transfer_fungible_assets(metadata: address, receiver: address, amount: u64)`。
 fn parse_primary_fa_transfer_operation(
     server_context: &RosettaContext,
     sender: AccountAddress,
     type_args: &[TypeTag],
     args: &[Vec<u8>],
 ) -> ApiResult<Vec<Operation>> {
-    // There should be one type arg
+    // 这里应有一个 type arg。
     if type_args.len() != 1 {
         return Err(ApiError::TransactionParseError(Some(format!(
             "Primary fungible store transfer should have one type argument: {:?}",
@@ -784,7 +783,7 @@ fn parse_primary_fa_transfer_operation(
     }
     let mut operations = Vec::new();
 
-    // Retrieve the args for the operations
+    // 读取生成 Rosetta operations 所需的参数。
     let metadata: AccountAddress = if let Some(metadata) = args.first() {
         bcs::from_bytes(metadata)?
     } else {
@@ -807,7 +806,7 @@ fn parse_primary_fa_transfer_operation(
         )));
     };
 
-    // Grab currency accordingly
+    // 根据 metadata address 查找对应 Rosetta Currency。
 
     let maybe_currency = find_fa_currency(&server_context.currencies, metadata);
 
@@ -832,16 +831,16 @@ fn parse_primary_fa_transfer_operation(
     }
 }
 
-/// Parses 0x1::fungible_asset::transfer(metadata: address, receiver: address, amount: u64)
+/// 解析 `0x1::fungible_asset::transfer(metadata: address, receiver: address, amount: u64)`。
 ///
-/// This is only for using directly from a store, please prefer using primary fa.
+/// 该路径只适合直接从 store 转移；优先使用 primary FA 路径。
 fn parse_fa_transfer_operation(
     server_context: &RosettaContext,
     sender: AccountAddress,
     type_args: &[TypeTag],
     args: &[Vec<u8>],
 ) -> ApiResult<Vec<Operation>> {
-    // There is one type arg for the object
+    // object 类型有一个 type arg。
     if type_args.len() != 1 {
         return Err(ApiError::TransactionParseError(Some(format!(
             "Fungible asset transfer should have one type argument: {:?}",
@@ -850,7 +849,7 @@ fn parse_fa_transfer_operation(
     }
     let mut operations = Vec::new();
 
-    // Retrieve the args for the operations
+    // 读取生成 Rosetta operations 所需的参数。
     let metadata: AccountAddress = if let Some(metadata) = args.first() {
         bcs::from_bytes(metadata)?
     } else {
@@ -873,7 +872,7 @@ fn parse_fa_transfer_operation(
         )));
     };
 
-    // Grab currency accordingly
+    // 根据 metadata address 查找对应 Rosetta Currency。
 
     let maybe_currency = find_fa_currency(&server_context.currencies, metadata);
 
@@ -898,7 +897,7 @@ fn parse_fa_transfer_operation(
     }
 }
 
-/// Parses a specific BCS function argument to the given type
+/// 把指定下标的 BCS 函数参数解析成给定类型。
 pub fn parse_function_arg<T: DeserializeOwned>(
     name: &str,
     args: &[Vec<u8>],
@@ -916,7 +915,7 @@ pub fn parse_function_arg<T: DeserializeOwned>(
     ))))
 }
 
-/// Parses 0x1::staking_contract::switch_operator_with_same_commission(old_operator: address, new_operator: address)
+/// 解析 `0x1::staking_contract::switch_operator_with_same_commission(old_operator: address, new_operator: address)`。
 pub fn parse_set_operator_operation(
     sender: AccountAddress,
     type_args: &[TypeTag],
@@ -941,7 +940,7 @@ pub fn parse_set_operator_operation(
     )])
 }
 
-/// Parses 0x1::staking_contract::update_voter(operator: address, new_voter: address)
+/// 解析 `0x1::staking_contract::update_voter(operator: address, new_voter: address)`。
 pub fn parse_set_voter_operation(
     sender: AccountAddress,
     type_args: &[TypeTag],
@@ -965,7 +964,7 @@ pub fn parse_set_voter_operation(
     )])
 }
 
-/// Parses 0x1::staking_contract::create_staking_contract(operator: address, voter: address, amount: u64, commission_percentage: u64)
+/// 解析 `0x1::staking_contract::create_staking_contract(operator: address, voter: address, amount: u64, commission_percentage: u64)`。
 pub fn parse_create_stake_pool_operation(
     sender: AccountAddress,
     type_args: &[TypeTag],
@@ -993,7 +992,7 @@ pub fn parse_create_stake_pool_operation(
     )])
 }
 
-/// Parses 0x1::staking_contract::reset_lockup(operator: address)
+/// 解析 `0x1::staking_contract::reset_lockup(operator: address)`。
 pub fn parse_reset_lockup_operation(
     sender: AccountAddress,
     type_args: &[TypeTag],
@@ -1015,7 +1014,7 @@ pub fn parse_reset_lockup_operation(
     )])
 }
 
-/// Parses 0x1::staking_contract::unlock_stake(operator: address, amount: u64)
+/// 解析 `0x1::staking_contract::unlock_stake(operator: address, amount: u64)`。
 pub fn parse_unlock_stake_operation(
     sender: AccountAddress,
     type_args: &[TypeTag],
@@ -1040,7 +1039,7 @@ pub fn parse_unlock_stake_operation(
     )])
 }
 
-/// Parses 0x1::staking_contract::update_commission(operator: address, new_commission_percentage: u64)
+/// 解析 `0x1::staking_contract::update_commission(operator: address, new_commission_percentage: u64)`。
 pub fn parse_update_commission_operation(
     sender: AccountAddress,
     type_args: &[TypeTag],
@@ -1065,7 +1064,7 @@ pub fn parse_update_commission_operation(
     )])
 }
 
-/// Parses 0x1::staking_contract::distribute(staker: address, operator: address)
+/// 解析 `0x1::staking_contract::distribute(staker: address, operator: address)`。
 pub fn parse_distribute_staking_rewards_operation(
     sender: AccountAddress,
     type_args: &[TypeTag],
@@ -1090,7 +1089,7 @@ pub fn parse_distribute_staking_rewards_operation(
     )])
 }
 
-/// Parses 0x1::delegation_pool::add_stake(pool_address: address, amount: u64)
+/// 解析 `0x1::delegation_pool::add_stake(pool_address: address, amount: u64)`。
 pub fn parse_delegation_pool_add_stake_operation(
     delegator: AccountAddress,
     type_args: &[TypeTag],
@@ -1115,7 +1114,7 @@ pub fn parse_delegation_pool_add_stake_operation(
     )])
 }
 
-/// Parses 0x1::delegation_pool::unlock(pool_address: address, amount: u64)
+/// 解析 `0x1::delegation_pool::unlock(pool_address: address, amount: u64)`。
 pub fn parse_delegation_pool_unlock_operation(
     delegator: AccountAddress,
     type_args: &[TypeTag],
@@ -1140,7 +1139,7 @@ pub fn parse_delegation_pool_unlock_operation(
     )])
 }
 
-/// Parses 0x1::delegation_pool::withdraw(pool_address: address, amount: u64)
+/// 解析 `0x1::delegation_pool::withdraw(pool_address: address, amount: u64)`。
 pub fn parse_delegation_pool_withdraw_operation(
     delegator: AccountAddress,
     type_args: &[TypeTag],
@@ -1165,9 +1164,10 @@ pub fn parse_delegation_pool_withdraw_operation(
     )])
 }
 
-/// Construction payloads command (OFFLINE)
+/// `/construction/payloads` 命令（OFFLINE）。
 ///
-/// Constructs payloads for given known operations.  This converts Rosetta [Operation]s to a [RawTransaction]
+/// 根据 Rosetta operations 构造待签名 payload，并把外部 Operation 表示转换成
+/// Aptos RawTransaction。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/ConstructionApi.html#constructionpayloads)
 async fn construction_payloads(
@@ -1177,20 +1177,19 @@ async fn construction_payloads(
     debug!("/construction/payloads {:?}", request);
     check_network(request.network_identifier, &server_context)?;
 
-    // Retrieve the real operation we're doing, this identifies the sub-operations to a function
+    // 提取要执行的 InternalOperation，用于确定对应的 Aptos entry function。
     let mut operation = InternalOperation::extract(&server_context, &request.operations)?;
 
-    // For some reason, metadata is optional on the Rosetta spec, we enforce it here, otherwise we
-    // can't build the [RawTransaction] offline.
+    // Rosetta spec 中 metadata 可选，但本实现构造 RawTransaction 必须依赖它。
     let metadata = if let Some(ref metadata) = request.metadata {
         metadata
     } else {
         return Err(ApiError::MissingPayloadMetadata);
     };
 
-    // This is a hack to ensure that the payloads actually have overridden operators if not provided
-    // It ensures that the operations provided match the metadata provided.
-    // TODO: Move this to a separate function
+    // 确保 payloads 使用 metadata 阶段补齐/覆盖后的 operator，并校验 operations
+    // 与 metadata 一致。
+    // TODO: 移到独立函数。
     match &mut operation {
         InternalOperation::CreateAccount(_) => {
             if operation != metadata.internal_operation {
@@ -1379,10 +1378,10 @@ async fn construction_payloads(
         },
     }
 
-    // Encode operation
+    // 编码 internal operation，便于后续 parse/校验。
     let (txn_payload, sender) = operation.payload()?;
 
-    // Build the transaction and make it ready for signing
+    // 构造 RawTransaction，准备生成待签名消息。
     let transaction_factory = TransactionFactory::new(server_context.chain_id)
         .with_gas_unit_price(metadata.gas_price_per_unit.0)
         .with_max_gas_amount(metadata.max_gas_amount.0);
@@ -1392,13 +1391,13 @@ async fn construction_payloads(
         .sender(sender)
         .sequence_number(metadata.sequence_number.0);
 
-    // Default expiry is 30 seconds from right now
+    // 默认过期时间为当前时间后 30 秒。
     if let Some(expiry_time_secs) = metadata.expiry_time_secs {
         txn_builder = txn_builder.expiration_timestamp_secs(expiry_time_secs.0)
     }
     let unsigned_transaction = txn_builder.build();
 
-    // Build a signing message so that an external signer can sign with Ed25519 without knowing BCS
+    // 构造 signing message，让外部签名器无需理解 BCS 也能使用 Ed25519 签名。
     let signing_message = hex::encode(signing_message(&unsigned_transaction).map_err(|err| {
         ApiError::InvalidInput(Some(format!(
             "Invalid transaction, can't build into a signing message {}",
@@ -1411,17 +1410,17 @@ async fn construction_payloads(
         signature_type: Some(SignatureType::Ed25519),
     };
 
-    // Transaction is both the unsigned transaction and the payload
+    // 返回值同时携带未签名交易和待签名 payload。
     Ok(ConstructionPayloadsResponse {
         unsigned_transaction: encode_bcs(&unsigned_transaction)?,
         payloads: vec![payload],
     })
 }
 
-/// Construction preprocess command (OFFLINE)
+/// `/construction/preprocess` 命令（OFFLINE）。
 ///
-/// This creates the request needed to fetch metadata.  It basically verifies that the inputs are
-/// valid for calling on-chain data.
+/// 根据 Rosetta operations 生成 metadata 请求所需的 options，并验证输入足以
+/// 后续读取链上数据。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/ConstructionApi.html#constructionpreprocess)
 async fn construction_preprocess(
@@ -1431,13 +1430,13 @@ async fn construction_preprocess(
     debug!("/construction/preprocess {:?}", request);
     check_network(request.network_identifier, &server_context)?;
 
-    // Determine the actual operation from the collection of Rosetta [Operation]
+    // 从 Rosetta Operation 集合提取实际 InternalOperation。
     let internal_operation = InternalOperation::extract(&server_context, &request.operations)?;
 
-    // Provide the accounts that need public keys (there's only one supported today)
+    // 返回需要 public key 的账户；当前只支持一个 signer。
     let required_public_keys = vec![AccountIdentifier::base_account(internal_operation.sender())];
 
-    // Verify that the max gas value is valid
+    // 校验 max gas 输入。
     if let Some(max_gas) = request
         .metadata
         .as_ref()
@@ -1450,13 +1449,13 @@ async fn construction_preprocess(
         }
     }
 
-    // Verify that expiration time is valid
+    // 校验交易过期时间。
     if let Some(expiry_time_secs) = request
         .metadata
         .as_ref()
         .and_then(|inner| inner.expiry_time_secs)
     {
-        // Probably should be greater than now + some amount of time, but for now it's valid
+        // 理想情况下应大于当前时间加安全余量；当前只校验能表示。
         if expiry_time_secs.0
             <= SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1472,13 +1471,13 @@ async fn construction_preprocess(
         }
     }
 
-    // Check gas input options
+    // 校验 gas 相关输入组合。
     let public_keys = request
         .metadata
         .as_ref()
         .and_then(|inner| inner.public_keys.as_ref());
 
-    // A public key can be provided for simulation, otherwise, a max gas amount would be given.
+    // 可提供 public key 以便 metadata 阶段模拟；否则需要显式提供 max gas amount。
     if request
         .metadata
         .as_ref()
@@ -1495,8 +1494,8 @@ async fn construction_preprocess(
         )));
     }
 
-    // Convert it to an input to the metadata call
-    // TODO: Refactor so that it only does `request.metadata.as_ref()` once
+    // 转换成 metadata 调用的输入。
+    // TODO: 重构为只调用一次 `request.metadata.as_ref()`。
     Ok(ConstructionPreprocessResponse {
         options: MetadataOptions {
             internal_operation,
@@ -1530,9 +1529,9 @@ async fn construction_preprocess(
     })
 }
 
-/// Construction submit command (OFFLINE)
+/// `/construction/submit` 命令。该接口需要 online fullnode 连接。
 ///
-/// Submits a transaction to the blockchain
+/// 把 signed transaction 提交到 Aptos REST API，并返回 Rosetta TransactionIdentifier。
 ///
 /// [API Spec](https://www.rosetta-api.org/docs/ConstructionApi.html#constructionsubmit)
 async fn construction_submit(
@@ -1544,7 +1543,7 @@ async fn construction_submit(
 
     let rest_client = server_context.rest_client()?;
 
-    // Submits the transaction, and returns the hash of the transaction
+    // 提交交易并返回交易哈希。
     let txn: SignedTransaction = decode_bcs(&request.signed_transaction, "SignedTransaction")?;
     let hash = txn.committed_hash();
     rest_client.submit_bcs(&txn).await?;

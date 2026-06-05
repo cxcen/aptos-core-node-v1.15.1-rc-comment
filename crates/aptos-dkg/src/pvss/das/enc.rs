@@ -9,7 +9,8 @@ use crate::pvss::{
 use std::ops::Mul;
 
 impl traits::Convert<EncryptPubKey, PublicParameters> for DecryptPrivKey {
-    /// Given a decryption key $dk$, computes its associated encryption key $g_1^{dk}$
+    /// 根据 decryption key $dk$ 计算关联 encryption key $g_1^{dk}$。
+    /// `pp` 必须与 transcript 使用的 DAS public parameters 一致。
     fn to(&self, pp: &PublicParameters) -> EncryptPubKey {
         EncryptPubKey {
             ek: pp.pubkey_base().mul(self.dk),

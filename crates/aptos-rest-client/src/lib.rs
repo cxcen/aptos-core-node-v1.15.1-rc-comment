@@ -84,7 +84,7 @@ pub struct Client {
     version_path_base: String,
 }
 
-// TODO: Dedupe the pepper/prover request/response types with the ones defined in the service.
+// TODO: 与 service 中定义的 pepper/prover request/response 类型去重。
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct PepperRequest {
     pub jwt_b64: String,
@@ -142,8 +142,8 @@ impl Client {
             .unwrap_or_else(|_| "<bad_base_url>".to_string())
     }
 
-    /// Set a different version path base, e.g. "v1/" See
-    /// DEFAULT_VERSION_PATH_BASE for the default value.
+    /// 设置不同的 version path base，例如 "v1/"。
+    /// 默认值见 DEFAULT_VERSION_PATH_BASE。
     pub fn version_path_base(mut self, version_path_base: String) -> AptosResult<Self> {
         if !version_path_base.ends_with('/') {
             return Err(anyhow!("version_path_base must end with '/', e.g. 'v1/'").into());
@@ -194,10 +194,9 @@ impl Client {
         Ok(response.and_then(|inner| bcs::from_bytes(&inner))?)
     }
 
-    /// This will get all the transactions from the block in successive calls
-    /// and will handle the successive calls
+    /// 通过连续请求获取 block 中的全部 transactions，并在客户端侧处理分页调用。
     ///
-    /// Note: This could take a long time to run
+    /// 注意：该调用可能运行较长时间。
     pub async fn get_full_block_by_height_bcs(
         &self,
         height: u64,
@@ -210,7 +209,7 @@ impl Client {
 
         let mut current_version = block.first_version;
 
-        // Set the current version to the last known transaction
+        // 将 current version 设置为已知最后一笔 transaction 的下一个版本。
         if let Some(ref txns) = block.transactions {
             if let Some(txn) = txns.last() {
                 current_version = txn.version + 1;
@@ -221,7 +220,7 @@ impl Client {
             )));
         }
 
-        // Add in all transactions by paging through the other transactions
+        // 继续分页拉取剩余 transactions 并追加到 block 中。
         while current_version <= block.last_version {
             let page_end_version =
                 std::cmp::min(block.last_version, current_version + page_size as u64 - 1);
@@ -278,7 +277,7 @@ impl Client {
 
         let table_handle = originating_address_table.inner().address_map.handle;
 
-        // The derived address that can be used to look up the original address
+        // 该派生地址可用于查找原始地址。
         match self
             .get_table_item_bcs(
                 table_handle,
@@ -297,7 +296,7 @@ impl Client {
                     },
                 ..
             })) => {
-                // If the table item wasn't found, we may check if the account exists
+                // 如果 table item 不存在，可以继续检查账户本身是否存在。
                 if !must_exist {
                     Ok(Response::new(
                         address_key,
@@ -315,11 +314,11 @@ impl Client {
         }
     }
 
-    /// Gets the balance of a specific asset type for an account.
-    /// The `asset_type` parameter can be either:
-    /// * A coin type (e.g. "0x1::aptos_coin::AptosCoin")
-    /// * A fungible asset metadata address (e.g. "0xa")
-    /// For more details, see: https://aptos.dev/en/build/apis/fullnode-rest-api-reference#tag/accounts/GET/accounts/{address}/balance/{asset_type}
+    /// 获取账户中特定 asset type 的余额。
+    /// `asset_type` 参数可以是：
+    /// * coin type，例如 "0x1::aptos_coin::AptosCoin"
+    /// * fungible asset metadata address，例如 "0xa"
+    /// 更多细节见：https://aptos.dev/en/build/apis/fullnode-rest-api-reference#tag/accounts/GET/accounts/{address}/balance/{asset_type}
     pub async fn get_account_balance(
         &self,
         address: AccountAddress,
@@ -334,9 +333,9 @@ impl Client {
         self.json(response).await
     }
 
-    /// Internal implementation for viewing coin balance at a specific version.
-    /// Note: This function should only be used when you need to check coin balance at a specific version.
-    /// This function does not support fungible assets - use `get_account_balance` instead for fungible assets.
+    /// 在指定 version 查询 coin balance 的内部实现。
+    /// 注意：只有需要检查特定 version 的 coin balance 时才应使用该函数。
+    /// 该函数不支持 fungible asset；fungible asset 请使用 `get_account_balance`。
     pub async fn view_account_balance_bcs_impl(
         &self,
         address: AccountAddress,
@@ -393,7 +392,7 @@ impl Client {
         Ok(response.and_then(|inner| bcs::from_bytes(&inner))?)
     }
 
-    // TODO: Remove this, just use `get_index`: https://github.com/aptos-labs/aptos-core/issues/5597.
+    // TODO: 移除该函数并直接使用 `get_index`：https://github.com/aptos-labs/aptos-core/issues/5597.
     pub async fn get_ledger_information(&self) -> AptosResult<Response<State>> {
         let response = self.get_index_bcs().await?;
         let encryption_key = response.state().encryption_key.clone();
@@ -739,17 +738,15 @@ impl Client {
         .await
     }
 
-    /// Implementation of waiting for a transaction
-    /// * `hash`: hash of the submitted transaction
-    /// * `expiration_timestamp_secs`: expiration time of the submitted transaction
+    /// 等待 transaction 的内部实现。
+    /// * `hash`: 已提交 transaction 的 hash
+    /// * `expiration_timestamp_secs`: 已提交 transaction 的过期时间
     /// * `max_server_lag_wait`:
-    ///     Fullnodes generally lag some amount behind the authoritative blockchain ledger state.
-    ///     This field gives the node some time to update its ledger state to the point
-    ///     where your transaction might have expired.
-    ///     We recommend setting this value to at least 60 seconds.
+    ///     Fullnode 通常会比权威 blockchain ledger state 略有滞后。该字段给服务端节点
+    ///     留出时间更新 ledger state，直到足以判断 transaction 是否已经过期。建议至少
+    ///     设置为 60 秒。
     /// * `timeout_from_call`:
-    ///     When an absolute timeout for this function is needed,
-    ///     irrespective of whether expiry time is reached.
+    ///     当调用方需要为该函数设置绝对超时时使用，不受 transaction 过期时间是否到达影响。
     async fn wait_for_transaction_by_hash_inner<F, Fut, T>(
         &self,
         hash: HashValue,
@@ -763,7 +760,7 @@ impl Client {
         F: Fn(HashValue) -> Fut,
         Fut: Future<Output = AptosResult<WaitForTransactionResult<T>>>,
     {
-        // TODO: make this configurable
+        // TODO: 将该值改为可配置。
         const DEFAULT_DELAY: Duration = Duration::from_millis(500);
         let mut reached_mempool = false;
         let start = std::time::Instant::now();
@@ -793,16 +790,15 @@ impl Client {
                                 if reached_mempool {
                                     return Err(anyhow!("Used to be pending and now not found. Transaction expired. It is guaranteed it will not be committed on chain.").into());
                                 } else {
-                                    // We want to know whether we ever got Pending state from the mempool,
-                                    // to warn in case we didn't.
-                                    // Unless we are calling endpoint that is a very large load-balanced pool of nodes,
-                                    // we should always see pending after submitting a transaction.
-                                    // (i.e. if we hit the node we submitted a transaction to,
-                                    // it shouldn't return NotFound on the first call)
+                                    // 需要记录是否曾经从 mempool 看到 Pending 状态，以便在从未
+                                    // 看到时给出告警。除非 endpoint 背后是很大的负载均衡节点池，
+                                    // 否则提交 transaction 后通常应该看到 pending。
+                                    // 也就是说，如果命中的是提交 transaction 的同一个节点，
+                                    // 第一次查询不应返回 NotFound。
                                     //
-                                    // At the end, when the expiration happens, we might get NotFound or Pending
-                                    // based on whether GC run on the full node to remove expired transaction,
-                                    // so that information is not useful. So we need to keep this variable as state.
+                                    // 到过期阶段时，fullnode 是否已经通过 GC 移除过期 transaction
+                                    // 会影响返回 NotFound 还是 Pending，因此该时刻的信息不够有用。
+                                    // 所以需要用这个变量保留此前观察到的状态。
                                     return Err(anyhow!("Transaction expired, without being seen in mempool. It is guaranteed it will not be committed on chain.").into());
                                 }
                             }
@@ -933,7 +929,7 @@ impl Client {
                     let resp = resp.and_then(|bytes| bcs::from_bytes(&bytes))?;
                     let (maybe_pending_txn, state) = resp.into_parts();
 
-                    // If we have a committed transaction, determine if it failed or not
+                    // 如果拿到的是已提交 transaction，继续判断其执行是否失败。
                     if let TransactionData::OnChain(txn) = maybe_pending_txn {
                         let status = txn.info.status();
 
@@ -1797,7 +1793,7 @@ impl Client {
         let mut result = Err(RestError::Unknown(anyhow!("Failed to run function")));
         let start = Instant::now();
 
-        // TODO: Add jitter
+        // TODO: 添加 jitter。
         while start.elapsed() < total_wait {
             result = function().await;
 
@@ -1833,8 +1829,8 @@ impl Client {
         result
     }
 
-    /// This function builds a URL for use in pagination. It handles setting a limit,
-    /// adding the cursor, and adding a ledger version if given.
+    /// 构造分页请求使用的 URL，负责设置 limit、追加 cursor，并在给定时追加
+    /// ledger version。
     pub fn build_url_for_pagination(
         &self,
         base: &str,
@@ -1852,12 +1848,10 @@ impl Client {
         self.build_path(&path)
     }
 
-    /// This function calls an endpoint that has pagination support and paginates
-    /// using the cursor the API returns. It keeps paginating until the API doesn't
-    /// return a cursor anymore. Since the functions calling this function are
-    /// expected to return the data wrapped in a Response (exactly one), we return
-    /// the full results merged together wrapped in the Response we received from
-    /// the final call.
+    /// 调用支持分页的 endpoint，并使用 API 返回的 cursor 在客户端侧继续翻页。
+    /// 直到服务端不再返回 cursor 为止。由于调用该函数的上层函数期望返回一个
+    /// Response 包装的数据，这里会把所有页结果合并，并使用最后一次调用收到的
+    /// Response state 返回。
     pub async fn paginate_with_cursor<T: for<'a> Deserialize<'a>>(
         &self,
         base_path: &str,
@@ -1888,9 +1882,8 @@ impl Client {
         }
     }
 
-    /// This function works just like `paginate_with_cursor`, but it calls the internal
-    /// helper functions for dealing with BCS data and collects data in the format we
-    /// use for BCS endpoint functions.
+    /// 行为类似 `paginate_with_cursor`，但会调用处理 BCS 数据的内部辅助函数，并按
+    /// BCS endpoint 函数使用的格式收集数据。
     pub async fn paginate_with_cursor_bcs<T: for<'a> Deserialize<'a> + Ord>(
         &self,
         base_path: &str,
@@ -1924,9 +1917,8 @@ impl Client {
     }
 }
 
-// If the user provided no version in the path, use the default. If the
-// provided version has no trailing slash, add it, otherwise url.join
-// will ignore the version path base.
+// 如果用户在 path 中没有提供版本，则使用默认版本。若提供的版本没有尾随 `/`，这里会补上；
+// 否则 url.join 会忽略 version path base。
 pub fn get_version_path_with_base(base_url: Url) -> String {
     match base_url.path() {
         "/" => DEFAULT_VERSION_PATH_BASE.to_string(),
@@ -1968,11 +1960,11 @@ impl From<(ReqwestClient, Url)> for Client {
 
 #[derive(Debug, Clone)]
 pub struct VersionedNewBlockEvent {
-    /// event
+    /// new block event 内容。
     pub event: NewBlockEvent,
-    /// version
+    /// 产生该 event 的 ledger version。
     pub version: u64,
-    /// sequence number
+    /// event sequence number。
     pub sequence_number: u64,
 }
 

@@ -51,7 +51,7 @@ impl ClientBuilder {
             reqwest_builder: ReqwestClient::builder(),
             base_url: aptos_base_url.to_url(),
             version_path_base: DEFAULT_VERSION_PATH_BASE.to_string(),
-            timeout: Duration::from_secs(10), // Default to 10 seconds
+            timeout: Duration::from_secs(10), // 默认 10 秒。
             headers,
         };
 

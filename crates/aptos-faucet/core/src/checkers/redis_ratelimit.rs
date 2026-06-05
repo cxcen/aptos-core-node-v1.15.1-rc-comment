@@ -23,7 +23,8 @@ pub enum RatelimitKeyProviderConfig {
     Jwt(FirebaseJwtVerifierConfig),
 }
 
-/// This is what produces the key we use for ratelimiting in Redis.
+/// Redis 限流 key 的来源。IP 模式直接使用源 IP；JWT 模式会先校验 Firebase
+/// JWT，再使用 UID，避免多个用户共享同一出口 IP 时互相影响。
 pub enum RatelimitKeyProvider {
     Ip,
     Jwt(FirebaseJwtVerifier),
@@ -37,10 +38,9 @@ impl RatelimitKeyProvider {
         }
     }
 
-    /// If the faucet is configured to ratelimit by IP, this will be the client's IP
-    /// address. If the faucet is configured to ratelimit by JWT, we verify the JWT
-    /// first. If it is valid, this will be the user's Firebase UID (taken from the
-    /// JWT's `sub` field).
+    /// 返回实际写入 Redis key 的值。按 IP 限流时返回客户端 IP；按 JWT 限流
+    /// 时会先验证 `Authorization` 中的 Firebase JWT，并返回其 `sub` 字段
+    /// 作为 Firebase UID。
     pub async fn ratelimit_key_value(&self, data: &CheckerData) -> Result<String, AptosTapError> {
         match self {
             RatelimitKeyProvider::Ip => Ok(data.source_ip.to_string()),
@@ -53,34 +53,33 @@ impl RatelimitKeyProvider {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RedisRatelimitCheckerConfig {
-    /// The database address to connect to, not including port,
-    /// e.g. db.example.com or 234.121.222.42.
+    /// Redis 地址，不包含端口，例如 `db.example.com` 或 `234.121.222.42`。
     pub database_address: String,
 
-    /// The port to connect to.
+    /// Redis 端口。
     #[serde(default = "RedisRatelimitCheckerConfig::default_database_port")]
     pub database_port: u16,
 
-    /// The number of the database to use. If it doesn't exist, it will be created (todo verify this)
+    /// 要使用的 Redis database 编号。
     #[serde(default = "RedisRatelimitCheckerConfig::default_database_number")]
     pub database_number: i64,
 
-    /// The name of the user to use, if necessary.
+    /// 需要认证时使用的 Redis 用户名。
     pub database_user: Option<String>,
 
-    /// The password of the given user, if necessary.
+    /// 需要认证时使用的 Redis 密码。
     pub database_password: Option<String>,
 
-    /// Optional prefix for all Redis keys. This allows multiple faucets to share
-    /// a single Redis instance without key collisions.
+    /// 所有 Redis key 的可选前缀，允许多个 faucet 共享同一 Redis 实例而不
+    /// 发生 key 冲突。
     #[serde(default)]
     pub key_prefix: Option<String>,
 
-    /// Max number of requests per key per day. 500s are not counted, because they are
-    /// not the user's fault, but everything else is.
+    /// 每个 key 每天允许的最大请求数。服务端 500 不计入，因为它不是用户
+    /// 或调用方造成的失败；其他响应都会计入限额。
     pub max_requests_per_day: u32,
 
-    /// This defines how we ratelimit, e.g. either by IP or by JWT (Firebase UID).
+    /// 限流维度，当前支持按 IP 或按 JWT 解析出的 Firebase UID。
     #[serde(default)]
     pub ratelimit_key_provider_config: RatelimitKeyProviderConfig,
 }
@@ -116,38 +115,17 @@ impl RedisRatelimitCheckerConfig {
     }
 }
 
-/// The RedisRatelimitChecker backend uses redis to ratelimit requests to the tap. Unlike
-/// the PostgresStorage backend, it does not store full information for each
-/// request. Instead, it uses counters to track limits. This is heavily inspired
-/// by https://redis.com/redis-best-practices/basic-rate-limiting/.
+/// RedisRatelimitChecker 使用 Redis 计数器对 faucet 请求限流，不保存每次
+/// 请求的完整记录。key 由 IP 或 Firebase UID 加当天 tap epoch 天数组成，
+/// TTL 设置到下一天边界，保证每日窗口滚动。
 ///
-/// We use a generic key (e.g. IP address or Firebase UID).
+/// 并发请求可能在边界附近同时通过初始读取，因此流程会先读当前计数，已超
+/// 限则直接拒绝；未超限时原子递增，并再次检查递增后的值。如果第二次检查
+/// 发现超过上限，当前请求也会被拒绝。这比完整 Redis transaction 简单，
+/// 代价是多一次读，但避免了已超限时继续写入。
 ///
-/// If we're not careful, it is possible for people to exceed the intended limit
-/// by sending many requests simultaneously. We avoid this problem with this
-/// order of operations:
-///   1. Read the current value of the limit for the given key (e.g. IP / Firebase UID).
-///   2. If value is greater than limit, reject.
-///   3. Otherwise, increment and set TTL if necessary.
-///   4. Increment returns the new value. Check if this is greater than the limit also.
-///
-/// Incrementing the limit is an atomic operation (meaning each client will see
-/// value increment, never reading the same value), so steps 1 and 2 are not
-/// actually necessary for correctness. Instead, steps 1 and 2 are just an optimization
-/// to avoid incrementing the limit unnecessarily if the limit has already been
-/// reached. With steps 1 and 2 we end up having more unnecessary reads when
-/// they're under their limit vs more unnecessary writes when they're over their
-/// limit, but we'll happily take more reads over more writes.
-///
-/// Note: Previously I made an attempt (d4fbf6db675e9036a967b52bf8d13e1b2566787e) at
-/// doing these steps atomically, but it became very unwieldy:
-///   1. Start a transaction.
-///   2. Increment current value for limit for source key, set TTL if necessary.
-///   3. If value is greater than limit, revert the transaction.
-///
-/// This second way leaves a small window for someone to slip in multiple requests,
-/// therein blowing past the configured limit, but it's a very small window, so we'll
-/// worry about it as a followup: https://github.com/aptos-labs/aptos-tap/issues/15.
+/// 500 响应不是调用方责任，`complete` 阶段会在 `response_is_500` 时递减
+/// 当天计数。`dry_run` 模式只读不写，因此 `/is_eligible` 不会消耗额度。
 pub struct RedisRatelimitChecker {
     args: RedisRatelimitCheckerConfig,
     db_pool: Pool,
@@ -158,7 +136,7 @@ impl RedisRatelimitChecker {
     pub async fn new(args: RedisRatelimitCheckerConfig) -> Result<Self> {
         let db_pool = args.build_db_pool()?;
 
-        // Ensure we can connect.
+        // 启动时先探测 Redis 连接，避免服务带着不可用限流后端上线。
         db_pool
             .get()
             .await
@@ -246,7 +224,7 @@ impl CheckerTrait for RedisRatelimitChecker {
             .await
             .map_err(|e| AptosTapError::new_with_error_code(e, AptosTapErrorCode::StorageError))?;
 
-        // Generate a key corresponding to this identifier and the current day.
+        // 为当前限流主体和当天窗口生成 Redis key。
         let key_prefix = self.ratelimit_key_provider.ratelimit_key_prefix();
         let key_value = self
             .ratelimit_key_provider
@@ -255,8 +233,7 @@ impl CheckerTrait for RedisRatelimitChecker {
         let (key, seconds_until_next_day) =
             self.get_key_and_secs_until_next_day(key_prefix, &key_value);
 
-        // Get the value for the key, indicating how many non-500 requests we have
-        // serviced for it today.
+        // 读取当天已服务的非 500 请求次数。
         let limit_value: Option<i64> = conn.get(&key).await.map_err(|e| {
             AptosTapError::new_with_error_code(
                 format!("Failed to get value for redis key {}: {}", key, e),
@@ -264,15 +241,13 @@ impl CheckerTrait for RedisRatelimitChecker {
             )
         })?;
 
-        // If the limit value is greater than what we allow per day, signal that we
-        // should reject this request.
+        // 已超过每日上限时直接返回业务拒绝，并带上到下一天的 Retry-After。
         if let Some(rejection_reason) = self.check_limit_value(limit_value, seconds_until_next_day)
         {
             return Ok(vec![rejection_reason]);
         }
 
-        // Atomically increment the counter for the given key, creating it and setting
-        // the expiration time if it doesn't already exist.
+        // 非 dry_run 时原子递增计数；key 不存在时同时创建并设置过期时间。
         if !dry_run {
             let incremented_limit_value = match limit_value {
                 Some(_) => conn.incr(&key, 1).await.map_err(|e| {
@@ -281,16 +256,14 @@ impl CheckerTrait for RedisRatelimitChecker {
                         AptosTapErrorCode::StorageError,
                     )
                 })?,
-                // If the limit value doesn't exist, create it and set the
-                // expiration time.
+                // key 不存在时创建计数器，并把过期时间设置到当天结束。
                 None => {
                     let (incremented_limit_value,): (i64,) = redis::pipe()
                         .atomic()
                         .incr(&key, 1)
-                        // Expire at the end of the day roughly.
+                        // 大致在当天结束时过期。
                         .expire(&key, seconds_until_next_day as usize)
-                        // Only set the expiration if one isn't already set.
-                        // Only works with Redis 7 sadly.
+                        // 理想情况下只在未设置过期时写 TTL；该 NX 语义需要 Redis 7。
                         // .arg("NX")
                         .ignore()
                         .query_async(&mut *conn)
@@ -305,7 +278,7 @@ impl CheckerTrait for RedisRatelimitChecker {
                 },
             };
 
-            // Check limit again, to ensure there wasn't a get / set race.
+            // 再次检查递增后的值，覆盖并发 get/set 竞争窗口。
             if let Some(rejection_reason) =
                 self.check_limit_value(Some(incremented_limit_value), seconds_until_next_day)
             {
@@ -316,8 +289,8 @@ impl CheckerTrait for RedisRatelimitChecker {
         Ok(vec![])
     }
 
-    /// All we have to do here is decrement the counter if the request was a failure due
-    /// to something wrong on our end.
+    /// 如果请求因服务端问题返回 500，则回退当天计数；非 500 响应仍视为
+    /// 已消耗用户额度。
     async fn complete(&self, data: CompleteData) -> Result<(), AptosTapError> {
         if !data.response_is_500 {
             return Ok(());
@@ -328,9 +301,8 @@ impl CheckerTrait for RedisRatelimitChecker {
             .await
             .map_err(|e| AptosTapError::new_with_error_code(e, AptosTapErrorCode::StorageError))?;
 
-        // Generate a key corresponding to this identifier and the current day. In the
-        // JWT case we re-verify the JWT. This is inefficient, but these failures are
-        // extremely rare so I don't refactor for now.
+        // 重新生成当前限流主体和当天窗口的 Redis key。JWT 模式会再次验证
+        // token，虽然有额外开销，但 500 回退路径很少发生。
         let key_prefix = self.ratelimit_key_provider.ratelimit_key_prefix();
         let key_value = self
             .ratelimit_key_provider

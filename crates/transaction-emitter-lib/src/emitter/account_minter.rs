@@ -51,17 +51,16 @@ impl SourceAccountManager<'_> {
         self.source_account.address()
     }
 
-    // returns true if we might want to recheck the volume, as it was auto-approved.
+    // 返回 true 表示本次是自动批准，调用方应额外校验估算金额是否合理。
     async fn check_approve_funds(&self, amount: u64, reason: &str) -> Result<bool> {
         let balance = self
             .txn_executor
             .get_account_balance(self.source_account_address())
             .await?;
         Ok(if self.mint_to_root {
-            // We have a root account, so amount of funds minted is not a problem
-            // We can have multiple txn emitter running simultaneously, each coming to this check at the same time.
-            // So they might all pass the check, but not be able to consume funds they need. So we check more conservatively
-            // here (and root acccount should have huge balance anyways)
+            // root account 可以 mint，因此资金总量通常不是问题。但多台 txn emitter
+            // 可能同时通过该检查并随后消耗资金，所以这里使用更保守的余额阈值；
+            // root account 正常情况下也应拥有非常大的余额。
             if balance < amount.checked_mul(100).unwrap_or(u64::MAX / 2) {
                 info!(
                     "Mint account {} current balance is {}, needing {} for {}, minting to refil it fully",
@@ -70,7 +69,7 @@ impl SourceAccountManager<'_> {
                     amount,
                     reason,
                 );
-                // Mint to refil the balance, to reduce number of mints
+                // 一次性补足到接近最大余额，减少后续 mint 次数。
                 self.mint_to_root(self.txn_executor, u64::MAX - balance - 1)
                     .await?;
             } else {
@@ -114,7 +113,7 @@ impl SourceAccountManager<'_> {
                 }
                 false
             } else {
-                // no checks performed, caller might want to recheck the amount makes sense
+                // 未进行人工确认，调用方应额外检查估算金额是否符合预期上限。
                 true
             }
         })
@@ -134,8 +133,8 @@ impl SourceAccountManager<'_> {
             ));
 
         if let Err(e) = txn_executor.execute_transactions(&[txn]).await {
-            // This cannot work simultaneously across different txn emitters,
-            // so check on failure if another emitter has refilled it instead
+            // 多个 emitter 无法可靠地同时 mint 到 root；失败时重新读取余额，
+            // 如果其他 emitter 已经补足余额，则把本次失败视为可接受。
 
             let balance = txn_executor
                 .get_account_balance(self.source_account_address())
@@ -178,7 +177,7 @@ impl<'t> AccountMinter<'t> {
 
         let funds_needed = num_destinations
             .checked_mul(
-                // we transfer coins_per_account and rest is overhead (burnt gas)
+                // 每个目标账户收到 coins_per_account，其余部分是被消耗的 gas 开销。
                 send_amount + max_gas_per_txn * gas_price,
             )
             .unwrap_or_else(|| {
@@ -187,7 +186,7 @@ impl<'t> AccountMinter<'t> {
                     num_destinations, send_amount, max_gas_per_txn, gas_price,
                 )
             })
-            // we need to have the minimum balance for max gas we set
+            // source/seed account 自身还需要保留足够余额支付设定的 max gas。
             .checked_add(min_balance)
             .unwrap_or_else(|| {
                 panic!(
@@ -208,16 +207,16 @@ impl<'t> AccountMinter<'t> {
         funds_needed
     }
 
-    /// workflow of create accounts:
-    /// 1. Use given source_account as the money source
-    /// 1a. Optionally, and if it is root account, mint balance to that account
-    /// 2. load tc account to create seed accounts, one seed account for each endpoint
-    /// 3. mint coins from faucet to new created seed accounts
-    /// 4. split number of requested accounts into equally size of groups
-    /// 5. each seed account take responsibility to create one size of group requested accounts and mint coins to them
-    /// example:
-    /// requested totally 100 new accounts with 10 endpoints
-    /// will create 10 seed accounts, each seed account create 10 new accounts
+    /// 创建并充值压测账户的 workflow。
+    ///
+    /// 1. 使用给定 `source_account` 作为资金来源。
+    /// 2. 如果资金来源是 root account 且允许 mint，则先补足 root 余额。
+    /// 3. 创建 seed account，通常每个 endpoint 至少一个，用来分散后续 account creation。
+    /// 4. 按 seed account 将目标账户均匀分组。
+    /// 5. 每个 seed account 并发负责一组账户的创建和充值。
+    ///
+    /// 例如请求创建 100 个账户且有 10 个 endpoint 时，会创建 10 个 seed account，
+    /// 每个 seed account 创建约 10 个最终压测账户。
     pub async fn create_and_fund_accounts(
         &mut self,
         txn_executor: &dyn ReliableTransactionSubmitter,
@@ -257,7 +256,7 @@ impl<'t> AccountMinter<'t> {
             .check_approve_funds(coins_for_source, "initial account minter")
             .await?
         {
-            // recheck value makes sense for auto-approval.
+            // 自动批准路径仍需校验估算值，避免配置错误导致异常消耗资金。
             let max_allowed = (3 * coins_per_account as u128)
                 .checked_mul(num_accounts as u128)
                 .unwrap();
@@ -280,8 +279,7 @@ impl<'t> AccountMinter<'t> {
 
         let request_counters = txn_executor.create_counter_state();
 
-        // Create seed accounts with which we can create actual accounts concurrently. Adding
-        // additional fund for paying gas fees later.
+        // 先创建 seed account，再由它们并发创建最终账户；seed account 余额还包含后续 gas 预算。
         self.create_and_fund_seed_accounts(
             new_source_account,
             txn_executor,
@@ -318,12 +316,12 @@ impl<'t> AccountMinter<'t> {
 
         let txn_factory = self.txn_factory.clone();
 
-        // For each seed account, create a future and transfer coins from that seed account to new accounts
+        // 每个 seed account 对应一个 future，由它向分配到的新账户转账并创建账户。
         let account_futures = seed_accounts
             .into_iter()
             .zip(local_accounts_by_seed.into_iter())
             .map(|(seed_account, accounts)| {
-                // Spawn new threads
+                // 创建异步任务；并发度稍后通过 buffer_unordered 限制。
                 create_and_fund_new_accounts(
                     seed_account,
                     accounts,
@@ -335,9 +333,9 @@ impl<'t> AccountMinter<'t> {
                 )
             });
 
-        // Each future creates 10 accounts, limit concurrency to 1000.
+        // 限制账户创建并发，避免同时提交过多初始化交易。
         let stream = futures::stream::iter(account_futures).buffer_unordered(CREATION_PARALLELISM);
-        // wait for all futures to complete
+        // 等待所有 seed account 的创建任务完成。
         let _: Vec<_> = stream
             .collect::<Vec<_>>()
             .await
@@ -443,7 +441,7 @@ impl<'t> AccountMinter<'t> {
                     "Couldn't create new source account, {:?}, try {}, retrying",
                     e, i
                 );
-                // random sleep to coordinate with other instances
+                // 随机 sleep，降低多个 emitter 实例同时重试导致的 sequence number 冲突概率。
                 if i + 1 < NUM_TRIES {
                     let sleep_secs = rand::thread_rng().gen_range(0, 10);
                     tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
@@ -466,8 +464,9 @@ impl<'t> AccountMinter<'t> {
     }
 }
 
-/// Create `num_new_accounts` by transferring coins from `source_account`. Return Vec of created
-/// accounts
+/// 由 `source_account` 向一组新账户转账，从而创建并充值这些账户。
+///
+/// 该 helper 按 `max_num_accounts_per_batch` 分批提交，错误中会附带 source account 和 batch index。
 async fn create_and_fund_new_accounts(
     source_account: Arc<LocalAccount>,
     accounts: Vec<Arc<LocalAccount>>,
@@ -521,12 +520,13 @@ pub fn create_and_fund_account_request(
 
 const CREATION_PARALLELISM: usize = 500;
 
-/// Copied from aptos crate, to not need to link it whole.
-/// Prompts for confirmation until a yes or no is given explicitly
+/// 从 aptos crate 复制而来，避免为一个交互确认函数链接整个 CLI。
+///
+/// 该函数会持续提示，直到用户明确输入 yes 或 no。
 pub fn prompt_yes(prompt: &str) -> bool {
     let mut result: Result<bool, ()> = Err(());
 
-    // Read input until a yes or a no is given
+    // 持续读取输入，直到得到明确的 yes/no。
     while result.is_err() {
         println!("{} [yes/no] >", prompt);
         let mut input = String::new();

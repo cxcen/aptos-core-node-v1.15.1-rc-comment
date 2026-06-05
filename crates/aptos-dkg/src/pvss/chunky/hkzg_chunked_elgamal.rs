@@ -31,41 +31,36 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand_core::{CryptoRng, RngCore};
 use std::{iter::repeat_with, marker::PhantomData};
 
-/// Witness data for the `chunked_elgamal_field` PVSS protocol.
+/// `chunked_elgamal_field` PVSS protocol 的 witness data。
 ///
-/// In this PVSS scheme, plaintexts (which are shares) are first divided into chunks. Then
-/// two more (independent) pieces of data are generated:
+/// 在该 PVSS scheme 中，plaintexts（也就是 shares）会先被拆成 chunks，然后生成两类独立数据：
 ///
-/// - **HKZG randomness** is generated and used in the DeKARTv2 range proof,
-///    to prove that the chunks lie in the correct range.
-/// - **ElGamal randomness** is generated and used to encrypt the chunks.
+/// - **HKZG randomness**，用于 DeKARTv2 range proof，证明 chunks 位于正确 range。
+/// - **ElGamal randomness**，用于加密 chunks。
 ///
-/// To prove consistency between these components, we thus construct a Σ-protocol
-/// defined over a domain that jointly includes:
-/// - the HKZG randomness,
-/// - the chunked plaintexts, and
-/// - the ElGamal randomness.
+/// 为证明这些 component 之间一致，本模块构造一个定义在联合 domain 上的 sigma protocol，
+/// domain 同时包含 HKZG randomness、chunked plaintexts 和 ElGamal randomness。
+/// 该 proof 只验证这些局部关系，调用方仍需绑定 player index、权重配置、DST 和 session。
 #[derive(
     SigmaProtocolWitness, CanonicalSerialize, CanonicalDeserialize, Debug, Clone, PartialEq, Eq,
 )]
 pub struct HkzgElgamalWitness<F: PrimeField> {
     pub hkzg_randomness: univariate_hiding_kzg::CommitmentRandomness<F>,
-    pub chunked_plaintexts: Vec<Vec<Vec<Scalar<F>>>>, // For each player, plaintexts z_i, which are chunked z_{i,j}
-    pub elgamal_randomness: Vec<Vec<Scalar<F>>>, // For at most max_weight, for each chunk, a blinding factor
+    pub chunked_plaintexts: Vec<Vec<Vec<Scalar<F>>>>, // 每个 player 的 plaintexts z_i，拆成 z_{i,j} chunks。
+    pub elgamal_randomness: Vec<Vec<Scalar<F>>>, // 最多 max_weight 行；每个 chunk 对应一个 blinding factor。
 }
 
-/// Prepared data for the chunked ElGamal + range proof witness.
+/// 为 chunked ElGamal 与 range proof 准备好的 witness data。
 pub struct WitnessData<E: Pairing> {
     pub witness: HkzgElgamalWitness<E::ScalarField>,
-    /// Flattened chunked shares for the range proof (length `W * m`);
-    /// this data is already in the witness but we flatten it here for convenience.
+    /// range proof 使用的 flattened chunked shares，长度为 `W * m`。
+    /// 这些数据已存在于 witness 中，这里展平只是为了方便 DeKART 调用。
     pub f_evals_chunked_flat: Vec<E::ScalarField>,
 }
 
-/// Prepares the chunked witness and flattened chunked values used by both
-/// v1 and v2 `encrypt_chunked_shares`. Callers then run their specific
-/// homomorphism and SoK, then feed `f_evals_chunked_flat` and `witness.hkzg_randomness`
-/// into the DeKART range proof.
+/// 为 v1/v2 `encrypt_chunked_shares` 准备 chunked witness 和 flattened chunked values。
+/// 调用方随后运行各自的 homomorphism 与 SoK，并把 `f_evals_chunked_flat` 和
+/// `witness.hkzg_randomness` 交给 DeKART range proof。
 #[allow(non_snake_case)]
 pub fn prepare_chunked_witness<E: Pairing, R: RngCore + CryptoRng>(
     f_evals: &[E::ScalarField],
@@ -73,7 +68,7 @@ pub fn prepare_chunked_witness<E: Pairing, R: RngCore + CryptoRng>(
     sc: &WeightedConfigArkworks<E::ScalarField>,
     rng: &mut R,
 ) -> WitnessData<E> {
-    // Step 3: convert the Shamir shares into chunked values
+    // Step 3: 将 Shamir shares 转成 chunked values。
     let f_evals_chunked: Vec<Vec<E::ScalarField>> = f_evals
         .iter()
         .map(|f_eval| chunks::scalar_to_le_chunks(pp.ell, f_eval))
@@ -82,7 +77,7 @@ pub fn prepare_chunked_witness<E: Pairing, R: RngCore + CryptoRng>(
         f_evals_chunked.iter().flatten().copied().collect();
     let f_evals_weighted = sc.group_by_player(&f_evals_chunked);
 
-    // Step 4a: sample the HKZG randomness and correlated randomness for the ElGamal encryptions
+    // Step 4a: 采样 HKZG randomness，以及 ElGamal encryptions 使用的 correlated randomness。
     let hkzg_randomness: univariate_hiding_kzg::CommitmentRandomness<E::ScalarField> =
         Scalar(sample_field_element(rng));
     let elgamal_randomness = Scalar::vecvec_from_inner(
@@ -110,17 +105,16 @@ pub fn prepare_chunked_witness<E: Pairing, R: RngCore + CryptoRng>(
     }
 }
 
-/// The two components described earlier — (1) generating HKZG randomness for the DeKARTv2 proof
-/// and (2) encrypting with ElGamal randomness — are part of a single Σ-protocol
-/// proving knowledge of a *preimage* under a tuple homomorphism, consisting of:
+/// 前述两个 component：（1）为 DeKARTv2 proof 生成 HKZG randomness，
+/// （2）使用 ElGamal randomness 加密，属于同一个 sigma protocol。
+/// 该 protocol 证明 prover 知道某个 tuple homomorphism 下的 *preimage*，它由下列两部分组成：
 ///
-/// (i) the HKZG commitment homomorphism, and
-/// (ii) the `chunked_elgamal` homomorphism.
+/// (i) HKZG commitment homomorphism；
+/// (ii) `chunked_elgamal` homomorphism。
 ///
-/// On the domain side, each of the two parts of this tuple homomorphism corresponds to one of the
-/// two components: in each case, the witness omits (or “ignores”) one of its three fields, then applies
-/// a homomorphism. Thus, the overall homomorphism of the Σ-protocol can be viewed as a tuple of two
-/// *lifted* homomorphisms.
+/// 在 domain 侧，tuple homomorphism 的两个部分分别对应这两个 component。每个部分都会从
+/// witness 的三个字段中忽略一个字段，然后应用相应 homomorphism。因此整体可视为两个
+/// *lifted* homomorphism 的 tuple。
 type LiftedHkzg<'a, E> = LiftHomomorphism<
     univariate_hiding_kzg::CommitmentHomomorphism<'a, E>,
     HkzgElgamalWitness<<E as Pairing>::ScalarField>,
@@ -167,7 +161,7 @@ type LiftedChunkedElgamal<'a, C> = LiftHomomorphism<
 //                                └─────────────────────────────────────┘
 //
 //
-// In other words, the tuple homomorphism is roughly given as follows:
+// 换言之，tuple homomorphism 大致如下：
 //
 // ( rho, z_{i,j} , r_j ) │----> ( HKZG(rho, (0, z_{i,j}) ) , chunked_elgamal( z_{i,j} , r_j )
 //                             = (
@@ -175,11 +169,11 @@ type LiftedChunkedElgamal<'a, C> = LiftHomomorphism<
 //                                  ( z_i,j G_1 + r_j ek_i )_i,j,
 //                                  ( r_j H_1 )_j,
 //			                   )
-// where B denotes the number of chunks.
+// 其中 B 表示 chunk 数量。
 //
-// TODO: note here that we had to put a zero before z_{i,j}, because that's what DeKARTv2 is doing. So maybe
-// it would make more sense to say this is a tuple homomorphism consisting of (lifts of) the
-// DeKARTv2::commitment_homomorphism together with the chunked_elgamal::homomorphism.
+// TODO: 这里需要说明我们必须在 z_{i,j} 前放一个 0，因为 DeKARTv2 当前就是这样做的。
+// 也许更准确的描述是：这是 DeKARTv2::commitment_homomorphism 与
+// chunked_elgamal::homomorphism 的 lifted tuple。
 //pub type Homomorphism<'a, E> = CurveGroupTupleHomomorphism<LiftedHkzg<'a, E>, LiftedChunkedElgamal<'a, <E as Pairing>::G1>>;
 pub type Homomorphism<'a, E> = CurveGroupTupleHomomorphism<
     <E as Pairing>::G1,
@@ -190,23 +184,23 @@ pub type Homomorphism<'a, E> = CurveGroupTupleHomomorphism<
 pub type Proof<'a, E> = sigma_protocol::Proof<<E as Pairing>::ScalarField, Homomorphism<'a, E>>;
 
 impl<'a, E: Pairing> Proof<'a, E> {
-    /// Generates a random looking proof (but not a valid one).
-    /// Useful for testing and benchmarking.
+    /// 生成外形随机但不保证有效的 proof。
+    /// 仅用于测试和 benchmark。
     pub fn generate<R: rand::Rng + rand::CryptoRng>(
         sc: &WeightedConfigArkworks<E::ScalarField>,
         number_of_chunks_per_share: usize,
         rng: &mut R,
     ) -> Self {
-        // or should number_of_chunks_per_share be a const?
+        // `number_of_chunks_per_share` 是否应为 const 需要后续确认。
         Self {
             first_proof_item: FirstProofItem::Commitment(TupleCodomainShape(
-                TrivialShape(unsafe_random_point(rng)), // because TrivialShape is the codomain of univariate_hiding_kzg::CommitmentHomomorphism. TODO: develop generate() methods there? Maybe make it part of sigma_protocol::Trait ?
+                TrivialShape(unsafe_random_point(rng)), // TrivialShape 是 univariate_hiding_kzg::CommitmentHomomorphism 的 codomain。TODO: 是否为其增加 generate()，或放进 sigma_protocol::Trait。
                 chunked_elgamal::CodomainShape {
                     chunks: (0..sc.get_total_num_players())
                         .map(|i| {
                             let w = sc
                                 .get_player_weight(&sc.get_player(i))
-                                .expect("player id from sc.get_player is in bounds"); // TODO: combine these functions...
+                                .expect("player id from sc.get_player is in bounds"); // TODO: 合并这些函数调用。
                             (0..w)
                                 .map(|_| unsafe_random_points(number_of_chunks_per_share, rng))
                                 .collect()
@@ -225,7 +219,7 @@ impl<'a, E: Pairing> Proof<'a, E> {
                     .map(|i| {
                         let w = sc
                             .get_player_weight(&sc.get_player(i))
-                            .expect("player id from sc.get_player is in bounds"); // TODO: combine these functions...
+                            .expect("player id from sc.get_player is in bounds"); // TODO: 合并这些函数调用。
                         (0..w)
                             .map(|_| {
                                 Scalar::vec_from_inner(sample_field_elements(
@@ -256,13 +250,13 @@ impl<'a, E: Pairing> Homomorphism<'a, E> {
         pp: &'a chunked_elgamal_pp::PublicParameters<E::G1>,
         eks: &'a [E::G1Affine],
     ) -> Self {
-        // Set up the HKZG homomorphism, and use a projection map to lift it to HkzgElgamalWitness
+        // 设置 HKZG homomorphism，并用 projection map 将其 lift 到 HkzgElgamalWitness。
         let lifted_hkzg = LiftedHkzg::<E> {
             hom: univariate_hiding_kzg::CommitmentHomomorphism {
                 msm_basis: lagr_g1,
                 xi_1,
             },
-            // The projection map ignores the `elgamal_randomness` component, and flattens the vector of chunked plaintexts after adding a zero
+            // projection map 忽略 `elgamal_randomness` component，并在前置 0 后展平 chunked plaintexts。
             projection: |dom: &HkzgElgamalWitness<E::ScalarField>| {
                 let HkzgElgamalWitness {
                     hkzg_randomness,
@@ -279,10 +273,10 @@ impl<'a, E: Pairing> Homomorphism<'a, E> {
                 }
             },
         };
-        // Set up the chunked_elgamal homomorphism, and use a projection map to lift it to HkzgElgamalWitness
+        // 设置 chunked_elgamal homomorphism，并用 projection map 将其 lift 到 HkzgElgamalWitness。
         let lifted_chunked_elgamal = LiftedChunkedElgamal::<E::G1> {
             hom: chunked_elgamal::Homomorphism { pp, eks },
-            // The projection map simply ignores the `hkzg_randomness` component
+            // projection map 只忽略 `hkzg_randomness` component。
             projection: |dom: &HkzgElgamalWitness<E::ScalarField>| {
                 let HkzgElgamalWitness {
                     chunked_plaintexts,
@@ -296,7 +290,7 @@ impl<'a, E: Pairing> Homomorphism<'a, E> {
             },
         };
 
-        // Combine the two lifted homomorphisms just constructed, into the required CurveGroupTupleHomomorphism
+        // 将刚构造的两个 lifted homomorphism 组合成所需的 CurveGroupTupleHomomorphism。
         Self {
             hom1: lifted_hkzg,
             hom2: lifted_chunked_elgamal,

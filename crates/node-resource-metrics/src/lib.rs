@@ -17,7 +17,7 @@ mod collectors;
 
 static IS_REGISTERED: Lazy<Mutex<bool>> = Lazy::new(|| Mutex::new(false));
 
-/// Registers the node metrics collector with the default registry.
+/// 将节点资源观测 collector 注册到默认 Prometheus registry。
 pub fn register_node_metrics_collector(maybe_build_info: Option<&BTreeMap<String, String>>) {
     let mut registered = IS_REGISTERED.lock();
     if *registered {
@@ -43,7 +43,7 @@ pub fn register_node_metrics_collector(maybe_build_info: Option<&BTreeMap<String
 }
 
 pub fn register_collector(c: Box<dyn Collector>) {
-    // If not okay, then log the error and continue.
+    // 注册失败时记录错误并继续，资源指标只提供观测能力，不阻断节点启动。
     prometheus::register(c).unwrap_or_else(|e| {
         warn!("Failed to register collector: {}", e);
     });

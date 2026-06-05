@@ -7,11 +7,10 @@ use prometheus::{
     proto::{Counter, Gauge, LabelPair, Metric, MetricFamily, MetricType},
 };
 
-/// Provides a metric with one fixed value that cannot be changed. Users of this
-/// package will not have much use for it in regular operations. However, when
-/// implementing custom Collectors, it is useful as a throw-away metric that is
-/// generated on the fly to send it to Prometheus in the Collect method.
-/// Reference: <https://github.com/prometheus/client_golang/blob/main/prometheus/value.go#L106>
+/// 提供一个值固定且不可变的 metric。常规业务路径通常不直接使用它；
+/// 实现自定义 Collector 时，它适合作为按需生成的一次性 metric，
+/// 在 Collect 方法中发送给 Prometheus。
+/// 参考：<https://github.com/prometheus/client_golang/blob/main/prometheus/value.go#L106>
 #[derive(Debug)]
 pub struct ConstMetric {
     desc: Desc,

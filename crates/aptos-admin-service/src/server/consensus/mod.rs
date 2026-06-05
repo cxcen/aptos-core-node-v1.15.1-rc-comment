@@ -87,8 +87,8 @@ pub async fn handle_dump_block_request(
         None => None,
     };
 
-    // TODO(grao): I'm lazy, only support this through query parameters, let me know if this need
-    // to be done through header.
+    // 待办(grao)：目前只支持通过 query parameter 设置；
+    // 如果需要通过 header 设置，请告知。
     let bcs: bool = match query_pairs.get("bcs") {
         Some(val) => match val.parse() {
             Ok(val) => val,

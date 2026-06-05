@@ -5,11 +5,11 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs::File, io::BufRead, path::PathBuf};
 
-/// This serves as a general purpose list manager, defining how to read a list of strings
-/// in from a file and providing methods for checking membership of that list.
+/// 通用字符串列表管理器，从文件逐行加载 auth token、Referer 等列表，并提供
+/// 成员查询。空行、`#` 和 `//` 开头的行会被忽略。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ListManagerConfig {
-    /// Path to a file containing one allowed item per line.
+    /// 列表文件路径，每行一个条目。
     pub file: PathBuf,
 }
 

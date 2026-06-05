@@ -15,9 +15,9 @@ pub struct FirebaseJwtVerifierConfig {
     pub identity_platform_gcp_project: String,
 }
 
-/// This verifies that the value in the Authorization header is a valid Firebase JWT.
-/// Since we already have achecker that looks for API keys using the Authorization
-/// header, we mandate that a `x-is-jwt` header is present as well.
+/// Firebase JWT 校验器，验证 `Authorization` header 中的 bearer token。
+/// 因为同一个 header 也会被 auth token checker 使用，请求必须额外带上
+/// `x-is-jwt`，才能明确选择 JWT 语义。
 pub struct FirebaseJwtVerifier {
     pub jwt_verifier: JwkAuth,
 }
@@ -28,16 +28,9 @@ impl FirebaseJwtVerifier {
         Ok(Self { jwt_verifier })
     }
 
-    /// First, we mandate that the caller indicated that they're including a JWT by
-    /// checking for the presence of X_IS_JWT_HEADER. If they didn't include this
-    /// header, we reject them immediately. We need this because we already have a
-    /// checker that looks for API keys using the Authorization header, and we want
-    /// to differentiate these two cases.
-    ///
-    /// If they did include X_IS_JWT_HEADER and the Authorization header was present
-    /// and well-formed, we extract the token from the Authorization header and verify
-    /// it with Firebase. If the token is invalid, we reject them. If it is valid, we
-    /// return the UID (from the sub field).
+    /// 先要求请求显式携带 `x-is-jwt`，否则立即拒绝，避免把普通 auth token
+    /// 误当成 Firebase JWT。header 存在且 `Authorization` 格式正确后，
+    /// 再交给 Firebase 校验；校验成功返回 `sub` 字段，也就是 Firebase UID。
     pub async fn validate_jwt(&self, headers: Arc<HeaderMap>) -> Result<String, AptosTapError> {
         let auth_token = jwt_sub(headers)?;
 
@@ -64,8 +57,8 @@ impl FirebaseJwtVerifier {
     }
 }
 
-/// Returns the sub field from a JWT if it is present (the Firebase UID).
-/// The X_IS_JWT_HEADER must be present and the value must be "true".
+/// 从请求头中取出 JWT 字符串；调用方随后会解析并读取 `sub` 作为 Firebase
+/// UID。`x-is-jwt` 必须存在且值为 `"true"`。
 pub fn jwt_sub(headers: Arc<HeaderMap>) -> Result<String, AptosTapError> {
     let is_jwt = headers
         .get(X_IS_JWT_HEADER)

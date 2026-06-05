@@ -1,48 +1,35 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! In order to use a type with poem-openapi, it must implement a certain set
-//! of traits, depending on the context in which you want to use the type.
-//! For example, if you want to use a type in a struct that you return from
-//! an endpoint, it must implement Type. Normally you get this by deriving
-//! traits such as Object, Enum, Union, etc. However, in some cases, it is
-//! not feasible to use these derives.
+//! 为了在 poem-openapi 中使用某个类型，该类型必须根据使用场景实现一组特定 trait。
+//! 例如，如果某个 endpoint 返回的结构体中包含该类型，它就必须实现 Type。通常可以
+//! 通过派生 Object、Enum、Union 等 trait 获得这些实现，但有些场景无法直接派生。
 //!
-//!   - The type is outside of reach, e.g. in a crate in aptos-core that is
-//!     too unrelated, or even worse, in a totally different crate (the move
-//!     types are a great example of this).
-//!   - The type is not expressible via OpenAPI. For example, an enum that
-//!     has some enum variants with values and others without values. This is
-//!     not allowed in OpenAPI, types must be either unions (variants with
-//!     values) or enums (variants without values).
-//!   - We would prefer to serialize the data differently than its standard
-//!     representation. HexEncodedBytes is a good example of this. Internally,
-//!     this is a `Vec<u8>`, but we know it is hex and prefer to represent it as
-//!     a 0x string.
+//!   - 类型不便修改，例如位于 aptos-core 中关系较远的 crate，或者完全不同的 crate；
+//!     move 相关类型就是典型例子。
+//!   - 类型无法直接表达为 OpenAPI schema。例如某个 enum 同时包含带值和不带值的变体；
+//!     OpenAPI 要求类型要么是 union（带值变体），要么是 enum（不带值变体）。
+//!   - 希望以不同于标准表示的方式序列化数据。HexEncodedBytes 就是一个例子：内部是
+//!     `Vec<u8>`，但已知其语义是 hex，因此更适合在 schema 中表示为 0x string。
 //!
-//! For those cases, we have these macros. We can use these to implement the
-//! necessary traits for using these types with poem-openapi, without using
-//! the derives.
+//! 这些宏只辅助 schema/doc generation，为类型补齐 poem-openapi 所需 trait；它们不改变
+//! endpoint 的运行时 API 行为，也不改变实际序列化格式之外的业务语义。
 //!
-//! Each macro explains itself in further detail.
+//! 每个宏会在各自 rustdoc 中进一步说明。
 
-/// This macro allows you to use a type in a request / response type for use
-/// with poem-openapi. In order to use this macro, your type must implement
-/// Serialize and Deserialize, so we can encode it as JSON / a string.
+/// 允许某个类型出现在供 poem-openapi 使用的 request / response 类型中。
+/// 使用该宏的类型必须实现 Serialize 和 Deserialize，这样才能编码为 JSON / string。
 ///
-/// With this macro, you can express what OpenAPI type you want your type to be
-/// expressed as in the spec. For example, if your type serializes just to a
-/// string, you likely want to invoke the macro like this:
+/// 该宏用于声明希望在 OpenAPI spec 中呈现的类型形态。例如，如果类型序列化后只是
+/// string，通常会这样调用：
 ///
 ///   impl_poem_type!(MyType, "string", ());
 ///
-/// If your type is more complex, and you'd rather it become an "object" in the
-/// spec, you should invoke the macro like this:
+/// 如果类型更复杂，并且希望它在 spec 中显示为 "object"，可以这样调用：
 ///
 ///   impl_poem_type!(MyType, "object", ());
 ///
-/// This macro supports applying additional information to the generated type.
-/// For example, you could invoke the macro like this:
+/// 该宏支持给生成的 schema 附加额外 metadata。例如可以这样调用：
 ///
 ///   impl_poem_type!(
 ///       HexEncodedBytes,
@@ -54,8 +41,7 @@
 ///       )
 ///   );
 ///
-/// To see what different metadata you can apply to the generated type in the
-/// spec, take a look at MetaSchema here:
+/// 如需查看可写入生成 schema 的不同 metadata，请参考 MetaSchema：
 /// <https://github.com/poem-web/poem/blob/master/poem-openapi/src/registry/mod.rs>
 #[macro_export]
 macro_rules! impl_poem_type {
@@ -72,17 +58,15 @@ macro_rules! impl_poem_type {
                 format!("string({})", stringify!($ty)).into()
             }
 
-            // We generate a MetaSchema for our type so we can use it as a
-            // a reference in `schema_ref`. The alternative is `schema_ref`
-            // generates its own schema there and uses it inline, which leads
-            // to lots of repetition in the spec.
+            // 为该类型生成 MetaSchema，以便 `schema_ref` 可以引用它。另一种做法是让
+            // `schema_ref` 在当前位置内联生成 schema，但那会让 spec 中出现大量重复。
             //
-            // For example:
+            // 例如：
             //
             //   gas_unit_price:
             //     $ref: "#/components/schemas/U64"
             //
-            // Which refers to:
+            // 它引用的是：
             //
             //   components:
             //       U64:
@@ -99,9 +83,8 @@ macro_rules! impl_poem_type {
                 })
             }
 
-            // This function determines what the schema looks like when this
-            // type appears in the spec. In our case, it will look like a
-            // a reference to the type we generate in the spec.
+            // 该函数决定此类型出现在 spec 中时的 schema 形态。这里返回的是指向上面
+            // 生成类型 schema 的引用。
             fn schema_ref() -> ::poem_openapi::registry::MetaSchemaRef {
                 ::poem_openapi::registry::MetaSchemaRef::Reference(format!("{}", stringify!($ty)))
             }
@@ -141,9 +124,8 @@ macro_rules! impl_poem_type {
     };
 }
 
-/// This macro implements the traits necessary for using a type as a parameter
-/// in a poem-openapi endpoint handler, specifically as an argument like `Path<T>`.
-/// A type must impl FromStr for this to work, hence why it is a separate macro.
+/// 为类型实现 poem-openapi endpoint handler 参数所需 trait，典型场景是 `Path<T>`。
+/// 该能力要求类型实现 FromStr，因此单独放在这个宏中。
 #[macro_export]
 macro_rules! impl_poem_parameter {
     ($($ty:ty),*) => {

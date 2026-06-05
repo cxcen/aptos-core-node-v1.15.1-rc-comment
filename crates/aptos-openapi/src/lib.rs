@@ -3,5 +3,5 @@
 
 mod helpers;
 
-// Re-export so users don't have to import this themselves.
+// 重新导出，避免使用方自行引入该依赖。
 pub use percent_encoding;

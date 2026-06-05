@@ -22,7 +22,7 @@ const SYSTEM_SWAP_TOTAL: &str = "system_swap_total";
 const SYSTEM_SWAP_USED: &str = "system_swap_used";
 const SYSTEM_SWAP_FREE: &str = "system_swap_free";
 
-/// A Collector for exposing system memory metrics
+/// 暴露系统内存观测指标的 Collector。
 pub(crate) struct MemoryMetricsCollector {
     system: Arc<Mutex<System>>,
 

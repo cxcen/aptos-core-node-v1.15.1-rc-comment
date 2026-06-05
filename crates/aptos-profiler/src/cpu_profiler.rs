@@ -47,7 +47,7 @@ impl<'a> CpuProfiler<'a> {
 }
 
 impl Profiler for CpuProfiler<'static> {
-    /// Perform CPU profiling for the given duration
+    /// 在给定时长内执行 CPU profiling
     fn profile_for(&self, duration_secs: u64, _binary_path: &str) -> Result<()> {
         let guard = pprof::ProfilerGuard::new(self.frequency).unwrap();
         thread::sleep(time::Duration::from_secs(duration_secs));
@@ -60,14 +60,14 @@ impl Profiler for CpuProfiler<'static> {
         Ok(())
     }
 
-    /// Start profiling until it is stopped
+    /// 开始 profiling，直到被停止
     fn start_profiling(&mut self) -> Result<()> {
         let guard = pprof::ProfilerGuard::new(self.frequency).unwrap();
         self.set_guard(guard)?;
         Ok(())
     }
 
-    /// End profiling
+    /// 结束 profiling
     fn end_profiling(&mut self, _binary_path: &str) -> Result<()> {
         if let Some(guard) = self.guard.take() {
             if let Ok(report) = guard
@@ -83,12 +83,12 @@ impl Profiler for CpuProfiler<'static> {
         Ok(())
     }
 
-    /// Expose the results as TXT
+    /// 以 TXT 暴露结果
     fn expose_text_results(&self) -> Result<String> {
         unimplemented!();
     }
 
-    /// Expose the results as SVG
+    /// 以 SVG 暴露结果
     fn expose_svg_results(&self) -> Result<String> {
         convert_svg_to_string(self.svg_result_path.as_path())
     }

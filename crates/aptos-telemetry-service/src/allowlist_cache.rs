@@ -1,11 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Allowlist cache for custom contract authentication.
+//! custom contract 鉴权使用的 allowlist cache。
 //!
-//! Uses a background refresh pattern (like validator_cache) to keep allowlists fresh.
-//! A single background task periodically fetches allowlists for all configured contracts,
-//! eliminating thundering herd issues and ensuring low-latency cache lookups.
+//! 模块采用类似 validator_cache 的后台刷新模式：单个 Tokio 任务周期性为所有已配置
+//! contract 拉取链上 allowlist，前台鉴权只做本地读锁查询。刷新失败不会清空旧数据，
+//! 调用方需要通过 staleness metric 监控缓存是否过旧。
 
 use crate::{
     custom_contract_auth::{fetch_addresses_via_resource, fetch_addresses_via_view_function},
@@ -26,7 +26,7 @@ use std::{
 };
 use tokio::time;
 
-/// Allowlist data stored in the cache
+/// 缓存在内存中的单个 allowlist 快照。
 #[derive(Clone, Debug)]
 struct CachedAllowlist {
     addresses: HashSet<AccountAddress>,
@@ -48,7 +48,7 @@ struct CacheKey {
     chain_id: ChainId,
 }
 
-/// Simple cache for allowlist data. Updated by AllowlistCacheUpdater.
+/// AllowlistCacheUpdater 后台维护的本地 allowlist cache。
 #[derive(Clone, Default)]
 pub struct AllowlistCache {
     cache: Arc<RwLock<HashMap<CacheKey, CachedAllowlist>>>,
@@ -61,9 +61,10 @@ impl AllowlistCache {
         }
     }
 
-    /// Check if an address is in the cached allowlist.
-    /// Returns `Some(true)` if address is allowed, `Some(false)` if not allowed,
-    /// or `None` if no cache entry exists.
+    /// 查询 address 是否存在于缓存 allowlist 中。
+    ///
+    /// `Some(true)` 表示命中 allowlist，`Some(false)` 表示该 contract/chain 已有缓存但
+    /// address 不在其中，`None` 表示没有缓存条目，通常应由鉴权层按不可验证处理。
     pub fn check_address(
         &self,
         contract_name: &str,
@@ -95,7 +96,7 @@ impl AllowlistCache {
         }
     }
 
-    /// Update the cache with a new allowlist (called by AllowlistCacheUpdater)
+    /// 用新的 allowlist 快照覆盖缓存；只应由 AllowlistCacheUpdater 调用。
     pub fn update(&self, contract_name: &str, chain_id: &ChainId, addresses: Vec<AccountAddress>) {
         let key = CacheKey {
             contract_name: contract_name.to_string(),
@@ -109,7 +110,7 @@ impl AllowlistCache {
         let mut cache = self.cache.write();
         cache.insert(key, cached);
 
-        // Record update operation and update metrics
+        // 记录 cache update 操作并同步观测指标。
         ALLOWLIST_CACHE_OPERATIONS
             .with_label_values(&[
                 contract_name,
@@ -118,7 +119,7 @@ impl AllowlistCache {
             ])
             .inc();
 
-        // Update timestamp for this contract/chain (unix seconds for staleness alerting)
+        // 为该 contract/chain 记录 Unix 秒级更新时间，便于告警缓存陈旧。
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -127,14 +128,14 @@ impl AllowlistCache {
             .with_label_values(&[contract_name, &chain_id_str])
             .set(now_unix as i64);
 
-        // Update size metrics
+        // 更新 cache size 指标；这些指标只反映观测状态，不参与鉴权判定。
         ALLOWLIST_CACHE_SIZE
             .with_label_values(&[contract_name, &chain_id_str])
             .set(address_count as i64);
         ALLOWLIST_CACHE_ENTRIES.set(cache.len() as i64);
     }
 
-    /// Get cache statistics
+    /// 返回 cache 统计，仅用于测试或诊断。
     #[allow(dead_code)]
     pub fn stats(&self) -> CacheStats {
         let cache = self.cache.read();
@@ -144,15 +145,17 @@ impl AllowlistCache {
     }
 }
 
-/// Cache statistics
+/// cache 统计信息。
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct CacheStats {
     pub total_entries: usize,
 }
 
-/// Background updater for allowlist cache (similar to PeerSetCacheUpdater).
-/// Periodically fetches allowlists for all configured custom contracts.
+/// allowlist cache 的后台刷新器。
+///
+/// 每轮遍历所有 custom contract 配置，从链上 REST 或 view function 拉取 allowlist。
+/// 单个 contract 刷新失败只记录错误并保留旧缓存，不影响其他 contract。
 #[derive(Clone)]
 pub struct AllowlistCacheUpdater {
     cache: AllowlistCache,
@@ -173,12 +176,14 @@ impl AllowlistCacheUpdater {
         }
     }
 
-    /// Start the background update loop.
-    /// Spawns a tokio task that runs until the process exits.
+    /// 启动后台刷新循环。
+    ///
+    /// 该方法 spawn 一个 Tokio task，任务通常存活到进程退出；丢弃 updater 本身不会取消
+    /// 已经 spawn 的任务。
     pub fn run(self) {
         let mut interval = time::interval(self.update_interval);
         tokio::spawn(async move {
-            // Do initial update immediately
+            // 启动后立即刷新一次，减少首次 auth 请求遇到 cache miss 的窗口。
             self.update().await;
             loop {
                 interval.tick().await;
@@ -187,7 +192,7 @@ impl AllowlistCacheUpdater {
         });
     }
 
-    /// Update allowlists for all configured contracts
+    /// 为所有配置的 contract 刷新 allowlist。
     async fn update(&self) {
         for contract in self.contracts.iter() {
             match self.update_contract(contract).await {
@@ -201,12 +206,11 @@ impl AllowlistCacheUpdater {
                     );
                 },
                 Ok(None) => {
-                    // Contract has no on_chain_auth (open telemetry mode) - nothing to update
+                    // 该 contract 没有 on_chain_auth，属于 open telemetry 模式，无需刷新 allowlist。
                 },
                 Err(err) => {
-                    // Log error but don't clear cache - stale data is better than no data
-                    // The ALLOWLIST_CACHE_LAST_UPDATE_TIMESTAMP metric will show staleness
-                    // Operators should alert on: now() - last_update_timestamp > threshold
+                    // 刷新失败只记录错误，不清空旧 cache。旧数据比无数据更适合作为保守边界，
+                    // 运维侧应通过 ALLOWLIST_CACHE_LAST_UPDATE_TIMESTAMP 判断是否过旧。
                     ALLOWLIST_CACHE_UPDATE_FAILED_COUNT
                         .with_label_values(&[&contract.name, err.error_type()])
                         .inc();
@@ -219,13 +223,14 @@ impl AllowlistCacheUpdater {
         }
     }
 
-    /// Update allowlist for a single contract.
-    /// Returns Ok(None) if the contract has no on_chain_auth (open telemetry mode).
+    /// 刷新单个 contract 的 allowlist。
+    ///
+    /// contract 没有 on_chain_auth 时返回 `Ok(None)`，表示 open telemetry 模式无需链上读取。
     async fn update_contract(
         &self,
         contract: &CustomContractConfig,
     ) -> Result<Option<usize>, AllowlistUpdateError> {
-        // Skip contracts without on_chain_auth (open telemetry mode)
+        // open telemetry 模式跳过链上 allowlist 查询。
         let config = match &contract.on_chain_auth {
             Some(config) => config,
             None => {
@@ -238,22 +243,22 @@ impl AllowlistCacheUpdater {
         };
         let chain_id = ChainId::new(config.chain_id);
 
-        // Resolve the resource/function path (with env var substitution)
+        // 解析 resource/function path，并执行环境变量替换。
         let path = config
             .resolve_resource_path()
             .map_err(AllowlistUpdateError::ConfigError)?;
 
-        // Resolve view function arguments (with env var substitution)
+        // 解析 view function 参数，并执行环境变量替换。
         let view_args = config
             .resolve_view_function_args()
             .map_err(AllowlistUpdateError::ConfigError)?;
 
-        // Get REST URL
+        // REST URL 必须来自配置；缺失时本轮刷新失败但旧 cache 保留。
         let rest_url = config.rest_api_url.clone().ok_or_else(|| {
             AllowlistUpdateError::ConfigError("No REST URL configured".to_string())
         })?;
 
-        // Fetch address list based on method
+        // 根据配置方法选择 view function 或 resource 读取。
         let addresses = match config.method {
             OnChainAuthMethod::ViewFunction => fetch_addresses_via_view_function(
                 &rest_url,
@@ -276,7 +281,7 @@ impl AllowlistCacheUpdater {
     }
 }
 
-/// Errors that can occur during allowlist update
+/// allowlist 刷新阶段可能出现的错误。
 #[derive(Debug)]
 pub enum AllowlistUpdateError {
     ConfigError(String),
@@ -284,7 +289,7 @@ pub enum AllowlistUpdateError {
 }
 
 impl AllowlistUpdateError {
-    /// Get error type as string for metrics labels
+    /// 返回用于 metrics label 的错误类型字符串。
     pub fn error_type(&self) -> &'static str {
         match self {
             AllowlistUpdateError::ConfigError(_) => "config_error",
@@ -314,19 +319,19 @@ mod tests {
         let addr1 = AccountAddress::from_hex_literal("0x1").unwrap();
         let addr2 = AccountAddress::from_hex_literal("0x2").unwrap();
 
-        // Initially not cached
+        // 初始状态没有缓存。
         assert_eq!(cache.check_address(contract_name, &chain_id, &addr1), None);
 
-        // Update cache
+        // 写入缓存快照。
         cache.update(contract_name, &chain_id, vec![addr1]);
 
-        // Should be cached and found
+        // 写入后应命中并返回 true。
         assert_eq!(
             cache.check_address(contract_name, &chain_id, &addr1),
             Some(true)
         );
 
-        // Different address should not be found
+        // 同一缓存条目中不存在的 address 应返回 false。
         assert_eq!(
             cache.check_address(contract_name, &chain_id, &addr2),
             Some(false)
@@ -338,7 +343,7 @@ mod tests {
         let cache = AllowlistCache::new();
         let addr = AccountAddress::from_hex_literal("0x1").unwrap();
 
-        // Different contracts
+        // contract 维度隔离。
         cache.update("contract1", &ChainId::new(1), vec![addr]);
         cache.update("contract2", &ChainId::new(1), vec![]);
 
@@ -351,7 +356,7 @@ mod tests {
             Some(false)
         );
 
-        // Different chains
+        // chain 维度隔离。
         cache.update("contract1", &ChainId::new(2), vec![]);
 
         assert_eq!(

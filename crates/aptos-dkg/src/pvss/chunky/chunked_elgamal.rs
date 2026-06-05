@@ -20,32 +20,32 @@ use ark_serialize::{
 use ark_std::fmt::Debug;
 use std::ops::Sub;
 
-pub const DST: &[u8; 31] = b"APTOS_CHUNKED_ELGAMAL_SIGMA_DST"; // This is used for the sigma protocol Fiat-Shamir challenges
+pub const DST: &[u8; 31] = b"APTOS_CHUNKED_ELGAMAL_SIGMA_DST"; // sigma protocol Fiat-Shamir challenge 使用的 DST。
 
-/// Formally, given:
-/// - `G_1, H_1` ∈ G₁ (group generators)
-/// - `ek_i` ∈ G₁ (encryption keys)
-/// - `z_i,j` ∈ Scalar<E> (from plaintext scalars `z_i`, each chunked into a vector z_i,j)
-/// - `r_j` ∈ Scalar<E> (randomness for `j` in a vector of chunks z_i,j)
+/// 形式化地说，给定：
+/// - `G_1, H_1` ∈ G₁，即 group generators。
+/// - `ek_i` ∈ G₁，即每个 player 的 encryption key。
+/// - `z_i,j` ∈ Scalar<E>，来自 plaintext scalar `z_i` 的 chunk 向量。
+/// - `r_j` ∈ Scalar<E>，对应第 `j` 个 share/weight level 的 chunk randomness。
 ///
-/// The homomorphism maps input `[z_i,j]` and randomness `[r_j]` to
-/// the following codomain elements:
+/// homomorphism 将输入 `[z_i,j]` 和 randomness `[r_j]` 映射到下列 codomain elements：
 ///
 /// ```text
 /// C_i,j = G_1 * z_i,j + ek_i * r_j
 /// R_j  = H_1 * r_j
 /// ```
 ///
-/// The `C_i,j` represent "chunked" homomorphic encryptions of the plaintexts,
-/// and `R_j` carry the corresponding randomness contributions.
+/// `C_i,j` 表示 plaintext 的 chunked homomorphic encryption，`R_j` 携带对应 randomness
+/// contribution。该关系只绑定局部 ciphertext 数学等式；调用方仍需保证 player index、
+/// 权重展开、`eks`、`ell` 和 public parameters 一致。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(non_snake_case)]
 pub struct Homomorphism<'a, C: CurveGroup> {
-    pub pp: &'a PublicParameters<C>, // These are small so no harm in copying them here
-    pub eks: &'a [C::Affine],        // TODO: capitalize to EKs ?
+    pub pp: &'a PublicParameters<C>, // 参数较小，复制引用即可。
+    pub eks: &'a [C::Affine],        // TODO: 是否命名为 EKs。
 }
 
-// Need to manually implement `CanonicalSerialize` because `Homomorphism` has references instead of owned values
+// `Homomorphism` 持有引用而不是 owned values，因此需要手写 `CanonicalSerialize`。
 impl<'a, C: CurveGroup> CanonicalSerialize for Homomorphism<'a, C> {
     fn serialize_with_mode<W: Write>(
         &self,
@@ -71,22 +71,22 @@ impl<'a, C: CurveGroup> CanonicalSerialize for Homomorphism<'a, C> {
     }
 }
 
-/// This struct is used as `CodomainShape<T>`, but the same layout also applies to the `Witness` type.
+/// 作为 `CodomainShape<T>` 使用的结构；同样的 layout 也适用于 `Witness`。
 #[derive(CanonicalSerialize, CanonicalDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct CodomainShape<T: CanonicalSerialize + CanonicalDeserialize + Clone> {
-    pub chunks: Vec<Vec<Vec<T>>>, // Depending on T these can be chunked ciphertexts, or their MSM representations
-    pub randomness: Vec<Vec<T>>,  // Same story, depending on T
+    pub chunks: Vec<Vec<Vec<T>>>, // 根据 T 的不同，可以是 chunked ciphertexts 或对应 MSM 表示。
+    pub randomness: Vec<Vec<T>>,  // 同理，根据 T 表示 randomness component 或其 MSM 表示。
 }
 
-// Witness shape happens to be identical to CodomainShape, this is mostly coincidental
-// Setting `type Witness = CodomainShape<Scalar<E>>` would later require deriving SigmaProtocolWitness for CodomainShape<T>
-// (and would be overkill anyway), but this leads to issues as it expects `T` to be a Pairing, so we'll simply redefine it:
+// Witness shape 恰好与 CodomainShape 相同，这主要是实现巧合。
+// 若写成 `type Witness = CodomainShape<Scalar<E>>`，后续需要为 CodomainShape<T> 派生
+// SigmaProtocolWitness，且会引入 `T` 被当作 Pairing 的问题，因此这里单独定义。
 #[derive(
     SigmaProtocolWitness, CanonicalSerialize, CanonicalDeserialize, Clone, Debug, PartialEq, Eq,
 )]
 pub struct Witness<F: PrimeField> {
     pub plaintext_chunks: Vec<Vec<Vec<Scalar<F>>>>,
-    pub plaintext_randomness: Vec<Vec<Scalar<F>>>, // For at most max_weight, there needs to be a vector of randomness to encrypt a vector of chunks
+    pub plaintext_randomness: Vec<Vec<Scalar<F>>>, // 最多 max_weight 行，每行 randomness 用于加密一个 chunk 向量。
 }
 
 #[allow(non_snake_case)]
@@ -96,14 +96,14 @@ impl<C: CurveGroup> homomorphism::Trait for Homomorphism<'_, C> {
     type Domain = Witness<C::ScalarField>;
 
     fn apply(&self, input: &Self::Domain) -> Result<Self::Codomain> {
-        // Get the batch multiplication tables
+        // 取出 batch multiplication 预处理表。
         let G_table = &*self.pp.G_table;
         let H_table = &*self.pp.H_table;
 
-        // 1. Compute C_{i,j,k} = z_{i,j,k} * G + r_{j,k} * ek_i
-        //    where i is player, j is share index (which corresponds to weight level), k is chunk
+        // 1. 计算 C_{i,j,k} = z_{i,j,k} * G + r_{j,k} * ek_i。
+        //    其中 i 是 player，j 是 share index（对应 weight level），k 是 chunk。
 
-        // 1a. Batch multiply all z_{i,j,k} values with G
+        // 1a. 将所有 z_{i,j,k} 与 G 做 batch multiplication。
         let all_z_chunks: Vec<C::ScalarField> = input
             .plaintext_chunks
             .iter()
@@ -113,8 +113,9 @@ impl<C: CurveGroup> homomorphism::Trait for Homomorphism<'_, C> {
             .collect();
         let G_mults = arkworks::batch_mul(G_table, &all_z_chunks);
 
-        // 1b. For each player i and share j, compute r_{j,k} * ek_i for all chunks k // TODO: might be worthwhile to have tables for each ek_i as well
-        //     Share index j directly corresponds to the weight level index in plaintext_randomness
+        // 1b. 对每个 player i 和 share j，计算所有 chunks k 的 r_{j,k} * ek_i。
+        //     TODO: 可考虑为每个 ek_i 也建立预处理表。
+        //     share index j 直接对应 plaintext_randomness 中的 weight level index。
         let mut chunks_result = Vec::new();
         let mut G_idx = 0;
 
@@ -122,13 +123,13 @@ impl<C: CurveGroup> homomorphism::Trait for Homomorphism<'_, C> {
             let mut player_Cs = Vec::new();
             let ek: C = self.eks[player_idx].into();
             for (share_idx, share_chunks) in player_chunks.iter().enumerate() {
-                // share_idx corresponds to weight level index in plaintext_randomness
+                // share_idx 对应 plaintext_randomness 中的 weight level index。
                 let r_chunks = &input.plaintext_randomness[share_idx];
 
-                // Compute r_{j,k} * ek_i for each chunk k
-                // Since we have one base (ek_i) with multiple scalars, we compute each separately
+                // 为每个 chunk k 计算 r_{j,k} * ek_i。
+                // 这里一个 base (ek_i) 对应多个 scalars，因此逐项计算。
 
-                // Combine: C_{i,j,k} = z_{i,j,k} * G + r_{j,k} * ek_i
+                // 合并得到 C_{i,j,k} = z_{i,j,k} * G + r_{j,k} * ek_i。
                 let mut share_Cs = Vec::new();
                 for k in 0..share_chunks.len() {
                     let ek_mult = ek * r_chunks[k].0;
@@ -140,7 +141,7 @@ impl<C: CurveGroup> homomorphism::Trait for Homomorphism<'_, C> {
             chunks_result.push(player_Cs);
         }
 
-        // 2. Compute R_{j,k} = r_{j,k} * H for all weight levels j and chunks k
+        // 2. 为所有 weight levels j 和 chunks k 计算 R_{j,k} = r_{j,k} * H。
         let all_r_chunks: Vec<C::ScalarField> = input
             .plaintext_randomness
             .iter()
@@ -149,7 +150,7 @@ impl<C: CurveGroup> homomorphism::Trait for Homomorphism<'_, C> {
             .collect();
         let H_mults = arkworks::batch_mul(H_table, &all_r_chunks);
 
-        // 3. Gather R results into nested structure matching plaintext_randomness
+        // 3. 将 R 结果收集为与 plaintext_randomness 匹配的 nested structure。
         let mut randomness_result = Vec::new();
         let mut H_idx = 0;
         for r_row in &input.plaintext_randomness {
@@ -224,8 +225,8 @@ impl<T: CanonicalSerialize + CanonicalDeserialize + Clone> IntoIterator for Codo
     }
 }
 
-// Given a chunked scalar [z_j] and vector of randomness [r_j], returns a vector of MSM terms
-// of the vector C_j = z_j * G_1 + r_j * ek, so a vector with entries [(G_1, ek), (z_j, r_j)]_j
+// 给定 chunked scalar [z_j] 和 randomness vector [r_j]，返回 C_j = z_j * G_1 + r_j * ek
+// 的 MSM terms，因此每项形如 [(G_1, ek), (z_j, r_j)]_j。
 fn chunks_msm_terms<C: CurveGroup>(
     pp: &PublicParameters<C>,
     ek: C::Affine,
@@ -248,8 +249,8 @@ fn chunks_msm_terms<C: CurveGroup>(
         .collect())
 }
 
-// Given a vector of chunked scalar [[z_j]] and vector of randomness [[r_j]], returns a vector of
-// vector of MSM terms. This is used for the weighted PVSS, where each player gets a vector of chunks
+// 给定 chunked scalar 向量 [[z_j]] 和 randomness 向量 [[r_j]]，返回二维 MSM terms。
+// weighted PVSS 中每个 player 会获得多个 chunk 向量，因此使用该形状。
 pub fn chunks_vec_msm_terms<C: CurveGroup>(
     pp: &PublicParameters<C>,
     ek: C::Affine,
@@ -291,15 +292,15 @@ impl<'a, C: CurveGroup> fixed_base_msms::Trait for Homomorphism<'a, C> {
             input.plaintext_chunks.len(),
             self.eks.len()
         );
-        // C_{i,j} = z_{i,j} * G_1 + r_j * ek[i]
-        // For each player i, z_i has length = that player's weight; use only the first z_i.len()
-        // rows of plaintext_randomness (row j is used for that player's j-th share in apply()).
+        // C_{i,j} = z_{i,j} * G_1 + r_j * ek[i]。
+        // 对每个 player i，z_i 的长度等于该 player 权重；只使用 plaintext_randomness 的前
+        // z_i.len() 行，其中第 j 行对应该 player 的第 j 个 share。
         let Cs = input
             .plaintext_chunks
             .iter()
             .enumerate()
             .map(|(i, z_i)| {
-                // here `i` is the player's id; bounds check above ensures self.eks[i] is valid
+                // 这里 `i` 是 player id；上方边界检查保证 self.eks[i] 有效。
                 ensure!(
                     input.plaintext_randomness.len() >= z_i.len(),
                     "plaintext_randomness has {} rows but need {} for player {}",
@@ -312,7 +313,7 @@ impl<'a, C: CurveGroup> fixed_base_msms::Trait for Homomorphism<'a, C> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        // R_j = r_j * H_1
+        // R_j = r_j * H_1。
         let Rs = input
             .plaintext_randomness
             .iter()
@@ -360,7 +361,7 @@ pub fn correlated_randomness<F, R>(
     target_sum: &F,
 ) -> Vec<F>
 where
-    F: PrimeField, // need `PrimeField` here because of `sample_field_element()`
+    F: PrimeField, // 这里需要 `PrimeField`，因为会调用 `sample_field_element()`。
     R: rand_core::RngCore + rand_core::CryptoRng,
 {
     let mut r_vals = vec![F::zero(); num_chunks];
@@ -382,18 +383,19 @@ pub fn num_chunks_per_scalar<F: PrimeField>(ell: usize) -> usize {
     (F::MODULUS_BIT_SIZE as usize).div_ceil(ell)
 }
 
-/// Decrypt a vector of chunked ciphertexts using the corresponding committed randomness and decryption keys
+/// 使用对应 committed randomness 和 decryption key 解密一组 chunked ciphertexts。
 ///
-/// # Arguments
-/// - `Cs_rows`: slice of vectors, each inner vector contains chunks for one scalar.
-/// - `Rs_rows`: slice of vectors, same shape as `Cs_rows`, contains corresponding committed randomness/keys.
-/// - `dk`: decryption key for the player.
-/// - `pp`: public parameters (provides group generator).
-/// - `table`: precomputed BSGS table for discrete log.
-/// - `ell`: exponent used to split/reconstruct chunks.
+/// # 参数
+/// - `Cs_rows`: vector slice，每个 inner vector 包含一个 scalar 的 chunks。
+/// - `Rs_rows`: 与 `Cs_rows` 同形状的 vector slice，包含对应 committed randomness。
+/// - `dk`: 当前 player 的 decryption key。
+/// - `pp`: public parameters，提供 group generator。
+/// - `table`: 预计算 BSGS table，用于恢复每个 chunk 的离散对数。
+/// - `ell`: 拆分和重构 chunks 使用的 bit 宽。
 ///
-/// # Returns
-/// - Vec of decrypted scalars.
+/// # 返回
+/// 解密得到的 scalars。若 dlog table/range 与 ciphertext 不匹配会 panic；调用方必须保证
+/// table range 覆盖聚合后的最大 chunk 值。
 #[allow(non_snake_case)]
 pub fn decrypt_chunked_scalars<C: CurveGroup>(
     Cs_rows: &[Vec<C::Affine>],
@@ -407,21 +409,21 @@ pub fn decrypt_chunked_scalars<C: CurveGroup>(
     let mut decrypted_scalars = Vec::with_capacity(Cs_rows.len());
 
     for (row, Rs_row) in Cs_rows.iter().zip(Rs_rows.iter()) {
-        // Compute C - d_k * R for each chunk
+        // 对每个 chunk 计算 C - d_k * R。
         let exp_chunks: Vec<C> = row
             .iter()
             .zip(Rs_row.iter())
             .map(|(C_ij, &R_j)| C_ij.sub(R_j * *dk))
             .collect();
 
-        // Recover plaintext chunks
+        // 通过 BSGS 恢复 plaintext chunks。
         let chunk_values: Vec<_> = bsgs::dlog_vec(table, &exp_chunks, table_dlog_range_bound)
             .expect("dlog_vec failed")
             .into_iter()
             .map(|x| C::ScalarField::from(x))
             .collect();
 
-        // Convert chunks back to scalar
+        // 将 chunks 转回 scalar。
         let recovered = chunks::le_chunks_to_scalar(ell, &chunk_values);
 
         decrypted_scalars.push(recovered);
@@ -449,7 +451,7 @@ mod tests {
 
         let coefs = correlated_randomness(&mut rng, radix, num_chunks, &target_sum);
 
-        // Compute actual sum: Σ coef[i] * radix^i
+        // 计算实际和：Σ coef[i] * radix^i。
         let actual_sum: F = (0..num_chunks)
             .map(|i| coefs[i] * F::from(radix.pow(i as u32)))
             .sum();
@@ -469,24 +471,24 @@ mod tests {
     ) -> (Vec<F>, Witness<F>, usize, usize) {
         let mut rng = thread_rng();
 
-        // 1. Generate random values
+        // 1. 生成随机值。
         let zs = sample_field_elements(sc.get_total_weight(), &mut rng);
 
-        // 2. Compute number of chunks
+        // 2. 计算 chunk 数量。
         let number_of_chunks = num_chunks_per_scalar::<F>(ell);
 
-        // 3. Generate correlated randomness
+        // 3. 生成 correlated randomness。
         let rs: Vec<Vec<F>> = (0..sc.get_max_weight())
             .map(|_| correlated_randomness(&mut rng, 1 << ell, number_of_chunks, &F::ZERO))
             .collect();
 
-        // 4. Convert values into little-endian chunks
+        // 4. 将 values 转成 little-endian chunks。
         let chunked_values: Vec<Vec<F>> = zs
             .iter()
             .map(|z| chunks::scalar_to_le_chunks(ell, z))
             .collect();
 
-        // 5. Build witness
+        // 5. 构造 witness。
         let witness = Witness {
             plaintext_chunks: sc.group_by_player(&Scalar::vecvec_from_inner(chunked_values)),
             plaintext_randomness: Scalar::vecvec_from_inner(rs),
@@ -497,14 +499,14 @@ mod tests {
 
     #[allow(non_snake_case)]
     fn test_decrypt_roundtrip<C: CurveGroup>() {
-        // 2-out-of-3, weights 2 1
+        // 2-out-of-3，权重为 2 和 1。
         let sc =
             WeightedConfig::<ShamirThresholdConfig<C::ScalarField>>::new(2, vec![2, 1]).unwrap();
 
         let (zs, witness, radix_exponent, _num_chunks) =
             prepare_chunked_witness::<C::ScalarField>(sc, 16);
 
-        // 6. Initialize the homomorphism
+        // 6. 初始化 homomorphism。
         let pp: PublicParameters<C> = PublicParameters::new(3);
         let dks: Vec<C::ScalarField> = sample_field_elements(2, &mut thread_rng());
 
@@ -513,20 +515,20 @@ mod tests {
             eks: &C::normalize_batch(&[pp.H * dks[0], pp.H * dks[1]]), // 2 players
         };
 
-        // 7. Apply homomorphism to obtain chunked ciphertexts
+        // 7. 应用 homomorphism，得到 chunked ciphertexts。
         let CodomainShape::<C> {
             chunks: Cs,
             randomness: Rs,
         } = hom.apply(&witness).expect("apply");
 
-        // 8. Build a baby-step giant-step table for computing discrete logs
+        // 8. 构造 baby-step giant-step table，用于计算离散对数。
         let table = dlog::table::BabyStepTable::new(pp.G, 1 << (radix_exponent / 2));
 
-        // 9. Perform decryption of each ciphertext and reconstruct plaintexts
-        // TODO: call some built-in function for this instead
+        // 9. 解密每个 ciphertext 并重构 plaintext。
+        // TODO: 应改为调用内置 helper。
         let mut decrypted_scalars = Vec::new();
         for player_id in 0..Cs.len() {
-            // Convert projective Cs[player_id] to affine
+            // 将 projective Cs[player_id] 转成 affine。
             let Cs_player_affine: Vec<Vec<C::Affine>> = Cs[player_id]
                 .iter()
                 .map(|row| {
@@ -535,7 +537,7 @@ mod tests {
                 })
                 .collect();
 
-            // Convert projective Rs to affine
+            // 将 projective Rs 转成 affine。
             let Rs_affine: Vec<Vec<C::Affine>> = Rs
                 .iter()
                 .map(|row| {
@@ -550,14 +552,14 @@ mod tests {
                 &dks[player_id],
                 &pp,
                 &table,
-                1 << radix_exponent, // we're not aggregating anything in this test. TODO: aggregating-and-decrypting should be tested somewhere in this crate, though currently it's happening in some fptx_smoke test I think
+                1 << radix_exponent, // 本测试没有聚合。TODO: crate 内应覆盖聚合后解密，目前似乎只在 fptx_smoke 测试中覆盖。
                 radix_exponent,
             );
 
             decrypted_scalars.extend(decrypted_for_player);
         }
 
-        // 10. Compare decrypted scalars to original plaintexts
+        // 10. 比较解密 scalars 与原始 plaintexts。
         for (i, (orig, recovered)) in zs.iter().zip(decrypted_scalars.iter()).enumerate() {
             assert_eq!(
                 orig, recovered,

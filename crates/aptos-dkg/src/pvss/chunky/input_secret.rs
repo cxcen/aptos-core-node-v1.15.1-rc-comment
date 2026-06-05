@@ -11,7 +11,8 @@ use std::ops::AddAssign;
 
 #[derive(SilentDebug, SilentDisplay, PartialEq, Add)]
 pub struct InputSecret<F: ark_ff::Field> {
-    /// The actual secret being dealt; a scalar $a \in F$.
+    /// 正在被 dealing 的实际 secret，即 scalar $a \in F$。
+    /// 上层协议通常只使用由它派生的 dealt key 或 VUF/VRF 输出，不应在线上泄露该值。
     a: F,
 }
 

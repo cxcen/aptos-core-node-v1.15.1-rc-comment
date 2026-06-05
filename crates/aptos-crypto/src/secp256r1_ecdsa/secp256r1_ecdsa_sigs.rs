@@ -1,7 +1,7 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! This file implements traits for ECDSA signatures over Secp256r1.
+//! 本文件为 Secp256r1 上的 ECDSA signatures 实现相关 trait。
 
 use super::SIGNATURE_LENGTH;
 use crate::{
@@ -17,24 +17,24 @@ use serde::Serialize;
 use signature::Verifier;
 use std::{cmp::Ordering, fmt};
 
-/// A secp256r1 ECDSA signature.
-/// NOTE: The max size on this struct is enforced in its `TryFrom<u8>` trait implementation.
+/// secp256r1 ECDSA signature。
+/// NOTE: 该结构的最大大小由其 `TryFrom<u8>` trait 实现强制执行。
 #[derive(DeserializeKey, Clone, SerializeKey)]
 #[key_name("Secp256r1EcdsaSignature")]
 pub struct Signature(pub(crate) p256::ecdsa::Signature);
 
 impl Signature {
-    /// The length of the Signature
+    /// Signature 的长度。
     pub const LENGTH: usize = SIGNATURE_LENGTH;
 
-    /// Serialize an Signature. Uses the SEC1 serialization format.
+    /// 序列化 Signature。使用 SEC1 serialization format。
     pub fn to_bytes(&self) -> [u8; SIGNATURE_LENGTH] {
-        // The RustCrypto P256 `to_bytes` call here should never return a byte array of the wrong length
+        // RustCrypto P256 的 `to_bytes` 调用不应返回错误长度的 byte array。
         self.0.to_bytes().into()
     }
 
-    /// Deserialize an P256Signature, without checking for malleability
-    /// Uses the SEC1 serialization format.
+    /// 反序列化 P256Signature，不检查 malleability。
+    /// 使用 SEC1 serialization format。
     pub fn from_bytes_unchecked(
         bytes: &[u8],
     ) -> std::result::Result<Signature, CryptoMaterialError> {
@@ -44,23 +44,21 @@ impl Signature {
         }
     }
 
-    /// return an all-zero signature (for test only)
+    /// 返回全零 signature（仅用于测试）。
     #[cfg(any(test, feature = "fuzzing"))]
     pub fn dummy_signature() -> Self {
         Self::from_bytes_unchecked(&[0u8; Self::LENGTH]).unwrap()
     }
 
-    /// Check for correct size and third-party based signature malleability issues.
-    /// This method is required to ensure that given a valid signature for some message under some
-    /// key, an attacker cannot produce another valid signature for the same message and key.
+    /// 检查大小是否正确，并检查第三方造成的 signature malleability 问题。
+    /// 该方法用于确保：给定某个 key 下某条消息的有效 signature，攻击者不能为同一消息和 key
+    /// 产生另一个同样有效的 signature。
     ///
-    /// We use the technique described in
-    /// [BIP146](https://github.com/bitcoin/bips/blob/master/bip-0146.mediawiki) to prevent
-    /// malleability of ECDSA signatures. Signatures comprise elements {R, S}, and S can be
-    /// enforced to be of canonical form by ensuring it is less than the order of the Secp256r1 curve
-    /// divided by 2. If this is not done, a value S > n/2 can be replaced by S' = n - S to form another distinct valid
-    /// signature, where n is the curve order. This check is not performed by the RustCrypto P256 library
-    /// we use
+    /// 我们使用 [BIP146](https://github.com/bitcoin/bips/blob/master/bip-0146.mediawiki)
+    /// 描述的技术防止 ECDSA signatures 的 malleability。signature 由元素 {R, S} 组成，
+    /// 通过确保 S 小于 Secp256r1 curve 阶的一半，可强制 S 为 canonical form。
+    /// 如果不这样做，S > n/2 的值可替换为 S' = n - S，从而形成另一个不同但有效的
+    /// signature，其中 n 是 curve order。我们使用的 RustCrypto P256 库不执行该检查。
     pub fn check_s_malleability(bytes: &[u8]) -> std::result::Result<(), CryptoMaterialError> {
         if bytes.len() != SIGNATURE_LENGTH {
             return Err(CryptoMaterialError::WrongLengthError);
@@ -71,7 +69,7 @@ impl Signature {
         Ok(())
     }
 
-    /// Check if S < ORDER_HALF to capture invalid signatures.
+    /// 检查 S < ORDER_HALF，以捕获无效 signatures。
     fn check_s_lt_order_half(s: &[u8]) -> bool {
         for i in 0..32 {
             match s[i].cmp(&ORDER_HALF[i]) {
@@ -80,13 +78,13 @@ impl Signature {
                 _ => {},
             }
         }
-        // At this stage S == ORDER_HALF which implies a non canonical S.
+        // 到达这里时 S == ORDER_HALF，意味着 S 不是 canonical。
         false
     }
 
-    /// If the signature {R,S} does not have S < n/2 where n is the Ristretto255 order, return
-    /// {R,n-S} as the canonical encoding of this signature to prevent malleability attacks. See
-    /// `check_s_malleability` for more detail
+    /// 如果 signature {R,S} 不满足 S < n/2（n 为 curve order），则返回 {R,n-S}
+    /// 作为该 signature 的 canonical encoding，以防止 malleability attacks。
+    /// 更多细节见 `check_s_malleability`。
     pub fn make_canonical(&self) -> Signature {
         if Signature::check_s_malleability(&self.to_bytes()[..]).is_ok() {
             return self.clone();
@@ -99,8 +97,8 @@ impl Signature {
         Signature(new_sig)
     }
 
-    /// If signature bytes are serialized correctly, this function will return a canonical signature
-    /// that passes malleability checks.
+    /// 如果 signature bytes 序列化正确，此函数会返回可通过 malleability checks 的
+    /// canonical signature。
     #[cfg(feature = "testing")]
     pub fn make_canonical_from_bytes_unchecked(
         bytes: &[u8],
@@ -118,18 +116,18 @@ impl SignatureTrait for Signature {
     type SigningKeyMaterial = PrivateKey;
     type VerifyingKeyMaterial = PublicKey;
 
-    /// Verifies that the provided signature is valid for the provided message, going beyond the
-    /// [NIST SP 800-186](https://csrc.nist.gov/publications/detail/sp/800-186/final) specification, to prevent scalar malleability as done in [BIP146](https://github.com/bitcoin/bips/blob/master/bip-0146.mediawiki).
+    /// 验证给定 signature 对给定 message 有效，并在
+    /// [NIST SP 800-186](https://csrc.nist.gov/publications/detail/sp/800-186/final)
+    /// 规范之外，按照 [BIP146](https://github.com/bitcoin/bips/blob/master/bip-0146.mediawiki)
+    /// 方式防止 scalar malleability。
     fn verify<T: CryptoHash + Serialize>(&self, message: &T, public_key: &PublicKey) -> Result<()> {
         Self::verify_arbitrary_msg(self, &signing_message(message)?, public_key)
     }
 
-    /// Checks that `self` is valid for an arbitrary &[u8] `message` using `public_key`.
-    /// Outside of this crate, this particular function should only be used for native signature
-    /// verification in Move.
+    /// 使用 `public_key` 检查 `self` 对任意 &[u8] `message` 是否有效。
+    /// 在本 crate 外部，该函数只应用于 Move 中的 native signature verification。
     ///
-    /// Checks for and rejects non-canonical signatures (r,s) where s > (n/2), where n is the group
-    /// order
+    /// 检查并拒绝 non-canonical signatures (r,s)，其中 s > (n/2)，n 为 group order。
     fn verify_arbitrary_msg(&self, message: &[u8], public_key: &PublicKey) -> Result<()> {
         Signature::check_s_malleability(&self.to_bytes())?;
 
@@ -175,7 +173,7 @@ impl TryFrom<&[u8]> for Signature {
     }
 }
 
-// Those are required by the implementation of hash above
+// 上面的 hash 实现需要这些实现。
 impl PartialEq for Signature {
     fn eq(&self, other: &Signature) -> bool {
         self.to_bytes()[..] == other.to_bytes()[..]

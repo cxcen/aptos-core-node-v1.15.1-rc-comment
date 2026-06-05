@@ -44,6 +44,7 @@ fn validate_custom_event_body(
     claims: &Claims,
     body: &TelemetryDump,
 ) -> anyhow::Result<(), Rejection> {
+    // custom event 的 user_id 必须等于 JWT claims 中的 peer_id，防止替其他 peer 写入事件。
     let body_peer_id = PeerId::from_str(&body.user_id).map_err(|_| {
         reject::custom(ServiceError::bad_request(
             CustomEventIngestError::InvalidEvent(body.user_id.clone(), claims.peer_id).into(),
@@ -72,7 +73,7 @@ pub(crate) async fn handle_custom_event(
 ) -> anyhow::Result<impl Reply, Rejection> {
     validate_custom_event_body(&claims, &body)?;
 
-    // Apply rate limiting for unknown/untrusted nodes (use logs rate limiter since events are similar)
+    // unknown/untrusted 节点的 custom events 使用 logs 限流器，因为事件写入与日志同属非指标流量。
     let is_unknown = matches!(
         claims.node_type,
         NodeType::Unknown | NodeType::UnknownValidator | NodeType::UnknownFullNode
@@ -103,7 +104,7 @@ pub(crate) async fn handle_custom_event(
 
     let event_identity = EventIdentity::from(claims);
 
-    // Process all events in the batch (not just the first one)
+    // 处理批次内所有 events，而不是只写入第一条。
     for telemetry_event in &mut body.events {
         telemetry_event
             .params
@@ -146,6 +147,7 @@ pub(crate) async fn handle_custom_event(
         .insert_all(insert_request)
         .await
         .map_err(|e| {
+            // 请求层错误表示该批事件未成功提交给 BigQuery。
             BIG_QUERY_BACKEND_REQUEST_DURATION
                 .with_label_values(&["request_error"])
                 .observe(start_timer.elapsed().as_millis() as f64);
@@ -154,6 +156,7 @@ pub(crate) async fn handle_custom_event(
         })
         .and_then(|result| {
             if let Some(err) = result.insert_errors {
+                // BigQuery 接收请求但返回 insert_errors 时，该批事件视为写入失败。
                 BIG_QUERY_BACKEND_REQUEST_DURATION
                     .with_label_values(&["insert_error"])
                     .observe(start_timer.elapsed().as_secs_f64());

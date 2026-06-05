@@ -5,7 +5,7 @@ use std::hash::Hash;
 
 pub mod caches;
 
-/// A struct that holds a single cache entry, containing its key, value, and size in bytes.
+/// 单个 cache entry，包含 key、value 以及按字节估算的大小。
 #[derive(Clone, Debug)]
 pub struct SizedCacheEntry<K, V> {
     pub key: K,
@@ -13,38 +13,38 @@ pub struct SizedCacheEntry<K, V> {
     pub size_in_bytes: usize,
 }
 
-/// A trait for a fixed capacity cache where size is tracked and values are keyed by [`usize`].
+/// 固定容量 cache 的 trait，并跟踪 entry 大小。
+///
+/// cache 只是性能辅助层；命中、淘汰或覆盖都不应改变调用方对上层数据正确性的判断。
 pub trait SizedCache<K, V>: Send + Sync {
-    /// Get the value for a given [`usize`] key.
-    /// Return [`None`] if the key is not in the cache.
+    /// 获取指定 key 的 entry；未命中时返回 [`None`]。
     fn get(&self, key: &K) -> Option<SizedCacheEntry<K, V>>;
 
-    /// Inserts a given [`usize`] key-value pair and its size into the cache.
-    /// Returns the index of the inserted entry.
+    /// 插入给定 key-value 及其大小，并返回实际写入的 cache index。
     fn insert_with_size(&self, key: K, value: V, size_in_bytes: usize) -> usize;
 
-    /// Evicts the value for a given [`usize`] key from the cache.
+    /// 淘汰指定 key 对应槽位中的 value。
     fn evict(&self, key: &K) -> Option<SizedCacheEntry<K, V>>;
 
-    /// Returns the total size of the cache.
+    /// 返回当前 cache 中 entry 的总大小。
     fn total_size(&self) -> usize;
 
-    /// Returns the maximum number of items the cache can hold at once.
+    /// 返回 cache 一次最多可容纳的 item 数。
     fn capacity(&self) -> usize;
 }
 
-/// A helper trait for a cache that can be used to store key-value pairs.
+/// 存储 key-value pair 的 cache helper trait。
 pub trait Cache<K, V>: Send + Sync
 where
     K: Eq + Hash + Clone + Send + Sync,
     V: Clone + Send + Sync,
 {
-    /// Get the value for a given key. Return [`None`] if the key is not in the cache.
+    /// 获取指定 key 的 value；未命中时返回 [`None`]。
     fn get(&self, key: &K) -> Option<V>;
 
-    /// Inserts a given key-value pair in cache. Panics if the insert fails.
+    /// 插入给定 key-value pair；如果底层插入失败则 panic。
     fn insert(&self, key: K, value: V);
 
-    /// Returns the total size of the cache.
+    /// 返回当前 cache 的总大小。
     fn total_size(&self) -> usize;
 }

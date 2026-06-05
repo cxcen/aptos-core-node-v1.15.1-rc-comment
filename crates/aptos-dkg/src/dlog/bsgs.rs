@@ -1,21 +1,22 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Baby-step giant-step (BSGS) discrete log over a range.
+//! 有界区间上的 baby-step giant-step (BSGS) 离散对数。
 //!
-//! We recover x such that H = x*G, with 0 <= x < range_limit. The baby-step table holds
-//! compressed points j*G for j in [0, m). The giant-step loop computes H - i*m*G for i in [0, n),
-//! normalises, and looks up in the baby table; a match gives x = i*m + j.
-//! Here n = ceil(range_limit / m). (The literature sometimes recommends m ≈ sqrt(range_limit), but this
-//! is for one-off calculations; we use a fixed table size.)
+//! 本模块恢复满足 `H = x*G` 且 `0 <= x < range_limit` 的 `x`。baby-step 表保存
+//! `j*G` 的压缩点，`j in [0, m)`；giant-step 循环计算 `H - i*m*G`，
+//! `i in [0, n)`，归一化后查表，命中时得到 `x = i*m + j`。这里
+//! `n = ceil(range_limit / m)`。文献中常见的 `m ≈ sqrt(range_limit)` 适合一次性计算；
+//! 本实现复用固定表大小，调用方需要确认该表覆盖自己的 range proof/chunk 解密上界。
 
 use super::table::BabyStepTable;
 use ark_ec::CurveGroup;
 
-/// Default batch size for the batched rolling algorithm.
+/// batched rolling 算法默认批大小。
 pub const DEFAULT_BSGS_SERIALIZATION_BATCH_SIZE: usize = 512;
 
-/// Basic BSGS: one giant-step at a time. Recovers x with H = x*G, 0 <= x < range_limit.
+/// 基础 BSGS，每次执行一个 giant-step。
+/// 若找到 `H = x*G` 且 `0 <= x < range_limit` 的 `x` 则返回 `Some(x)`，否则返回 `None`。
 #[allow(non_snake_case)]
 pub fn dlog<C: CurveGroup>(tbl: &BabyStepTable<C::Affine>, H: C, range_limit: u64) -> Option<u64> {
     let n = range_limit.div_ceil(tbl.table_size as u64);
@@ -30,13 +31,15 @@ pub fn dlog<C: CurveGroup>(tbl: &BabyStepTable<C::Affine>, H: C, range_limit: u6
     None
 }
 
-/// Discrete logs for multiple targets by calling `dlog` on each entry.
+/// 对多个 target 求离散对数。
+/// 当前委托给跨 target 的 batched rolling 实现；任意 target 未命中时整体返回 `None`。
 #[allow(non_snake_case)]
 pub fn dlog_vec<C: CurveGroup>(
     tbl: &BabyStepTable<C::Affine>,
     H_vec: &[C],
     range_limit: u64,
 ) -> Option<Vec<u64>> {
+    // 朴素实现会逐个调用 `dlog`；保留这段作为对照，实际路径使用批量归一化版本。
     // let mut result = Vec::with_capacity(H_vec.len());
     // for H in H_vec {
     //     result.push(dlog(tbl, *H, range_limit)?);
@@ -50,8 +53,8 @@ pub fn dlog_vec<C: CurveGroup>(
     )
 }
 
-/// Batched rolling BSGS for a single target (no cross-target batching).
-/// Uses batch normalisation over giant-step chunks of size up to `batch_size`.
+/// 单 target 的 batched rolling BSGS，不跨 target 合批。
+/// 每个 giant-step chunk 最多包含 `batch_size` 个点，并用 batch normalization 降低归一化成本。
 #[allow(non_snake_case)]
 fn dlog_batched_rolling_single<C: CurveGroup>(
     tbl: &BabyStepTable<C::Affine>,
@@ -83,8 +86,8 @@ fn dlog_batched_rolling_single<C: CurveGroup>(
     None
 }
 
-/// Batches only per target: for each H in H_vec runs the batched rolling algorithm for that
-/// target only (no cross-target batching).
+/// 只在每个 target 内部合批。
+/// 对 `H_vec` 中每个 `H` 分别运行 batched rolling 算法，不跨 target 合并 batch。
 #[allow(non_snake_case)]
 pub fn dlog_vec_batched<C: CurveGroup>(
     tbl: &BabyStepTable<C::Affine>,
@@ -104,11 +107,11 @@ pub fn dlog_vec_batched<C: CurveGroup>(
     Some(result)
 }
 
-/// Rolling BSGS with batching across all targets and configurable batch size.
-/// For each chunk of giant steps, builds one batch containing points for all (unsolved) targets,
-/// then one batch normalise and lookup. For k = 0, b, 2b, …: B has γ per target and step, γ -= m*G;
-/// if B[j] is in the baby table for some target, return (k+j)*m + baby_j. Contrast with
-/// `dlog_vec_batched`, which runs this per target only (no cross-target batching).
+/// 跨所有 target 合批的 rolling BSGS，批大小可配置。
+/// 对每个 giant-step chunk，先为所有尚未求解的 target 构建一个 batch，再统一归一化并查表。
+/// 当 `k = 0, b, 2b, ...` 时，batch 中包含每个 target 的 `gamma` 及后续 step，
+/// 每步执行 `gamma -= m*G`；若某个点命中 baby table，则返回 `(k+j)*m + baby_j`。
+/// 与 `dlog_vec_batched` 相比，该函数会跨 target 合并归一化开销。
 #[allow(non_snake_case)]
 pub fn dlog_vec_batched_rolling_with_batch_size<C: CurveGroup>(
     tbl: &BabyStepTable<C::Affine>,
@@ -126,7 +129,7 @@ pub fn dlog_vec_batched_rolling_with_batch_size<C: CurveGroup>(
     let mut result: Vec<Option<u64>> = vec![None; number_of_dlogs];
     let mut unsolved: Vec<usize> = (0..number_of_dlogs).collect();
     let mut gamma_vec: Vec<C> = H_vec.to_vec();
-    // Pre-allocate once so we never reallocate in the hot loop.
+    // 预分配一次，避免热循环中重新分配。
     let mut batch = Vec::<C>::with_capacity(number_of_dlogs * batch_size);
 
     for chunk_start in (0..n).step_by(batch_size) {
@@ -174,7 +177,7 @@ mod tests {
     use ark_bn254::{G1Affine, G1Projective};
     use ark_ec::{AffineRepr, PrimeGroup};
 
-    /// Exhaustive check: recover dlog for every x in [0, range_limit) with a small table.
+    /// 穷举检查：用小表恢复 `[0, range_limit)` 内每个 `x` 的 dlog。
     #[allow(non_snake_case)]
     #[test]
     fn test_bsgs_bn254_exhaustive() {
@@ -183,7 +186,7 @@ mod tests {
 
         let baby_table = dlog::table::BabyStepTable::new(G, 1 << 4);
 
-        // Test **all** values of x from 0 to `range_limit - 1`
+        // 测试从 0 到 `range_limit - 1` 的所有 `x`。
         for x in 0..range_limit {
             let H = G * ark_bn254::Fr::from(x);
 
@@ -194,7 +197,7 @@ mod tests {
         }
     }
 
-    /// dlog_vec and dlog_vec_batched must agree.
+    /// `dlog_vec` 与 `dlog_vec_batched` 必须一致。
     #[allow(non_snake_case)]
     #[test]
     fn test_dlog_vec_batched_matches_dlog_vec() {
@@ -224,7 +227,7 @@ mod tests {
         }
     }
 
-    /// dlog_vec_batched_rolling_with_batch_size must match dlog_vec for various batch sizes.
+    /// `dlog_vec_batched_rolling_with_batch_size` 在不同 batch size 下必须与 `dlog_vec` 一致。
     #[allow(non_snake_case)]
     #[test]
     fn test_dlog_vec_batched_rolling_with_batch_size_matches() {

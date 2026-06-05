@@ -14,10 +14,11 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use serde::{Deserialize, Serialize};
 use std::ops::Mul;
 
-/// The *encryption (public)* key used to encrypt shares of the dealt secret for each PVSS player.
+/// 用于为每个 PVSS player 加密 dealt secret share 的 *encryption public key*。
+/// 它必须与该 player 的 `DecryptPrivKey` 和 transcript 中的 player index 对应。
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct EncryptPubKey<E: Pairing> {
-    /// A group element $H^{dk^{-1}} \in G_1$.
+    /// group element $H^{dk^{-1}} \in G_1$。
     #[serde(serialize_with = "ark_se", deserialize_with = "ark_de")]
     pub(crate) ek: E::G1Affine,
 }
@@ -46,17 +47,17 @@ impl<E: Pairing> TryFrom<&[u8]> for EncryptPubKey<E> {
 impl From<&aptos_crypto::bls12381::PublicKey> for EncryptPubKey<ark_bls12_381::Bls12_381> {
     fn from(value: &aptos_crypto::bls12381::PublicKey) -> Self {
         Self {
-            // I believe this unwrap is safe, because value should always serialize to a valid
-            // bls12-381 curve point.
+            // `aptos_crypto::bls12381::PublicKey` 应始终序列化为有效的 bls12-381 曲线点。
             ek: <ark_bls12_381::Bls12_381 as ark_ec::pairing::Pairing>::G1Affine::deserialize_compressed(&value.to_bytes()[..]).unwrap()
         }
     }
 }
 
-/// The *decryption (secret) key* used by each PVSS player to decrypt their share of the dealt secret.
+/// 每个 PVSS player 用来解密自己 dealt secret share 的 *decryption secret key*。
+/// secret key 不应被跨 player 或跨 session 复用，除非上层协议明确证明该复用安全。
 #[derive(SilentDisplay, SilentDebug)]
 pub struct DecryptPrivKey<E: Pairing> {
-    /// A scalar $dk \in F$.
+    /// scalar $dk \in F$。
     pub(crate) dk: E::ScalarField,
 }
 
@@ -74,7 +75,8 @@ impl<E: Pairing> Uniform for DecryptPrivKey<E> {
 impl<E: Pairing> traits::Convert<EncryptPubKey<E>, chunked_elgamal_pp::PublicParameters<E::G1>>
     for DecryptPrivKey<E>
 {
-    /// Given a decryption key $dk$, computes its associated encryption key $H^{dk}$
+    /// 根据 decryption key $dk$ 计算关联 encryption key $H^{dk}$。
+    /// `pp_elgamal` 必须来自同一 chunky `PublicParameters`。
     fn to(&self, pp_elgamal: &chunked_elgamal_pp::PublicParameters<E::G1>) -> EncryptPubKey<E> {
         EncryptPubKey::<E> {
             ek: pp_elgamal.pubkey_base().mul(self.dk).into_affine(),
@@ -93,7 +95,7 @@ impl From<&aptos_crypto::bls12381::PrivateKey> for DecryptPrivKey<ark_bls12_381:
 #[allow(non_snake_case)]
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct DealtPubKey<E: Pairing> {
-    /// A group element $G$ \in G_2$
+    /// group element $G \in G_2$。
     #[serde(serialize_with = "ark_se")]
     G: E::G2Affine,
 }
@@ -110,7 +112,7 @@ impl<E: Pairing> DealtPubKey<E> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DealtPubKeyShare<E: Pairing>(pub(crate) DealtPubKey<E>); // TODO: Copied from `das`, but should review this at some point!!
+pub struct DealtPubKeyShare<E: Pairing>(pub(crate) DealtPubKey<E>); // TODO: 从 `das` 复制而来，后续需要复核。
 
 impl<E: Pairing> DealtPubKeyShare<E> {
     pub fn new(dealt_pk: DealtPubKey<E>) -> Self {
@@ -122,7 +124,7 @@ impl<E: Pairing> DealtPubKeyShare<E> {
     }
 }
 
-// TODO: maybe make these actual structs
+// TODO: 未来可能改成真实 struct，以便携带更明确的 share 语义。
 #[allow(type_alias_bounds)]
 pub type DealtSecretKey<F: PrimeField> = Scalar<F>;
 #[allow(type_alias_bounds)]

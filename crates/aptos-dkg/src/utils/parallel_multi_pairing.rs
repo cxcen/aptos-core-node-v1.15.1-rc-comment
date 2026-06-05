@@ -6,7 +6,9 @@ use blstrs::{Fp12, G1Affine, G2Affine, Gt};
 use group::prime::PrimeCurveAffine;
 use rayon::{prelude::*, ThreadPool};
 
-/// Computes a multi-pairing $$\prod_{i=1}^n e(a_i, b_i)$$ using multiple threads from `pool`.
+/// 使用 `pool` 中的多线程计算 multi-pairing `prod_{i=1}^n e(a_i, b_i)`。
+/// 该 helper 只做 pairing 聚合；调用方仍需保证 pairing 输入顺序、public parameters
+/// 和 proof transcript 已正确绑定。
 pub fn parallel_multi_pairing_slice(
     terms: &[(&G1Affine, &G2Affine)],
     pool: &ThreadPool,
@@ -18,7 +20,7 @@ pub fn parallel_multi_pairing_slice(
             .with_min_len(min_length)
             .map(|(p, q)| {
                 if (p.is_identity() | q.is_identity()).into() {
-                    // Define pairing with zero as one, matching what `pairing` does.
+                    // 将包含 zero 的 pairing 定义为 one，与 `pairing` 的行为保持一致。
                     blst_fp12::default()
                 } else {
                     blst_fp12::miller_loop(q.as_ref(), p.as_ref())

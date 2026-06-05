@@ -4,9 +4,9 @@
 use aptos_crypto::blstrs::{
     biguint_to_scalar, G1_PROJ_NUM_BYTES, G2_PROJ_NUM_BYTES, SCALAR_FIELD_ORDER, SCALAR_NUM_BYTES,
 };
-/// TODO(Security): This file is a workaround for the `rand_core_hell` issue, briefly described below.
+/// TODO(Security): 本文件用于绕过 `rand_core_hell` 问题，背景简述如下。
 ///
-/// Ideally, we would write the following sane code:
+/// 理想情况下，可以直接写下面这种更自然的代码：
 ///
 /// ```ignore
 /// let mut dk = Scalar::random(rng);
@@ -15,15 +15,14 @@ use aptos_crypto::blstrs::{
 /// }
 /// ```
 ///
-/// But we can't due to `aptos-crypto`'s dependency on an older version of `rand` and `rand_core`
-/// compared to `blstrs`'s dependency.
+/// 但 `aptos-crypto` 依赖的 `rand`/`rand_core` 版本比 `blstrs` 旧，当前无法直接这样组合。
 use blstrs::{G1Projective, G2Projective, Gt, Scalar};
 use group::Group;
 use num_bigint::BigUint;
 use num_integer::Integer;
 use std::ops::Mul;
 
-/// Domain-separator for hash-based randomness generation that works around `rand_core_hell`.
+/// hash-based randomness generation 使用的 domain separator，用于绕过 `rand_core_hell`。
 pub const DST_RAND_CORE_HELL: &[u8; 24] = b"APTOS_RAND_CORE_HELL_DST";
 
 pub fn random_nonzero_scalar<R>(rng: &mut R) -> Scalar
@@ -47,18 +46,18 @@ where
     let mut low_bytes = [0u8; SCALAR_NUM_BYTES / 2];
     rng.fill(&mut low_bytes[..]);
 
-    // Create a 32-byte array (little-endian) by extending the 128-bit number with zeros
+    // 通过补零把 128-bit 随机数扩展成 little-endian 的 32-byte array。
     let mut full_bytes = [0u8; SCALAR_NUM_BYTES];
 
-    // Copy the 128-bit random number to the lower half of the 32-byte array
+    // 将 128-bit 随机数复制到 32-byte array 的低半部分。
     full_bytes[..SCALAR_NUM_BYTES / 2].copy_from_slice(&low_bytes);
 
     Scalar::from_bytes_le(&full_bytes).unwrap()
 }
 
-/// Returns a random `blstrs::G1Projective` given an older RNG as input.
+/// 使用旧版 RNG 输入生成随机 `blstrs::G1Projective`。
 ///
-/// Slow: Takes 50 microseconds.
+/// 较慢：大约需要 50 微秒。
 pub fn random_g1_point<R>(rng: &mut R) -> G1Projective
 where
     R: rand_core::RngCore + rand::Rng + rand_core::CryptoRng + rand::CryptoRng,
@@ -69,9 +68,9 @@ where
     G1Projective::hash_to_curve(rand_seed.as_slice(), DST_RAND_CORE_HELL, b"G1")
 }
 
-/// Returns a random `blstrs::G2Projective` given an older RNG as input.
+/// 使用旧版 RNG 输入生成随机 `blstrs::G2Projective`。
 ///
-/// Slow: Takes 150 microseconds.
+/// 较慢：大约需要 150 微秒。
 pub fn random_g2_point<R>(rng: &mut R) -> G2Projective
 where
     R: rand_core::RngCore + rand::Rng + rand_core::CryptoRng + rand::CryptoRng,
@@ -82,23 +81,23 @@ where
     G2Projective::hash_to_curve(rand_seed.as_slice(), DST_RAND_CORE_HELL, b"G2")
 }
 
-/// Returns a random `blstrs::GTProjective` given an older RNG as input.
+/// 使用旧版 RNG 输入生成随机 `blstrs::GT`。
 ///
-/// Takes 507 microseconds.
+/// 大约需要 507 微秒。
 ///
-/// NOTE: This function is "insecure" in the sense that the caller learns the discrete log of the
-/// random G_T point w.r.t. the generator. In many applications, this is not acceptable.
+/// 注意：该函数是 "insecure" 的，因为调用方会知道随机 `G_T` point 相对 generator 的
+/// discrete log。许多协议中这不可接受，因此只能用于明确允许该泄露的测试或 benchmark。
 pub fn insecure_random_gt_point<R>(rng: &mut R) -> Gt
 where
     R: rand_core::RngCore + rand::Rng + rand_core::CryptoRng + rand::CryptoRng,
 {
     let s = aptos_crypto::blstrs::random_scalar(rng);
 
-    // TODO(TestingPerf): Cannot sample more efficiently than this because `fp12::Fp12` is not exposed.
+    // TODO(TestingPerf): 由于 `fp12::Fp12` 未暴露，当前无法更高效地采样。
     Gt::generator().mul(s)
 }
 
-/// Returns a vector of random `blstrs::Scalar`'s, given an RNG as input.
+/// 使用给定 RNG 生成随机 `blstrs::Scalar` vector。
 pub fn random_scalars<R>(n: usize, rng: &mut R) -> Vec<Scalar>
 where
     R: rand_core::RngCore + rand::Rng + rand_core::CryptoRng + rand::CryptoRng,
@@ -114,7 +113,7 @@ where
     v
 }
 
-/// Returns a vector of random `blstrs::G1Projective`'s, given an RNG as input.
+/// 使用给定 RNG 生成随机 `blstrs::G1Projective` vector。
 pub fn random_g1_points<R>(n: usize, rng: &mut R) -> Vec<G1Projective>
 where
     R: rand_core::RngCore + rand::Rng + rand_core::CryptoRng + rand::CryptoRng,
@@ -130,7 +129,7 @@ where
     v
 }
 
-/// Returns a vector of random `blstrs::G2Projective`'s, given an RNG as input.
+/// 使用给定 RNG 生成随机 `blstrs::G2Projective` vector。
 pub fn random_g2_points<R>(n: usize, rng: &mut R) -> Vec<G2Projective>
 where
     R: rand_core::RngCore + rand::Rng + rand_core::CryptoRng + rand::CryptoRng,
@@ -146,9 +145,9 @@ where
     v
 }
 
-/// Returns a vector of random `blstrs::GT`'s, given an RNG as input.
+/// 使用给定 RNG 生成随机 `blstrs::GT` vector。
 ///
-/// WARNING: Insecure. See `insecure_random_gt_point` comments.
+/// WARNING: Insecure。原因见 `insecure_random_gt_point` 注释。
 pub fn insecure_random_gt_points<R>(n: usize, rng: &mut R) -> Vec<Gt>
 where
     R: rand_core::RngCore + rand::Rng + rand_core::CryptoRng + rand::CryptoRng,
@@ -164,8 +163,8 @@ where
     v
 }
 
-/// Sometimes we will want to generate somewhat random-looking points for benchmarking, so we will
-/// use this faster **insecure** function instead.
+/// benchmark 有时只需要外形随机的 points，因此使用这个更快但 **insecure** 的函数。
+/// 它不适合生产协议，也不会提供不可预测性安全边界。
 pub fn insecure_random_g1_points<R>(n: usize, rng: &mut R) -> Vec<G1Projective>
 where
     R: rand_core::RngCore + rand::Rng + rand_core::CryptoRng + rand::CryptoRng,
@@ -181,7 +180,7 @@ where
         .collect::<Vec<G1Projective>>()
 }
 
-/// Like `insecure_random_g1_points` but for G_2.
+/// `insecure_random_g1_points` 的 G2 版本。
 pub fn insecure_random_g2_points<R>(n: usize, rng: &mut R) -> Vec<G2Projective>
 where
     R: rand_core::RngCore + rand::Rng + rand_core::CryptoRng + rand::CryptoRng,

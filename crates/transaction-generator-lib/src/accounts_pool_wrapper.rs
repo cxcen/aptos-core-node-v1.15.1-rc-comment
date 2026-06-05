@@ -6,11 +6,11 @@ use aptos_sdk::types::{transaction::SignedTransaction, LocalAccount};
 use rand::{rngs::StdRng, SeedableRng};
 use std::sync::Arc;
 
-/// Wrapper that allows inner transaction generator to have unique accounts
-/// for all transactions (instead of having 5-20 transactions per account, as default)
-/// This is achieved via using accounts from the pool that account creatin can fill,
-/// and burning (removing accounts from the pool) them - basically using them only once.
-/// (we cannot use more as sequence number is not updated on failure)
+/// 为内部交易生成器提供一次性 sender account 的 wrapper。
+///
+/// 默认压测通常让一个账户连续发 5 到 20 笔交易；该 wrapper 改为从共享账户池中取出账户，
+/// 每个账户只生成一笔交易。取出的账户可选地放入目标池，支持多阶段 workflow 中的账户传递。
+/// 对没有目标池的场景，账户会被“burn” 掉，避免失败时 sequence number 未更新而再次复用。
 pub struct AccountsPoolWrapperGenerator {
     rng: StdRng,
     generator: Box<dyn TransactionGenerator>,

@@ -1,10 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
-//! This module provides an API for the ECDSA signature scheme over the NIST-P256 curve as defined in [NIST SP 800-186](https://csrc.nist.gov/publications/detail/sp/800-186/final).
-//! NIST-P256 is also known as Secp256r1 or Prime256v1.
+//! 本模块提供 ECDSA signature scheme 的 API，该 scheme 基于
+//! [NIST SP 800-186](https://csrc.nist.gov/publications/detail/sp/800-186/final)
+//! 定义的 NIST-P256 curve。NIST-P256 也称为 Secp256r1 或 Prime256v1。
 //!
-//! Signature verification also checks and rejects non-canonical signatures. Signing is guaranteed
-//! to output the canonical signature which passes this module's verification.
+//! Signature verification 也会检查并拒绝 non-canonical signatures。签名路径保证输出
+//! canonical signature，并能通过本模块的 verification。
 //!
 //! # Examples
 //!
@@ -30,22 +31,23 @@
 //! assert!(signature.verify(&message, &kp.public_key).is_ok());
 //! ```
 
-/// The length in bytes of the Secp256r1Ecdsa PrivateKey
+/// Secp256r1Ecdsa PrivateKey 的字节长度。
 pub const PRIVATE_KEY_LENGTH: usize = 32;
-/// The length in bytes of the Secp256r1Ecdsa PublicKey
+/// Secp256r1Ecdsa PublicKey 的字节长度。
 pub const PUBLIC_KEY_LENGTH: usize = 65;
-/// The length in bytes of the Secp256r1Ecdsa Signature
+/// Secp256r1Ecdsa Signature 的字节长度。
 pub const SIGNATURE_LENGTH: usize = 64;
 
-/// The order of Secp256r1Ecdsa as defined in [NIST SP 800-186](https://csrc.nist.gov/publications/detail/sp/800-186/final)
-/// In big-endian form
+/// [NIST SP 800-186](https://csrc.nist.gov/publications/detail/sp/800-186/final)
+/// 定义的 Secp256r1Ecdsa 阶，big-endian 形式。
 const ORDER: [u8; 32] = [
     0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51,
 ];
 
-/// The value (q-1)/2 in big-endian form, where q is the order of Secp256r1Ecdsa as defined in [NIST SP 800-186](https://csrc.nist.gov/publications/detail/sp/800-186/final).
-/// Computed with the following SageMath code:
+/// `(q-1)/2` 的 big-endian 形式，其中 q 是
+/// [NIST SP 800-186](https://csrc.nist.gov/publications/detail/sp/800-186/final)
+/// 定义的 Secp256r1Ecdsa 阶。由以下 SageMath 代码计算：
 ///
 /// # Curve order
 /// qq = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551

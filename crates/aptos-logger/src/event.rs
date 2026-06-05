@@ -4,11 +4,11 @@
 use crate::{Metadata, Schema};
 use std::fmt;
 
-/// An individual structured logging event from a log line.  Includes the
+/// 来自一行日志的单个结构化日志事件。
 #[derive(Debug)]
 pub struct Event<'a> {
     metadata: &'a Metadata,
-    /// The format message given from the log macros
+    /// 日志宏传入的格式化 message。
     message: Option<fmt::Arguments<'a>>,
     keys_and_values: KeysAndValues<'a>,
 }
@@ -48,7 +48,7 @@ impl<'a> Event<'a> {
     }
 }
 
-/// Keys and values given from the log `a = b` macros
+/// 日志 `a = b` 宏参数传入的 key-value 数据。
 #[derive(Clone)]
 struct KeysAndValues<'a>(&'a [&'a dyn Schema]);
 

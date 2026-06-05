@@ -32,10 +32,9 @@ use std::{
 
 pub const PUBLIC_KEY_EXTENSION: &str = "pub";
 
-/// Tool for generating, inspecting, and interacting with keys
+/// 用于生成、检查和操作密钥的工具
 ///
-/// This tool allows users to generate and extract related information
-/// with all key types used on the Aptos blockchain.
+/// 此工具允许用户为 Aptos 区块链使用的所有 key 类型生成和提取相关信息。
 #[derive(Debug, Subcommand)]
 pub enum KeyTool {
     Generate(GenerateKey),
@@ -53,20 +52,20 @@ impl KeyTool {
     }
 }
 
-/// Extract full peer information for an upstream peer
+/// 提取 upstream peer 的完整 peer 信息
 ///
-/// This command builds a YAML blob that can be copied into a user's network configuration.
-/// A host is required to build the network address used for the connection, and the
-/// network key is required to identify the peer.
+/// 此命令会构建一个可复制到用户网络配置中的 YAML blob。
+/// 构建连接使用的 network address 需要 host，
+/// 标识 peer 需要 network key。
 ///
-/// A `private-network-key` or `public-network-key` can be given encoded on the command line, or
-/// a `private-network-key-file` or a `public-network-key-file` can be given to read from.
-/// The `output-file` will be a YAML serialized peer information for use in network config.
+/// 可以在命令行中提供已编码的 `private-network-key` 或 `public-network-key`，
+/// 也可以提供 `private-network-key-file` 或 `public-network-key-file` 以便读取。
+/// `output-file` 会是 YAML 序列化后的 peer 信息，用于 network config。
 #[derive(Debug, Parser)]
 pub struct ExtractPeer {
-    /// Host and port of the full node
+    /// 该 full node 的 host 和 port
     ///
-    /// e.g. 127.0.0.1:6180 or my-awesome-dns.com:6180
+    /// 例如 127.0.0.1:6180 或 my-awesome-dns.com:6180
     #[clap(long)]
     pub(crate) host: HostAndPort,
 
@@ -85,15 +84,15 @@ impl CliCommand<HashMap<AccountAddress, Peer>> for ExtractPeer {
     }
 
     async fn execute(self) -> CliTypedResult<HashMap<AccountAddress, Peer>> {
-        // Load key based on public or private
+        // 根据 public 或 private 输入加载 key
         let public_key = self
             .network_key_input_options
             .extract_public_network_key(self.encoding_options.encoding)?;
 
-        // Check output file exists
+        // 检查 output 文件是否存在
         self.output_file_options.check_file()?;
 
-        // Build peer info
+        // 构建 peer 信息
         let peer_id = from_identity_public_key(public_key);
         let mut public_keys = HashSet::new();
         public_keys.insert(public_key);
@@ -107,7 +106,7 @@ impl CliCommand<HashMap<AccountAddress, Peer>> for ExtractPeer {
         let mut map = HashMap::new();
         map.insert(peer_id, peer);
 
-        // Save to file
+        // 保存到文件
         let yaml = serde_yaml::to_string(&map)
             .map_err(|err| CliError::UnexpectedError(err.to_string()))?;
         self.output_file_options
@@ -118,19 +117,19 @@ impl CliCommand<HashMap<AccountAddress, Peer>> for ExtractPeer {
 
 #[derive(Debug, Default, Parser)]
 pub struct NetworkKeyInputOptions {
-    /// x25519 Private key input file name
+    /// 输入文件名，用于 x25519 Private key
     #[clap(long, group = "network_key_input", value_parser)]
     private_network_key_file: Option<PathBuf>,
 
-    /// x25519 Private key encoded in a type as shown in `encoding`
+    /// 以 `encoding` 所示类型编码的 x25519 Private key
     #[clap(long, group = "network_key_input")]
     private_network_key: Option<String>,
 
-    /// x25519 Public key input file name
+    /// 输入文件名，用于 x25519 Public key
     #[clap(long, group = "network_key_input", value_parser)]
     public_network_key_file: Option<PathBuf>,
 
-    /// x25519 Public key encoded in a type as shown in `encoding`
+    /// 以 `encoding` 所示类型编码的 x25519 Public key
     #[clap(long, group = "network_key_input")]
     public_network_key: Option<String>,
 }
@@ -149,7 +148,7 @@ impl NetworkKeyInputOptions {
         self,
         encoding: EncodingType,
     ) -> CliTypedResult<x25519::PublicKey> {
-        // The grouping above prevents there from being more than one, but just in case
+        // 上面的分组会阻止出现多个输入，这里仍做兜底检查
         match (self.public_network_key, self.public_network_key_file, self.private_network_key, self.private_network_key_file) {
             (Some(public_network_key), None, None, None) => Ok(encoding.decode_key("--public-network-key", public_network_key.as_bytes().to_vec())?),
             (None, Some(public_network_key_file), None, None) => Ok(encoding.load_key("--public-network-key-file", public_network_key_file.as_path())?),
@@ -166,26 +165,24 @@ impl NetworkKeyInputOptions {
     }
 }
 
-/// Generates a `x25519`, `ed25519` or `bls12381` key.
+/// 生成 `x25519`、`ed25519` 或 `bls12381` key。
 ///
-/// This can be used for generating an identity.  Two files will be created
-/// `output_file` and `output_file.pub`.  `output_file` will contain the private
-/// key encoded with the `encoding` and `output_file.pub` will contain the public
-/// key encoded with the `encoding`.
+/// 这可用于生成 identity。会创建两个文件：`output_file` 和 `output_file.pub`。
+/// `output_file` 包含用 `encoding` 编码的 private key，
+/// `output_file.pub` 包含用 `encoding` 编码的 public key。
 #[derive(Debug, Parser)]
 pub struct GenerateKey {
-    /// Key type to generate. Must be one of [x25519, ed25519, bls12381]
+    /// 要生成的 key type。必须是 [x25519, ed25519, bls12381] 之一
     #[clap(long, default_value_t = KeyType::Ed25519)]
     pub(crate) key_type: KeyType,
-    /// Vanity prefix that resultant account address should start with, e.g. 0xaceface or d00d. Each
-    /// additional character multiplies by a factor of 16 the computational difficulty associated
-    /// with generating an address, so try out shorter prefixes first and be prepared to wait for
-    /// longer ones
+    /// 生成的 account address 应以该 vanity prefix 开头，例如 0xaceface 或 d00d。
+    /// 每增加一个字符，生成地址的计算难度都会乘以 16，
+    /// 因此应先尝试更短的 prefix，并准备为更长的 prefix 等待更久。
     #[clap(long)]
     pub vanity_prefix: Option<String>,
-    /// Use this flag when vanity prefix is for a multisig account. This mines a private key for
-    /// a single signer account that can, as its first transaction, create a multisig account with
-    /// the given vanity prefix
+    /// 当 vanity prefix 用于 multisig account 时使用此 flag。
+    /// 这会为单 signer account 挖掘 private key，使其可在第一笔交易中创建带有
+    /// 给定 vanity prefix 的 multisig account。
     #[clap(long)]
     pub vanity_multisig: bool,
     #[clap(flatten)]
@@ -225,23 +222,23 @@ impl CliCommand<HashMap<&'static str, PathBuf>> for GenerateKey {
                 self.save_params.save_key(&private_key, "x25519")
             },
             KeyType::Ed25519 => {
-                // If no vanity prefix specified, generate a standard Ed25519 private key.
+                // 如果没有指定 vanity prefix，则生成标准 Ed25519 private key。
                 let private_key = if self.vanity_prefix.is_none() {
                     keygen.generate_ed25519_private_key()
                 } else {
-                    // If a vanity prefix is specified, generate vanity Ed25519 account from it.
+                    // 如果指定了 vanity prefix，则据此生成 vanity Ed25519 account。
                     generate_vanity_account_ed25519(
                         self.vanity_prefix.clone().unwrap().as_str(),
                         self.vanity_multisig,
                     )?
                 };
-                // Store CLI result from key save operation, to append vanity address(es) if needed.
+                // 保存 key 写入操作的 CLI 结果，以便按需追加 vanity address。
                 let mut result_map = self.save_params.save_key(&private_key, "ed25519").unwrap();
                 if self.vanity_prefix.is_some() {
                     let account_address = account_address_from_public_key(
                         &ed25519::Ed25519PublicKey::from(&private_key),
                     );
-                    // Store account address in a PathBuf so it can be displayed in CLI result.
+                    // 将 account address 存入 PathBuf，以便显示在 CLI 结果中。
                     result_map.insert(
                         "Account Address:",
                         PathBuf::from(account_address.to_hex_literal()),
@@ -266,7 +263,7 @@ impl CliCommand<HashMap<&'static str, PathBuf>> for GenerateKey {
 }
 
 impl GenerateKey {
-    /// A test friendly typed key generation for x25519 keys.
+    /// 便于测试的 x25519 typed key 生成接口。
     pub async fn generate_x25519(
         encoding: EncodingType,
         key_file: &Path,
@@ -288,7 +285,7 @@ impl GenerateKey {
         ))
     }
 
-    /// A test friendly typed key generation for e25519 keys.
+    /// 便于测试的 e25519 typed key 生成接口。
     pub async fn generate_ed25519(
         encoding: EncodingType,
         key_file: &Path,
@@ -311,16 +308,16 @@ impl GenerateKey {
     }
 }
 
-/// Extracts the public key and any appropriate proof of possession from the PrivateKey
+/// 从 PrivateKey 提取 public key 以及相应的 proof of possession
 ///
-/// You can simply run this by using the same kinds of inputs as Generate
+/// 可以使用与 Generate 相同类型的输入直接运行此命令
 ///
 /// ```bash
 /// aptos key extract-public-key --private-key-file ./path-to-key --output-file ./path-to-output --key-type bls12381
 /// ```
 #[derive(Debug, Parser)]
 pub struct ExtractPublicKey {
-    /// Key type to generate. Must be one of [x25519, ed25519, bls12381]
+    /// 要生成的 key type。必须是 [x25519, ed25519, bls12381] 之一
     #[clap(long, default_value_t = KeyType::Ed25519)]
     pub(crate) key_type: KeyType,
     #[clap(flatten)]
@@ -402,7 +399,7 @@ pub struct SaveKey {
 }
 
 impl SaveKey {
-    /// Public key file name
+    /// 该 public key 文件名
     fn public_key_file(&self) -> CliTypedResult<PathBuf> {
         append_file_extension(
             self.file_options.output_file.as_path(),
@@ -410,19 +407,19 @@ impl SaveKey {
         )
     }
 
-    /// Public key file name
+    /// 该 public key 文件名
     fn proof_of_possession_file(&self) -> CliTypedResult<PathBuf> {
         append_file_extension(self.file_options.output_file.as_path(), "pop")
     }
 
-    /// Check if the key file exists already
+    /// 检查 key 文件是否已存在
     pub fn check_key_file(&self) -> CliTypedResult<()> {
-        // Check if file already exists
+        // 检查文件是否已存在
         self.file_options.check_file()?;
         check_if_file_exists(&self.public_key_file()?, self.file_options.prompt_options)
     }
 
-    /// Saves a key to a file encoded in a string
+    /// 将 key 以字符串编码形式保存到文件
     pub fn save_key<Key: PrivateKey + ValidCryptoMaterial>(
         self,
         key: &Key,
@@ -434,7 +431,7 @@ impl SaveKey {
             .encoding
             .encode_key(key_name, &key.public_key())?;
 
-        // Write private and public keys to files
+        // 将 private 和 public key 写入文件
         let public_key_file = self.public_key_file()?;
         self.file_options
             .save_to_file_confidential(key_name, &encoded_private_key)?;
@@ -446,7 +443,7 @@ impl SaveKey {
         Ok(map)
     }
 
-    /// Saves material to an enocded file
+    /// 将 material 保存到编码后的文件
     pub fn save_material<Key: ValidCryptoMaterial>(
         self,
         material: &Key,
@@ -459,7 +456,7 @@ impl SaveKey {
         Ok((name, file))
     }
 
-    /// Saves a key to a file encoded in a string
+    /// 将 key 以字符串编码形式保存到文件
     pub fn save_bls_key(
         self,
         key: &bls12381::PrivateKey,
@@ -475,7 +472,7 @@ impl SaveKey {
             .encoding
             .encode_key(key_name, &bls12381::ProofOfPossession::create(key))?;
 
-        // Write private and public keys to files
+        // 将 private 和 public key 写入文件
         let public_key_file = self.public_key_file()?;
         let proof_of_possession_file = self.proof_of_possession_file()?;
         self.file_options

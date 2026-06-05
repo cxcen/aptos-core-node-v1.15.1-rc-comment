@@ -27,9 +27,8 @@ impl FaucetClient {
                 .build()
                 .unwrap(),
             rest_client: Client::new(rest_url)
-                // By default the path is prefixed with the version, e.g. `v1`.
-                // The fake API used in the faucet tests doesn't have a
-                // versioned API however, so we just set it to `/`.
+                // 默认路径会带版本前缀，例如 `v1`。faucet 测试使用的 fake API 没有
+                // versioned API，因此这里设置为 `/`。
                 .version_path_base("/".to_string())
                 .unwrap(),
             token: None,
@@ -48,13 +47,13 @@ impl FaucetClient {
         }
     }
 
-    // Set auth token.
+    // 设置 auth token。
     pub fn with_auth_token(mut self, token: String) -> Self {
         self.token = Some(token);
         self
     }
 
-    /// Create an account with zero balance.
+    /// 通过 faucet 服务端创建零余额账户。
     pub async fn create_account(&self, address: AccountAddress) -> Result<()> {
         let mut url = self.faucet_url.clone();
         url.set_path("mint");
@@ -80,15 +79,15 @@ impl FaucetClient {
         Ok(())
     }
 
-    /// Fund an account with the given amount.
+    /// 请求 faucet 服务端给账户注入指定金额。
     pub async fn fund(&self, address: AccountAddress, amount: u64) -> Result<()> {
         let mut url = self.faucet_url.clone();
         url.set_path("mint");
         let query = format!("auth_key={}&amount={}&return_txns=true", address, amount);
         url.set_query(Some(&query));
 
-        // Faucet returns the transaction that creates the account and needs to be waited on before
-        // returning.
+        // Faucet 服务端返回创建/注资账户的 transaction；客户端在返回前等待该
+        // transaction 被 REST fullnode 观察到。
         let response = self.build_and_submit_request(url).await?;
         let status_code = response.status();
         let body = response.text().await.map_err(FaucetClientError::decode)?;
@@ -108,7 +107,7 @@ impl FaucetClient {
         Ok(())
     }
 
-    // Create and fund an account.
+    // 创建账户并注资。
     pub async fn mint(&self, address: AccountAddress, amount: u64) -> Result<()> {
         self.create_account(address).await?;
         self.fund(address, amount).await?;
@@ -116,15 +115,15 @@ impl FaucetClient {
         Ok(())
     }
 
-    // Helper to carry out requests.
+    // 构造并发送 faucet 请求的客户端辅助函数；这里只负责客户端请求构造和提交。
     async fn build_and_submit_request(&self, url: Url) -> Result<Response> {
-        // build request
+        // 构造 POST 请求，设置空 body 的 content-length，并按需附加 Authorization。
         let mut request = self.inner.post(url).header("content-length", 0);
         if let Some(token) = &self.token {
             request = request.header("Authorization", format!("Bearer {}", token));
         }
 
-        // carry out and return response
+        // 发送请求并返回 faucet 服务端的原始响应。
         let response = request.send().await.map_err(FaucetClientError::request)?;
         Ok(response)
     }

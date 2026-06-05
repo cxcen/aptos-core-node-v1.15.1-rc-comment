@@ -26,17 +26,15 @@ use clap::{Args, Parser};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
-/// Rotate an account's authentication key
+/// 轮换账号的 authentication key。
 ///
-/// Rotating the account's authentication key allows you to use a new
-/// private key.  You must provide a new private key.  Once it is
-/// rotated you will need to use the original account address, with the
-/// new private key.  There is an interactive prompt to help you add it
-/// to a new profile.
+/// key rotation 允许同一账号地址改用新的私钥或 Ledger 派生公钥。命令会读取当前
+/// sequence number 和 auth key，构造 rotation proof challenge，并分别用旧 key 和新 key
+/// 签名，随后提交链上 rotation 交易。
 ///
-/// If you wish to rotate from a ledger wallet, it must have its own
-/// profile. If you wish to rotate to a ledger wallet, specify the new
-/// derivation path or index accordingly.
+/// 轮换完成后仍使用原账号地址，只是签名 key 变更；CLI 可交互保存新 profile。
+/// 如果从 Ledger wallet 轮换，当前 key 必须有独立 profile；如果轮换到 Ledger wallet，
+/// 需要指定新的派生路径或 index。
 #[derive(Debug, Parser)]
 pub struct RotateKey {
     #[clap(flatten)]
@@ -52,24 +50,24 @@ pub struct RotateKey {
 #[derive(Args, Debug)]
 #[group(required = true, multiple = false)]
 pub(crate) struct NewAuthKeyOptions {
-    /// File name that contains the new private key encoded in the type from `--encoding`
+    /// 包含新私钥的文件，内容按 `--encoding` 指定格式编码。
     #[clap(long, value_parser)]
     pub(crate) new_private_key_file: Option<PathBuf>,
 
-    /// New private key encoded in the type from `--encoding`
+    /// 按 `--encoding` 指定格式编码的新私钥。
     #[clap(long)]
     pub(crate) new_private_key: Option<String>,
 
-    /// BIP44 derivation path of hardware wallet account, e.g. `m/44'/637'/0'/0'/0'`
+    /// 硬件钱包账号的 BIP44 派生路径，例如 `m/44'/637'/0'/0'/0'`。
     ///
-    /// Note you may need to escape single quotes in your shell, for example
-    /// `m/44'/637'/0'/0'/0'` would be `m/44\'/637\'/0\'/0\'/0\'`
+    /// 某些 shell 中需要转义单引号，例如
+    /// `m/44'/637'/0'/0'/0'` 可能需要写成 `m/44\'/637\'/0\'/0\'/0\'`。
     #[clap(long)]
     pub(crate) new_derivation_path: Option<String>,
 
-    /// BIP44 account index of hardware wallet account, e.g. `0`
+    /// 硬件钱包账号的 BIP44 account index，例如 `0`。
     ///
-    /// Given index `n` maps to BIP44 derivation path `m/44'/637'/n'/0'/0`
+    /// index `n` 会映射到 BIP44 派生路径 `m/44'/637'/n'/0'/0`。
     #[clap(long)]
     pub(crate) new_derivation_index: Option<String>,
 }
@@ -77,11 +75,11 @@ pub(crate) struct NewAuthKeyOptions {
 #[derive(Args, Debug)]
 #[group(required = true, multiple = false)]
 pub(crate) struct NewProfileOptions {
-    /// Only specify if you do not want to save a new profile
+    /// 不希望保存新 profile 时指定。
     #[clap(long)]
     pub(crate) skip_saving_profile: bool,
 
-    /// Name of new the profile to save for the new authentication key
+    /// 为新的 authentication key 保存的 profile 名称。
     #[clap(long)]
     pub(crate) save_to_profile: Option<String>,
 }
@@ -89,7 +87,7 @@ pub(crate) struct NewProfileOptions {
 impl ParseEd25519PrivateKey for RotateKey {}
 
 impl RotateKey {
-    /// Extract private key from CLI args
+    /// 从 CLI 参数中解析新私钥。
     pub fn extract_private_key(
         &self,
         encoding: EncodingType,
@@ -115,8 +113,7 @@ impl CliCommand<RotateSummary> for RotateKey {
     }
 
     async fn execute(self) -> CliTypedResult<RotateSummary> {
-        // Verify profile name before executing rotation operation, to avoid erroring out in a
-        // manner that results in corrupted config state.
+        // 先校验新 profile 名称，避免链上 rotation 成功后本地配置写入失败造成状态不一致。
         if let Some(ref new_profile_name) = self.new_profile_options.save_to_profile {
             if new_profile_name.is_empty() {
                 return Err(CliError::CommandArgumentError(
@@ -124,10 +121,10 @@ impl CliCommand<RotateSummary> for RotateKey {
                 ));
             };
 
-            // Verify that config exists by attempting to load it.
+            // 通过加载配置确认当前工作区存在 CLI config。
             let config = CliConfig::load(ConfigSearchMode::CurrentDirAndParents)?;
 
-            // Verify that the new profile name does not already exist in the config.
+            // 避免覆盖已有 profile。
             if let Some(profiles) = config.profiles {
                 if profiles.contains_key(new_profile_name) {
                     return Err(CliError::CommandArgumentError(format!(
@@ -138,7 +135,7 @@ impl CliCommand<RotateSummary> for RotateKey {
             }
         };
 
-        // Get current signer options.
+        // 解析当前 signer；Ledger profile 没有本地私钥，只能读取账号地址、公钥和派生路径。
         let current_derivation_path = if self.txn_options.profile_options.profile.is_some() {
             self.txn_options.profile_options.derivation_path()?
         } else {
@@ -161,7 +158,7 @@ impl CliCommand<RotateSummary> for RotateKey {
             )
         };
 
-        // Get new signer options.
+        // 解析新 signer；可以是本地私钥，也可以是 Ledger 上的新派生路径。
         let new_hardware_wallet_options = HardwareWalletOptions {
             derivation_path: self.new_auth_key_options.new_derivation_path.clone(),
             derivation_index: self.new_auth_key_options.new_derivation_index.clone(),
@@ -181,14 +178,14 @@ impl CliCommand<RotateSummary> for RotateKey {
             (Some(new_private_key.clone()), new_private_key.public_key())
         };
 
-        // Check that public key is actually changing.
+        // 公钥必须发生变化，否则 rotation 没有意义且链上会拒绝。
         if new_public_key == current_public_key {
             return Err(CliError::CommandArgumentError(
                 "New public key cannot be the same as the current public key".to_string(),
             ));
         }
 
-        // Construct rotation proof challenge.
+        // 构造链上 account 模块要求的 rotation proof challenge。
         let sequence_number = self.txn_options.sequence_number(current_address).await?;
         let auth_key = self.txn_options.auth_key(current_address).await?;
         let rotation_proof = RotationProofChallenge {
@@ -204,11 +201,11 @@ impl CliCommand<RotateSummary> for RotateKey {
         let rotation_msg =
             bcs::to_bytes(&rotation_proof).map_err(|err| CliError::BCS("rotation_proof", err))?;
 
-        // Determine if current and new keys are hardware wallets, for better user feedback.
+        // 记录当前 key 和新 key 是否为硬件钱包，用于给用户提示需要在哪台设备上签名。
         let current_is_hardware_wallet = current_derivation_path.is_some();
         let new_is_hardware_wallet = new_derivation_path.is_some();
 
-        // Sign the struct using both the current private key and the new private key.
+        // challenge 必须由当前 key 和新 key 各自签名，证明双方都授权这次 rotation。
         let rotation_proof_signed_by_current_private_key =
             if let Some(current_derivation_path) = current_derivation_path.clone() {
                 eprintln!("Sign rotation proof challenge on your Ledger device (current key)");
@@ -245,7 +242,7 @@ impl CliCommand<RotateSummary> for RotateKey {
                     .sign_arbitrary_message(&rotation_msg.clone())
             };
 
-        // Submit transaction.
+        // 提交 rotation 交易；最终仍由链上验证 proof、sequence number 和账号状态。
         if current_derivation_path.is_some() {
             eprintln!("Approve transaction on your Ledger device");
         };
@@ -287,19 +284,17 @@ impl CliCommand<RotateSummary> for RotateKey {
             });
         }
 
-        // Can safe unwrap here since NewProfileOptions arg group requires either that
-        // skip_saving_profile is set, or that a new profile name is specified. If a new profile is
-        // specified, then it will have already been error checked above.
+        // 这里可以安全 unwrap：NewProfileOptions arg group 要求要么跳过保存，
+        // 要么提供新 profile 名称；如果提供名称，上面已经完成校验。
         let new_profile_name = self.new_profile_options.save_to_profile.unwrap();
 
-        // If no config exists, then the error should've been caught earlier during the profile
-        // name verification step.
+        // 如果 config 不存在，前面的 profile 名称校验阶段已经会报错。
         let mut config = CliConfig::load(ConfigSearchMode::CurrentDirAndParents)?;
         if config.profiles.is_none() {
             config.profiles = Some(BTreeMap::new());
         }
 
-        // Create new config.
+        // 基于旧 profile 创建新 profile，保留网络/URL 等上下文并替换 key 信息。
         let mut new_profile_config = ProfileConfig {
             public_key: Some(new_public_key),
             account: Some(current_address),
@@ -326,10 +321,10 @@ impl CliCommand<RotateSummary> for RotateKey {
     }
 }
 
-/// Lookup the account address through the on-chain lookup table
+/// 通过链上 lookup table 查询 authentication key 对应的账号地址。
 ///
-/// If the account is rotated, it will provide the address accordingly.  If the account was not
-/// rotated, it will provide the derived address only if the account exists onchain.
+/// 如果账号发生过 key rotation，REST 会返回 rotation 后仍对应的账号地址；如果没有发生过
+/// rotation，只有账号已存在链上时才会返回由 auth key 派生的地址。
 #[derive(Debug, Parser)]
 pub struct LookupAddress {
     #[clap(flatten)]
@@ -359,7 +354,7 @@ impl LookupAddress {
             .extract_auth_key(self.encoding_options.encoding)
     }
 
-    /// Builds a rest client
+    /// 构建用于 lookup 的 REST client。
     fn rest_client(&self) -> CliTypedResult<Client> {
         self.rest_options.client(&self.profile_options)
     }
@@ -374,7 +369,7 @@ impl CliCommand<AccountAddress> for LookupAddress {
     async fn execute(self) -> CliTypedResult<AccountAddress> {
         let rest_client = self.rest_client()?;
 
-        // TODO: Support arbitrary auth key to support other types like multie25519
+        // TODO: 支持任意 auth key，以覆盖 MultiEd25519 等其它认证方式。
         let address = match self.auth_key()? {
             Some(key) => account_address_from_auth_key(&key),
             None => account_address_from_public_key(&self.public_key()?),

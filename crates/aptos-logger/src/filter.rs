@@ -1,14 +1,14 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! Filtering definitions for controlling what modules and levels are logged
+//! 用于控制哪些模块和级别会被记录的过滤器定义。
 
 use crate::{Level, Metadata};
 use std::{env, str::FromStr};
 
 pub struct FilterParseError;
 
-/// A definition of the most verbose `Level` allowed, or completely off.
+/// 允许记录的最高详细度 `Level`，也可以完全关闭。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LevelFilter {
     Off,
@@ -20,7 +20,7 @@ pub enum LevelFilter {
 }
 
 impl LevelFilter {
-    /// Returns the most verbose logging level filter.
+    /// 返回最详细的日志级别过滤器。
     pub fn max() -> Self {
         LevelFilter::Trace
     }
@@ -52,7 +52,7 @@ impl From<Level> for LevelFilter {
     }
 }
 
-/// A builder for `Filter` deriving it's `Directive`s from specified modules
+/// `Filter` builder，根据指定模块派生 `Directive`。
 #[derive(Default, Debug)]
 pub struct Builder {
     directives: Vec<Directive>,
@@ -63,7 +63,7 @@ impl Builder {
         Default::default()
     }
 
-    /// Populates the filter builder from an environment variable
+    /// 从环境变量填充 filter builder。
     pub fn with_env(&mut self, env: &str) -> &mut Self {
         if let Ok(s) = env::var(env) {
             self.parse(&s);
@@ -72,26 +72,26 @@ impl Builder {
         self
     }
 
-    /// Adds a directive to the filter for a specific module.
+    /// 为特定模块添加过滤 directive。
     pub fn filter_module(&mut self, module: &str, level: LevelFilter) -> &mut Self {
         self.filter(Some(module), level)
     }
 
-    /// Adds a directive to the filter for all modules.
+    /// 为所有模块添加过滤 directive。
     pub fn filter_level(&mut self, level: LevelFilter) -> &mut Self {
         self.filter(None, level)
     }
 
-    /// Adds a directive to the filter.
+    /// 添加一个过滤 directive。
     ///
-    /// The given module (if any) will log at most the specified level provided.
-    /// If no module is provided then the filter will apply to all log messages.
+    /// 指定模块存在时，该模块最多记录到给定级别。
+    /// 未指定模块时，该过滤器应用于所有日志消息。
     pub fn filter(&mut self, module: Option<&str>, level: LevelFilter) -> &mut Self {
         self.directives.push(Directive::new(module, level));
         self
     }
 
-    /// Parses a directives string.
+    /// 解析 directive 字符串。
     pub fn parse(&mut self, filters: &str) -> &mut Self {
         self.directives.extend(
             filters
@@ -104,11 +104,10 @@ impl Builder {
 
     pub fn build(&mut self) -> Filter {
         if self.directives.is_empty() {
-            // Add the default filter if none exist
+            // 未指定 directive 时添加默认过滤器。
             self.filter_level(LevelFilter::Error);
         } else {
-            // Sort the directives by length of their name, this allows a
-            // little more efficient lookup at runtime.
+            // 按名称长度排序 directive，运行时查找可以稍微更高效。
             self.directives.sort_by(|a, b| {
                 let alen = a.name.as_ref().map(|a| a.len()).unwrap_or(0);
                 let blen = b.name.as_ref().map(|b| b.len()).unwrap_or(0);
@@ -122,7 +121,7 @@ impl Builder {
     }
 }
 
-/// A logging filter to determine which logs to keep or remove based on `Directive`s
+/// 根据 `Directive` 判断保留或过滤哪些日志的日志过滤器。
 #[derive(Debug)]
 pub struct Filter {
     directives: Vec<Directive>,
@@ -134,7 +133,7 @@ impl Filter {
     }
 
     pub fn enabled(&self, metadata: &Metadata) -> bool {
-        // Search for the longest match, the vector is assumed to be pre-sorted.
+        // 查找最长匹配；这里假定 vector 已预先排序。
         for directive in self.directives.iter().rev() {
             match &directive.name {
                 Some(name) if !metadata.module_path().starts_with(name) => {},
@@ -145,7 +144,7 @@ impl Filter {
     }
 }
 
-/// A `Filter` directive for which logs to keep based on a module `name` based filter
+/// `Filter` directive，用模块 `name` 过滤器决定保留哪些日志。
 #[derive(Debug)]
 struct Directive {
     name: Option<String>,
@@ -167,14 +166,14 @@ impl FromStr for Directive {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut parts = s.split('=').map(str::trim);
         let (name, level) = match (parts.next(), parts.next(), parts.next()) {
-            // Only a level or module is provided, e.g. 'debug' or 'crate::foo'
+            // 只提供级别或模块，例如 'debug' 或 'crate::foo'。
             (Some(level_or_module), None, None) => match level_or_module.parse() {
                 Ok(level) => (None, level),
                 Err(_) => (Some(level_or_module), LevelFilter::max()),
             },
-            // Only a name is provided, e.g. 'crate='
+            // 只提供名称，例如 'crate='。
             (Some(name), Some(""), None) => (Some(name), LevelFilter::max()),
-            // Both a name and level is provided, e.g. 'crate=debug'
+            // 同时提供名称和级别，例如 'crate=debug'。
             (Some(name), Some(level), None) => (Some(name), level.parse()?),
             _ => return Err(FilterParseError),
         };
@@ -296,7 +295,7 @@ mod tests {
 
     #[test]
     fn parse_invalid_crate() {
-        // test parsing with multiple = in specification
+        // 测试 specification 中包含多个 = 的解析。
         let mut builder = Builder::new();
         builder.parse("crate1::mod1=warn=info,crate2=debug");
         let dirs = &builder.directives;
@@ -308,7 +307,7 @@ mod tests {
 
     #[test]
     fn parse_invalid_level() {
-        // test parse with 'noNumber' as log level
+        // 测试把 'noNumber' 作为日志级别解析。
         let mut builder = Builder::new();
         builder.parse("crate1::mod1=noNumber,crate2=debug");
         let dirs = &builder.directives;
@@ -319,7 +318,7 @@ mod tests {
 
     #[test]
     fn parse_string_level() {
-        // test parse with 'warn' as log level
+        // 测试把 'warn' 作为日志级别解析。
         let mut builder = Builder::new();
         builder.parse("crate1::mod1=wrong,crate2=warn");
         let dirs = &builder.directives;
@@ -330,7 +329,7 @@ mod tests {
 
     #[test]
     fn parse_empty_level() {
-        // test parse with '' as log level
+        // 测试把 '' 作为日志级别解析。
         let mut builder = Builder::new();
         builder.parse("crate1::mod1=wrong,crate2=");
         let dirs = &builder.directives;
@@ -341,7 +340,7 @@ mod tests {
 
     #[test]
     fn parse_global() {
-        // test parse with no crate
+        // 测试未指定 crate 的解析。
         let mut builder = Builder::new();
         builder.parse("warn,crate2=debug");
         let dirs = &builder.directives;

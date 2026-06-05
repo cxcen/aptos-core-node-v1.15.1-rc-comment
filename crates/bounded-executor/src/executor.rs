@@ -1,9 +1,11 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-//! A bounded tokio [`Handle`]. Only a bounded number of tasks can run
-//! concurrently when spawned through this executor, defined by the initial
-//! `capacity`.
+//! 带并发上限的 tokio [`Handle`] 封装。
+//!
+//! 通过此 executor spawn 的任务必须先取得一个 `Semaphore` permit，因此同一时间最多只有
+//! 初始 `capacity` 个任务在底层 runtime 中运行。超过容量的调用会等待 permit 归还，形成
+//! 调用侧 backpressure，而不是在内部无界排队。
 
 use futures::future::{Future, FutureExt};
 use std::sync::Arc;
@@ -20,8 +22,8 @@ pub struct BoundedExecutor {
 }
 
 impl BoundedExecutor {
-    /// Create a new `BoundedExecutor` from an existing tokio [`Handle`]
-    /// with a maximum concurrent task capacity of `capacity`.
+    /// 基于已有 tokio [`Handle`] 创建 `BoundedExecutor`，并把最大并发任务数限制为
+    /// `capacity`。
     pub fn new(capacity: usize, executor: Handle) -> Self {
         let semaphore = Arc::new(Semaphore::new(capacity));
         Self {
@@ -38,10 +40,11 @@ impl BoundedExecutor {
         self.semaphore.clone().try_acquire_owned().ok()
     }
 
-    /// Spawn a [`Future`] on the `BoundedExecutor`. This function is async and
-    /// will block if the executor is at capacity until one of the other spawned
-    /// futures completes. This function returns a [`JoinHandle`] that the caller
-    /// can `.await` on for the results of the [`Future`].
+    /// 在 `BoundedExecutor` 上 spawn 一个 [`Future`]。
+    ///
+    /// 该方法会先异步等待一个 permit；当 executor 已满时，调用者会停在这里，直到已有任务
+    /// 完成或被取消并释放 permit。返回的 [`JoinHandle`] 可被调用者 `.await` 以取得
+    /// [`Future`] 的结果。
     pub async fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
@@ -51,11 +54,10 @@ impl BoundedExecutor {
         self.executor.spawn(future_with_permit(future, permit))
     }
 
-    /// Try to spawn a [`Future`] on the `BoundedExecutor`. If the `BoundedExecutor`
-    /// is at capacity, this will return an `Err(F)`, passing back the future the
-    /// caller attempted to spawn. Otherwise, this will spawn the future on the
-    /// executor and send back a [`JoinHandle`] that the caller can `.await` on
-    /// for the results of the [`Future`].
+    /// 尝试在 `BoundedExecutor` 上 spawn 一个 [`Future`]。
+    ///
+    /// 如果当前没有空闲 permit，则返回 `Err(F)` 并把尚未提交给 runtime 的 future 原样交还
+    /// 给调用者；否则任务会被提交到底层 executor，并返回可 `.await` 的 [`JoinHandle`]。
     pub fn try_spawn<F>(&self, future: F) -> Result<JoinHandle<F::Output>, F>
     where
         F: Future + Send + 'static,
@@ -67,8 +69,10 @@ impl BoundedExecutor {
         }
     }
 
-    /// Like [`BoundedExecutor::spawn`] but spawns the given closure onto a
-    /// blocking task (see [`tokio::task::spawn_blocking`] for details).
+    /// 类似 [`BoundedExecutor::spawn`]，但把给定闭包提交为 blocking task。
+    ///
+    /// 该闭包遵循 [`tokio::task::spawn_blocking`] 的语义：一旦开始执行通常不能被强制中止，
+    /// permit 会在闭包返回后释放。
     pub async fn spawn_blocking<F, R>(&self, func: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
@@ -79,8 +83,9 @@ impl BoundedExecutor {
             .spawn_blocking(function_with_permit(func, permit))
     }
 
-    /// Like [`BoundedExecutor::try_spawn`] but spawns the given closure
-    /// onto a blocking task (see [`tokio::task::spawn_blocking`] for details).
+    /// 类似 [`BoundedExecutor::try_spawn`]，但尝试把给定闭包提交为 blocking task。
+    ///
+    /// 容量已满时闭包不会进入 runtime，调用者会在 `Err(F)` 中拿回它。
     pub async fn try_spawn_blocking<F, R>(&self, func: F) -> Result<JoinHandle<R>, F>
     where
         F: FnOnce() -> R + Send + 'static,
@@ -95,8 +100,11 @@ impl BoundedExecutor {
     }
 }
 
-/// Wrap a `Future` so it releases the spawn permit back to the semaphore when
-/// it completes.
+/// 包装一个 `Future`，把 spawn permit 与该 future 的生命周期绑定。
+///
+/// future 正常完成时显式释放 permit；如果任务被 abort、`JoinHandle` 被丢弃后 runtime
+/// 取消该 future，或包装 future 因其他原因被 drop，捕获在包装器中的 permit 也会随之
+/// drop 并归还给 semaphore。
 fn future_with_permit<F>(future: F, permit: OwnedSemaphorePermit) -> impl Future<Output = F::Output>
 where
     F: Future + Send + 'static,
@@ -142,25 +150,24 @@ mod test {
         let (tx1, rx1) = oneshot::channel();
         let (tx2, rx2) = oneshot::channel();
 
-        // executor has a free slot, spawn should succeed
+        // executor 还有空闲槽位，spawn 应该成功。
 
         let f1 = executor.try_spawn(rx1).unwrap();
 
-        // executor is full, try_spawn should return err and give back the task
-        // we attempted to spawn
+        // executor 已满，try_spawn 应该返回 err，并交还尚未提交的任务。
 
         let rx2 = executor.try_spawn(rx2).unwrap_err();
 
-        // complete f1 future, should open a free slot in executor
+        // 完成 f1 future 后，应释放 executor 中的一个槽位。
 
         tx1.send(()).unwrap();
         block_on(f1).unwrap().unwrap();
 
-        // should successfully spawn a new task now that the first is complete
+        // 第一个任务完成后，现在应能成功 spawn 新任务。
 
         let f2 = executor.try_spawn(rx2).unwrap();
 
-        // cleanup
+        // 清理测试中剩余的任务。
 
         tx2.send(()).unwrap();
         block_on(f2).unwrap().unwrap();
@@ -170,8 +177,8 @@ mod test {
         sleep(Duration::from_millis(1)).map(|_| ())
     }
 
-    // spawn NUM_TASKS futures on a BoundedExecutor, ensuring that no more than
-    // MAX_WORKERS ever enter the critical section.
+    // 在 BoundedExecutor 上 spawn NUM_TASKS 个 future，并确认任意时刻进入临界区的任务数
+    // 都不会超过 MAX_WORKERS。
     #[test]
     fn concurrent_bounded_executor() {
         const MAX_WORKERS: u32 = 20;
@@ -185,13 +192,12 @@ mod test {
 
         for _ in 0..NUM_TASKS {
             block_on(executor.spawn(async move {
-                // acquired permit, there should only ever be MAX_WORKERS in this
-                // critical section
+                // 已取得 permit，因此这个临界区内最多只能同时有 MAX_WORKERS 个任务。
 
                 let prev_workers = WORKERS.fetch_add(1, Ordering::SeqCst);
                 assert!(prev_workers < MAX_WORKERS);
 
-                // yield back to the tokio scheduler
+                // 主动让出给 tokio scheduler，增加并发交错。
                 yield_task().await;
 
                 let prev_workers = WORKERS.fetch_sub(1, Ordering::SeqCst);
@@ -201,7 +207,7 @@ mod test {
             }));
         }
 
-        // spin until completed
+        // 自旋等待所有任务完成。
         loop {
             let completed = COMPLETED_TASKS.load(Ordering::Relaxed);
             if completed == NUM_TASKS {

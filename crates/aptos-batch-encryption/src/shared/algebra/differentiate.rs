@@ -3,6 +3,10 @@
 use ark_ff::FftField;
 use ark_poly::{univariate::DensePolynomial, DenseUVPolynomial};
 
+/// 对系数形式的多项式求形式导数。
+///
+/// 该 trait 只执行代数层转换，调用方需要保证多项式所在 field 与后续 eval proof
+/// 计算使用的 `DigestKey` 参数一致。
 pub trait DifferentiableFn {
     fn differentiate(&self) -> Self;
 }

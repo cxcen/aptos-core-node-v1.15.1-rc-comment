@@ -10,12 +10,10 @@ use aptos_types::transaction::{
 use move_core_types::{account_address::AccountAddress, transaction_argument::TransactionArgument};
 use serde::{Deserialize, Serialize};
 
-/// A transaction filter that applies a set of rules to determine
-/// if a transaction should be allowed or denied.
+/// transaction filter 会按规则判断某笔 transaction 在客户端/工具层是否应被保留或排除。
 ///
-/// Rules are applied in the order they are defined, and the first
-/// matching rule determines the outcome for the transaction.
-/// If no rules match, the transaction is allowed by default.
+/// 规则按定义顺序应用，第一条匹配规则决定结果；如果没有规则匹配，默认允许。这里的
+/// allow/deny 只影响本地筛选结果，不代表链上执行、mempool、共识或验证规则。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TransactionFilter {
     transaction_rules: Vec<TransactionRule>,
@@ -26,14 +24,14 @@ impl TransactionFilter {
         Self { transaction_rules }
     }
 
-    /// Returns true iff the filter allows the transaction
+    /// 当该客户端/工具层 filter 允许 transaction 通过时返回 true。
     pub fn allows_transaction(&self, signed_transaction: &SignedTransaction) -> bool {
-        // If the filter is empty, allow the transaction by default
+        // 空 filter 默认允许 transaction 通过。
         if self.is_empty() {
             return true;
         }
 
-        // Check if any rule matches the transaction
+        // 检查是否有规则匹配该 transaction。
         for transaction_rule in &self.transaction_rules {
             if transaction_rule.matches(signed_transaction) {
                 return match transaction_rule {
@@ -43,17 +41,17 @@ impl TransactionFilter {
             }
         }
 
-        true // No rules match (allow the transaction by default)
+        true // 没有规则匹配时默认允许该 transaction。
     }
 
-    /// Returns an empty transaction filter with no rules
+    /// 返回不包含任何规则的空 transaction filter。
     pub fn empty() -> Self {
         Self {
             transaction_rules: Vec::new(),
         }
     }
 
-    /// Filters the given transactions and returns only those that are allowed
+    /// 筛选给定 transactions，仅返回客户端/工具层允许的项。
     pub fn filter_transactions(
         &self,
         transactions: Vec<SignedTransaction>,
@@ -64,18 +62,18 @@ impl TransactionFilter {
             .collect()
     }
 
-    /// Returns true iff the filter is empty (i.e., has no rules)
+    /// 当 filter 为空（即没有规则）时返回 true。
     pub fn is_empty(&self) -> bool {
         self.transaction_rules.is_empty()
     }
 
-    /// Adds an all matcher to the filter (matching all transactions)
+    /// 向 filter 添加匹配所有 transactions 的 all matcher。
     pub fn add_all_filter(self, allow: bool) -> Self {
         let transaction_matcher = TransactionMatcher::All;
         self.add_multiple_matchers_filter(allow, vec![transaction_matcher])
     }
 
-    /// Adds a filter rule containing multiple matchers
+    /// 添加一条包含多个 matchers 的 filter rule。
     pub fn add_multiple_matchers_filter(
         mut self,
         allow: bool,
@@ -92,22 +90,22 @@ impl TransactionFilter {
     }
 }
 
-// These are useful test-only methods for creating and testing filters
+// 这些方法便于测试中创建和验证 filters。
 #[cfg(any(test, feature = "fuzzing"))]
 impl TransactionFilter {
-    /// Adds an account address matcher to the filter
+    /// 向 filter 添加 account address matcher。
     pub fn add_account_address_filter(self, allow: bool, account_address: AccountAddress) -> Self {
         let transaction_matcher = TransactionMatcher::AccountAddress(account_address);
         self.add_multiple_matchers_filter(allow, vec![transaction_matcher])
     }
 
-    /// Adds an encrypted transaction matcher to the filter
+    /// 向 filter 添加 encrypted transaction matcher。
     pub fn add_encrypted_transaction_filter(self, allow: bool) -> Self {
         let transaction_matcher = TransactionMatcher::EncryptedTransaction;
         self.add_multiple_matchers_filter(allow, vec![transaction_matcher])
     }
 
-    /// Adds an entry function matcher to the filter
+    /// 向 filter 添加 entry function matcher。
     pub fn add_entry_function_filter(
         self,
         allow: bool,
@@ -119,33 +117,33 @@ impl TransactionFilter {
         self.add_multiple_matchers_filter(allow, vec![transaction_matcher])
     }
 
-    /// Adds a module address matcher to the filter
+    /// 向 filter 添加 module address matcher。
     pub fn add_module_address_filter(self, allow: bool, address: AccountAddress) -> Self {
         let transaction_matcher = TransactionMatcher::ModuleAddress(address);
         self.add_multiple_matchers_filter(allow, vec![transaction_matcher])
     }
 
-    /// Adds a public key matcher to the filter
+    /// 向 filter 添加 public key matcher。
     pub fn add_public_key_filter(self, allow: bool, public_key: AnyPublicKey) -> Self {
         let transaction_matcher = TransactionMatcher::PublicKey(public_key);
         self.add_multiple_matchers_filter(allow, vec![transaction_matcher])
     }
 
-    /// Adds a sender address matcher to the filter
+    /// 向 filter 添加 sender address matcher。
     pub fn add_sender_filter(self, allow: bool, sender: AccountAddress) -> Self {
         let transaction_matcher = TransactionMatcher::Sender(sender);
         self.add_multiple_matchers_filter(allow, vec![transaction_matcher])
     }
 
-    /// Adds a transaction ID matcher to the filter
+    /// 向 filter 添加 transaction ID matcher。
     pub fn add_transaction_id_filter(self, allow: bool, txn_id: HashValue) -> Self {
         let transaction_matcher = TransactionMatcher::TransactionId(txn_id);
         self.add_multiple_matchers_filter(allow, vec![transaction_matcher])
     }
 }
 
-/// A transaction rule that defines whether to allow or deny transactions
-/// based on a set of matchers. All matchers must match for the rule to apply.
+/// 基于一组 matchers 定义客户端/工具层 allow 或 deny 行为的 transaction rule。
+/// 只有所有 matchers 都匹配时，该规则才生效。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum TransactionRule {
     Allow(Vec<TransactionMatcher>),
@@ -153,8 +151,7 @@ pub enum TransactionRule {
 }
 
 impl TransactionRule {
-    /// Returns true iff the rule matches the given transaction. This
-    /// requires that all matchers in the rule match the transaction.
+    /// 当该规则匹配给定 transaction 时返回 true；规则内所有 matchers 都必须匹配。
     fn matches(&self, signed_transaction: &SignedTransaction) -> bool {
         let transaction_matchers = match self {
             TransactionRule::Allow(matchers) => matchers,
@@ -166,21 +163,21 @@ impl TransactionRule {
     }
 }
 
-/// A matcher that defines the criteria for matching transactions
+/// 定义 transaction 匹配条件的 matcher；仅用于本地筛选判断。
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum TransactionMatcher {
-    All,                                           // Matches any transaction
-    TransactionId(HashValue),                      // Matches a specific transaction by its ID
-    Sender(AccountAddress), // Matches any transaction sent by a specific account address
-    ModuleAddress(AccountAddress), // Matches any transaction that calls a module at a specific address
-    EntryFunction(AccountAddress, String, String), // Matches any transaction that calls a specific entry function in a module
-    AccountAddress(AccountAddress), // Matches any transaction that involves a specific account address
-    PublicKey(AnyPublicKey),        // Matches any transaction that involves a specific public key
-    EncryptedTransaction,           // Matches any encrypted transaction
+    All,                                           // 匹配任意 transaction。
+    TransactionId(HashValue),                      // 按 transaction ID 匹配指定 transaction。
+    Sender(AccountAddress), // 匹配由指定 account address 发送的任意 transaction。
+    ModuleAddress(AccountAddress), // 匹配调用指定地址下 module 的任意 transaction。
+    EntryFunction(AccountAddress, String, String), // 匹配调用指定 module entry function 的任意 transaction。
+    AccountAddress(AccountAddress), // 匹配涉及指定 account address 的任意 transaction。
+    PublicKey(AnyPublicKey),        // 匹配涉及指定 public key 的任意 transaction。
+    EncryptedTransaction,           // 匹配任意 encrypted transaction。
 }
 
 impl TransactionMatcher {
-    /// Returns true iff the matcher matches the given transaction
+    /// 当 matcher 匹配给定 transaction 时返回 true。
     pub(crate) fn matches(&self, signed_transaction: &SignedTransaction) -> bool {
         match self {
             TransactionMatcher::All => true,
@@ -211,7 +208,7 @@ impl TransactionMatcher {
     }
 }
 
-/// Returns true iff the Ed25519 public key matches the given AnyPublicKey
+/// 当 Ed25519 public key 匹配给定 AnyPublicKey 时返回 true。
 fn compare_ed25519_public_key(
     ed25519_public_key: &Ed25519PublicKey,
     any_public_key: &AnyPublicKey,
@@ -223,8 +220,7 @@ fn compare_ed25519_public_key(
     }
 }
 
-/// Returns true iff the entry function's module address, name, and function name
-/// match the given account address, module name, and function name.
+/// 当 entry function 的 module address、module name 和 function name 匹配给定值时返回 true。
 fn compare_entry_function(
     entry_function: &EntryFunction,
     address: &AccountAddress,
@@ -236,7 +232,7 @@ fn compare_entry_function(
         && entry_function.function().to_string() == *function_name
 }
 
-/// Returns true iff the entry function's module address matches the given account address
+/// 当 entry function 的 module address 匹配给定 account address 时返回 true。
 fn compare_entry_function_module_address(
     entry_function: &EntryFunction,
     address: &AccountAddress,
@@ -244,7 +240,7 @@ fn compare_entry_function_module_address(
     entry_function.module().address() == address
 }
 
-/// Returns true iff the script's arguments contain the given account address
+/// 当 script arguments 包含给定 account address 时返回 true。
 fn compare_script_argument_address(script: &Script, address: &AccountAddress) -> bool {
     script.args().iter().any(|transaction_argument| {
         if let TransactionArgument::Address(argument_address) = transaction_argument {
@@ -255,12 +251,12 @@ fn compare_script_argument_address(script: &Script, address: &AccountAddress) ->
     })
 }
 
-/// Returns true iff the account authenticator contains the given account address
+/// 当 account authenticator 包含给定 account address 时返回 true。
 fn matches_account_authenticator_address(
     account_authenticator: &AccountAuthenticator,
     address: &AccountAddress,
 ) -> bool {
-    // Match all variants explicitly to ensure future enum changes are caught during compilation
+    // 显式匹配所有变体，确保未来 enum 变更能在编译期暴露。
     match account_authenticator {
         AccountAuthenticator::Ed25519 { .. }
         | AccountAuthenticator::MultiEd25519 { .. }
@@ -279,12 +275,12 @@ fn matches_account_authenticator_address(
     }
 }
 
-/// Returns true iff the account authenticator contains the given public key
+/// 当 account authenticator 包含给定 public key 时返回 true。
 fn matches_account_authenticator_public_key(
     account_authenticator: &AccountAuthenticator,
     any_public_key: &AnyPublicKey,
 ) -> bool {
-    // Match all variants explicitly to ensure future enum changes are caught during compilation
+    // 显式匹配所有变体，确保未来 enum 变更能在编译期暴露。
     match account_authenticator {
         AccountAuthenticator::NoAccountAuthenticator | AccountAuthenticator::Abstract { .. } => {
             false
@@ -308,9 +304,9 @@ fn matches_account_authenticator_public_key(
     }
 }
 
-/// Returns true iff the public key contains the given account address
+/// 当 public key 包含给定 account address 时返回 true。
 fn matches_any_public_key_address(any_public_key: &AnyPublicKey, address: &AccountAddress) -> bool {
-    // Match all variants explicitly to ensure future enum changes are caught during compilation
+    // 显式匹配所有变体，确保未来 enum 变更能在编译期暴露。
     match any_public_key {
         AnyPublicKey::Ed25519 { .. }
         | AnyPublicKey::Secp256k1Ecdsa { .. }
@@ -318,25 +314,25 @@ fn matches_any_public_key_address(any_public_key: &AnyPublicKey, address: &Accou
         | AnyPublicKey::SlhDsa_Sha2_128s { .. }
         | AnyPublicKey::Keyless { .. } => false,
         AnyPublicKey::FederatedKeyless { public_key } => {
-            // Check if the public key's JWK address matches the given address
+            // 检查 public key 的 JWK address 是否匹配给定地址。
             public_key.jwk_addr == *address
         },
     }
 }
 
-/// Returns true iff the transaction is an encrypted transaction
+/// 当 transaction 是 encrypted transaction 时返回 true。
 fn matches_encrypted_transaction(signed_transaction: &SignedTransaction) -> bool {
     signed_transaction.payload().is_encrypted_variant()
 }
 
-/// Returns true iff the transaction's entry function matches the given account address, module name, and function name
+/// 当 transaction 的 entry function 匹配给定 account address、module name 和 function name 时返回 true。
 fn matches_entry_function(
     signed_transaction: &SignedTransaction,
     address: &AccountAddress,
     module_name: &String,
     function: &String,
 ) -> bool {
-    // Match all variants explicitly to ensure future enum changes are caught during compilation
+    // 显式匹配所有变体，确保未来 enum 变更能在编译期暴露。
     match signed_transaction.payload() {
         TransactionPayload::Script(_) | TransactionPayload::ModuleBundle(_) => false,
         TransactionPayload::Multisig(multisig) => multisig
@@ -379,12 +375,12 @@ fn matches_entry_function(
     }
 }
 
-/// Returns true iff the transaction's module address matches the given account address
+/// 当 transaction 的 module address 匹配给定 account address 时返回 true。
 fn matches_entry_function_module_address(
     signed_transaction: &SignedTransaction,
     module_address: &AccountAddress,
 ) -> bool {
-    // Match all variants explicitly to ensure future enum changes are caught during compilation
+    // 显式匹配所有变体，确保未来 enum 变更能在编译期暴露。
     match signed_transaction.payload() {
         TransactionPayload::Script(_) | TransactionPayload::ModuleBundle(_) => false,
         TransactionPayload::Multisig(multisig) => multisig
@@ -427,12 +423,12 @@ fn matches_entry_function_module_address(
     }
 }
 
-/// Returns true iff the transaction's multisig address matches the given account address
+/// 当 transaction 的 multisig address 匹配给定 account address 时返回 true。
 fn matches_multisig_address(
     signed_transaction: &SignedTransaction,
     address: &AccountAddress,
 ) -> bool {
-    // Match all variants explicitly to ensure future enum changes are caught during compilation
+    // 显式匹配所有变体，确保未来 enum 变更能在编译期暴露。
     match signed_transaction.payload() {
         TransactionPayload::EntryFunction(_)
         | TransactionPayload::Script(_)
@@ -452,12 +448,12 @@ fn matches_multisig_address(
     }
 }
 
-/// Returns true iff a script argument matches the given account address
+/// 当任一 script argument 匹配给定 account address 时返回 true。
 fn matches_script_argument_address(
     signed_transaction: &SignedTransaction,
     address: &AccountAddress,
 ) -> bool {
-    // Match all variants explicitly to ensure future enum changes are caught during compilation
+    // 显式匹配所有变体，确保未来 enum 变更能在编译期暴露。
     match signed_transaction.payload() {
         TransactionPayload::EntryFunction(_)
         | TransactionPayload::Multisig(_)
@@ -490,17 +486,17 @@ fn matches_script_argument_address(
     }
 }
 
-/// Returns true iff the transaction's sender matches the given account address
+/// 当 transaction sender 匹配给定 account address 时返回 true。
 fn matches_sender_address(signed_transaction: &SignedTransaction, sender: &AccountAddress) -> bool {
     signed_transaction.sender() == *sender
 }
 
-/// Returns true iff the transaction's authenticator contains the given account address
+/// 当 transaction authenticator 包含给定 account address 时返回 true。
 fn matches_transaction_authenticator_address(
     signed_transaction: &SignedTransaction,
     address: &AccountAddress,
 ) -> bool {
-    // Match all variants explicitly to ensure future enum changes are caught during compilation
+    // 显式匹配所有变体，确保未来 enum 变更能在编译期暴露。
     match signed_transaction.authenticator_ref() {
         TransactionAuthenticator::Ed25519 { .. }
         | TransactionAuthenticator::MultiEd25519 { .. } => false,
@@ -536,12 +532,12 @@ fn matches_transaction_authenticator_address(
     }
 }
 
-/// Returns true iff the transaction's authenticator contains the given public key
+/// 当 transaction authenticator 包含给定 public key 时返回 true。
 fn matches_transaction_authenticator_public_key(
     signed_transaction: &SignedTransaction,
     any_public_key: &AnyPublicKey,
 ) -> bool {
-    // Match all variants explicitly to ensure future enum changes are caught during compilation
+    // 显式匹配所有变体，确保未来 enum 变更能在编译期暴露。
     match signed_transaction.authenticator_ref() {
         TransactionAuthenticator::Ed25519 { public_key, .. } => {
             compare_ed25519_public_key(public_key, any_public_key)
@@ -600,14 +596,14 @@ mod test {
 
     #[test]
     fn test_matches_account_authenticator_address() {
-        // Create an empty account authenticator
+        // 创建空 account authenticator。
         let account_authenticator = AccountAuthenticator::NoAccountAuthenticator;
 
-        // Verify that the authenticator doesn't match the target address
+        // 验证 authenticator 不匹配目标 address。
         let target_address = AccountAddress::random();
         verify_matches_account_auth_address(&account_authenticator, &target_address, false);
 
-        // Create an Ed25519 account authenticator
+        // 创建 Ed25519 account authenticator。
         let raw_transaction = create_raw_transaction();
         let private_key = Ed25519PrivateKey::generate_for_testing();
         let public_key = private_key.public_key();
@@ -617,10 +613,10 @@ mod test {
             signature: signature.clone(),
         };
 
-        // Verify that the authenticator doesn't match the target address
+        // 验证 authenticator 不匹配目标 address。
         verify_matches_account_auth_address(&account_authenticator, &target_address, false);
 
-        // Create a MultiEd25519 account authenticator
+        // 创建 MultiEd25519 account authenticator。
         let multi_public_key = MultiEd25519PublicKey::new(vec![public_key], 1).unwrap();
         let multi_signature = MultiEd25519Signature::from(signature);
         let account_authenticator = AccountAuthenticator::MultiEd25519 {
@@ -628,63 +624,63 @@ mod test {
             signature: multi_signature,
         };
 
-        // Verify that the authenticator doesn't match the target address
+        // 验证 authenticator 不匹配目标 address。
         verify_matches_account_auth_address(&account_authenticator, &target_address, false);
 
-        // Create an Abstraction account authenticator (with the target address as the module address)
+        // 创建 Abstraction account authenticator，其中目标 address 作为 module address。
         let function_info = FunctionInfo::new(target_address, "".into(), "".into());
         let account_authenticator =
             AccountAuthenticator::abstraction(function_info, vec![], vec![]);
 
-        // Verify that the authenticator matches the target address
+        // 验证 authenticator 匹配目标 address。
         verify_matches_account_auth_address(&account_authenticator, &target_address, true);
     }
 
     #[test]
     fn test_matches_any_public_key_address() {
-        // Create an Ed25519 public key
+        // 创建 Ed25519 public key。
         let private_key = Ed25519PrivateKey::generate_for_testing();
         let public_key = AnyPublicKey::ed25519(private_key.public_key());
 
-        // Verify that the public key doesn't match the target address
+        // 验证 public key 不匹配目标 address。
         let target_address = AccountAddress::random();
         verify_matches_public_key_address(&public_key, &target_address, false);
 
-        // Create a Secp256k1Ecdsa public key
+        // 创建 Secp256k1Ecdsa public key。
         let private_key = secp256k1_ecdsa::PrivateKey::generate_for_testing();
         let public_key = AnyPublicKey::secp256k1_ecdsa(private_key.public_key());
 
-        // Verify that the public key doesn't match the target address
+        // 验证 public key 不匹配目标 address。
         verify_matches_public_key_address(&public_key, &target_address, false);
 
-        // Create a Secp256r1Ecdsa public key
+        // 创建 Secp256r1Ecdsa public key。
         let private_key = secp256r1_ecdsa::PrivateKey::generate_for_testing();
         let public_key = AnyPublicKey::secp256r1_ecdsa(private_key.public_key());
 
-        // Verify that the public key doesn't match the target address
+        // 验证 public key 不匹配目标 address。
         verify_matches_public_key_address(&public_key, &target_address, false);
 
-        // Create a Keyless public key
+        // 创建 Keyless public key。
         let (_, keyless_public_key) = get_sample_groth16_sig_and_pk();
         let public_key = AnyPublicKey::keyless(keyless_public_key.clone());
 
-        // Verify that the public key doesn't match the target address
+        // 验证 public key 不匹配目标 address。
         verify_matches_public_key_address(&public_key, &target_address, false);
 
-        // Create a FederatedKeyless public key with the target address as the JWK address
+        // 创建 FederatedKeyless public key，并将目标 address 作为 JWK address。
         let federated_keyless_public_key = aptos_types::keyless::FederatedKeylessPublicKey {
             jwk_addr: target_address,
             pk: keyless_public_key,
         };
         let public_key = AnyPublicKey::federated_keyless(federated_keyless_public_key);
 
-        // Verify that the public key matches the target address
+        // 验证 public key 匹配目标 address。
         verify_matches_public_key_address(&public_key, &target_address, true);
     }
 
     #[test]
     fn test_matches_transaction_authenticator_address() {
-        // Create an Ed25519 transaction authenticator
+        // 创建 Ed25519 transaction authenticator。
         let raw_transaction = create_raw_transaction();
         let private_key = Ed25519PrivateKey::generate_for_testing();
         let signature = private_key.sign(&raw_transaction).unwrap();
@@ -694,11 +690,11 @@ mod test {
             signature.clone(),
         );
 
-        // Verify that the authenticator doesn't match the target address
+        // 验证 authenticator 不匹配目标 address。
         let target_address = AccountAddress::random();
         verify_matches_transaction_auth_address(&signed_transaction, &target_address, false);
 
-        // Create a MultiEd25519 transaction authenticator
+        // 创建 MultiEd25519 transaction authenticator。
         let multi_public_key =
             MultiEd25519PublicKey::new(vec![private_key.public_key()], 1).unwrap();
         let multi_signature = MultiEd25519Signature::from(signature);
@@ -708,10 +704,10 @@ mod test {
             multi_signature,
         );
 
-        // Verify that the authenticator doesn't match the target address
+        // 验证 authenticator 不匹配目标 address。
         verify_matches_transaction_auth_address(&signed_transaction, &target_address, false);
 
-        // Create a multi-agent transaction authenticator with the target secondary signer
+        // 创建包含目标 secondary signer 的 multi-agent transaction authenticator。
         let signed_transaction = SignedTransaction::new_multi_agent(
             raw_transaction.clone(),
             AccountAuthenticator::NoAccountAuthenticator,
@@ -723,10 +719,10 @@ mod test {
             vec![AccountAuthenticator::NoAccountAuthenticator],
         );
 
-        // Verify that the authenticator matches the target address
+        // 验证 authenticator 匹配目标 address。
         verify_matches_transaction_auth_address(&signed_transaction, &target_address, true);
 
-        // Create a fee payer transaction authenticator
+        // 创建 fee payer transaction authenticator。
         let fee_payer_address = AccountAddress::random();
         let secondary_signer_address = AccountAddress::random();
         let signed_transaction = SignedTransaction::new_fee_payer(
@@ -738,21 +734,21 @@ mod test {
             AccountAuthenticator::NoAccountAuthenticator,
         );
 
-        // Verify that the authenticator matches the fee payer and secondary signer addresses
+        // 验证 authenticator 匹配 fee payer 和 secondary signer addresses。
         for address in [&fee_payer_address, &secondary_signer_address] {
             verify_matches_transaction_auth_address(&signed_transaction, address, true);
         }
 
-        // Verify that the authenticator doesn't match the target address
+        // 验证 authenticator 不匹配目标 address。
         verify_matches_transaction_auth_address(&signed_transaction, &target_address, false);
     }
 
     #[test]
     fn test_matches_account_authenticator_public_key() {
-        // Create an empty account authenticator
+        // 创建空 account authenticator。
         let account_authenticator = AccountAuthenticator::NoAccountAuthenticator;
 
-        // Verify that the authenticator doesn't match the public key
+        // 验证 authenticator 不匹配 public key。
         let private_key_1 = get_random_private_key();
         verify_matches_account_auth_public_key(
             &account_authenticator,
@@ -760,7 +756,7 @@ mod test {
             false,
         );
 
-        // Create an abstraction account authenticator
+        // 创建 abstraction account authenticator。
         let function_info = FunctionInfo::new(
             AccountAddress::random(),
             "test_module".to_string(),
@@ -769,20 +765,20 @@ mod test {
         let account_authenticator =
             AccountAuthenticator::abstraction(function_info, vec![], vec![]);
 
-        // Verify that the authenticator doesn't match the public key
+        // 验证 authenticator 不匹配 public key。
         verify_matches_account_auth_public_key(
             &account_authenticator,
             &AnyPublicKey::ed25519(private_key_1.public_key()),
             false,
         );
 
-        // Create an Ed25519 account authenticator (using the private key)
+        // 使用 private key 创建 Ed25519 account authenticator。
         let account_authenticator = AccountAuthenticator::Ed25519 {
             public_key: private_key_1.public_key(),
             signature: private_key_1.sign(&create_raw_transaction()).unwrap(),
         };
 
-        // Verify that the authenticator matches the expected public key
+        // 验证 authenticator 匹配预期 public key。
         verify_matches_account_auth_public_key(
             &account_authenticator,
             &AnyPublicKey::ed25519(private_key_1.public_key()),
@@ -794,7 +790,7 @@ mod test {
             false,
         );
 
-        // Create a MultiEd25519 account authenticator
+        // 创建 MultiEd25519 account authenticator。
         let private_key_2 = get_random_private_key();
         let multi_public_key = MultiEd25519PublicKey::new(
             vec![private_key_1.public_key(), private_key_2.public_key()],
@@ -808,7 +804,7 @@ mod test {
             signature: multi_signature,
         };
 
-        // Verify that the authenticator matches the expected public key
+        // 验证 authenticator 匹配预期 public key。
         verify_matches_account_auth_public_key(
             &account_authenticator,
             &AnyPublicKey::ed25519(private_key_1.public_key()),
@@ -825,7 +821,7 @@ mod test {
             false,
         );
 
-        // Create a SingleKey account authenticator
+        // 创建 SingleKey account authenticator。
         let account_authenticator = AccountAuthenticator::SingleKey {
             authenticator: SingleKeyAuthenticator::new(
                 AnyPublicKey::Ed25519 {
@@ -837,7 +833,7 @@ mod test {
             ),
         };
 
-        // Verify that the authenticator matches the expected public key
+        // 验证 authenticator 匹配预期 public key。
         verify_matches_account_auth_public_key(
             &account_authenticator,
             &AnyPublicKey::ed25519(private_key_1.public_key()),
@@ -852,7 +848,7 @@ mod test {
 
     #[test]
     fn test_matches_transaction_authenticator_public_key() {
-        // Create an Ed25519 transaction authenticator
+        // 创建 Ed25519 transaction authenticator。
         let raw_transaction = create_raw_transaction();
         let private_key_1 = Ed25519PrivateKey::generate_for_testing();
         let signature = private_key_1.sign(&raw_transaction).unwrap();
@@ -862,7 +858,7 @@ mod test {
             signature.clone(),
         );
 
-        // Verify that the authenticator matches the expected public key
+        // 验证 authenticator 匹配预期 public key。
         let private_key_2 = get_random_private_key();
         verify_matches_transaction_auth_public_key(
             &signed_transaction,
@@ -875,7 +871,7 @@ mod test {
             false,
         );
 
-        // Create a MultiEd25519 transaction authenticator
+        // 创建 MultiEd25519 transaction authenticator。
         let multi_public_key = MultiEd25519PublicKey::new(
             vec![private_key_1.public_key(), private_key_2.public_key()],
             1,
@@ -888,7 +884,7 @@ mod test {
             multi_signature,
         );
 
-        // Verify that the authenticator matches the expected public key
+        // 验证 authenticator 匹配预期 public key。
         verify_matches_transaction_auth_public_key(
             &signed_transaction,
             &AnyPublicKey::ed25519(private_key_1.public_key()),
@@ -905,7 +901,7 @@ mod test {
             false,
         );
 
-        // Create a multi-agent transaction authenticator
+        // 创建 multi-agent transaction authenticator。
         let signed_transaction = SignedTransaction::new_multi_agent(
             raw_transaction.clone(),
             AccountAuthenticator::Ed25519 {
@@ -919,7 +915,7 @@ mod test {
             }],
         );
 
-        // Verify that the authenticator matches the expected public key
+        // 验证 authenticator 匹配预期 public key。
         verify_matches_transaction_auth_public_key(
             &signed_transaction,
             &AnyPublicKey::ed25519(private_key_1.public_key()),
@@ -937,7 +933,7 @@ mod test {
         );
     }
 
-    /// Creates and returns a raw transaction
+    /// 创建并返回 raw transaction。
     fn create_raw_transaction() -> RawTransaction {
         RawTransaction::new(
             AccountAddress::random(),
@@ -950,12 +946,12 @@ mod test {
         )
     }
 
-    /// Generates and returns a random Ed25519 private key
+    /// 生成并返回随机 Ed25519 private key。
     fn get_random_private_key() -> Ed25519PrivateKey {
         Ed25519PrivateKey::generate(&mut thread_rng())
     }
 
-    /// Verifies that the given account authenticator contains the expected address
+    /// 验证给定 account authenticator 是否包含预期 address。
     fn verify_matches_account_auth_address(
         account_authenticator: &AccountAuthenticator,
         address: &AccountAddress,
@@ -965,7 +961,7 @@ mod test {
         assert_eq!(matches, result);
     }
 
-    /// Verifies that the given account authenticator contains the expected public key
+    /// 验证给定 account authenticator 是否包含预期 public key。
     fn verify_matches_account_auth_public_key(
         account_authenticator: &AccountAuthenticator,
         any_public_key: &AnyPublicKey,
@@ -976,7 +972,7 @@ mod test {
         assert_eq!(matches, result);
     }
 
-    /// Verifies that the given public key contains the target address
+    /// 验证给定 public key 是否包含目标 address。
     fn verify_matches_public_key_address(
         any_public_key: &AnyPublicKey,
         address: &AccountAddress,
@@ -986,7 +982,7 @@ mod test {
         assert_eq!(matches, result);
     }
 
-    /// Verifies that the given transaction authenticator contains the expected address
+    /// 验证给定 transaction authenticator 是否包含预期 address。
     fn verify_matches_transaction_auth_address(
         signed_transaction: &SignedTransaction,
         address: &AccountAddress,
@@ -996,7 +992,7 @@ mod test {
         assert_eq!(matches, result);
     }
 
-    /// Verifies that the given transaction authenticator contains the expected public key
+    /// 验证给定 transaction authenticator 是否包含预期 public key。
     fn verify_matches_transaction_auth_public_key(
         signed_transaction: &SignedTransaction,
         any_public_key: &AnyPublicKey,

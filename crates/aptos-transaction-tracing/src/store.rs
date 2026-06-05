@@ -19,36 +19,43 @@ use std::sync::{
 
 static GLOBAL_STORE: Lazy<TransactionTraceStore> = Lazy::new(TransactionTraceStore::new);
 
-/// How often `finalize_trace()` triggers a GC sweep (30 seconds).
+/// `finalize_trace()` 触发 GC sweep 的最小间隔，当前为 30 秒。
 const GC_INTERVAL_USECS: u64 = 30_000_000;
 
-/// Traces older than this TTL are considered orphaned and evicted (60 seconds).
+/// trace 超过该 TTL 后视为 orphaned 并可被驱逐，当前为 60 秒。
 const GC_TTL_USECS: u64 = 60_000_000;
 
-/// Upper bound on concurrent traces. Prevents unbounded memory growth under
-/// high sampling rates or misconfigured allowlists. At ~1KB per trace, 10K
-/// traces ≈ 10MB — well within safe limits.
+/// 并发 trace 数量上限。
+///
+/// 该限制防止过高采样率或错误 allowlist 配置导致内存无界增长；每条 trace 约 KB 级，
+/// 10K 条仍处于可控范围。
 const MAX_TRACES: usize = 10_000;
 
-/// Global store for transaction lifecycle traces.
+/// 交易生命周期 trace 的全局存储。
 ///
-/// Thread-safe via DashMap. Only traces transactions whose sender is in the
-/// allowlist (checked at mempool insertion time via `maybe_start_trace`).
+/// `DashMap` 提供并发安全访问；只有 sender 命中 allowlist 且采样命中的交易会在
+/// `maybe_start_trace` 中创建记录。该 store 仅用于观测和排障，不改变 VM 执行结果、
+/// 共识排序或链上提交。
 pub struct TransactionTraceStore {
-    /// Active traces keyed by transaction hash.
+    /// 活跃 trace，按 transaction hash 索引。
     traces: DashMap<HashValue, TransactionTrace>,
-    /// Batch digest → traced txn hashes only. Non-traced batches are not registered,
-    /// making `record_batch_stage()` a DashMap miss (no-op) for them.
+    /// `batch digest -> traced txn hash` 映射。
+    ///
+    /// 未包含 traced txn 的 batch 不注册，因此 `record_batch_stage()` 对普通 batch
+    /// 只是一次 DashMap miss 和 no-op。
     batch_txns: DashMap<HashValue, Vec<HashValue>>,
-    /// Block ID → traced txn hashes. Populated at BlockProposed time so that
-    /// later stages (Ordered, Certified, PreCommit, Committed) can record
-    /// stages with a single O(1) lookup instead of re-iterating the payload.
+    /// `block id -> traced txn hash` 映射。
+    ///
+    /// 在 `BlockProposed` 时填充，后续 Ordered、Certified、PreCommit、Committed
+    /// 阶段可用 O(1) 查询记录 stage，避免重复遍历 payload。
     block_txns: DashMap<HashValue, Vec<HashValue>>,
-    /// Filter controlling which senders to trace. Updated via ArcSwap for
-    /// lock-free reads and atomic swaps (e.g., from admin API).
+    /// 控制哪些 sender 会被 trace 的过滤器。
+    ///
+    /// 使用 `ArcSwap` 支持热路径无锁读取，并允许 admin API 等控制面原子替换配置。
     filter: ArcSwap<TransactionFilter>,
-    /// Timestamp (usecs) of the last GC sweep. Used by `finalize_trace()` to
-    /// throttle periodic GC to once per `GC_INTERVAL_USECS`.
+    /// 上一次 GC sweep 的时间戳，单位为微秒。
+    ///
+    /// `finalize_trace()` 通过它将周期性 GC 限流到 `GC_INTERVAL_USECS` 一次。
     last_gc_usecs: AtomicU64,
 }
 
@@ -63,27 +70,30 @@ impl TransactionTraceStore {
         }
     }
 
-    /// Returns the global singleton store.
+    /// 返回进程内全局 singleton store。
     pub fn global() -> &'static Self {
         &GLOBAL_STORE
     }
 
-    /// Fast check: is tracing active (enabled with non-empty allowlist)?
-    /// Uses a single lock-free ArcSwap load (~ns). Use this as a gate before
-    /// doing any per-txn tracing work in hot paths.
+    /// 快速判断 tracing 是否启用。
+    ///
+    /// 该方法只做一次 `ArcSwap` 无锁 load，适合作为热路径中任何逐交易 tracing
+    /// 工作之前的 gate。
     pub fn is_enabled(&self) -> bool {
         self.filter.load().is_active()
     }
 
-    /// Returns true if this QS pull round should do tracing work.
-    /// Batch-level sampling: only `batch_sample_rate` fraction of rounds proceed.
-    /// 90% of rounds return false (~5ns), skipping all per-txn work.
+    /// 判断当前 QS pull round 是否需要执行 tracing 工作。
+    ///
+    /// batch 级采样只让 `batch_sample_rate` 比例的 round 继续，未命中时跳过所有逐交易工作。
     pub fn should_sample_batch(&self, pull_round: u64) -> bool {
         self.filter.load().should_sample_batch(pull_round)
     }
 
-    /// Called at mempool insertion. Checks if sender is in allowlist + txn sampling,
-    /// creates trace if matched. Returns true if trace was started.
+    /// 在 mempool 插入时调用。
+    ///
+    /// 先检查 sender allowlist 和交易级采样，命中后创建 trace 并记录 `MempoolInsert`；
+    /// 返回值只表示观测记录是否启动，不影响交易是否进入 mempool。
     pub fn maybe_start_trace(
         &self,
         hash: HashValue,
@@ -94,7 +104,7 @@ impl TransactionTraceStore {
         if !filter.should_trace(&sender, &hash) {
             return false;
         }
-        // Cap concurrent traces to prevent unbounded memory growth.
+        // 限制并发 trace 数，防止配置错误导致内存无界增长。
         if self.traces.len() >= MAX_TRACES {
             return false;
         }
@@ -109,12 +119,12 @@ impl TransactionTraceStore {
         true
     }
 
-    /// Record a stage for a traced transaction using the local clock.
+    /// 使用本地时钟为一笔 traced transaction 记录 stage。
     pub fn record_stage(&self, hash: &HashValue, stage: TransactionStage) {
         self.record_stage_at(hash, stage, now_usecs());
     }
 
-    /// Record a stage with an explicit timestamp (e.g., block.timestamp_usecs).
+    /// 使用显式时间戳记录 stage，例如 block 的 `timestamp_usecs`。
     pub fn record_stage_at(&self, hash: &HashValue, stage: TransactionStage, timestamp_usecs: u64) {
         if let Some(mut trace) = self.traces.get_mut(hash) {
             observe_stage_latency(
@@ -126,7 +136,7 @@ impl TransactionTraceStore {
         }
     }
 
-    /// Record a stage with metadata for a traced transaction.
+    /// 为一笔 traced transaction 记录带元数据的 stage。
     pub fn record_stage_with_metadata(
         &self,
         hash: &HashValue,
@@ -136,7 +146,7 @@ impl TransactionTraceStore {
         self.record_stage_with_metadata_at(hash, stage, metadata, now_usecs());
     }
 
-    /// Record a stage with metadata and explicit timestamp.
+    /// 使用显式时间戳记录带元数据的 stage。
     pub fn record_stage_with_metadata_at(
         &self,
         hash: &HashValue,
@@ -160,12 +170,12 @@ impl TransactionTraceStore {
         }
     }
 
-    /// Record a stage for all traced txns in a batch (by batch digest).
+    /// 按 batch digest 为 batch 内所有 traced txn 记录 stage。
     pub fn record_batch_stage(&self, batch_digest: &HashValue, stage: TransactionStage) {
         self.record_batch_stage_impl(batch_digest, stage, None, now_usecs());
     }
 
-    /// Record a stage with explicit timestamp for all traced txns in a batch.
+    /// 使用显式时间戳为 batch 内所有 traced txn 记录 stage。
     pub fn record_batch_stage_at(
         &self,
         batch_digest: &HashValue,
@@ -175,7 +185,7 @@ impl TransactionTraceStore {
         self.record_batch_stage_impl(batch_digest, stage, None, timestamp_usecs);
     }
 
-    /// Record a stage with metadata for all traced txns in a batch.
+    /// 为 batch 内所有 traced txn 记录带元数据的 stage。
     pub fn record_batch_stage_with_metadata(
         &self,
         batch_digest: &HashValue,
@@ -185,7 +195,7 @@ impl TransactionTraceStore {
         self.record_batch_stage_impl(batch_digest, stage, Some(metadata), now_usecs());
     }
 
-    /// Record a stage with metadata and explicit timestamp for all traced txns in a batch.
+    /// 使用显式时间戳为 batch 内所有 traced txn 记录带元数据的 stage。
     pub fn record_batch_stage_with_metadata_at(
         &self,
         batch_digest: &HashValue,
@@ -203,8 +213,8 @@ impl TransactionTraceStore {
         metadata: Option<StageMetadata>,
         timestamp_usecs: u64,
     ) {
-        // Clone hashes and release the batch_txns shard lock before acquiring
-        // per-txn trace locks, reducing cross-map lock hold time.
+        // 先 clone hash 并释放 batch_txns shard lock，再获取逐交易 trace lock，
+        // 降低跨 map 持锁时间，避免诊断路径放大热路径延迟。
         let txn_hashes: Option<Vec<HashValue>> =
             self.batch_txns.get(batch_digest).map(|r| r.value().clone());
         if let Some(hashes) = txn_hashes {
@@ -222,9 +232,9 @@ impl TransactionTraceStore {
         }
     }
 
-    /// Register batch_digest → traced txn hashes mapping.
-    /// Filters txn_hashes to only those with active traces. If none are traced,
-    /// skips registration entirely.
+    /// 注册 `batch_digest -> traced txn hash` 映射。
+    ///
+    /// 只保留已有活跃 trace 的 txn hash；如果 batch 中没有 traced txn，则完全跳过注册。
     pub fn register_batch(&self, batch_digest: HashValue, txn_hashes: &[HashValue]) {
         let traced: Vec<HashValue> = txn_hashes
             .iter()
@@ -236,39 +246,39 @@ impl TransactionTraceStore {
         }
     }
 
-    /// Get traced txn hashes for a batch digest. Returns None if the batch
-    /// has no traced txns.
+    /// 查询某个 batch digest 对应的 traced txn hash；没有 traced txn 时返回 `None`。
     pub fn get_batch_traced_txns(&self, batch_digest: &HashValue) -> Option<Vec<HashValue>> {
         self.batch_txns.get(batch_digest).map(|v| v.clone())
     }
 
-    /// Register block_id → traced txn hashes. Called at BlockProposed time
-    /// after iterating the payload to find traced batch digests.
-    /// Later stages use `record_block_stage` for O(1) lookup.
+    /// 注册 `block_id -> traced txn hash` 映射。
+    ///
+    /// 在 `BlockProposed` 阶段遍历 payload 找到 traced batch 后调用；后续阶段通过
+    /// `record_block_stage` O(1) 查询。
     pub fn register_block(&self, block_id: HashValue, traced_txn_hashes: Vec<HashValue>) {
         if !traced_txn_hashes.is_empty() {
             self.block_txns.insert(block_id, traced_txn_hashes);
         }
     }
 
-    /// Record a stage for all traced txns in a block. O(1) DashMap lookup
-    /// instead of re-iterating the block payload.
-    /// Record a stage for all traced txns in a block. Does NOT trigger GC
-    /// to avoid adding latency to the execution/consensus hot path.
-    /// GC runs from finalize_trace (mempool commit) instead.
+    /// 为 block 内所有 traced txn 记录 stage。
+    ///
+    /// 该路径通过 `DashMap` O(1) 查询，避免重复遍历 block payload；这里不会触发 GC，
+    /// 以免给 execution/consensus 热路径增加延迟，GC 由 mempool commit 的
+    /// `finalize_trace` 顺带触发。
     pub fn record_block_stage(&self, block_id: &HashValue, stage: TransactionStage) {
         self.record_block_stage_at(block_id, stage, now_usecs());
     }
 
-    /// Record a stage for all traced txns in a block with explicit timestamp.
+    /// 使用显式时间戳为 block 内所有 traced txn 记录 stage。
     pub fn record_block_stage_at(
         &self,
         block_id: &HashValue,
         stage: TransactionStage,
         timestamp_usecs: u64,
     ) {
-        // Clone hashes and release the block_txns shard lock before acquiring
-        // per-txn trace locks, matching the pattern in record_batch_stage_impl.
+        // 先 clone hash 并释放 block_txns shard lock，再获取逐交易 trace lock；
+        // 与 record_batch_stage_impl 的锁顺序保持一致。
         let txn_hashes: Option<Vec<HashValue>> =
             self.block_txns.get(block_id).map(|r| r.value().clone());
         if let Some(hashes) = txn_hashes {
@@ -278,14 +288,16 @@ impl TransactionTraceStore {
         }
     }
 
-    /// Get traced txn hashes for a block (cloned to avoid holding lock).
+    /// 查询 block 内 traced txn hash，返回 clone 以避免调用方持有 map lock。
     pub fn get_block_traced_txns(&self, block_id: &HashValue) -> Option<Vec<HashValue>> {
         self.block_txns.get(block_id).map(|r| r.value().clone())
     }
 
-    /// Process a proposed block: record BlockProposed per batch and register
-    /// block → traced txn hashes for efficient post-proposal stage recording.
-    /// Called from round_manager::process_proposal.
+    /// 处理 proposed block 的 tracing 信息。
+    ///
+    /// 它会为每个 traced batch 记录 `BlockProposed`，并建立 block 到 traced txn
+    /// 的映射，便于 proposal 之后的阶段高效记录；调用点在 round manager 的
+    /// proposal 处理路径。
     pub fn process_proposed_block(
         &self,
         block_id: HashValue,
@@ -308,8 +320,8 @@ impl TransactionTraceStore {
         }
         self.register_block(block_id, block_traced_txns.clone());
 
-        // Record BlockReceived at local clock for all traced txns in the block.
-        // Also attach proposal info (proposer + round) for diagnosis.
+        // 用本地时钟为 block 内 traced txn 记录 BlockReceived，并附带 proposer/round
+        // 作为诊断上下文。
         if let Some(info) = proposal_info {
             for hash in &block_traced_txns {
                 self.record_stage_with_metadata_at(
@@ -326,8 +338,10 @@ impl TransactionTraceStore {
         }
     }
 
-    /// Record execution results (Keep/Retry/Discard) for traced txns in a block.
-    /// Called from block_executor::execute_and_update_state after execution.
+    /// 记录 block 内 traced txn 的执行结果分类。
+    ///
+    /// 调用点在 `block_executor::execute_and_update_state` 之后；这里仅保存观测结果，
+    /// 不改变 VM 产出的 Keep/Retry/Discard。
     pub fn record_execution_result(
         &self,
         block_id: &HashValue,
@@ -371,12 +385,12 @@ impl TransactionTraceStore {
         }
     }
 
-    /// Check if a transaction hash has an active trace.
+    /// 判断某个交易 hash 是否仍有活跃 trace。
     pub fn is_traced(&self, hash: &HashValue) -> bool {
         self.traces.contains_key(hash)
     }
 
-    /// Record the gas unit price for a traced transaction (set once at first pull).
+    /// 为 traced transaction 记录 gas unit price，只在首次 pull 时设置。
     pub fn set_gas_unit_price(&self, hash: &HashValue, gas_unit_price: u64) {
         if let Some(mut trace) = self.traces.get_mut(hash) {
             if trace.gas_unit_price.is_none() {
@@ -385,15 +399,16 @@ impl TransactionTraceStore {
         }
     }
 
-    /// Mark a transaction for retry: increment its attempt counter.
+    /// 标记交易进入 retry：递增 display/diagnostic 使用的 attempt 计数。
     pub fn mark_retry(&self, hash: &HashValue) {
         if let Some(mut trace) = self.traces.get_mut(hash) {
             trace.current_attempt += 1;
         }
     }
 
-    /// Finalize and log the completed trace. Removes from store.
-    /// Also triggers periodic GC to clean up orphaned traces and stale batch mappings.
+    /// 完成并打印一条 trace，然后从 store 中移除。
+    ///
+    /// 该方法还会按周期触发 GC，清理 orphaned trace 和过期映射。
     pub fn finalize_trace(&self, hash: &HashValue) {
         if let Some((_, trace)) = self.traces.remove(hash) {
             log_trace(&trace);
@@ -401,8 +416,9 @@ impl TransactionTraceStore {
         self.maybe_gc();
     }
 
-    /// Run GC if at least `GC_INTERVAL_USECS` have elapsed since the last sweep.
-    /// Uses compare-exchange so only one thread runs GC when multiple call concurrently.
+    /// 如果距离上次 sweep 已超过 `GC_INTERVAL_USECS`，则尝试运行 GC。
+    ///
+    /// 使用 compare-exchange 保证多个线程并发调用时最多一个线程执行清理。
     fn maybe_gc(&self) {
         let now = now_usecs();
         let last = self.last_gc_usecs.load(Ordering::Relaxed);
@@ -416,12 +432,12 @@ impl TransactionTraceStore {
         }
     }
 
-    /// Query a trace by hash (returns clone).
+    /// 按 hash 查询 trace，并返回 clone。
     pub fn get_trace(&self, hash: &HashValue) -> Option<TransactionTrace> {
         self.traces.get(hash).map(|t| t.clone())
     }
 
-    /// Get all active traces.
+    /// 获取当前所有活跃 trace。
     pub fn get_all_traces(&self) -> Vec<(HashValue, TransactionTrace)> {
         self.traces
             .iter()
@@ -429,18 +445,19 @@ impl TransactionTraceStore {
             .collect()
     }
 
-    /// Update the filter at runtime (e.g., from admin API).
+    /// 在运行时更新 filter，例如来自 admin API 的配置变更。
     pub fn update_filter(&self, filter: TransactionFilter) {
         self.filter.store(Arc::new(filter));
     }
 
-    /// Get the current filter (for admin API GET).
+    /// 获取当前 filter，供 admin API GET 等控制面读取。
     pub fn get_filter(&self) -> Arc<TransactionFilter> {
         self.filter.load_full()
     }
 
-    /// Cleanup traces older than TTL and stale batch mappings.
-    /// Orphaned traces are logged before eviction so operators can see incomplete pipelines.
+    /// 清理超过 TTL 的 trace 以及不再引用活跃 trace 的 batch/block 映射。
+    ///
+    /// orphaned trace 在驱逐前会打印日志，使运维人员仍能看到未完整走完 pipeline 的诊断信息。
     pub fn gc(&self, ttl_usecs: u64) {
         let cutoff = now_usecs().saturating_sub(ttl_usecs);
         let mut evicted = 0u64;
@@ -448,7 +465,7 @@ impl TransactionTraceStore {
             if trace.insertion_time_usecs > cutoff {
                 return true;
             }
-            // Log the orphaned trace before evicting so partial pipeline data is visible.
+            // 驱逐前打印 orphaned trace，保留部分 pipeline 数据供排障。
             warn!(
                 "TxnTrace GC evicting orphaned trace: hash=0x{} sender={} age_ms={} stages={}",
                 trace.hash.to_hex(),
@@ -459,23 +476,23 @@ impl TransactionTraceStore {
             evicted += 1;
             false
         });
-        // Clean up batch mappings that no longer reference any active traces.
-        // Two-pass approach avoids holding batch_txns shard locks while probing
-        // traces, which would invert the lock order used in record_batch_stage_impl.
+        // 清理不再引用任何活跃 trace 的 batch 映射。
+        // 两阶段处理可避免在探测 traces 时持有 batch_txns shard lock，防止与
+        // record_batch_stage_impl 的锁顺序相反。
         //
-        // Pass 1: snapshot which batch digests have zero live txn hashes.
+        // 第一阶段：快照出已无存活 txn hash 的 batch digest。
         let stale_batches: Vec<HashValue> = self
             .batch_txns
             .iter()
             .filter(|entry| entry.value().iter().all(|h| !self.traces.contains_key(h)))
             .map(|entry| *entry.key())
             .collect();
-        // Pass 2: remove fully-stale batches (no shard lock held on traces).
+        // 第二阶段：移除完全过期的 batch 映射，此时没有持有 traces 的 shard lock。
         let batch_evicted = stale_batches.len();
         for digest in &stale_batches {
             self.batch_txns.remove(digest);
         }
-        // Clean up block mappings with no live traces.
+        // 清理不再包含活跃 trace 的 block 映射。
         let stale_blocks: Vec<HashValue> = self
             .block_txns
             .iter()
@@ -505,8 +522,8 @@ fn now_usecs() -> u64 {
     aptos_infallible::duration_since_epoch().as_micros() as u64
 }
 
-/// Block-finalization stages that should stay grouped with the preceding
-/// Executed(Retry) rather than starting a new display-attempt.
+/// block finalization 阶段应归入前一个 `Executed(Retry)` 之后的展示组，
+/// 而不是单独开启新的 display attempt。
 fn is_block_finalization(stage: TransactionStage) -> bool {
     matches!(
         stage,
@@ -517,11 +534,10 @@ fn is_block_finalization(stage: TransactionStage) -> bool {
     )
 }
 
-/// Build a `wait(...)` summary for the gap between the previous stage and
-/// the first QsBatchPull of a new attempt.
+/// 为上一阶段到新 attempt 第一次 `QsBatchPull` 之间的间隔构造 `wait(...)` 摘要。
 ///
-/// Diagnoses why a txn waited: shows pull round count, interval percentiles,
-/// back-pressure breakdown, pull capacity utilization, and gas bucket distribution.
+/// 该摘要只用于日志排障，展示 pull round 数、间隔分位数、backpressure 分布、
+/// pull 容量利用率和 gas bucket 分布。
 fn build_wait_summary(
     info: &crate::types::BatchPullInfo,
     prev_stage_usecs: u64,
@@ -530,7 +546,7 @@ fn build_wait_summary(
     use crate::types::BatchCreationRecord;
     use std::collections::BTreeMap;
 
-    // Filter batch records to the half-open window (prev_stage, pull_time).
+    // 只保留半开区间 (prev_stage, pull_time) 内的 batch record。
     let gap_batches: Vec<&BatchCreationRecord> = info
         .recent_batches
         .iter()
@@ -539,12 +555,12 @@ fn build_wait_summary(
 
     let mut parts = Vec::new();
 
-    // Always show gap duration (ms between previous stage and this pull).
+    // 始终展示 gap 时长，即上一阶段到本次 pull 的毫秒数。
     let gap_ms = (pull_time_usecs as i64 - prev_stage_usecs as i64) / 1000;
     parts.push(format!("{}ms", gap_ms));
 
-    // When gap is too short for batch records (common after retry), show
-    // snapshot context from this pull round so retries aren't opaque.
+    // gap 短到没有 batch record 时（retry 后较常见），展示本次 pull 的快照上下文，
+    // 避免 retry 等待原因完全不可见。
     if gap_batches.is_empty() {
         parts.push(format!(
             "excl={},bp={}/{}",
@@ -559,7 +575,7 @@ fn build_wait_summary(
         let total_batch_objects: u64 = gap_batches.iter().map(|r| r.num_batches).sum();
         parts.push(format!("rounds={},batches={}", n, total_batch_objects));
 
-        // Interval percentiles (p50/p70/p90) between consecutive pull rounds.
+        // 相邻 pull round 之间的间隔分位数（p50/p70/p90）。
         if n >= 2 {
             let mut intervals_ms: Vec<i64> = gap_batches
                 .windows(2)
@@ -578,7 +594,7 @@ fn build_wait_summary(
             ));
         }
 
-        // pulled_full: how many rounds pulled at max capacity (pull limit was the bottleneck).
+        // pulled_full 表示有多少 round 拉满了容量，说明 pull limit 可能是瓶颈。
         let pulled_full = gap_batches
             .iter()
             .filter(|r| r.pulled_txn_count >= r.pull_max_txn)
@@ -587,7 +603,7 @@ fn build_wait_summary(
             parts.push(format!("pulled_full={}/{}", pulled_full, n));
         }
 
-        // Back-pressure breakdown: how many rounds had each BP type active.
+        // backpressure 拆分：统计每类 BP 激活了多少 round。
         let bp_txn_rounds = gap_batches.iter().filter(|r| r.bp_txn).count();
         let bp_proof_rounds = gap_batches.iter().filter(|r| r.bp_proof).count();
         match (bp_txn_rounds > 0, bp_proof_rounds > 0) {
@@ -600,9 +616,9 @@ fn build_wait_summary(
             (false, false) => parts.push(format!("bp_rounds=0/{}", n)),
         }
 
-        // Aggregate gas price distribution across all rounds in the gap.
-        // Format: [gas_price_range:num_txns]=[0-149:2700txns,150-299:1200txns,500+:600txns]
-        // Use bucket_boundaries from config to compute upper bounds correctly.
+        // 聚合 gap 内所有 round 的 gas price 分布。
+        // 输出格式保持为 [gas_price_range:num_txns]=[...]，并使用配置中的
+        // bucket_boundaries 正确计算上界。
         let mut gas_totals: BTreeMap<u64, u64> = BTreeMap::new();
         for r in &gap_batches {
             for &(bucket, count) in &r.gas_bucket_txn_counts {
@@ -610,12 +626,12 @@ fn build_wait_summary(
             }
         }
         if !gas_totals.is_empty() {
-            // Get bucket boundaries from the first record (all records share the same config).
+            // 所有 record 共享同一份配置，因此从第一条记录取 bucket 边界。
             let boundaries = &gap_batches[0].bucket_boundaries;
             let bucket_strs: Vec<String> = gas_totals
                 .iter()
                 .map(|(&start, &num_txns)| {
-                    // Find the next boundary after `start` to compute the upper bound.
+                    // 找到 `start` 之后的下一条边界，用于计算当前 bucket 的上界。
                     let next = boundaries.iter().find(|&&b| b > start).copied();
                     let gas_range = match next {
                         Some(next_start) => format!("{}-{}", start, next_start - 1),
@@ -637,26 +653,25 @@ fn build_wait_summary(
 fn log_trace(trace: &TransactionTrace) {
     let base = trace.insertion_time_usecs;
 
-    // Sort stages by timestamp so concurrent pipeline stages appear in order.
+    // 按时间戳排序，让并发 pipeline 阶段在日志中按实际观测顺序展示。
     let mut sorted_stages = trace.stages.clone();
     sorted_stages.sort_by_key(|s| s.timestamp_usecs);
 
     let max_attempt = sorted_stages.iter().map(|s| s.attempt).max().unwrap_or(1);
 
-    // Build stage timeline chronologically. Insert [attempt_N] markers when the
-    // attempt number increases on a non-block-finalization stage, so that
-    // Certified/PreCommit/Committed after Executed(Retry) stay in the same group.
-    // These block-finalization stages are kept for retried txns because they show
-    // when the block commits, which triggers CommitNotification → batch generator
-    // clears txns_in_progress_sorted → retried txn becomes eligible for re-pull.
+    // 按时间顺序构建 stage timeline。在非 block finalization 阶段发现 attempt
+    // 增加时插入 [attempt_N] 标记，使 Executed(Retry) 之后的
+    // Certified/PreCommit/Committed 仍保留在同一组。保留这些 block finalization
+    // 阶段，是因为它们显示 block 何时提交，从而触发 CommitNotification，让 batch
+    // generator 清理 txns_in_progress_sorted，retry 交易才重新具备被 pull 的资格。
     let mut stage_parts = Vec::new();
     let mut display_attempt: u32 = 0;
-    // Track the timestamp of the previous stage for relative time display.
+    // 跟踪上一阶段时间戳，用于相对时间展示。
     let mut prev_stage_usecs = base;
-    // Track whether we've already shown wait() for this attempt.
+    // 跟踪当前 attempt 是否已经展示过 wait() 摘要。
     let mut shown_wait_for_attempt: u32 = 0;
-    // Find the first QsBatchPull for each attempt (for wait() summary).
-    // Pre-scan so we can emit wait() at the start of the attempt, not just before QsBatchPull.
+    // 预先查找每个 attempt 的第一次 QsBatchPull，供 wait() 摘要使用。
+    // 这样可以在 attempt 开头输出 wait()，而不是等到真正遇到 QsBatchPull 时才输出。
     let mut first_pull_per_attempt: std::collections::HashMap<u32, &crate::types::BatchPullInfo> =
         std::collections::HashMap::new();
     for record in &sorted_stages {
@@ -667,8 +682,8 @@ fn log_trace(trace: &TransactionTrace) {
         }
     }
     for record in &sorted_stages {
-        // Start a new attempt group when we see a higher attempt on a stage that
-        // isn't block finalization (those trail the previous attempt's execution).
+        // 当非 block finalization 阶段出现更高 attempt 时开启新展示组；
+        // block finalization 阶段仍跟随上一 attempt 的执行结果展示。
         let new_attempt = if is_block_finalization(record.stage) {
             display_attempt // keep current
         } else {
@@ -679,11 +694,11 @@ fn log_trace(trace: &TransactionTrace) {
             if max_attempt > 1 {
                 stage_parts.push(format!("[attempt_{}]", display_attempt));
             }
-            // Emit wait() at the start of the new attempt (using the first
-            // QsBatchPull's metadata), before whatever stage comes first.
+            // 在新 attempt 开头基于第一次 QsBatchPull 的元数据输出 wait()，
+            // 早于该 attempt 中任何实际 stage 文本。
             if display_attempt > shown_wait_for_attempt {
                 if let Some(info) = first_pull_per_attempt.get(&display_attempt) {
-                    // Find the QsBatchPull timestamp for this attempt.
+                    // 找到当前 attempt 对应的 QsBatchPull 时间戳。
                     if let Some(pull_record) = sorted_stages.iter().find(|r| {
                         r.stage == TransactionStage::QsBatchPull && r.attempt == display_attempt
                     }) {
@@ -698,10 +713,9 @@ fn log_trace(trace: &TransactionTrace) {
             }
         }
 
-        // Skip emitting wait() again when we reach the actual QsBatchPull stage
-        // (it was already emitted at the attempt marker above).
+        // 真正遇到 QsBatchPull 时不再重复输出 wait()；它已在 attempt 标记处输出。
 
-        // Absolute time from MempoolInsert (base).
+        // 从 MempoolInsert 起算的绝对耗时。
         let abs_ms = (record.timestamp_usecs as i64 - base as i64) / 1000;
         let stage_str = match &record.metadata {
             Some(StageMetadata::Execution(status)) => {
@@ -740,8 +754,8 @@ fn log_trace(trace: &TransactionTrace) {
         .map(|s| (s.timestamp_usecs as i64 - base as i64) / 1000)
         .unwrap_or(0);
 
-    // Determine outcome from the final stage, not the last Executed status.
-    // A retried txn has Executed(Retry) in attempt 1 but eventually commits.
+    // 根据最终阶段判断 outcome，而不是最后一个 Executed 状态。
+    // retry 交易可能先在 attempt 1 出现 Executed(Retry)，最终仍然 commit。
     let has_mempool_commit = sorted_stages
         .iter()
         .any(|s| s.stage == TransactionStage::MempoolCommit);
@@ -753,7 +767,7 @@ fn log_trace(trace: &TransactionTrace) {
     } else if has_mempool_reject {
         "rejected"
     } else {
-        // No final stage — check last execution status
+        // 没有 final stage 时退回检查最后一次执行状态。
         let last_exec = sorted_stages.iter().rev().find_map(|s| match &s.metadata {
             Some(StageMetadata::Execution(status)) => Some(*status),
             _ => None,
@@ -792,10 +806,10 @@ mod tests {
         let sender = AccountAddress::random();
         let hash = HashValue::random();
 
-        // Not traced when disabled
+        // 禁用时不会启动 trace。
         assert!(!store.maybe_start_trace(hash, sender, 1000));
 
-        // Enable with sender in allowlist
+        // 启用并将 sender 加入 allowlist 后可以启动 trace。
         let mut allowlist = std::collections::HashSet::new();
         allowlist.insert(sender);
         store.update_filter(TransactionFilter::new(true, allowlist, 1.0, 1.0));
@@ -803,7 +817,7 @@ mod tests {
         assert!(store.maybe_start_trace(hash, sender, 1000));
         assert!(store.traces.contains_key(&hash));
 
-        // Non-allowlisted sender not traced
+        // 未命中 allowlist 的 sender 不会被 trace。
         let other = AccountAddress::random();
         let other_hash = HashValue::random();
         assert!(!store.maybe_start_trace(other_hash, other, 1000));
@@ -856,7 +870,7 @@ mod tests {
         let store = TransactionTraceStore::new();
         let batch_digest = HashValue::random();
 
-        // Should not panic — just a no-op
+        // 未注册 batch 时应为 no-op，不能 panic。
         store.record_batch_stage(&batch_digest, TransactionStage::QsProofOfStore);
     }
 
@@ -903,12 +917,12 @@ mod tests {
         allowlist.insert(sender);
         store.update_filter(TransactionFilter::new(true, allowlist, 1.0, 1.0));
 
-        // Old trace (insertion at t=1000)
+        // 旧 trace，插入时间为 t=1000。
         store.maybe_start_trace(old_hash, sender, 1000);
-        // New trace (insertion at t=now)
+        // 新 trace，插入时间为 now。
         store.maybe_start_trace(new_hash, sender, now_usecs());
 
-        // GC with 1-second TTL should remove the old trace
+        // 使用 1 秒 TTL 执行 GC，应移除旧 trace。
         store.gc(1_000_000);
 
         assert!(store.get_trace(&old_hash).is_none());

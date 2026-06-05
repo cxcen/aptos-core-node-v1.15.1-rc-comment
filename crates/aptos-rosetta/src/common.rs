@@ -22,14 +22,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::HashSet, convert::Infallible, fmt::LowerHex, future::Future, str::FromStr};
 use warp::Filter;
 
-/// The year 2000 in milliseconds, as this is the lower limit for Rosetta API implementations
+/// 2000 年的毫秒时间戳；Rosetta API 实现要求时间戳不早于该下限。
 pub const Y2K_MS: u64 = 946713600000;
 pub const BLOCKCHAIN: &str = "aptos";
 
-/// Checks the request network matches the server network
-///
-/// These fields are passed in on every request, and basically prevents non-Aptos and matching chain-id
-/// requests from going through and messing things up.
+/// 检查请求中的 network identifier 是否匹配当前 Rosetta server。每个 Rosetta
+/// 请求都带 network 信息，该检查阻止非 Aptos 或 chain id 不匹配的请求进入
+/// 后续转换逻辑。
 pub fn check_network(
     network_identifier: NetworkIdentifier,
     server_context: &RosettaContext,
@@ -45,20 +44,21 @@ pub fn check_network(
     }
 }
 
-/// Attaches RosettaContext to warp paths
+/// 给 warp 路由附加共享 RosettaContext。
 pub fn with_context(
     context: RosettaContext,
 ) -> impl Filter<Extract = (RosettaContext,), Error = Infallible> + Clone {
     warp::any().map(move || context.clone())
 }
 
-/// Fills in an empty request for any REST API path that doesn't take any input body
+/// 为不需要请求体的 Rosetta 路径补一个空 MetadataRequest。
 pub fn with_empty_request() -> impl Filter<Extract = (MetadataRequest,), Error = Infallible> + Clone
 {
     warp::any().map(move || MetadataRequest {})
 }
 
-/// Handles a generic request to warp
+/// Rosetta handler 到 warp reply 的通用适配器，统一把成功响应和 ApiError
+/// 转成 JSON。
 pub fn handle_request<'a, F, R, Req, Resp>(
     handler: F,
 ) -> impl Fn(
@@ -97,7 +97,7 @@ where
     }
 }
 
-/// Retrieves an account's information by its address
+/// 通过 Aptos REST API 按地址读取账户信息，并转换成 Rosetta ApiError。
 pub async fn get_account(
     rest_client: &aptos_rest_client::Client,
     address: AccountAddress,
@@ -108,37 +108,37 @@ pub async fn get_account(
         .map_err(|_| ApiError::AccountNotFound(Some(address.to_string())))
 }
 
-/// Retrieve the timestamp according ot the Rosetta spec (milliseconds)
+/// 按 Rosetta 规范返回毫秒时间戳。
 pub fn get_timestamp(timestamp_usecs: u64) -> u64 {
-    // note: timestamps are in microseconds, so we convert to milliseconds
+    // Aptos block timestamp 使用微秒，Rosetta 使用毫秒。
     let mut timestamp = timestamp_usecs / 1000;
 
-    // Rosetta doesn't like timestamps before 2000
+    // Rosetta 不接受早于 2000 年的时间戳。
     if timestamp < Y2K_MS {
         timestamp = Y2K_MS;
     }
     timestamp
 }
 
-/// Strips the `0x` prefix on hex strings
+/// 移除十六进制字符串的 `0x` 前缀。
 pub fn strip_hex_prefix(str: &str) -> &str {
     str.strip_prefix("0x").unwrap_or(str)
 }
 
-/// Encodes the object into BCS, handling errors
+/// 把对象编码成 BCS 十六进制字符串，并转换错误类型。
 pub fn encode_bcs<T: Serialize>(obj: &T) -> ApiResult<String> {
     let bytes = bcs::to_bytes(obj)?;
     Ok(hex::encode(bytes))
 }
 
-/// Decodes the object from BCS, handling errors
+/// 从 BCS 十六进制字符串解码对象，并转换错误类型。
 pub fn decode_bcs<T: DeserializeOwned>(str: &str, type_name: &'static str) -> ApiResult<T> {
     let bytes = hex::decode(str)?;
     bcs::from_bytes(&bytes).map_err(|_| ApiError::deserialization_failed(type_name))
 }
 
-/// Decodes a CryptoMaterial (key, signature, etc.) from Hex
-/// TODO: Rename to decode_crypto_material
+/// 从十六进制字符串解码 CryptoMaterial，例如 key 或 signature。
+/// TODO: 重命名为 decode_crypto_material。
 pub fn decode_key<T: DeserializeOwned + ValidCryptoMaterial>(
     str: &str,
     type_name: &'static str,
@@ -149,9 +149,9 @@ pub fn decode_key<T: DeserializeOwned + ValidCryptoMaterial>(
 const APT_SYMBOL: &str = "APT";
 const APT_DECIMALS: u8 = 8;
 
-/// Provides the [Currency] for 0x1::aptos_coin::AptosCoin aka APT
+/// 提供 `0x1::aptos_coin::AptosCoin`（APT）的 Rosetta Currency 表示。
 ///
-/// Note that 0xA is the address for FA, but it has to be skipped in order to have backwards compatibility
+/// 注意 `0xA` 是 FA 地址；这里为了向后兼容不填充该 FA 地址。
 pub fn native_coin() -> Currency {
     Currency {
         symbol: APT_SYMBOL.to_string(),
@@ -163,7 +163,7 @@ pub fn native_coin() -> Currency {
     }
 }
 
-/// Provides the [TypeTag] for 0x1::aptos_coin::AptosCoin aka APT
+/// 提供 `0x1::aptos_coin::AptosCoin`（APT）的 TypeTag。
 pub fn native_coin_tag() -> TypeTag {
     TypeTag::Struct(Box::new(StructTag {
         address: AccountAddress::ONE,
@@ -236,7 +236,7 @@ pub fn find_fa_currency(
                     fa_address: Some(ref fa_address),
                 }) = currency.metadata
                 {
-                    // TODO: Probably want to cache this
+                    // TODO: 可以缓存 fa_address 解析结果。
                     AccountAddress::from_str(fa_address)
                         .map(|addr| addr == metadata_address)
                         .unwrap_or(false)
@@ -248,9 +248,8 @@ pub fn find_fa_currency(
     }
 }
 
-/// Determines which block to pull for the request
-///
-/// Inputs can give hash, index, or both
+/// 根据 Rosetta 请求决定读取哪个 block。请求可给 hash、index 或二者都给；
+/// 当前实现优先使用 index。
 pub async fn get_block_index_from_request(
     server_context: &RosettaContext,
     partial_block_identifier: Option<PartialBlockIdentifier>,

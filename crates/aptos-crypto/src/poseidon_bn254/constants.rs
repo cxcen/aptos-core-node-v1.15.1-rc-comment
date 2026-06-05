@@ -7,6 +7,8 @@ use once_cell::sync::Lazy;
 use typenum::{Unsigned, U1, U10, U11, U12, U13, U14, U15, U16, U2, U3, U4, U5, U6, U7, U8, U9};
 
 const FULL_ROUNDS: usize = 8;
+// BN254 Poseidon 的固定 round 参数；这些常量与下方预生成参数和测试向量绑定，
+// 不是运行时可调配置。
 static PARTIAL_ROUNDS: Lazy<Vec<usize>> = Lazy::new(|| {
     vec![
         56, 57, 56, 60, 60, 63, 64, 63, 60, 66, 60, 65, 70, 60, 64, 68,
@@ -63,8 +65,9 @@ pub(crate) static POSEIDON_15: Lazy<PoseidonConstants<AltFr, U15>> =
 pub(crate) static POSEIDON_16: Lazy<PoseidonConstants<AltFr, U16>> =
     Lazy::new(|| neptune_constants!(BN254_CONSTANTS.0, BN254_CONSTANTS.1, U16));
 
-/// Returns BN254-specific Poseidon constants.
-/// From https://github.com/arnaucube/poseidon-rs/blob/master/src/constants.rs.
+/// 返回 BN254-specific Poseidon constants。
+/// 来源：https://github.com/arnaucube/poseidon-rs/blob/master/src/constants.rs。
+/// 这些常量定义 hash 参数本身，修改会改变 Poseidon-BN254 输出和电路兼容性。
 pub fn constants() -> (Vec<Vec<AltFr>>, Vec<Vec<Vec<AltFr>>>) {
     let c_str: Vec<Vec<AltFr>> = vec![
         vec![

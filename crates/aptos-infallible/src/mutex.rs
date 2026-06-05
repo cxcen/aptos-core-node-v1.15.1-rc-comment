@@ -4,25 +4,27 @@
 use std::sync::Mutex as StdMutex;
 pub use std::sync::MutexGuard;
 
-/// A simple wrapper around the lock() function of a std::sync::Mutex
-/// The only difference is that you don't need to call unwrap() on it.
+/// 对 `std::sync::Mutex::lock()` 的轻量封装。
+///
+/// 正常路径不需要调用方手写 `unwrap()`；但如果锁已经 poisoned，本类型仍会 panic，并不会把
+/// poisoned lock 解释成业务成功。
 #[derive(Debug)]
 pub struct Mutex<T>(StdMutex<T>);
 
 impl<T> Mutex<T> {
-    /// creates mutex
+    /// 创建一个新的 mutex。
     pub fn new(t: T) -> Self {
         Self(StdMutex::new(t))
     }
 
-    /// lock the mutex
+    /// 获取 mutex guard；poisoned lock 会触发 panic。
     pub fn lock(&self) -> MutexGuard<'_, T> {
         self.0
             .lock()
             .expect("Cannot currently handle a poisoned lock")
     }
 
-    // consume the mutex
+    // 消费 mutex 并取出内部值；poisoned lock 会触发 panic。
     pub fn into_inner(self) -> T {
         self.0
             .into_inner()

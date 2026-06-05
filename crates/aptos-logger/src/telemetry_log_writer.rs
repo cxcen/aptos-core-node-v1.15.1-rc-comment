@@ -14,6 +14,8 @@ pub enum TelemetryLog {
     Flush(sync::mpsc::SyncSender<()>),
 }
 
+/// 写入 telemetry 日志队列的轻量适配器。
+/// `write` 和 `flush` 都使用 `try_send`，不会等待接收端消费；通道满或断开时立即返回错误。
 #[derive(Debug)]
 pub(crate) struct TelemetryLogWriter {
     tx: channel::mpsc::Sender<TelemetryLog>,
@@ -26,6 +28,7 @@ impl TelemetryLogWriter {
 }
 
 impl TelemetryLogWriter {
+    /// 尝试把一条日志写入 telemetry 队列，并按失败字节数更新写入失败指标。
     pub fn write(&mut self, log: String) -> std::io::Result<usize> {
         let len = log.len();
         match self.tx.try_send(TelemetryLog::Log(log)) {
@@ -43,6 +46,7 @@ impl TelemetryLogWriter {
     }
 
     #[allow(dead_code)]
+    /// 尝试发送刷新请求，返回用于等待刷新完成的接收端。
     pub fn flush(&mut self) -> std::io::Result<sync::mpsc::Receiver<()>> {
         let (tx, rx) = sync::mpsc::sync_channel(1);
         match self.tx.try_send(TelemetryLog::Flush(tx)) {

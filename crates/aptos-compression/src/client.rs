@@ -1,9 +1,9 @@
 // Copyright (c) Aptos Foundation
 // Licensed pursuant to the Innovation-Enabling Source Code License, available at https://github.com/aptos-labs/aptos-core/blob/main/LICENSE
 
-/// A simple enum for identifying clients of the compression crate. This
-/// allows us to provide a runtime breakdown of compression metrics for
-/// each client.
+/// 标识 compression crate 调用方的枚举。
+///
+/// 该分类只用于按 client 拆分运行时压缩指标；不会影响压缩格式或上层协议语义。
 #[derive(Clone, Copy, Debug)]
 pub enum CompressionClient {
     Consensus,
@@ -15,7 +15,7 @@ pub enum CompressionClient {
 }
 
 impl CompressionClient {
-    /// Returns a summary label for the request
+    /// 返回用于 metrics label 的 client 摘要。
     pub fn get_label(&self) -> &'static str {
         match self {
             Self::Consensus => "consensus",

@@ -5,15 +5,14 @@ use crate::pick_slice_idxs;
 use proptest::sample::Index;
 use std::iter;
 
-/// An efficient representation of a vector with repeated elements inserted.
+/// 高效表示“重复元素逻辑向量”的测试辅助结构。
 ///
-/// Internally, this data structure stores one copy of each inserted element, along with data about
-/// how many times each element is repeated.
+/// 内部只保存每次插入的元素一份，以及该元素在逻辑向量中的起始位置。这样可以把很大的逻辑候选集
+/// 暴露给 proptest 的 index 选择，而不用实际复制大量相同元素。
 ///
-/// This data structure does not do any sort of deduplication, so it isn't any sort of set (or
-/// multiset).
+/// 该结构不做去重，也不是 set 或 multiset；相等的元素如果多次插入，会作为不同物理条目处理。
 ///
-/// This is useful for presenting a large logical vector for picking `proptest` indexes from.
+/// 该类型只服务测试数据生成，不应作为生产路径的压缩容器或持久化格式使用。
 ///
 /// # Examples
 ///
@@ -21,37 +20,36 @@ use std::iter;
 /// use aptos_proptest_helpers::RepeatVec;
 ///
 /// let mut repeat_vec = RepeatVec::new();
-/// repeat_vec.extend("a", 10); // logically, insert "a" 10 times
-/// repeat_vec.extend("b", 20); // logically, insert "b" 20 times
-/// assert_eq!(repeat_vec.get(0), Some((&"a", 0))); // returns the "a" at logical position 0
-/// assert_eq!(repeat_vec.get(5), Some((&"a", 5))); // returns the "a" at logical position 5
-/// assert_eq!(repeat_vec.get(10), Some((&"b", 0))); // returns the "b" (offset 0) at logical position 10
-/// assert_eq!(repeat_vec.get(20), Some((&"b", 10))); // returns the "b" (offset 10) at logical position 20
-/// assert_eq!(repeat_vec.get(30), None); // past the end of the logical array
+/// repeat_vec.extend("a", 10); // 逻辑上插入 10 个 "a"。
+/// repeat_vec.extend("b", 20); // 逻辑上插入 20 个 "b"。
+/// assert_eq!(repeat_vec.get(0), Some((&"a", 0))); // 返回逻辑位置 0 的 "a"。
+/// assert_eq!(repeat_vec.get(5), Some((&"a", 5))); // 返回逻辑位置 5 的 "a"。
+/// assert_eq!(repeat_vec.get(10), Some((&"b", 0))); // 返回逻辑位置 10 的 "b"，offset 为 0。
+/// assert_eq!(repeat_vec.get(20), Some((&"b", 10))); // 返回逻辑位置 20 的 "b"，offset 为 10。
+/// assert_eq!(repeat_vec.get(30), None); // 超出逻辑数组末尾。
 /// ```
 ///
-/// The data structure doesn't care about whether the inserted items are equal or not.
+/// 该结构不关心插入项是否相等。
 ///
 /// ```
 /// use aptos_proptest_helpers::RepeatVec;
 ///
 /// let mut repeat_vec = RepeatVec::new();
-/// repeat_vec.extend("a", 10); // logically, insert "a" 10 times
-/// repeat_vec.extend("a", 20); // logically, insert "a" 20 times
+/// repeat_vec.extend("a", 10); // 逻辑上插入 10 个 "a"。
+/// repeat_vec.extend("a", 20); // 逻辑上再插入 20 个 "a"。
 /// assert_eq!(repeat_vec.get(0), Some((&"a", 0)));
 /// assert_eq!(repeat_vec.get(5), Some((&"a", 5)));
-/// assert_eq!(repeat_vec.get(10), Some((&"a", 0))); // This refers to the second "a".
+/// assert_eq!(repeat_vec.get(10), Some((&"a", 0))); // 这里指向第二次插入的 "a"。
 /// ```
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct RepeatVec<T> {
-    // The first element of each tuple is the starting position for this item.
-    // An invariant is that this doesn't have any zero-length elements.
+    // tuple 的第一个元素是该物理条目在逻辑向量中的起始位置；items 中不保存零长度条目。
     items: Vec<(usize, T)>,
     len: usize,
 }
 
 impl<T> RepeatVec<T> {
-    /// Creates a new, empty `RepeatVec`.
+    /// 创建空的 `RepeatVec`。
     pub fn new() -> Self {
         Self {
             items: vec![],
@@ -59,7 +57,7 @@ impl<T> RepeatVec<T> {
         }
     }
 
-    /// Creates a new, empty `RepeatVec` with the specified capacity to store physical elements.
+    /// 创建空的 `RepeatVec`，并为物理条目预留容量。
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             items: Vec::with_capacity(capacity),
@@ -67,13 +65,13 @@ impl<T> RepeatVec<T> {
         }
     }
 
-    /// Returns the *logical* number of elements in this `RepeatVec`.
+    /// 返回逻辑元素数量，而不是物理条目数量。
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// Returns `true` if this `RepeatVec` has no *logical* elements.
+    /// 如果没有逻辑元素，返回 true。
     ///
     /// # Examples
     ///
@@ -82,14 +80,14 @@ impl<T> RepeatVec<T> {
     ///
     /// let mut repeat_vec = RepeatVec::new();
     ///
-    /// // There are no elements in this RepeatVec.
+    /// // 此时 RepeatVec 没有逻辑元素。
     /// assert!(repeat_vec.is_empty());
     ///
-    /// // Adding 0 logical copies of an element still means it's empty.
+    /// // 添加 0 个逻辑副本后仍然为空。
     /// repeat_vec.extend("a", 0);
     /// assert!(repeat_vec.is_empty());
     ///
-    /// // Adding non-zero logical copies makes this vector not empty.
+    /// // 添加非零个逻辑副本后不再为空。
     /// repeat_vec.extend("b", 1);
     /// assert!(!repeat_vec.is_empty());
     /// ```
@@ -98,27 +96,25 @@ impl<T> RepeatVec<T> {
         self.len == 0
     }
 
-    /// Extends this `RepeatVec` by logically adding `size` copies of `item` to the end of it.
+    /// 在逻辑尾部追加 `size` 个 `item` 副本。
     pub fn extend(&mut self, item: T, size: usize) {
-        // Skip over zero-length elements to maintain the invariant on items.
+        // 跳过零长度条目，维持 items 中不存在零长度物理条目的不变量。
         if size > 0 {
             self.items.push((self.len, item));
             self.len += size;
         }
     }
 
-    /// Removes the item specified by the given *logical* index, shifting all elements after it to
-    /// the left by updating start positions.
+    /// 删除给定逻辑 index 指向的一个元素，并通过更新起始位置把后续元素左移。
     ///
-    /// Out of bounds indexes have no effect.
+    /// 越界 index 不产生效果。
     pub fn remove(&mut self, index: usize) {
         self.remove_all(iter::once(index))
     }
 
-    /// Removes the items specified by the given *logical* indexes, shifting all elements after them
-    /// to the left by updating start positions.
+    /// 删除给定逻辑 index 集合指向的元素，并通过更新起始位置把后续元素左移。
     ///
-    /// Ignores any out of bounds indexes.
+    /// 越界 index 会被忽略；重复 index 会先去重。
     pub fn remove_all(&mut self, logical_indexes: impl IntoIterator<Item = usize>) {
         let mut logical_indexes: Vec<_> = logical_indexes.into_iter().collect();
         logical_indexes.sort_unstable();
@@ -127,42 +123,37 @@ impl<T> RepeatVec<T> {
     }
 
     fn remove_all_impl(&mut self, logical_indexes: Vec<usize>) {
-        // # Notes
+        // # 说明
         //
-        // * This looks pretty long and complicated, mostly because the logic is complex enough to
-        //   require manual loops and iteration.
-        // * This is unavoidably linear time in the number of physical elements. One way to make the
-        //   constant factors smaller would be to implement a ChunkedRepeatVec<T>, which can be done
-        //   by wrapping a RepeatVec<RepeatVec<T>> plus some glue logic. The idea would be similar
-        //   to skip-lists. 2 levels should be enough, but 3 or more would work as well.
+        // * 这里显得较长，是因为删除逻辑需要同时维护物理条目和逻辑 index 的映射。
+        // * 复杂度不可避免地与物理条目数线性相关。若要降低常数，可以实现类似 skip-list 的
+        //   ChunkedRepeatVec<T>，例如用 RepeatVec<RepeatVec<T>> 加胶水逻辑分层。
 
-        // Separate function to minimize the amount of monomorphized code.
+        // 单独拆出实现，减少泛型单态化代码量。
         let first = match logical_indexes.first() {
             Some(first) => *first,
             None => {
-                // No indexes to remove, nothing to do.
+                // 没有要删除的 index。
                 return;
             },
         };
         if first >= self.len() {
-            // First index is out of bounds, nothing to do.
+            // 最小 index 已经越界，后续 index 也都越界。
             return;
         }
 
         let first_idx = match self.binary_search(first) {
             Ok(exact_idx) => {
-                // Logical copy 0 of the element at this position.
+                // 正好落在某个物理条目的第 0 个逻辑副本。
                 exact_idx
             },
             Err(start_idx) => {
-                // This is the physical index after the logical item. Start reasoning from the
-                // previous index to match the Ok branch above.
+                // binary_search 返回的是逻辑元素之后的物理 index；从前一个物理条目开始处理。
                 start_idx - 1
             },
         };
 
-        // This serves two purposes -- it represents the number of elements to decrease by and
-        // the current position in indexes.
+        // decrease 同时表示已经删除的逻辑元素数，以及 logical_indexes 中当前扫描位置。
         let mut decrease = 0;
 
         let new_items = {
@@ -174,7 +165,7 @@ impl<T> RepeatVec<T> {
 
                 let next_logical_idx_old = items.peek().map_or(self.len, |&(idx, _)| idx);
 
-                // Remove all indexes until the next logical index or sorted_indexes runs out.
+                // 删除直到下一个物理条目起点前的所有逻辑 index，或直到待删 index 耗尽。
                 while let Some(remove_idx) = logical_indexes.get(decrease) {
                     if *remove_idx < next_logical_idx_old {
                         decrease += 1;
@@ -189,7 +180,7 @@ impl<T> RepeatVec<T> {
                     "too many items removed from next"
                 );
 
-                // Drop zero-length items to maintain invariant.
+                // 丢弃零长度物理条目，维持 items 不保存零长度元素的不变量。
                 if next_logical_idx_new > current_logical_idx_new {
                     new_items.push((current_logical_idx_new, current_elem));
                 }
@@ -201,8 +192,7 @@ impl<T> RepeatVec<T> {
         self.len -= decrease;
     }
 
-    /// Returns the item at location `at`. The return value is a reference to the stored item, plus
-    /// the offset from the start (logically, which copy of the item is being returned).
+    /// 返回逻辑位置 `at` 对应的物理元素引用，以及相对该物理条目起点的 offset。
     pub fn get(&self, at: usize) -> Option<(&T, usize)> {
         if at >= self.len {
             return None;
@@ -210,8 +200,7 @@ impl<T> RepeatVec<T> {
         match self.binary_search(at) {
             Ok(exact_idx) => Some((&self.items[exact_idx].1, 0)),
             Err(start_idx) => {
-                // start_idx can never be 0 because usize starts from 0 and items[0].0 is always 0.
-                // So start_idx is always at least 1.
+                // start_idx 不可能为 0：逻辑 index 从 0 开始，且 items[0].0 总是 0。
                 let start_val = &self.items[start_idx - 1];
                 let offset = at - start_val.0;
                 Some((&start_val.1, offset))
@@ -219,14 +208,12 @@ impl<T> RepeatVec<T> {
         }
     }
 
-    /// Picks out indexes uniformly randomly from this `RepeatVec`, using the provided
-    /// [`Index`](proptest::sample::Index) instances as sources of randomness.
+    /// 使用给定 [`Index`](proptest::sample::Index) 从逻辑向量中均匀选取不重复 index。
     pub fn pick_uniform_indexes(&self, indexes: &[impl AsRef<Index>]) -> Vec<usize> {
         pick_slice_idxs(self.len(), indexes)
     }
 
-    /// Picks out elements uniformly randomly from this `RepeatVec`, using the provided
-    /// [`Index`](proptest::sample::Index) instances as sources of randomness.
+    /// 使用给定 [`Index`](proptest::sample::Index) 从逻辑向量中均匀选取元素和 offset。
     pub fn pick_uniform(&self, indexes: &[impl AsRef<Index>]) -> Vec<(&T, usize)> {
         pick_slice_idxs(self.len(), indexes)
             .into_iter()
@@ -242,7 +229,7 @@ impl<T> RepeatVec<T> {
         self.items.binary_search_by_key(&at, |(start, _)| *start)
     }
 
-    /// Check and assert the internal invariants for this RepeatVec.
+    /// 检查并断言 `RepeatVec` 的内部不变量，仅用于测试。
     #[cfg(test)]
     pub(crate) fn assert_invariants(&self) {
         for window in self.items.windows(2) {
@@ -266,7 +253,5 @@ impl<T> RepeatVec<T> {
     }
 }
 
-// Note that RepeatVec cannot implement `std::ops::Index<usize>` because the return type of Index
-// has to be a reference (in this case it would be &(T, usize)). But RepeatVec computes the result
-// of get() (as (&T, usize)) instead of merely returning a reference. This is a subtle but
-// important point.
+// RepeatVec 不能实现 std::ops::Index<usize>：Index 的返回类型必须是引用，而这里的 get()
+// 动态计算得到的是 (&T, usize)，不是内部直接存放的 &(T, usize)。

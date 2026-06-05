@@ -141,12 +141,10 @@ impl TimerHelper for LocalKey<RefCell<ThreadLocalHistogramVec>> {
     type TimerType<'a> = ThreadLocalHistogramTimer<'a>;
 
     fn timer_with<'a>(&'static self, labels: &'a [&str]) -> Self::TimerType<'a> {
-        // We could use `self.with_borrow_mut(|x| x.inner.with_label_values(labels).start_timer())`.
-        // However, this creates a `LocalHistogramTimer`, which internally stores a copy of
-        // `LocalHistogram`:
+        // 可以直接使用 `self.with_borrow_mut(|x| x.inner.with_label_values(labels).start_timer())`。
+        // 但这会创建 `LocalHistogramTimer`，其内部会保存一份 `LocalHistogram` 拷贝：
         // https://github.com/tikv/rust-prometheus/blob/1d3174bf5ddf056dcb0fe59e06cad4ef42ebec68/src/histogram.rs#L1077-L1080.
-        // When the timer is dropped, the copied `LocalHistogram` is also dropped, and this always
-        // causes a flush:
+        // 当 timer drop 时，被拷贝的 `LocalHistogram` 也会 drop，并且总会触发 flush：
         // https://github.com/tikv/rust-prometheus/blob/1d3174bf5ddf056dcb0fe59e06cad4ef42ebec68/src/histogram.rs#L1142-L1146
         ThreadLocalHistogramTimer::new(labels, self)
     }
