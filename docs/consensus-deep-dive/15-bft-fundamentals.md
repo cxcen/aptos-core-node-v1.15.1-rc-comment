@@ -25,7 +25,7 @@
 | `q` | quorum threshold，等权 `n=3f+1` 时为 `2f+1`。 |
 | `b` | blocking threshold，等权 `n=3f+1` 时为 `f+1`。 |
 | `GST` | Global Stabilization Time，部分同步模型中系统进入稳定同步期的未知时间点。 |
-| `Delta` | GST 之后消息延迟上界，正文公式中写作 \(\Delta\)。 |
+| `Delta` | GST 之后消息延迟上界；公式块中可写作 `\Delta`。 |
 
 关键关系式：
 
@@ -91,8 +91,17 @@ flowchart LR
 
 口头消息 (oral message) 模型不是“网络任意篡改消息”的模型，而是“消息没有不可伪造签名”的模型。接收方知道消息来自谁，但无法把某个转述链路上的值绑定到最初发送者。Lamport 等人在 1982 年的原始论文中证明：
 
-- 当 \(n > 3f\) 时，存在 OM(m) 类递归协议让忠诚将军达成一致。
-- 当 \(n \le 3f\) 时，仅靠口头消息无法保证一致性。
+- 当节点数满足下式时，存在 OM(m) 类递归协议让忠诚将军达成一致：
+
+$$
+n > 3f
+$$
+
+- 当节点数满足下式时，仅靠口头消息无法保证一致性：
+
+$$
+n \leq 3f
+$$
 
 OM(m) 的递归结构：每个将军把收到的消息转发给其他将军，多轮之后形成一棵消息树，叶子节点是初始命令，内部节点是多数派决定。
 
@@ -104,28 +113,183 @@ OM(m) 的递归结构：每个将军把收到的消息转发给其他将军，�
 - 接收方可以验证签名来源和完整性。
 - 签名不能被第三方伪造。
 
-签名的作用是让“谁在什么时候说过什么”成为可验证事实，叛徒不能把忠诚节点没说过的话伪造成忠诚节点签名。因此 SM(m) 能显著降低递归转述中的歧义。区块链 BFT 协议虽然大量使用签名和聚合签名，但通常仍采用 \(n \ge 3f+1\)，因为提交证书、超时证书和活性推进都依赖 quorum 交集，而不是只解决一次性 commander-lieutenant 问题。
+签名的作用是让“谁在什么时候说过什么”成为可验证事实，叛徒不能把忠诚节点没说过的话伪造成忠诚节点签名。因此 SM(m) 能显著降低递归转述中的歧义。区块链 BFT 协议虽然大量使用签名和聚合签名，但通常仍采用 `n >= 3f+1` 的规模假设，因为提交证书、超时证书和活性推进都依赖 quorum 交集，而不是只解决一次性 commander-lieutenant 问题。
 
 ### 1.4 容错边界 n ≥ 3f+1
 
-现代区块链 BFT 协议普遍使用加密签名，但安全提交仍依赖 quorum 交集。签名保证消息不可伪造，quorum 保证两个提交证书不能完全由互不相交的节点集合形成。
+现代区块链 BFT 协议普遍使用加密签名，但安全提交仍依赖 quorum 交集。签名保证消息不可伪造，quorum 保证两个冲突提交证书不能完全由互不相交的诚实节点集合分别形成。
 
-因此 \(n \ge 3f+1\) 是部分同步、quorum-based BFT 的标准规模边界：
+这里先讨论等权模型。设系统中有 `n` 个 validator，最多 `f` 个 Byzantine validator。一个证书需要 `q` 个签名才能成立。BFT 共识希望同时满足两个约束：
+
+- 活性约束：即使 `f` 个 Byzantine validator 沉默或拒绝投票，诚实 validator 仍然能形成证书。
+- 安全约束：任意两个可能冲突的证书必须在至少一个诚实 validator 上相交，因为诚实 validator 的 SafetyRules 不会给冲突对象双签。
+
+因此，容错边界不是单纯从“多数派”得到的，而是由“活性能凑够票”和“安全性交集里必须有诚实节点”两个条件共同夹出来的。
+
+```mermaid
+flowchart TD
+    Model["n validators<br/>at most f Byzantine"] --> Live["liveness need"]
+    Model --> Safe["safety need"]
+    Live --> L1["q <= n - f"]
+    Safe --> S1["2q - n >= f + 1"]
+    L1 --> Combine["constraints must be compatible"]
+    S1 --> Combine
+    Combine --> Result["n >= 3f + 1<br/>q = 2f + 1"]
+```
+
+#### 活性约束：quorum 不能太大
+
+如果 Byzantine validator 全部不投票，系统里最多只有 `n-f` 个诚实 validator 可以响应。协议要在这种情况下继续推进，就必须允许这些诚实 validator 单独形成证书：
+
+$$
+q \leq n-f
+$$
+
+如果把 `q` 设得比 `n-f` 更大，那么只要 Byzantine validator 沉默，系统就永远收不到足够签名。这样的协议可能安全，但没有活性。
+
+#### 安全约束：quorum 不能太小
+
+假设两个冲突 block 分别拿到了证书，签名集合分别是 `S_1` 和 `S_2`，并且两个集合都达到 quorum：
+
+$$
+|S_1| \geq q
+$$
+
+$$
+|S_2| \geq q
+$$
+
+两个集合的交集至少为：
+
+$$
+|S_1 \cap S_2|
+\geq |S_1| + |S_2| - n
+\geq 2q-n
+$$
+
+仅仅“有交集”还不够。Byzantine validator 可以对两个冲突 block 都签名，所以如果交集最多只有 `f` 个 validator，那么最坏情况下交集可以全部是 Byzantine validator。安全性真正需要的是：交集大小至少为 `f+1`，这样无论 Byzantine validator 怎么分布，交集中都必然有至少一个诚实 validator。
+
+$$
+|S_1 \cap S_2| \geq f+1
+$$
+
+结合交集下界，得到安全约束：
+
+$$
+2q-n \geq f+1
+$$
+
+也就是：
+
+$$
+q \geq \frac{n+f+1}{2}
+$$
+
+#### 两个约束合并推出边界
+
+活性要求：
+
+$$
+q \leq n-f
+$$
+
+安全要求：
+
+$$
+q \geq \frac{n+f+1}{2}
+$$
+
+要让这样的 `q` 存在，必须满足：
+
+$$
+\frac{n+f+1}{2} \leq n-f
+$$
+
+两边同乘 2：
+
+$$
+n+f+1 \leq 2n-2f
+$$
+
+移项：
+
+$$
+3f+1 \leq n
+$$
+
+所以得到部分同步、quorum-based BFT 的标准规模边界：
 
 $$
 n \geq 3f+1
 $$
 
-在等权模型中，提交证书需要 \(2f+1\) 票。两个 \(2f+1\) 集合在 \(3f+1\) 个节点中至少相交 \(f+1\) 个节点，其中至少 1 个诚实节点。该诚实节点的本地签名规则阻止两个冲突证书同时成立。
+在最小规模 `n=3f+1` 时，活性上界和安全下界正好相等：
+
+$$
+n-f = 2f+1
+$$
+
+$$
+\frac{n+f+1}{2}
+= \frac{(3f+1)+f+1}{2}
+= 2f+1
+$$
+
+因此最小可用 quorum 只能取：
+
+$$
+q = 2f+1
+$$
+
+两个 `2f+1` quorum 在 `3f+1` 个节点中至少相交：
+
+$$
+2(2f+1)-(3f+1)=f+1
+$$
+
+由于 Byzantine validator 最多只有 `f` 个，这 `f+1` 个交集节点中至少有 1 个诚实 validator。该诚实 validator 的本地签名规则阻止两个冲突证书同时成立。
 
 ```mermaid
 flowchart TD
-    Q1["Quorum Q1"] --> Inter["交集至少 1 个诚实节点"]
-    Q2["Quorum Q2"] --> Inter
-    Inter --> Safety["全局一致性"]
+    Q1["Quorum S1<br/>2f + 1 votes"] --> Inter["intersection<br/>at least f + 1 validators"]
+    Q2["Quorum S2<br/>2f + 1 votes"] --> Inter
+    Inter --> Honest["at least 1 honest validator"]
+    Honest --> Rule["honest SafetyRules<br/>no conflicting signatures"]
+    Rule --> Safety["global safety"]
 ```
 
-两个 quorum 各 2f+1 投票权，至少有 1 个诚实节点重叠；该诚实节点的 SafetyRules 不会签冲突消息，quorum 交集把「本地不签冲突」放大成「全局无冲突」。
+#### 为什么 n=3f 不够
+
+当 `n=3f` 时，如果为了活性选择 `q=2f`，两个 quorum 可以只在 Byzantine validator 上相交：
+
+```mermaid
+flowchart LR
+    B["Byzantine group<br/>f validators<br/>double-sign"] --> CertA["certificate for block A<br/>f + f = 2f"]
+    B --> CertB["certificate for block B<br/>f + f = 2f"]
+    H1["Honest group H1<br/>f validators"] --> CertA
+    H2["Honest group H2<br/>f validators"] --> CertB
+    CertA --> Conflict["conflicting certificates"]
+    CertB --> Conflict
+```
+
+把 `3f` 个 validator 分成三组：
+
+- Byzantine 组：`f` 个，可以给两个冲突 block 都签名。
+- 诚实组 `H1`：`f` 个，只给 block A 签名。
+- 诚实组 `H2`：`f` 个，只给 block B 签名。
+
+block A 可以得到 Byzantine 组加 `H1` 的 `2f` 票；block B 可以得到 Byzantine 组加 `H2` 的 `2f` 票。两个证书的交集只有 Byzantine 组，没有任何诚实 validator 同时看见并阻止冲突签名。因此 `q=2f` 不安全。
+
+如果把 `q` 提高到 `2f+1`，安全交集够了，但当 `f` 个 Byzantine validator 沉默时，系统只剩 `2f` 个诚实 validator，永远凑不出 `2f+1` 票，活性失败。因此在 `n=3f` 时，安全和活性不能同时满足。
+
+#### 签名为什么不能绕过这个边界
+
+签名只能证明“某个 validator 确实签过这条消息”，不能阻止 Byzantine validator 对两个冲突对象都签名。BFT 共识真正依赖的是两层约束：
+
+- 加密签名让伪造签名不可行。
+- quorum 交集保证两个冲突证书共享至少一个诚实 signer。
+
+诚实 signer 的本地规则不会双签冲突对象。quorum 交集把这个本地约束放大成全局安全性：只要两个证书都必须包含同一个诚实 validator，就不可能同时为冲突对象成立。
 
 ### 1.5 区块链中的实例
 
@@ -134,11 +298,11 @@ flowchart TD
 Tendermint、HotStuff、AptosBFT 等联盟链/许可链 BFT 协议使用显式 quorum + 加密签名。Aptos 在 n=3f+1 等权模型下使用：
 
 $$
-Q = 2f+1 \text{ (quorum voting power)}
+q = 2f+1 \text{ (quorum voting power)}
 $$
 
 $$
-B = f+1 \text{ (blocking voting power)}
+b = f+1 \text{ (blocking voting power)}
 $$
 
 ## 2. 状态机复制 SMR
@@ -167,13 +331,13 @@ SMR 协议必须同时满足两条性质：
 - 安全性 (safety)：所有诚实节点提交相同前缀的交易序列，不存在两个诚实节点各自提交相互冲突的区块。
 - 活性 (liveness)：诚实的客户端请求最终会被某个诚实节点提交。
 
-更形式化地说，令 \(Log_i(t)\) 表示诚实节点 \(i\) 在时间 \(t\) 已提交的日志：
+更形式化地说，令 `Log_i(t)` 表示诚实节点 `i` 在时间 `t` 已提交的日志：
 
 $$
 \forall i,j \in Honest,\ \forall t_1,t_2:\ Log_i(t_1) \preceq Log_j(t_2)\ \lor\ Log_j(t_2) \preceq Log_i(t_1)
 $$
 
-其中 \(\preceq\) 表示“是前缀”。这就是 SMR 的 prefix safety。活性则可以表达为：如果诚实客户端持续向诚实节点提交有效请求，且系统在 GST 后保持同步，则该请求最终出现在所有诚实节点的提交日志前缀中。
+其中符号 `preceq` 表示“是前缀”。这就是 SMR 的 prefix safety。活性则可以表达为：如果诚实客户端持续向诚实节点提交有效请求，且系统在 GST 后保持同步，则该请求最终出现在所有诚实节点的提交日志前缀中。
 
 两条性质的张力是 BFT 协议设计的核心：
 
@@ -247,13 +411,13 @@ stateDiagram-v2
 
 ### 4.1 Quorum 定义
 
-设 validator 集合为 \(V\)，投票权函数 \(w:V\rightarrow \mathbb{R}^+\)，总投票权 \(W=\sum w(i)\)。一个投票集合 \(S\) 是 quorum，当且仅当：
+设 validator 集合为 `V`，投票权函数为 `w`，总投票权为 `W`。一个投票集合 `S` 是 quorum，当且仅当：
 
 $$
 \text{weight}(S) = \sum_{i\in S}w(i) \geq q
 $$
 
-其中 \(q\) 是 quorum threshold。等权 \(n=3f+1\) 时：
+其中 `q` 是 quorum threshold。等权 `n=3f+1` 时：
 
 $$
 q = 2f+1
@@ -261,19 +425,19 @@ $$
 
 ### 4.2 交集定理
 
-任意两个 quorum \(S_1\)、\(S_2\) 满足：
+任意两个 quorum `S_1`、`S_2` 满足：
 
 $$
 \text{weight}(S_1 \cap S_2) \geq \text{weight}(S_1) + \text{weight}(S_2) - W
 $$
 
-当 \(S_1\)、\(S_2\) 都达到 quorum 阈值时：
+当 `S_1`、`S_2` 都达到 quorum 阈值时：
 
 $$
 \text{weight}(S_1 \cap S_2) \geq 2q - W
 $$
 
-代入 \(n=3f+1\)、\(q=2f+1\)：
+代入 `n=3f+1`、`q=2f+1`：
 
 $$
 \text{weight}(S_1 \cap S_2) \geq 2(2f+1) - (3f+1) = f+1
@@ -287,13 +451,13 @@ AptosBFT 和许多 2-chain BFT 协议不仅使用 quorum threshold，还使用 b
 
 | 阈值 | 定义 | 等权 n=3f+1 |
 |---|---|---|
-| \(q\) | 形成 QC、TC、OrderCert 的阈值 | 2f+1 |
-| \(b=W-q+1\) | 能阻止另一个 quorum 完全避开它的最小阈值 | f+1 |
+| `q` | 形成 QC、TC、OrderCert 的阈值 | `2f+1` |
+| `b` | blocking threshold，满足 `b = W - q + 1` | `f+1` |
 
-blocking threshold 不能单独提交冲突证书，但它能触发本地超时回声、健康度判断或 DAG weak vote 这类“需要被协议注意”的信号。直觉上，如果某个证据已经有 \(b\) 权重支持，那么任意 quorum 都必须与它相交：
+blocking threshold 不能单独提交冲突证书，但它能触发本地超时回声、健康度判断或 DAG strong vote 这类“需要被协议注意”的信号。直觉上，如果某个证据已经有 `b` 权重支持，那么任意 quorum 都必须与它相交：
 
 $$
-\text{weight}(S)\ge b \land \text{weight}(Q)\ge q \Rightarrow \text{weight}(S\cap Q)\ge 1
+\text{weight}(S_b)\ge b \land \text{weight}(S_q)\ge q \Rightarrow \text{weight}(S_b\cap S_q)>0
 $$
 
 ### 4.4 Voting power 推广
@@ -494,7 +658,7 @@ flowchart LR
     QC3 --> Decide2["decide B2"]
 ```
 
-2-chain fallback 规则可以抽象为：\(B_0\) 被 commit，当且仅当存在直接子块 \(B_1\)，且 \(B_1\) 的 proposal 携带 \(QC(B_0)\)，同时 \(QC(B_1)\) 已形成：
+2-chain fallback 规则可以抽象为：`B_0` 被 commit，当且仅当存在直接子块 `B_1`，且 `B_1` 的 proposal 携带 `QC(B_0)`，同时 `QC(B_1)` 已形成：
 
 $$
 Commit(B_0) \Longleftrightarrow
@@ -701,15 +865,15 @@ flowchart LR
 |---|---|---|---|---|---|
 | 提出年份 | 1999 | 2014 | 2019 | 2021 | 2022 |
 | 消息复杂度 | O(n²) | O(n²) | O(n) | O(n) | O(n) |
-| 提交延迟 | 3 hop | 1 round (commit on vote) | 2-3 round | 2 round | 1 round + 2-chain fallback |
-| 提交规则 | 三阶段 | round 内 commit | 2/3-chain | 2-chain | 2-chain + order vote |
+| 提交延迟 | 3 hop | 1 successful round (propose/prevote/precommit) | 2-3 round | 2 round | 1 round + 2-chain fallback |
+| 提交规则 | 三阶段 | 2f+1 precommit 后 commit | 2/3-chain | 2-chain | 2-chain + order vote |
 | View change | 复杂 (prepared 集合) | 轮询 | Pacemaker | Pacemaker + 急切 view change | Pacemaker + TC |
 | 客户端复杂度 | 等待 f+1 reply | 等待 1 reply + 验证 | 等待 1 reply + 验证 | 同 HotStuff | 同 HotStuff |
 | 典型优化 | Zyzzyva | proposer rotation | Chained HotStuff | eager view-change | Quorum Store、order vote、optimistic proposal |
 
 ```mermaid
 flowchart TD
-    PBFT["PBFT 1999<br/>O(n^2) 3 阶段"] --> Tendermint["Tendermint 2014<br/>同 round commit"]
+    PBFT["PBFT 1999<br/>O(n^2) 3 阶段"] --> Tendermint["Tendermint 2014<br/>prevote precommit"]
     Tendermint --> Casper["Casper FFG 2017<br/>finality gadget"]
     PBFT --> HotStuff["HotStuff 2019<br/>O(n) 线性化"]
     HotStuff --> Chained["Chained HotStuff<br/>流水线"]

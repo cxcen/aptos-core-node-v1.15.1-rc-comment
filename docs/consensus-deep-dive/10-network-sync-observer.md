@@ -172,4 +172,4 @@ Observer 对所有网络输入都按未信任数据处理：ordered proof、comm
 2. 读 `network.rs::NetworkSender` 和 `NetworkTask`，理解发送和接收。
 3. 读 `round_manager.rs::sync_up` 和 `ensure_round_and_sync_up`。
 4. 读 `consensus/src/block_storage/sync_manager.rs` 和 `consensus/consensus-types/src/block_retrieval.rs`。
-5. 读 `consensus_observer/network/observer_message.rs`、`publisher/consensus_publisher.rs`、`observer/consensus_observer.rs`。
+5. 读 `consensus/src/consensus_observer/network/observer_message.rs`、`consensus/src/consensus_observer/publisher/consensus_publisher.rs`、`consensus/src/consensus_observer/observer/consensus_observer.rs`。

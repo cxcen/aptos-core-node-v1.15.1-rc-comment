@@ -39,7 +39,7 @@ AptosBFT 是 Byzantine Fault Tolerant State Machine Replication 协议。在 n=3
 
 ## 形式化模型与 quorum 交集
 
-设当前 epoch 的 validator 集合为 \(V\)，投票权函数为 \(w(i)\)，总投票权为：
+设当前 epoch 的 validator 集合为 `V`，投票权函数为 `w(i)`，总投票权为：
 
 $$
 W = \sum_{i \in V} w(i)
@@ -55,19 +55,19 @@ $$
 B = W - Q + 1
 $$
 
-等权 \(n=3f+1\) 时，\(Q=2f+1\)，\(B=f+1\)。两个 quorum \(S_1,S_2\) 的交集满足：
+等权 `n=3f+1` 时，`Q=2f+1`，`B=f+1`。两个 quorum `S_1`、`S_2` 的交集满足：
 
 $$
 \text{weight}(S_1 \cap S_2) \ge \text{weight}(S_1) + \text{weight}(S_2) - W
 $$
 
-当两个集合都达到 \(Q\) 时：
+当两个集合都达到 `Q` 时：
 
 $$
 \text{weight}(S_1 \cap S_2) \ge 2Q-W
 $$
 
-由于 Byzantine 投票权小于 \(W/3\)，两个 quorum 的交集中必然包含诚实投票权。诚实 validator 的 SafetyRules 不会为冲突分支签出破坏规则的 vote、timeout 或 order vote，因此 quorum 交集把本地签名约束放大成全局安全性。
+由于 Byzantine 投票权小于 `W/3`，两个 quorum 的交集中必然包含诚实投票权。诚实 validator 的 SafetyRules 不会为冲突分支签出破坏规则的 vote、timeout 或 order vote，因此 quorum 交集把本地签名约束放大成全局安全性。
 
 ```mermaid
 flowchart TD
@@ -80,14 +80,14 @@ flowchart TD
 
 ## 证书与签名对象公式
 
-一个 block \(B_r\) 在 round \(r\) 被 QC 认证，等价于 quorum validators 对它的 vote ledger info 签名：
+一个 block `B_r` 在 round `r` 被 QC 认证，等价于 quorum validators 对它的 vote ledger info 签名：
 
 $$
 QC(B_r) \Longleftrightarrow
 \text{weight}(\{i \mid \sigma_i(VoteData(B_r))\}) \ge Q
 $$
 
-一个 round \(r\) 形成 TC，等价于 quorum validators 签了对应 timeout：
+一个 round `r` 形成 TC，等价于 quorum validators 签了对应 timeout：
 
 $$
 TC(r) \Longleftrightarrow

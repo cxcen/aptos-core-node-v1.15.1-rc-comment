@@ -6,6 +6,8 @@
 >
 > 范围：以当前仓库源码为准，重点覆盖 `consensus/README.md`、`consensus/consensus-types/`、`consensus/safety-rules/`、`consensus/src/` 以及相关测试。不得覆盖或修改现有 `docs/consensus-*.md` 文档。
 
+> 状态说明：本文保留为最初的执行计划和验收清单，复盘时用于查看原始范围。当前完成状态以 [01-index.md](01-index.md) 的文档地图和目录内实际文件为准；下方未勾选项不表示对应文档缺失。
+
 ## 0. 输出目录约束
 
 - [ ] 所有新文档都写入 `docs/consensus-deep-dive/`。

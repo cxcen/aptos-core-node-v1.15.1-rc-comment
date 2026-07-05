@@ -37,15 +37,25 @@ flowchart LR
 
 | 符号 | 含义 |
 |---|---|
-| \(V\) | 当前 epoch validator 集合。 |
-| \(w_i\) | validator \(i\) 的 voting power。 |
-| \(W=\sum_{i\in V}w_i\) | 总 voting power。 |
-| \(Q\) | quorum voting power，等权 \(n=3f+1\) 时为 \(2f+1\)。 |
-| \(B=W-Q+1\) | blocking voting power，等权 \(n=3f+1\) 时为 \(f+1\)。 |
-| \(N_{a,r}\) | author \(a\) 在 DAG round \(r\) 的 node。 |
-| \(QC(B_r)\) | block \(B_r\) 的 quorum certificate。 |
-| \(TC(r)\) | round \(r\) 的 timeout certificate。 |
-| \(Reach(A)\) | 从 anchor \(A\) 沿 DAG parent edges 可达的 causal history。 |
+| `V` | 当前 epoch validator 集合。 |
+| `w_i` | validator `i` 的 voting power。 |
+| `W` | 总 voting power。 |
+| `Q` | quorum voting power，等权 `n=3f+1` 时为 `2f+1`。 |
+| `B` | blocking voting power，等权 `n=3f+1` 时为 `f+1`。 |
+| `N_{a,r}` | author `a` 在 DAG round `r` 的 node。 |
+| `QC(B_r)` | block `B_r` 的 quorum certificate。 |
+| `TC(r)` | round `r` 的 timeout certificate。 |
+| `Reach(A)` | 从 anchor `A` 沿 DAG parent edges 可达的 causal history。 |
+
+关键阈值定义：
+
+$$
+W=\sum_{i\in V}w_i
+$$
+
+$$
+B=W-Q+1
+$$
 
 核心交集公式：
 
@@ -53,7 +63,7 @@ $$
 \text{weight}(S_1 \cap S_2) \ge \text{weight}(S_1)+\text{weight}(S_2)-W
 $$
 
-当 \(\text{weight}(S_1),\text{weight}(S_2)\ge Q\) 时：
+当 `S_1` 和 `S_2` 的权重都达到 `Q` 时：
 
 $$
 \text{weight}(S_1 \cap S_2) \ge 2Q-W
@@ -96,7 +106,7 @@ AvailCert(d) \Longleftrightarrow
 \text{weight}(\{i \mid \sigma_i(d)\}) \ge Q
 $$
 
-其中 \(d=H(block)\)。一旦 \(AvailCert(d)\) 成立，后续共识只需要排序 \(d\) 或包含 \(d\) 的证书，完整 block 通过存储层读取：
+其中 `d=H(block)`。一旦 `AvailCert(d)` 成立，后续共识只需要排序 `d` 或包含 `d` 的证书，完整 block 通过存储层读取：
 
 $$
 read(d) \rightarrow block
@@ -126,7 +136,7 @@ $$
 Output(A_r)=Reach(A_r)\setminus OrderedPrefix
 $$
 
-当新 anchor \(A_j\) 可达旧 anchor \(A_i\) 时，旧 anchor 先于新 anchor 输出：
+当新 anchor `A_j` 可达旧 anchor `A_i` 时，旧 anchor 先于新 anchor 输出：
 
 $$
 A_j \leadsto A_i \Rightarrow A_i \prec A_j
@@ -136,7 +146,7 @@ $$
 
 ### Prefix Consensus 抽象
 
-Prefix Consensus 不要求所有 honest parties 一开始输出同一个值，而要求输出前缀彼此可安全扩展。用 \(\preceq\) 表示“是前缀”：
+Prefix Consensus 不要求所有 honest parties 一开始输出同一个值，而要求输出前缀彼此可安全扩展。用符号 `preceq` 表示“是前缀”：
 
 $$
 \forall i,j \in Honest:\ low_i \preceq high_j
@@ -160,7 +170,7 @@ Execute_{parallel}(tx_1,\ldots,tx_n, order)
 Execute_{serial}(tx_1,\ldots,tx_n, order)
 $$
 
-共识层负责确定 \(order\)，执行层负责在不改变该顺序语义的前提下并行运行。AptosBFT 和 DAG 路径都必须先产出 ordered blocks，Block-STM 才能安全发挥并行度。
+共识层负责确定 `order`，执行层负责在不改变该顺序语义的前提下并行运行。AptosBFT 和 DAG 路径都必须先产出 ordered blocks，Block-STM 才能安全发挥并行度。
 
 ## All You Need is DAG：两层结构的理论起点
 

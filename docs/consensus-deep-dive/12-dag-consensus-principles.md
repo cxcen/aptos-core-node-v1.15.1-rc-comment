@@ -73,7 +73,7 @@ flowchart TD
 
 ## 形式化模型与阈值公式
 
-设当前 epoch 的 validator 集合为 \(V\)，validator \(i\) 的投票权为 \(w_i\)，总投票权为：
+设当前 epoch 的 validator 集合为 `V`，validator `i` 的投票权为 `w_i`，总投票权为：
 
 $$
 W = \sum_{i \in V} w_i
@@ -89,19 +89,27 @@ $$
 B = W - Q + 1
 $$
 
-其中 \(Q\) 是 super-majority quorum，等权 \(n=3f+1\) 时对应 \(2f+1\)；\(B\) 是能阻止另一个 super-majority 的最小投票权，等权时对应 \(f+1\)。任意两个 quorum \(A,B_q\) 都满足：
+其中 `Q` 是 super-majority quorum，等权 `n=3f+1` 时对应 `2f+1`；`B` 是能阻止另一个 super-majority 的最小投票权，等权时对应 `f+1`。任意两个 quorum `A`、`B_q` 都满足：
 
 $$
 \text{weight}(A \cap B_q) \ge \text{weight}(A) + \text{weight}(B_q) - W
 $$
 
-当 \(\text{weight}(A) \ge Q\) 且 \(\text{weight}(B_q) \ge Q\) 时：
+当 `A` 和 `B_q` 的权重都达到 `Q` 时：
 
 $$
 \text{weight}(A \cap B_q) \ge 2Q - W
 $$
 
-在 \(Q > 2W/3\)、Byzantine 总投票权小于 \(W/3\) 的模型下，两个 quorum 的交集包含诚实投票权。这是 `NodeCertificate`、strong links、anchor votes 可以支撑一致排序的根本原因。
+在满足下列阈值条件的模型下，两个 quorum 的交集包含诚实投票权。这是 `NodeCertificate`、strong links、anchor votes 可以支撑一致排序的根本原因。
+
+$$
+Q > \frac{2W}{3}
+$$
+
+$$
+ByzantineWeight < \frac{W}{3}
+$$
 
 一个 DAG node 可以抽象为：
 
@@ -171,20 +179,20 @@ Bullshark 的关键不是“选择一个 leader 提案”，而是“选择一�
 
 这解释了为什么 `finalize_order` 输出的是一组 nodes，而不是单个 anchor block。anchor 是排序证据，真正进入 pipeline 的是 anchor causal history 中尚未 ordered 的所有节点。
 
-可以把 anchor 投票写成下列加权公式。对 anchor \(A_r\)，令直接或弱可达后继集合为：
+可以把 anchor 投票写成下列加权公式。对 anchor `A_r`，令 strong/weak 后继集合为：
 
 $$
 Voters(A_r) = \{author(X) \mid X \text{ contributes a strong or weak vote to } A_r\}
 $$
 
-源码中 strong vote 使用 quorum 阈值，weak vote 使用 blocking 阈值：
+源码中 weak vote 使用 quorum 阈值，strong vote 使用 blocking 阈值。这一点直接对应 `DagStore::check_votes_for_node`：`aggregated_weak_voting_power` 调用 quorum 检查，`aggregated_strong_voting_power` 调用 blocking 检查。
 
 $$
-StrongVote(A_r) \Longleftrightarrow \text{weight}(Voters_{strong}(A_r)) \ge Q
+WeakVote(A_r) \Longleftrightarrow \text{weight}(Voters_{weak}(A_r)) \ge Q
 $$
 
 $$
-WeakVote(A_r) \Longleftrightarrow \text{weight}(Voters_{weak}(A_r)) \ge B
+StrongVote(A_r) \Longleftrightarrow \text{weight}(Voters_{strong}(A_r)) \ge B
 $$
 
 `DagStore::check_votes_for_node` 对应的判定是：
@@ -193,14 +201,14 @@ $$
 CanOrderAnchor(A_r) \Longleftrightarrow StrongVote(A_r) \lor WeakVote(A_r)
 $$
 
-其中 \(B = W-Q+1\) 的作用是：如果一个 anchor 已经被 blocking 权重的后继引用，它就和其他 quorum 决策存在不可忽略的交集，排序规则需要把它纳入回溯判断，而不是简单丢弃。
+其中 `B = W - Q + 1` 的作用是：如果一个 anchor 已经被 blocking 权重的 strong 后继引用，它就和其他 quorum 决策存在不可忽略的交集，排序规则需要把它纳入回溯判断，而不是简单丢弃。
 
 ```mermaid
 flowchart LR
     Anchor["Anchor A at round r"] --> S1["Strong successors"]
     Anchor --> W1["Weak successors"]
-    S1 --> SQ{"weight >= Q"}
-    W1 --> WQ{"weight >= B"}
+    S1 --> SQ{"weight >= B"}
+    W1 --> WQ{"weight >= Q"}
     SQ -->|是| Orderable["anchor enters ordering check"]
     WQ -->|是| Orderable
     SQ -->|否| Wait["wait or skip by future anchor"]
@@ -209,13 +217,13 @@ flowchart LR
 
 ### 可达性与全序输出公式
 
-令 \(Reach(A)\) 表示从 anchor \(A\) 沿 parents 反向可达的 certified nodes 集合：
+令 `Reach(A)` 表示从 anchor `A` 沿 parents 反向可达的 certified nodes 集合：
 
 $$
 Reach(A) = \{X \mid A \leadsto X \text{ through parent edges}\}
 $$
 
-令 \(OrderedPrefix\) 是已经输出过的节点集合，则一次 finalize 的候选输出为：
+令 `OrderedPrefix` 是已经输出过的节点集合，则一次 finalize 的候选输出为：
 
 $$
 Output(A) = Reach(A) \setminus OrderedPrefix
